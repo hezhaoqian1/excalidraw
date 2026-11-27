@@ -217,7 +217,7 @@ export class History {
           const delta = HistoryDelta.applyLatestChanges(
             historyDelta,
             prevElements,
-            nextElements,
+            nextSnapshot.elements,
           );
 
           if (!delta.isEmpty()) {
