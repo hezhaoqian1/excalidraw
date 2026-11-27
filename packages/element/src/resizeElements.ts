@@ -1035,7 +1035,9 @@ export const resizeSingleElement = (
         latestElement,
         scene,
         handleDirection,
-        shouldMaintainAspectRatio || latestElement.width !== prevElementWidth,
+        shouldMaintainAspectRatio ||
+          ((handleDirection === "n" || handleDirection === "s") &&
+            latestElement.width !== prevElementWidth),
         shouldResizeFromCenter,
         flipFactorY < 0,
         renderEnvironment,
