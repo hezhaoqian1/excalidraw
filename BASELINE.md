@@ -56,3 +56,27 @@ Measured via [undoRedoStateMachine.fuzz.test.ts](file:///D:/oss-labs/excalidraw/
   7. `[non-finite-coord]`: `5 / 2,000` (shrunk `11 -> 2` ops) — `resizeElements.ts` `getNextSingleWidthAndHeightFromPointer` returned `(NaN, NaN)` on `0x128` vertical line
   8. `[elbow-invariant]`: `3 / 2,000` (shrunk `7 -> 2` ops) — `actionProperties.tsx:2077-2263` leaves `mode: "inside"` / stale `fixedSegments` across arrow type switches
   9. `[thrown-exception]`: `1 / 2,000` (shrunk `9 -> 7` ops, `seed=70101`) — `"Updates to fixed segments must be either horizontal or vertical"` in `elbowFixedSegment`
+
+---
+
+## Live Chromium (`http://127.0.0.1:16573`) Real-Browser Verification (`2026-11-28`, Commit `fd683f4`)
+
+### 1. Live Undo/Redo & `.excalidraw` Export Proof (`20 / 20` Assertions PASS · `0` Console/Page/HTTP/Invariant Errors)
+
+- **Scenario**: Drew Rectangle A + bound text `"Core A"`, Ellipse B, Diamond C, simple bound arrow (`A -> B`), orthogonal bound elbow arrow (`B -> C`); moved A, rotated A by exact `45°` (`0.785398 rad`), moved C (re-routing elbow arrow), resized B via SE handle, deleted C, exported `.excalidraw`, pressed `Ctrl+Z` 17× to blank, pressed `Ctrl+Shift+Z` 17× back, exported `.excalidraw` again, plus extra Undo×3 / Redo×3 stress check.
+- **Proof**:
+  - Pixel-exact static canvas SHA-256: `initialBlank === afterFullUndo` (`efd57503a0cf7da2`) & `afterDelete === afterFullRedo` (`8492b665c3ad48b5`).
+  - Exported `.excalidraw` equivalence: **0 diffs** across all 6 elements (`5` active + `1` soft-deleted).
+  - Archived screenshots: `lab-verification/screenshots/verify_16573_01_drawn.png` through `04_after_full_redo.png`.
+
+### 2. Live 2,000-Element + 4-Frame + Freedraw Drag Stutter Baseline (`tag="before"`)
+
+- **Deterministic Scene**: `2,000` elements (`4` Frames + `1` blue draggable rect + `40`-element orange grouped cluster + `1,955` mixed rotated shapes & 25-point `freedraw` strokes).
+- **Export SHA-256 (`before`)**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (`2,000` elements, `0` Console/Page/HTTP errors; screenshot: `lab-verification/screenshots/verify_16573_large_canvas_before.png`).
+
+| Drag Phase (`before`) | `pointerMove` p50 | `pointerMove` p95 | `pointerMove` max | `rAF` p50 / p95 / max | `frames > 33ms` | `pointerUpCommitMs` |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Phase 1: Single rect into Frame (`zoom=1`, 30 steps) | `16.65 ms` | `19.46 ms` | `31.26 ms` | `16.7 / 16.8 / 16.8 ms` | `0` | `79.62 ms` |
+| Phase 2: Frame SE resize across 2,000 els (`zoom=1`, 15 steps) | `16.58 ms` | `20.18 ms` | `20.18 ms` | `16.7 / 16.8 / 16.8 ms` | `0` | `80.50 ms` |
+| Phase 3: 40-el group across Frame (`zoom=0.35`, snap ON, 20 steps) | `16.57 ms` | `26.29 ms` | **`52.24 ms`** | `16.7 / 16.9 / 33.3 ms` | **`1`** | `87.33 ms` |
+| _(Earlier 1-frame simple-shapes run, Phase 3)_ | `19.56 ms` | `40.92 ms` | **`78.69 ms`** | `16.7 / 16.8 / 50.0 ms` | **`1`** (`54ms` LongTask) | — |
