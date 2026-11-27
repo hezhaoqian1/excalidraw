@@ -1,29 +1,27 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Window: `23:17 -> 03:14 +08:00` | Branch: `ai-lab/excalidraw-pro` (synced to `github/ai-lab/excalidraw-pro`) | Status: **17 Red-Team-Approved Commits Pushed · Baseline `2,000 / 2,000` (100% PASS) + Unseen 4,000 Seeds `3,996 / 4,000` (`99.90%`)**
+> Window: `02:42 -> 03:34 +08:00` | Branch: `ai-lab/excalidraw-pro` (synced to `github/ai-lab/excalidraw-pro`) | Status: **18 Red-Team-Approved Commits Pushed · `6,000 / 6,000` Undo/Redo Fuzzer (`2,000` Baseline + `4,000` Unseen Seeds) 100% GREEN · Entering `:16573` Playwright Verification**
 
 ---
 
-## 1. Commit #17 Merged & Pushed (`2,000 / 2,000` Baseline + `undoRedoStateMachine.fuzz.test.ts` Bundled!)
+## 1. Commits Merged Since Last Brief (`680e3e8` + `#18`, All Pushed to `github`)
 
-- **`#17`** — `fix(element,actions): preserve bound arrows on non-outline/co-transformed deltas and sharp<->round toggles`
-  - `packages/element/src/delta.ts`: `ElementsDelta.redrawBoundArrows` uses `hasBindableOutlineDiff` (`x,y,w,h,angle,strokeWidth,roundness,type`), `hasOnlyVersionDiff` (`delta.test.tsx:178-208`), `areValuesEqual(a,b,numericEpsilon)` (`1e-9` in `matchesDeletedState` for 1-ULP float stability on `seed=900494`), Branch 1 elbow & conflict-checked `isJointReboundLiveArrow` (`isContainerUntouched || isArrowEndpointNearBindableElement`), and Branch 2 `coTransformedArrows` (`simultaneouslyUpdated`).
-  - `packages/element/src/elbowArrow.ts`: `L1295/1303` drag-gated heading point for idempotent `updateBoundArrow`.
-  - `packages/excalidraw/actions/actionProperties.tsx`: `L2234` stops `sharp <-> round` toggle from corrupting rotated-shape `fixedPoint`s (`seed=70290`).
-  - **`packages/excalidraw/tests/lab/undoRedoStateMachine.fuzz.test.ts` (11/11 GREEN — COMMITTED!)**: **`2,000 / 2,000` baseline PASS** (`16,819 / 16,819` JSON round-trips `0` drift); `history.test.tsx` **70/70** (`0` `.snap` edits), `delta.test.tsx` **29/29**, `binding.test.tsx` **33/33**, `elbowArrow.test.tsx` **20/20**, `elbowAndBinding.fuzz.test.ts` **14/14**, `tsc` 0 errors, ESLint 0 warnings, `reviewer-agent` **`VERDICT: APPROVE`**.
-
----
-
-## 2. Unseen 4,000-Seed Gate (`LAB_FUZZ_SEED_BASE=900001`, `LAB_FUZZ_COUNT=4000`) -> Target for Small Commit #18
-
-- **Result**: **`3,996 / 4,000` passed (`99.90%`)** (`25,186` ops, `25,534` undos, `23,965` redos, **`33,186 / 33,186` `.excalidraw` JSON round-trips `0` drift!**).
-- **Only 4 Remaining (`0.10%`) — Single Distinct Category Isolated for Commit #18**:
-  - `[redo-state-mismatch]` | **occurrences**: `4 / 4,000` | **seed**: `901310` | **shrunk (`10 -> 5` ops)**: `[createShape(rectangle, w=64, h=100, a=0.00) -> createShape(diamond+label, w=95, h=109, a=3.03) -> resizeElement(multiSelect, slot=0, ar=true, w=28.0, h=177.0, sw) -> createBoundArrow(simple, ends=2, mode=orbit) -> resizeElement(singleDirect, slot=6, ar=false, w=86.0, h=179.0, n)]`
-  - **Symptom**: `s901310-lbl-3 geometry drift: actual=(w=20.000, h=11.394) [1 line] expected=(w=10.000, h=22.789) [2 lines]` — `resizeSingleElement` vertical handle `"n"` vs `redrawTextBoundingBox` line wrapping on a previously shrunk labeled diamond.
+- **`#17`** `680e3e8` — `fix(element,actions): harden bound arrow redraw on undo/redo and sharp-round toggles` (`delta.ts`, `elbowArrow.ts`, `actionProperties.tsx`, **`undoRedoStateMachine.fuzz.test.ts` 11/11 GREEN committed**, `+4636/-41`).
+- **`#18`** _(Landing now)_ — `fix(element): update bound arrows on text resize and rewrap bound text on width-changing n/s resize` (`packages/element/src/resizeElements.ts`):
+  - `resizeSingleTextElement` (`L391, L446`): calls `updateBoundElements(element, scene, { renderEnvironment })` on both `n/s`/corner and `e/w` resize branches (fixes real production bug in `Stats/Dimension.tsx` & `seed=901959`), and removes legacy duplicate `transformElements:160-162`.
+  - `resizeSingleElement` (`L1007, L1038`): captures `prevElementWidth` and passes `shouldMaintainAspectRatio || latestElement.width !== prevElementWidth` to `handleBindTextResize` (fixes stale wrapping on Shift-release or programmatic `"n"`/`"s"` resize, `seed=901310`).
 
 ---
 
-## 3. Remaining 4 Uncommitted Lab Test Suites (`4` of `8` Already Committed & Pushed!)
+## 2. 6,000-Sequence Undo/Redo & `.excalidraw` JSON Verification Gate — 100.00% PASS!
+
+- **Baseline (`70000..71999`)**: **`2,000 / 2,000` PASS** (`12,819` ops, `12,975` undos, `12,192` redos, **`16,819 / 16,819` `.excalidraw` JSON round-trips `0` drift**).
+- **Unseen Anti-Overfitting Batch (`900001..904000`)**: **`4,000 / 4,000` PASS** (`25,186` ops, `25,534` undos, `23,965` redos, **`33,186 / 33,186` `.excalidraw` JSON round-trips `0` drift**).
+- **Zero Native Regression / Zero `.snap` Edits**: `tsc` 0 errors, `eslint --max-warnings=0` 0 warnings, `history.test.tsx` **70/70**, `resize.test.tsx` **64/64**, `binding.test.tsx` **33/33**, `elbowArrow.test.tsx` **20/20**, `delta.test.tsx` **29/29**, `reviewer-agent` **`VERDICT: APPROVE`**.
+
+---
+
+## 3. Remaining 4 Uncommitted Lab Test Suites (`4` of `8` Committed & Pushed!)
 
 | Uncommitted Lab Suite | Current Pass | Exact Planned Merge Commit |
 | --- | :-: | --- |
@@ -36,8 +34,8 @@
 
 ## 4. Ordered Next Execution Pipeline
 
-1. **Commit #18 (`seed=901310` bound-text label wrapping, `4 / 4,000`)** -> push unseen 4,000-seed gate to **`4,000 / 4,000` (100%)** -> red-team approve, commit & `git push github ai-lab/excalidraw-pro`.
-2. **Ephemeral `http://127.0.0.1:16573` Playwright Dual Run (then immediate server teardown)**:
-   - `verify_16573_undo_redo.mjs`: real diagram + simple/elbow arrows + text + move/rotate/resize/delete + Full Undo/Redo + exported `.excalidraw` equivalence + 0 Console errors -> archive PNGs in `lab-verification/screenshots/` & push.
-   - `verify_16573_large_canvas_drag.mjs` (`before`): deterministic 2,000-element + Frame drag stutter `p50`/`p95`/`max` + `.excalidraw` SHA-256.
-3. **Large-Canvas Frame Drag Optimization (`frame.ts` + `dragElements.ts`, then `renderElement.ts`, `Renderer`/`sizeHelpers`/`snapping`)** -> re-measure `:16573` `after` proving smooth drag + byte-exact `.excalidraw` SHA-256!
+1. **Ephemeral `http://127.0.0.1:16573` Playwright Dual Run (launching right now, immediate server teardown right after!)**:
+   - **Run A (`verify_16573_undo_redo.mjs`)**: real Chromium drawing + simple/elbow arrows + bound text + move/rotate/resize/delete + Full Undo/Redo + exported `.excalidraw` byte-equivalence + 0 Console errors -> archive screenshots into `lab-verification/screenshots/` & push.
+   - **Run B (`verify_16573_large_canvas_drag.mjs` `before`)**: deterministic 2,000-element + Frame drag stutter harness -> record real Chromium **`p50` / `p95` / `max` frame times** & `.excalidraw` **SHA-256** in `BASELINE.md`.
+2. **Large-Canvas Frame Drag Optimization (`frame.ts` + `dragElements.ts`, then `renderElement.ts`, `Renderer`/`sizeHelpers`/`snapping`)** -> re-measure `:16573` `after` on the exact same scene proving smooth drag + **byte-exact `.excalidraw` SHA-256** + merging `renderCacheAndBindingUndo` & `cullingAndSnapping` suites.
+3. **Priority 2 (`bounds.ts`, `linearElementEditor.ts`, `mutateElement.ts`) + Priority 3 (`restore.ts`, `export.ts`, `staticSvgScene.ts`) + Collab (`reconcile.ts` C1–C6 spec ready)**.

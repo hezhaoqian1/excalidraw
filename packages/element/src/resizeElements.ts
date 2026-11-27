@@ -157,9 +157,6 @@ export const transformElements = (
         );
       }
     }
-    if (isTextElement(element)) {
-      updateBoundElements(element, scene, { renderEnvironment });
-    }
     return true;
   } else if (selectedElements.length > 1) {
     if (transformHandleType === "rotation") {
@@ -391,6 +388,7 @@ export const resizeSingleTextElement = (
       x: newOrigin.x,
       y: newOrigin.y,
     });
+    updateBoundElements(element, scene, { renderEnvironment });
     return;
   }
 
@@ -445,6 +443,7 @@ export const resizeSingleTextElement = (
     };
 
     scene.mutateElement(element, resizedElement);
+    updateBoundElements(element, scene, { renderEnvironment });
   }
 };
 
@@ -1005,6 +1004,7 @@ export const resizeSingleElement = (
       }
     }
 
+    const prevElementWidth = latestElement.width;
     scene.mutateElement(latestElement, updates, {
       informMutation: shouldInformMutation,
       isDragging: false,
@@ -1035,7 +1035,7 @@ export const resizeSingleElement = (
         latestElement,
         scene,
         handleDirection,
-        shouldMaintainAspectRatio,
+        shouldMaintainAspectRatio || latestElement.width !== prevElementWidth,
         shouldResizeFromCenter,
         flipFactorY < 0,
         renderEnvironment,
