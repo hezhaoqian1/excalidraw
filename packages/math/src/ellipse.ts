@@ -1,17 +1,13 @@
+import { line, linesIntersectAt } from "./line";
+import { pointFrom, pointsEqual } from "./point";
 import {
-  pointFrom,
-  pointDistance,
-  pointFromVector,
-  pointsEqual,
-} from "./point";
-import { PRECISION } from "./utils";
-import {
-  vector,
-  vectorAdd,
-  vectorDot,
-  vectorFromPoint,
-  vectorScale,
-} from "./vector";
+  distanceToLineSegment,
+  lineSegment,
+  lineSegmentIntersectionPoints,
+  pointOnLineSegment,
+} from "./segment";
+import { isFiniteNumber, PRECISION } from "./utils";
+import { vectorAdd, vectorFromPoint, vectorScale } from "./vector";
 
 import type {
   Ellipse,
@@ -54,8 +50,34 @@ export const ellipseIncludesPoint = <Point extends GlobalPoint | LocalPoint>(
   ellipse: Ellipse<Point>,
 ) => {
   const { center, halfWidth, halfHeight } = ellipse;
-  const normalizedX = (p[0] - center[0]) / halfWidth;
-  const normalizedY = (p[1] - center[1]) / halfHeight;
+  if (
+    !isFiniteNumber(p[0]) ||
+    !isFiniteNumber(p[1]) ||
+    !isFiniteNumber(center[0]) ||
+    !isFiniteNumber(center[1]) ||
+    !isFiniteNumber(halfWidth) ||
+    !isFiniteNumber(halfHeight)
+  ) {
+    return false;
+  }
+
+  const a = Math.abs(halfWidth);
+  const b = Math.abs(halfHeight);
+  const dx = Math.abs(p[0] - center[0]);
+  const dy = Math.abs(p[1] - center[1]);
+
+  if (a === 0 && b === 0) {
+    return dx === 0 && dy === 0;
+  }
+  if (a === 0) {
+    return dx === 0 && dy <= b;
+  }
+  if (b === 0) {
+    return dy === 0 && dx <= a;
+  }
+
+  const normalizedX = dx / a;
+  const normalizedY = dy / b;
 
   return normalizedX * normalizedX + normalizedY * normalizedY <= 1;
 };
@@ -92,37 +114,74 @@ export const ellipseDistanceFromPoint = <
   ellipse: Ellipse<Point>,
 ): number => {
   const { halfWidth, halfHeight, center } = ellipse;
-  const a = halfWidth;
-  const b = halfHeight;
+  if (
+    !isFiniteNumber(p[0]) ||
+    !isFiniteNumber(p[1]) ||
+    !isFiniteNumber(center[0]) ||
+    !isFiniteNumber(center[1]) ||
+    !isFiniteNumber(halfWidth) ||
+    !isFiniteNumber(halfHeight)
+  ) {
+    return Infinity;
+  }
+
+  const a = Math.abs(halfWidth);
+  const b = Math.abs(halfHeight);
   const translatedPoint = vectorAdd(
     vectorFromPoint(p),
     vectorScale(vectorFromPoint(center), -1),
   );
+  const px = Math.abs(translatedPoint[0]);
+  const py = Math.abs(translatedPoint[1]);
+
+  if (a === 0 && b === 0) {
+    return Math.hypot(px, py);
+  }
+  if (a === 0) {
+    return Math.hypot(px, Math.max(0, py - b));
+  }
+  if (b === 0) {
+    return Math.hypot(Math.max(0, px - a), py);
+  }
 
   // A circle's outline is equidistant along any ray from the center, so this
   // is exact, and it avoids the iteration below, which is 0/0 at the center
   if (a === b) {
-    return Math.abs(Math.hypot(translatedPoint[0], translatedPoint[1]) - a);
+    return Math.abs(Math.hypot(px, py) - a);
   }
 
-  const px = Math.abs(translatedPoint[0]);
-  const py = Math.abs(translatedPoint[1]);
+  if (px === 0 && py === 0) {
+    return Math.min(a, b);
+  }
 
-  let tx = 0.707;
-  let ty = 0.707;
+  const scale = Math.max(a, b);
+  const sa = a / scale;
+  const sb = b / scale;
+  const spx = px / scale;
+  const spy = py / scale;
+
+  if (sa === 0) {
+    return Math.hypot(px, Math.max(0, py - b));
+  }
+  if (sb === 0) {
+    return Math.hypot(Math.max(0, px - a), py);
+  }
+
+  let tx = Math.SQRT1_2;
+  let ty = Math.SQRT1_2;
 
   for (let i = 0; i < 3; i++) {
-    const x = a * tx;
-    const y = b * ty;
+    const x = sa * tx;
+    const y = sb * ty;
 
-    const ex = ((a * a - b * b) * tx ** 3) / a;
-    const ey = ((b * b - a * a) * ty ** 3) / b;
+    const ex = ((sa * sa - sb * sb) * tx ** 3) / sa;
+    const ey = ((sb * sb - sa * sa) * ty ** 3) / sb;
 
     const rx = x - ex;
     const ry = y - ey;
 
-    const qx = px - ex;
-    const qy = py - ey;
+    const qx = spx - ex;
+    const qy = spy - ey;
 
     const r = Math.hypot(ry, rx);
     const q = Math.hypot(qy, qx);
@@ -131,22 +190,102 @@ export const ellipseDistanceFromPoint = <
       break;
     }
 
-    tx = Math.min(1, Math.max(0, ((qx * r) / q + ex) / a));
-    ty = Math.min(1, Math.max(0, ((qy * r) / q + ey) / b));
-    const t = Math.hypot(ty, tx);
-    tx /= t;
-    ty /= t;
+    const nextTx = Math.min(1, Math.max(0, ((qx * r) / q + ex) / sa));
+    const nextTy = Math.min(1, Math.max(0, ((qy * r) / q + ey) / sb));
+    const t = Math.hypot(nextTy, nextTx);
+
+    if (t === 0 || !isFiniteNumber(t)) {
+      const distToXAxisVertex = Math.hypot(spx - sa, spy);
+      const distToYAxisVertex = Math.hypot(spx, spy - sb);
+      if (distToXAxisVertex <= distToYAxisVertex) {
+        tx = 1;
+        ty = 0;
+      } else {
+        tx = 0;
+        ty = 1;
+      }
+      break;
+    }
+
+    tx = nextTx / t;
+    ty = nextTy / t;
   }
 
-  // Map the first-quadrant solution back to the point's quadrant. A point on
-  // an axis (coordinate exactly 0) can use either side, but not 0, which
-  // would collapse the closest point onto the axis
-  const [minX, minY] = [
-    a * tx * (translatedPoint[0] < 0 ? -1 : 1),
-    b * ty * (translatedPoint[1] < 0 ? -1 : 1),
-  ];
+  return Math.hypot(spx - sa * tx, spy - sb * ty) * scale;
+};
 
-  return pointDistance(pointFromVector(translatedPoint), pointFrom(minX, minY));
+const degenerateEllipseSegmentIntersections = <
+  Point extends GlobalPoint | LocalPoint,
+>(
+  center: Point,
+  rx: number,
+  ry: number,
+  s: Readonly<LineSegment<Point>>,
+): Point[] => {
+  const [cx, cy] = center;
+  const seg = lineSegment(s[0], s[1]);
+
+  if (rx === 0 && ry === 0) {
+    return distanceToLineSegment(center, seg) <= PRECISION
+      ? [pointFrom<Point>(cx, cy)]
+      : [];
+  }
+
+  const isHorizontal = ry === 0;
+  const degSeg = isHorizontal
+    ? lineSegment(pointFrom<Point>(cx - rx, cy), pointFrom<Point>(cx + rx, cy))
+    : lineSegment(pointFrom<Point>(cx, cy - ry), pointFrom<Point>(cx, cy + ry));
+
+  if (s[0][0] === s[1][0] && s[0][1] === s[1][1]) {
+    return distanceToLineSegment(s[0], degSeg) <= PRECISION
+      ? [pointFrom<Point>(s[0][0], s[0][1])]
+      : [];
+  }
+
+  const crossing = lineSegmentIntersectionPoints(seg, degSeg);
+  if (crossing) {
+    return [crossing];
+  }
+
+  if (isHorizontal) {
+    if (
+      Math.abs(s[0][1] - cy) <= PRECISION &&
+      Math.abs(s[1][1] - cy) <= PRECISION
+    ) {
+      const segMin = Math.min(s[0][0], s[1][0]);
+      const segMax = Math.max(s[0][0], s[1][0]);
+      const lo = Math.max(segMin, cx - rx);
+      const hi = Math.min(segMax, cx + rx);
+      if (lo > hi + PRECISION) {
+        return [];
+      }
+      if (hi - lo <= PRECISION) {
+        return [pointFrom<Point>((lo + hi) / 2, cy)];
+      }
+      const first = s[0][0] <= s[1][0] ? lo : hi;
+      const second = s[0][0] <= s[1][0] ? hi : lo;
+      return [pointFrom<Point>(first, cy), pointFrom<Point>(second, cy)];
+    }
+  } else if (
+    Math.abs(s[0][0] - cx) <= PRECISION &&
+    Math.abs(s[1][0] - cx) <= PRECISION
+  ) {
+    const segMin = Math.min(s[0][1], s[1][1]);
+    const segMax = Math.max(s[0][1], s[1][1]);
+    const lo = Math.max(segMin, cy - ry);
+    const hi = Math.min(segMax, cy + ry);
+    if (lo > hi + PRECISION) {
+      return [];
+    }
+    if (hi - lo <= PRECISION) {
+      return [pointFrom<Point>(cx, (lo + hi) / 2)];
+    }
+    const first = s[0][1] <= s[1][1] ? lo : hi;
+    const second = s[0][1] <= s[1][1] ? hi : lo;
+    return [pointFrom<Point>(cx, first), pointFrom<Point>(cx, second)];
+  }
+
+  return [];
 };
 
 /**
@@ -156,52 +295,74 @@ export const ellipseDistanceFromPoint = <
 export function ellipseSegmentInterceptPoints<
   Point extends GlobalPoint | LocalPoint,
 >(e: Readonly<Ellipse<Point>>, s: Readonly<LineSegment<Point>>): Point[] {
-  const rx = e.halfWidth;
-  const ry = e.halfHeight;
+  const rx = Math.abs(e.halfWidth);
+  const ry = Math.abs(e.halfHeight);
 
-  const dir = vectorFromPoint(s[1], s[0]);
-  const diff = vector(s[0][0] - e.center[0], s[0][1] - e.center[1]);
-  const mDir = vector(dir[0] / (rx * rx), dir[1] / (ry * ry));
-  const mDiff = vector(diff[0] / (rx * rx), diff[1] / (ry * ry));
+  if (
+    !isFiniteNumber(e.center[0]) ||
+    !isFiniteNumber(e.center[1]) ||
+    !isFiniteNumber(rx) ||
+    !isFiniteNumber(ry) ||
+    !isFiniteNumber(s[0][0]) ||
+    !isFiniteNumber(s[0][1]) ||
+    !isFiniteNumber(s[1][0]) ||
+    !isFiniteNumber(s[1][1])
+  ) {
+    return [];
+  }
 
-  const a = vectorDot(dir, mDir);
-  const b = vectorDot(dir, mDiff);
-  const c = vectorDot(diff, mDiff) - 1.0;
+  if (rx === 0 || ry === 0) {
+    return degenerateEllipseSegmentIntersections(e.center, rx, ry, s);
+  }
+
+  const dx = (s[1][0] - s[0][0]) / rx;
+  const dy = (s[1][1] - s[0][1]) / ry;
+  const ox = (s[0][0] - e.center[0]) / rx;
+  const oy = (s[0][1] - e.center[1]) / ry;
+
+  const a = dx * dx + dy * dy;
+  if (!isFiniteNumber(a) || a === 0) {
+    if (
+      s[0][0] === s[1][0] &&
+      s[0][1] === s[1][1] &&
+      ellipseTouchesPoint(s[0], e)
+    ) {
+      return [pointFrom<Point>(s[0][0], s[0][1])];
+    }
+    return [];
+  }
+
+  const b = dx * ox + dy * oy;
+  const c = ox * ox + oy * oy - 1;
   const d = b * b - a * c;
 
+  if (!isFiniteNumber(d) || d < 0) {
+    return [];
+  }
+
   const intersections: Point[] = [];
+  const pushIfValid = (t: number) => {
+    if (isFiniteNumber(t) && 0 <= t && t <= 1) {
+      const px = s[0][0] + (s[1][0] - s[0][0]) * t;
+      const py = s[0][1] + (s[1][1] - s[0][1]) * t;
+      if (isFiniteNumber(px) && isFiniteNumber(py)) {
+        intersections.push(
+          pointFrom<Point>(px === 0 ? 0 : px, py === 0 ? 0 : py),
+        );
+      }
+    }
+  };
 
   if (d > 0) {
-    const t_a = (-b - Math.sqrt(d)) / a;
-    const t_b = (-b + Math.sqrt(d)) / a;
-
-    if (0 <= t_a && t_a <= 1) {
-      intersections.push(
-        pointFrom(
-          s[0][0] + (s[1][0] - s[0][0]) * t_a,
-          s[0][1] + (s[1][1] - s[0][1]) * t_a,
-        ),
-      );
+    const sqrtD = Math.sqrt(d);
+    const tA = (-b - sqrtD) / a;
+    const tB = (-b + sqrtD) / a;
+    pushIfValid(tA);
+    if (tB !== tA) {
+      pushIfValid(tB);
     }
-
-    if (0 <= t_b && t_b <= 1) {
-      intersections.push(
-        pointFrom(
-          s[0][0] + (s[1][0] - s[0][0]) * t_b,
-          s[0][1] + (s[1][1] - s[0][1]) * t_b,
-        ),
-      );
-    }
-  } else if (d === 0) {
-    const t = -b / a;
-    if (0 <= t && t <= 1) {
-      intersections.push(
-        pointFrom(
-          s[0][0] + (s[1][0] - s[0][0]) * t,
-          s[0][1] + (s[1][1] - s[0][1]) * t,
-        ),
-      );
-    }
+  } else {
+    pushIfValid(-b / a);
   }
 
   return intersections;
@@ -214,27 +375,96 @@ export function ellipseLineIntersectionPoints<
   [g, h]: Line<Point>,
 ): Point[] {
   const [cx, cy] = center;
+  const rx = Math.abs(halfWidth);
+  const ry = Math.abs(halfHeight);
+
+  if (
+    !isFiniteNumber(cx) ||
+    !isFiniteNumber(cy) ||
+    !isFiniteNumber(rx) ||
+    !isFiniteNumber(ry) ||
+    !isFiniteNumber(g[0]) ||
+    !isFiniteNumber(g[1]) ||
+    !isFiniteNumber(h[0]) ||
+    !isFiniteNumber(h[1])
+  ) {
+    return [];
+  }
+
+  const dx = h[0] - g[0];
+  const dy = h[1] - g[1];
+  const lineLen = Math.hypot(dx, dy);
+  if (!isFiniteNumber(lineLen) || lineLen === 0) {
+    return [];
+  }
+
+  if (rx === 0 && ry === 0) {
+    const dist = Math.abs((cx - g[0]) * dy - (cy - g[1]) * dx) / lineLen;
+    return dist <= PRECISION ? [pointFrom<Point>(cx, cy)] : [];
+  }
+
+  if (rx === 0 || ry === 0) {
+    const isHorizontal = ry === 0;
+    const degSeg = isHorizontal
+      ? lineSegment(
+          pointFrom<Point>(cx - rx, cy),
+          pointFrom<Point>(cx + rx, cy),
+        )
+      : lineSegment(
+          pointFrom<Point>(cx, cy - ry),
+          pointFrom<Point>(cx, cy + ry),
+        );
+
+    const crossing = linesIntersectAt(line(g, h), line(degSeg[0], degSeg[1]));
+    if (crossing) {
+      return pointOnLineSegment(crossing, degSeg) ? [crossing] : [];
+    }
+
+    const dist = Math.abs((cx - g[0]) * dy - (cy - g[1]) * dx) / lineLen;
+    if (dist <= PRECISION) {
+      if (isHorizontal) {
+        return dx >= 0
+          ? [pointFrom<Point>(cx + rx, cy), pointFrom<Point>(cx - rx, cy)]
+          : [pointFrom<Point>(cx - rx, cy), pointFrom<Point>(cx + rx, cy)];
+      }
+      return dy >= 0
+        ? [pointFrom<Point>(cx, cy + ry), pointFrom<Point>(cx, cy - ry)]
+        : [pointFrom<Point>(cx, cy - ry), pointFrom<Point>(cx, cy + ry)];
+    }
+
+    return [];
+  }
+
   const x1 = g[0] - cx;
   const y1 = g[1] - cy;
-  const x2 = h[0] - cx;
-  const y2 = h[1] - cy;
-  const a =
-    Math.pow(x2 - x1, 2) / Math.pow(halfWidth, 2) +
-    Math.pow(y2 - y1, 2) / Math.pow(halfHeight, 2);
-  const b =
-    2 *
-    ((x1 * (x2 - x1)) / Math.pow(halfWidth, 2) +
-      (y1 * (y2 - y1)) / Math.pow(halfHeight, 2));
-  const c =
-    Math.pow(x1, 2) / Math.pow(halfWidth, 2) +
-    Math.pow(y1, 2) / Math.pow(halfHeight, 2) -
-    1;
-  const t1 = (-b + Math.sqrt(Math.pow(b, 2) - 4 * a * c)) / (2 * a);
-  const t2 = (-b - Math.sqrt(Math.pow(b, 2) - 4 * a * c)) / (2 * a);
-  const candidates = [
-    pointFrom<Point>(x1 + t1 * (x2 - x1) + cx, y1 + t1 * (y2 - y1) + cy),
-    pointFrom<Point>(x1 + t2 * (x2 - x1) + cx, y1 + t2 * (y2 - y1) + cy),
-  ].filter((p) => !isNaN(p[0]) && !isNaN(p[1]));
+  const nx1 = x1 / rx;
+  const ny1 = y1 / ry;
+  const ndx = dx / rx;
+  const ndy = dy / ry;
+
+  const a = ndx * ndx + ndy * ndy;
+  if (!isFiniteNumber(a) || a === 0) {
+    return [];
+  }
+
+  const b = 2 * (nx1 * ndx + ny1 * ndy);
+  const c = nx1 * nx1 + ny1 * ny1 - 1;
+  const discriminant = b * b - 4 * a * c;
+  if (!isFiniteNumber(discriminant) || discriminant < 0) {
+    return [];
+  }
+
+  const sqrtD = Math.sqrt(discriminant);
+  const t1 = (-b + sqrtD) / (2 * a);
+  const t2 = (-b - sqrtD) / (2 * a);
+  const candidates = [t1, t2]
+    .filter((t) => isFiniteNumber(t))
+    .map((t) => {
+      const px = x1 + t * dx + cx;
+      const py = y1 + t * dy + cy;
+      return pointFrom<Point>(px === 0 ? 0 : px, py === 0 ? 0 : py);
+    })
+    .filter((p) => isFiniteNumber(p[0]) && isFiniteNumber(p[1]));
 
   if (candidates.length === 2 && pointsEqual(candidates[0], candidates[1])) {
     return [candidates[0]];
