@@ -1299,12 +1299,16 @@ export const unbindBindingElement = (
     // end is not bound to the same element
     const boundElement = scene
       .getNonDeletedElementsMap()
-      .get(binding.elementId) as NonDeleted<ExcalidrawBindableElement>;
-    scene.mutateElement(boundElement, {
-      boundElements: boundElement.boundElements?.filter(
-        (element) => element.id !== arrow.id,
-      ),
-    });
+      .get(binding.elementId) as
+      | NonDeleted<ExcalidrawBindableElement>
+      | undefined;
+    if (boundElement) {
+      scene.mutateElement(boundElement, {
+        boundElements: boundElement.boundElements?.filter(
+          (element) => element.id !== arrow.id,
+        ),
+      });
+    }
   }
 
   scene.mutateElement(arrow, { [field]: null });
@@ -1649,7 +1653,11 @@ export const updateBoundElements = (
   if (options?.changedElements) {
     elementsMap = new Map(elementsMap) as typeof elementsMap;
     options.changedElements.forEach((element) => {
-      elementsMap.set(element.id, element);
+      if (element.isDeleted) {
+        elementsMap.delete(element.id);
+      } else {
+        elementsMap.set(element.id, element);
+      }
     });
   }
 
@@ -1848,7 +1856,7 @@ export const getHeadingForElbowArrowSnap = (
     zoom,
   );
 
-  if (!distance) {
+  if (distance === null) {
     return vectorToHeading(
       vectorFromPoint(p, elementCenterPoint(bindableElement, elementsMap)),
     );
@@ -1911,6 +1919,11 @@ export const bindPointToSnapToElementOutline = (
   const aabb = aabbForElement(bindableElement, elementsMap);
   const bindableCenter = getCenterForBounds(aabb);
 
+  const rayLength =
+    Math.hypot(bindableElement.width, bindableElement.height) +
+    bindingGap * 2 +
+    1;
+
   let intersection: GlobalPoint | null = null;
   if (elbowed) {
     const snap = isMidpointSnappingEnabled
@@ -1931,64 +1944,71 @@ export const bindPointToSnapToElementOutline = (
     );
     const intersector =
       customIntersector ??
-      lineSegment(
-        otherPoint,
-        pointFromVector(
-          vectorScale(
-            vectorNormalize(vectorFromPoint(resolved, otherPoint)),
-            Math.max(bindableElement.width, bindableElement.height) * 2,
-          ),
-          otherPoint,
-        ),
-      );
+      (pointsEqual(resolved, otherPoint)
+        ? null
+        : lineSegment(
+            otherPoint,
+            pointFromVector(
+              vectorScale(
+                vectorNormalize(vectorFromPoint(resolved, otherPoint)),
+                rayLength,
+              ),
+              otherPoint,
+            ),
+          ));
     // The ray can cross the outline twice (e.g. a thin rotated diamond), so
     // take the crossing nearest to the point we aim at
     const byDistanceToResolved = (a: GlobalPoint, b: GlobalPoint) =>
       pointDistanceSq(a, resolved) - pointDistanceSq(b, resolved);
-    intersection = intersectElementWithLineSegment(
-      bindableElement,
-      elementsMap,
-      intersector,
-      bindingGap,
-    ).sort(byDistanceToResolved)[0];
+    if (intersector) {
+      intersection = intersectElementWithLineSegment(
+        bindableElement,
+        elementsMap,
+        intersector,
+        bindingGap,
+      ).sort(byDistanceToResolved)[0];
+    }
 
     if (!intersection) {
       const anotherPoint = pointFrom<GlobalPoint>(
         !isHorizontal ? bindableCenter[0] : resolved[0],
         isHorizontal ? bindableCenter[1] : resolved[1],
       );
-      const anotherIntersector = lineSegment(
-        anotherPoint,
-        pointFromVector(
-          vectorScale(
-            vectorNormalize(vectorFromPoint(resolved, anotherPoint)),
-            Math.max(bindableElement.width, bindableElement.height) * 2,
-          ),
+      if (!pointsEqual(resolved, anotherPoint)) {
+        const anotherIntersector = lineSegment(
           anotherPoint,
-        ),
-      );
-      intersection = intersectElementWithLineSegment(
-        bindableElement,
-        elementsMap,
-        anotherIntersector,
-        BASE_BINDING_GAP,
-      ).sort(byDistanceToResolved)[0];
+          pointFromVector(
+            vectorScale(
+              vectorNormalize(vectorFromPoint(resolved, anotherPoint)),
+              rayLength,
+            ),
+            anotherPoint,
+          ),
+        );
+        intersection = intersectElementWithLineSegment(
+          bindableElement,
+          elementsMap,
+          anotherIntersector,
+          bindingGap,
+        ).sort(byDistanceToResolved)[0];
+      }
     }
+  } else if (
+    !customIntersector &&
+    pointDistance(edgePoint, adjacentPoint) < 1
+  ) {
+    intersection = edgePoint;
   } else {
     let intersector = customIntersector;
     if (!intersector) {
       const halfVector = vectorScale(
         vectorNormalize(vectorFromPoint(edgePoint, adjacentPoint)),
-        pointDistance(edgePoint, adjacentPoint) +
-          Math.max(bindableElement.width, bindableElement.height) +
-          bindingGap * 2,
+        pointDistance(edgePoint, adjacentPoint) + rayLength,
       );
-      intersector =
-        customIntersector ??
-        lineSegment(
-          pointFromVector(halfVector, adjacentPoint),
-          pointFromVector(vectorScale(halfVector, -1), adjacentPoint),
-        );
+      intersector = lineSegment(
+        pointFromVector(halfVector, adjacentPoint),
+        pointFromVector(vectorScale(halfVector, -1), adjacentPoint),
+      );
     }
 
     intersection =
@@ -2124,9 +2144,18 @@ const extractBinding = (
     };
   }
 
-  const element = elementsMap.get(
-    binding.elementId,
-  ) as NonDeleted<ExcalidrawBindableElement>;
+  const element = elementsMap.get(binding.elementId) as
+    | NonDeleted<ExcalidrawBindableElement>
+    | undefined;
+  if (!element || !isBindableElement(element)) {
+    return {
+      element: null,
+      fixedPoint: null,
+      focusPoint: null,
+      binding,
+      mode: null,
+    };
+  }
 
   return {
     element,
@@ -2366,8 +2395,8 @@ export const updateBoundPoint = (
     return LinearElementEditor.createPointAt(
       arrow,
       elementsMap,
-      resolvedTarget?.[0] || focusPoint[0],
-      resolvedTarget?.[1] || focusPoint[1],
+      resolvedTarget?.[0] ?? focusPoint[0],
+      resolvedTarget?.[1] ?? focusPoint[1],
       null,
     );
   }
@@ -2376,8 +2405,8 @@ export const updateBoundPoint = (
   return LinearElementEditor.createPointAt(
     arrow,
     elementsMap,
-    outlinePoint?.[0] || focusPoint[0],
-    outlinePoint?.[1] || focusPoint[1],
+    outlinePoint?.[0] ?? focusPoint[0],
+    outlinePoint?.[1] ?? focusPoint[1],
     null,
   );
 };
@@ -2872,18 +2901,25 @@ export class BindableElement {
       return;
     }
 
+    const idsToRemove = new Set<ExcalidrawElement["id"]>();
+
     boundElementsVisitor(
       elements,
       bindableElement,
       (boundElement, _, boundElementId) => {
         // unbind from bindable elements, as bindings from non deleted elements into deleted elements are incorrect
         if (!boundElement || boundElement.isDeleted) {
-          updateElementWith(bindableElement, {
-            boundElements: newBoundElements(
-              bindableElement.boundElements,
-              new Set([boundElementId]),
-            ),
-          });
+          idsToRemove.add(boundElementId);
+          return;
+        }
+
+        if (isArrowElement(boundElement)) {
+          if (
+            boundElement.startBinding?.elementId !== bindableElement.id &&
+            boundElement.endBinding?.elementId !== bindableElement.id
+          ) {
+            idsToRemove.add(boundElement.id);
+          }
           return;
         }
 
@@ -2909,16 +2945,22 @@ export class BindableElement {
             }
 
             // unbind from boundElements as the element got bound to some other element in the meantime
-            updateElementWith(bindableElement, {
-              boundElements: newBoundElements(
-                bindableElement.boundElements,
-                new Set([boundElement.id]),
-              ),
-            });
+            idsToRemove.add(boundElement.id);
           }
         }
       },
     );
+
+    if (idsToRemove.size > 0) {
+      const currentBindable =
+        elements.get(bindableElement.id) ?? bindableElement;
+      updateElementWith(currentBindable, {
+        boundElements: newBoundElements(
+          currentBindable.boundElements,
+          idsToRemove,
+        ),
+      });
+    }
   };
 }
 

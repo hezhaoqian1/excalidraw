@@ -1,11 +1,4 @@
 import {
-  invariant,
-  isDevEnv,
-  isTestEnv,
-  type Bounds,
-} from "@excalidraw/common";
-
-import {
   pointFrom,
   pointFromVector,
   pointRotateRads,
@@ -16,6 +9,8 @@ import {
   vectorFromPoint,
   vectorScale,
 } from "@excalidraw/math";
+
+import type { Bounds } from "@excalidraw/common";
 
 import type {
   LocalPoint,
@@ -73,15 +68,12 @@ const headingForPointFromDiamondElement = (
 ): Heading => {
   const midPoint = getCenterForBounds(aabb);
 
-  if (isDevEnv() || isTestEnv()) {
-    invariant(
-      element.width > 0 && element.height > 0,
-      "Diamond element has no width or height",
-    );
-    invariant(
-      !pointsEqual(midPoint, point),
-      "The point is too close to the element mid point to determine heading",
-    );
+  if (
+    element.width <= 0 ||
+    element.height <= 0 ||
+    pointsEqual(midPoint, point)
+  ) {
+    return vectorToHeading(vectorFromPoint(point, midPoint));
   }
 
   const SHRINK = 0.95; // Rounded elements tolerance
