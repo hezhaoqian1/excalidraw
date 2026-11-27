@@ -1,4 +1,4 @@
-import { PRECISION } from "./utils";
+import { isFiniteNumber, PRECISION } from "./utils";
 
 import type {
   Degrees,
@@ -8,10 +8,16 @@ import type {
   Radians,
 } from "./types";
 
-export const normalizeRadians = (angle: Radians): Radians =>
-  angle < 0
-    ? (((angle % (2 * Math.PI)) + 2 * Math.PI) as Radians)
-    : ((angle % (2 * Math.PI)) as Radians);
+const TWO_PI = 2 * Math.PI;
+const ANGLE_EPSILON = 1e-12;
+
+export const normalizeRadians = (angle: Radians): Radians => {
+  if (!isFiniteNumber(angle)) {
+    return 0 as Radians;
+  }
+  const normalized = ((angle % TWO_PI) + TWO_PI) % TWO_PI;
+  return (normalized >= TWO_PI || normalized === 0 ? 0 : normalized) as Radians;
+};
 
 /**
  * Return the polar coordinates for the given cartesian point represented by
@@ -49,9 +55,17 @@ export function radiansBetweenAngles(
   min: Radians,
   max: Radians,
 ): boolean {
+  if (!isFiniteNumber(a) || !isFiniteNumber(min) || !isFiniteNumber(max)) {
+    return false;
+  }
+
   a = normalizeRadians(a);
   min = normalizeRadians(min);
   max = normalizeRadians(max);
+
+  if (min === max || radiansDifference(min, max) <= ANGLE_EPSILON) {
+    return radiansDifference(a, min) <= ANGLE_EPSILON;
+  }
 
   if (min < max) {
     return a >= min && a <= max;

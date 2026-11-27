@@ -8,7 +8,7 @@ import {
   pointFromVector,
   pointRotateRads,
 } from "./point";
-import { PRECISION } from "./utils";
+import { isFiniteNumber, PRECISION } from "./utils";
 import {
   vectorAdd,
   vectorCross,
@@ -81,7 +81,7 @@ export const segmentsIntersectAt = <Point extends GlobalPoint | LocalPoint>(
   const s = vectorSubtract(b1, b0);
   const denominator = vectorCross(r, s);
 
-  if (denominator === 0) {
+  if (!isFiniteNumber(denominator) || denominator === 0) {
     return null;
   }
 
@@ -95,7 +95,14 @@ export const segmentsIntersectAt = <Point extends GlobalPoint | LocalPoint>(
 
   const p = vectorAdd(a0, vectorScale(r, t));
 
-  if (t >= 0 && t < 1 && u >= 0 && u < 1) {
+  if (
+    t >= 0 &&
+    t < 1 &&
+    u >= 0 &&
+    u < 1 &&
+    isFiniteNumber(p[0]) &&
+    isFiniteNumber(p[1])
+  ) {
     return pointFromVector<Point>(p);
   }
 
@@ -196,8 +203,11 @@ export function lineSegmentClosestParameter<
   const dot = A * C + B * D;
   const len_sq = C * C + D * D;
   let param = 0;
-  if (len_sq !== 0) {
-    param = dot / len_sq;
+  if (isFiniteNumber(len_sq) && len_sq > 0) {
+    const candidate = dot / len_sq;
+    if (isFiniteNumber(candidate)) {
+      param = candidate;
+    }
   }
 
   return Math.max(0, Math.min(1, param));

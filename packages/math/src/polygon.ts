@@ -71,6 +71,9 @@ export const polygonIncludesPointNonZero = <Point extends [number, number]>(
 function polygonClose<Point extends LocalPoint | GlobalPoint>(
   polygon: Point[],
 ) {
+  if (polygon.length < 2) {
+    return polygon;
+  }
   return polygonIsClosed(polygon)
     ? polygon
     : ([...polygon, polygon[0]] as Polygon<Point>);
@@ -80,6 +83,9 @@ export function polygonIsClosed<Point extends LocalPoint | GlobalPoint>(
   polygon: readonly Point[],
   tolerance: number = PRECISION,
 ) {
+  if (polygon.length < 2) {
+    return false;
+  }
   return pointsEqual(polygon[0], polygon[polygon.length - 1], tolerance);
 }
 
@@ -93,9 +99,15 @@ export function polygonSignedArea<Point extends LocalPoint | GlobalPoint>(
   polygon: readonly Point[],
   tolerance: number = PRECISION,
 ): number {
+  if (polygon.length < 3) {
+    return 0;
+  }
   const pts = polygonIsClosed(polygon, tolerance)
     ? polygon.slice(0, -1)
     : polygon;
+  if (pts.length < 3) {
+    return 0;
+  }
   let sum = 0;
   for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
     sum += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1];

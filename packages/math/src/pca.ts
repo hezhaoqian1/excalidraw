@@ -37,6 +37,9 @@ export type PrincipalCoords = [u: number, v: number];
 export function centroid<Point extends GlobalPoint | LocalPoint>(
   points: readonly Point[],
 ): Point {
+  if (points.length === 0) {
+    return pointFrom<Point>(0, 0);
+  }
   let cx = 0;
   let cy = 0;
   for (const [x, y] of points) {
@@ -62,6 +65,17 @@ export function principalAxes<Point extends GlobalPoint | LocalPoint>(
     console.error("Degenerate point set: at least two points are required");
   }
 
+  if (points.length === 0) {
+    const major = vector(1, 0);
+    return {
+      centroid: pointFrom<Point>(0, 0),
+      major,
+      minor: vectorNormal(major),
+      majorVariance: 0,
+      minorVariance: 0,
+    };
+  }
+
   const c = centroid(points);
 
   let m20 = 0;
@@ -82,7 +96,7 @@ export function principalAxes<Point extends GlobalPoint | LocalPoint>(
   const trace = m20 + m02;
   const diff = Math.hypot(m20 - m02, 2 * m11);
   const majorVariance = (trace + diff) / 2;
-  const minorVariance = (trace - diff) / 2;
+  const minorVariance = Math.max(0, (trace - diff) / 2);
 
   // Eigenvector for the larger eigenvalue. When m11 is 0 the covariance is
   // already diagonal and the axes are the coordinate axes.
@@ -164,6 +178,9 @@ export function standardizedMoment(
   order: number,
 ): number {
   const n = values.length;
+  if (n === 0) {
+    return 0;
+  }
   let mean = 0;
   for (const v of values) {
     mean += v;

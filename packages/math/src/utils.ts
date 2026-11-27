@@ -19,13 +19,20 @@ export const roundToStep = (
   step: number,
   func: "round" | "floor" | "ceil" = "round",
 ): number => {
+  if (!isFiniteNumber(value) || !isFiniteNumber(step) || step === 0) {
+    return value;
+  }
   const factor = 1 / step;
-  return Math[func](value * factor) / factor;
+  if (!isFiniteNumber(factor)) {
+    return value;
+  }
+  const result = Math[func](value * factor) / factor;
+  return isFiniteNumber(result) ? result : value;
 };
 
 export const average = (a: number, b: number) => (a + b) / 2;
 
-export const isFiniteNumber = (value: any): value is number => {
+export const isFiniteNumber = (value: unknown): value is number => {
   return typeof value === "number" && Number.isFinite(value);
 };
 

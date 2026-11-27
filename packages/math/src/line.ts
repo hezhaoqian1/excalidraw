@@ -1,4 +1,5 @@
 import { pointFrom } from "./point";
+import { isFiniteNumber } from "./utils";
 
 import type { GlobalPoint, Line, LocalPoint } from "./types";
 
@@ -29,11 +30,25 @@ export function linesIntersectAt<Point extends GlobalPoint | LocalPoint>(
   const A2 = b[1][1] - b[0][1];
   const B2 = b[0][0] - b[1][0];
   const D = A1 * B2 - A2 * B1;
-  if (D !== 0) {
-    const C1 = A1 * a[0][0] + B1 * a[0][1];
-    const C2 = A2 * b[0][0] + B2 * b[0][1];
-    return pointFrom<Point>((C1 * B2 - C2 * B1) / D, (A1 * C2 - A2 * C1) / D);
+  const scale = Math.hypot(A1, B1) * Math.hypot(A2, B2);
+
+  if (
+    !isFiniteNumber(D) ||
+    !isFiniteNumber(scale) ||
+    scale === 0 ||
+    Math.abs(D) < 1e-12 * scale
+  ) {
+    return null;
   }
 
-  return null;
+  const C1 = A1 * a[0][0] + B1 * a[0][1];
+  const C2 = A2 * b[0][0] + B2 * b[0][1];
+  const x = (C1 * B2 - C2 * B1) / D;
+  const y = (A1 * C2 - A2 * C1) / D;
+
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) {
+    return null;
+  }
+
+  return pointFrom<Point>(x === 0 ? 0 : x, y === 0 ? 0 : y);
 }
