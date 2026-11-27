@@ -1654,30 +1654,6 @@ export const resizeMultipleElements = (
 
       scene.mutateElement(element, update);
 
-      if (isStickyNoteElement(element)) {
-        // the content correction runs before the (single) arrow pass, which
-        // must still skip arrows resized in the same gesture
-        updateStickyNoteLayout(element, scene, {
-          ...getStickyNoteResizeIntent(
-            element,
-            originalElementsMap,
-            handleDirection,
-            {
-              proportional: keepAspectRatio,
-              fromCenter: shouldResizeFromCenter,
-              flip: flipByX || flipByY,
-            },
-          ),
-          bindings: { simultaneouslyUpdated: elementsToUpdate },
-          renderEnvironment,
-        });
-      } else {
-        updateBoundElements(element, scene, {
-          simultaneouslyUpdated: elementsToUpdate,
-          renderEnvironment,
-        });
-      }
-
       if (isBindingElement(element)) {
         if (element.startBinding) {
           if (!resizedElementsMap.has(element.startBinding.elementId)) {
@@ -1691,26 +1667,49 @@ export const resizeMultipleElements = (
         }
       }
 
-      const boundTextElement = getBoundTextElement(element, elementsMap);
-      if (
-        boundTextElement &&
-        boundTextFontSize &&
-        !isStickyNoteElement(element)
-      ) {
-        scene.mutateElement(boundTextElement, {
-          fontSize: boundTextFontSize,
-          angle: isLinearElement(element) ? undefined : angle,
-        });
-        handleBindTextResize(
-          element,
-          scene,
-          handleDirection,
-          true,
-          shouldResizeFromCenter,
-          flipByY,
+      if (isStickyNoteElement(element)) {
+        // the content correction runs before the (single) arrow pass below
+        updateStickyNoteLayout(element, scene, {
+          ...getStickyNoteResizeIntent(
+            element,
+            originalElementsMap,
+            handleDirection,
+            {
+              proportional: keepAspectRatio,
+              fromCenter: shouldResizeFromCenter,
+              flip: flipByX || flipByY,
+            },
+          ),
+          bindings: false,
           renderEnvironment,
-        );
+        });
+      } else {
+        const boundTextElement = getBoundTextElement(element, elementsMap);
+        if (boundTextElement && boundTextFontSize) {
+          scene.mutateElement(boundTextElement, {
+            fontSize: boundTextFontSize,
+            angle: isLinearElement(element) ? undefined : angle,
+          });
+          handleBindTextResize(
+            element,
+            scene,
+            handleDirection,
+            true,
+            shouldResizeFromCenter,
+            flipByY,
+            renderEnvironment,
+          );
+        }
       }
+    }
+
+    // Update bound arrows only after every resized element has settled its
+    // final geometry (including sticky note & bound-text container expansion).
+    for (const element of elementsToUpdate) {
+      updateBoundElements(element, scene, {
+        simultaneouslyUpdated: elementsToUpdate,
+        renderEnvironment,
+      });
     }
 
     scene.triggerUpdate();
