@@ -18,6 +18,7 @@ import {
   arrayToMap,
   getFontFamilyString,
   getLineHeight,
+  getSizeFromPoints,
   isTransparent,
   getStrokeWidthByKey,
   reduceToCommonValue,
@@ -35,8 +36,8 @@ import {
 } from "@excalidraw/element";
 
 import {
-  bindBindingElement,
   calculateFixedPointForElbowArrowBinding,
+  calculateFixedPointForNonElbowArrowBinding,
   updateBoundElements,
 } from "@excalidraw/element";
 
@@ -54,6 +55,7 @@ import {
 
 import {
   isArrowElement,
+  isBindableElement,
   isBoundToContainer,
   isElbowArrow,
   isLinearElement,
@@ -84,11 +86,13 @@ import type { LocalPoint, Radians } from "@excalidraw/math";
 import type {
   Arrowhead,
   ElementsMap,
-  ExcalidrawBindableElement,
+  ExcalidrawArrowElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
+  FixedPointBinding,
   FontFamilyValues,
   StrokeVariability,
   NonDeleted,
@@ -2094,9 +2098,50 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
         -1,
         elementsMap,
       );
-      let newElement = newElementWith(el, {
-        x: value === ARROW_TYPE.elbow ? startPoint[0] : el.x,
-        y: value === ARROW_TYPE.elbow ? startPoint[1] : el.y,
+      const nextPoints =
+        value === ARROW_TYPE.elbow || el.elbowed
+          ? [
+              LinearElementEditor.pointFromAbsoluteCoords(
+                {
+                  ...el,
+                  x: startPoint[0],
+                  y: startPoint[1],
+                  angle: 0 as Radians,
+                },
+                startPoint,
+                elementsMap,
+              ),
+              LinearElementEditor.pointFromAbsoluteCoords(
+                {
+                  ...el,
+                  x: startPoint[0],
+                  y: startPoint[1],
+                  angle: 0 as Radians,
+                },
+                endPoint,
+                elementsMap,
+              ),
+            ]
+          : el.points;
+
+      const clearedElbow: NonDeleted<ExcalidrawElbowArrowElement> | null =
+        isElbowArrow(el)
+          ? {
+              ...el,
+              fixedSegments: null,
+              startIsSpecial: null,
+              endIsSpecial: null,
+            }
+          : null;
+      const baseElement: NonDeleted<ExcalidrawArrowElement> =
+        clearedElbow ?? el;
+
+      let newElement = newElementWith(baseElement, {
+        x: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[0] : el.x,
+        y: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[1] : el.y,
+        ...(el.elbowed && value !== ARROW_TYPE.elbow
+          ? getSizeFromPoints(nextPoints)
+          : {}),
         roundness:
           value === ARROW_TYPE.round
             ? {
@@ -2105,37 +2150,11 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             : null,
         elbowed: value === ARROW_TYPE.elbow,
         angle: value === ARROW_TYPE.elbow ? (0 as Radians) : el.angle,
-        points:
-          value === ARROW_TYPE.elbow || el.elbowed
-            ? [
-                LinearElementEditor.pointFromAbsoluteCoords(
-                  {
-                    ...el,
-                    x: startPoint[0],
-                    y: startPoint[1],
-                    angle: 0 as Radians,
-                  },
-                  startPoint,
-                  elementsMap,
-                ),
-                LinearElementEditor.pointFromAbsoluteCoords(
-                  {
-                    ...el,
-                    x: startPoint[0],
-                    y: startPoint[1],
-                    angle: 0 as Radians,
-                  },
-                  endPoint,
-                  elementsMap,
-                ),
-              ]
-            : el.points,
+        points: nextPoints,
       });
 
       if (isElbowArrow(newElement)) {
         newElement.fixedSegments = null;
-
-        const elementsMap = app.scene.getNonDeletedElementsMap();
 
         app.dismissLinearEditor();
 
@@ -2151,22 +2170,26 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             -1,
             elementsMap,
           );
+        const rawStartElement = newElement.startBinding
+          ? elementsMap.get(newElement.startBinding.elementId)
+          : undefined;
         const startElement =
-          newElement.startBinding &&
-          (elementsMap.get(
-            newElement.startBinding.elementId,
-          ) as ExcalidrawBindableElement);
+          rawStartElement && isBindableElement(rawStartElement)
+            ? rawStartElement
+            : null;
+        const rawEndElement = newElement.endBinding
+          ? elementsMap.get(newElement.endBinding.elementId)
+          : undefined;
         const endElement =
-          newElement.endBinding &&
-          (elementsMap.get(
-            newElement.endBinding.elementId,
-          ) as ExcalidrawBindableElement);
+          rawEndElement && isBindableElement(rawEndElement)
+            ? rawEndElement
+            : null;
 
-        const startBinding =
+        const startBinding: FixedPointBinding | null =
           startElement && newElement.startBinding
             ? {
-                // @ts-ignore TS cannot discern check above
-                ...newElement.startBinding!,
+                elementId: newElement.startBinding.elementId,
+                mode: "orbit",
                 ...calculateFixedPointForElbowArrowBinding(
                   newElement,
                   startElement,
@@ -2177,11 +2200,11 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
                 ),
               }
             : null;
-        const endBinding =
+        const endBinding: FixedPointBinding | null =
           endElement && newElement.endBinding
             ? {
-                // @ts-ignore TS cannot discern check above
-                ...newElement.endBinding,
+                elementId: newElement.endBinding.elementId,
+                mode: "orbit",
                 ...calculateFixedPointForElbowArrowBinding(
                   newElement,
                   endElement,
@@ -2207,38 +2230,61 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             fixedSegments: null,
           }),
         } as typeof newElement;
-      } else {
-        const elementsMap = app.scene.getNonDeletedElementsMap();
-        if (newElement.startBinding) {
-          const startElement = elementsMap.get(
-            newElement.startBinding.elementId,
-          ) as NonDeleted<ExcalidrawBindableElement>;
-          if (startElement) {
-            bindBindingElement(
-              newElement,
-              startElement,
-              appState.bindMode === "inside" ? "inside" : "orbit",
-              "start",
-              app.scene,
-              appState.zoom,
-            );
-          }
-        }
-        if (newElement.endBinding) {
-          const endElement = elementsMap.get(
-            newElement.endBinding.elementId,
-          ) as NonDeleted<ExcalidrawBindableElement>;
-          if (endElement) {
-            bindBindingElement(
-              newElement,
-              endElement,
-              appState.bindMode === "inside" ? "inside" : "orbit",
-              "end",
-              app.scene,
-              appState.zoom,
-            );
-          }
-        }
+      } else if (newElement.startBinding || newElement.endBinding) {
+        const rawStartElement = newElement.startBinding
+          ? elementsMap.get(newElement.startBinding.elementId)
+          : undefined;
+        const startElement =
+          rawStartElement && isBindableElement(rawStartElement)
+            ? rawStartElement
+            : null;
+        const rawEndElement = newElement.endBinding
+          ? elementsMap.get(newElement.endBinding.elementId)
+          : undefined;
+        const endElement =
+          rawEndElement && isBindableElement(rawEndElement)
+            ? rawEndElement
+            : null;
+
+        const startBinding: FixedPointBinding | null =
+          startElement && newElement.startBinding
+            ? {
+                elementId: startElement.id,
+                mode:
+                  newElement.startBinding.mode === "inside"
+                    ? "inside"
+                    : "orbit",
+                ...calculateFixedPointForNonElbowArrowBinding(
+                  newElement,
+                  startElement,
+                  "start",
+                  elementsMap,
+                ),
+              }
+            : null;
+        const endBinding: FixedPointBinding | null =
+          endElement && newElement.endBinding
+            ? {
+                elementId: endElement.id,
+                mode:
+                  newElement.endBinding.mode === "inside" ? "inside" : "orbit",
+                ...calculateFixedPointForNonElbowArrowBinding(
+                  newElement,
+                  endElement,
+                  "end",
+                  elementsMap,
+                ),
+              }
+            : null;
+
+        newElement =
+          newElement === el
+            ? newElementWith(newElement, { startBinding, endBinding })
+            : {
+                ...newElement,
+                startBinding,
+                endBinding,
+              };
       }
 
       return newElement;
@@ -2257,7 +2303,7 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
       if (selected) {
         newState.selectedLinearElement = new LinearElementEditor(
           selected as NonDeleted<ExcalidrawLinearElement>,
-          arrayToMap(elements),
+          arrayToMap(newElements),
         );
       }
     }

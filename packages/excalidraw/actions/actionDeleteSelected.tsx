@@ -9,11 +9,7 @@ import { fixBindingsAfterDeletion } from "@excalidraw/element";
 import { LinearElementEditor } from "@excalidraw/element";
 import { newElementWith } from "@excalidraw/element";
 import { getContainerElement } from "@excalidraw/element";
-import {
-  isBoundToContainer,
-  isElbowArrow,
-  isFrameLikeElement,
-} from "@excalidraw/element";
+import { isBoundToContainer, isFrameLikeElement } from "@excalidraw/element";
 import { getFrameChildren } from "@excalidraw/element";
 
 import { getElementsInGroup } from "@excalidraw/element";
@@ -101,21 +97,6 @@ const deleteSelectedElements = (
         return el;
       }
 
-      if (el.boundElements) {
-        el.boundElements.forEach((candidate) => {
-          const bound = app.scene.getNonDeletedElementsMap().get(candidate.id);
-          if (bound && isElbowArrow(bound)) {
-            app.scene.mutateElement(bound, {
-              startBinding:
-                el.id === bound.startBinding?.elementId
-                  ? null
-                  : bound.startBinding,
-              endBinding:
-                el.id === bound.endBinding?.elementId ? null : bound.endBinding,
-            });
-          }
-        });
-      }
       return newElementWith(el, { isDeleted: true });
     }
 
@@ -241,12 +222,21 @@ export const actionDeleteSelected = register<{
 
       // case: deleting all points
       if (selectedPointsIndices.length >= linearElement.points.length) {
+        const newlyDeletedElements: ExcalidrawElement[] = [];
         const nextElements = elements.map((el) => {
-          if (el.id === linearElement.id) {
-            return newElementWith(el, { isDeleted: true });
+          if (
+            el.id === linearElement.id ||
+            (isBoundToContainer(el) && el.containerId === linearElement.id)
+          ) {
+            const deleted = newElementWith(el, { isDeleted: true });
+            if (!el.isDeleted && deleted.isDeleted) {
+              newlyDeletedElements.push(deleted);
+            }
+            return deleted;
           }
           return el;
         });
+        fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
         const nextAppState = handleGroupEditingState(appState, nextElements);
 
         return {
@@ -289,10 +279,10 @@ export const actionDeleteSelected = register<{
         !!formData?.withFrameChildren,
       );
 
-    fixBindingsAfterDeletion(
-      nextElements,
-      nextElements.filter((el) => el.isDeleted),
+    const newlyDeletedElements = nextElements.filter(
+      (el, idx) => !elements[idx].isDeleted && el.isDeleted,
     );
+    fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
 
     nextAppState = handleGroupEditingState(nextAppState, nextElements);
 
