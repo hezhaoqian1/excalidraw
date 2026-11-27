@@ -73,3 +73,64 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
    - **New UI Buttons**: Strictly frozen.
 4. **Depth & Resource Balance**: Go deep on line-by-line red-team reviews, parallel code archaeology, alternative design comparison, and thorough fuzzing; maintain the single hard host-RAM rule (at most **1** heavy process at a time, Vitest `--minWorkers=1 --maxWorkers=2`).
 5. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 16:57 +08:00] Human Director Decision — 2,000+ Sequence Undo/Redo Fuzzer with Auto-Shrinker First, Then 1 Commit Per Bug + Live `:16573` Verification
+
+1. **Test-First Undo/Redo State-Machine Fuzzer (Before Fixing the 7 Undo/History/Binding Bugs)**:
+   - Build a deterministic property-based fuzzer (`packages/excalidraw/tests/lab/undoRedoStateMachine.fuzz.test.ts`) running **2,000+ random operation sequences** (create shapes, bind simple & elbow arrows, move, resize, rotate, delete, group/ungroup, edit text, switch arrow type, move/release/clear `fixedSegments`).
+   - Record deep-cloned immutable snapshots at every step; Undo all -> assert exact match with `S0`; Redo all -> assert exact match with `Sk`; assert bidirectional binding integrity, zero `NaN`/`Infinity`, and zero mutation of frozen snapshots.
+   - Include an automatic **delta-debugging (`ddmin`) shrinker** so any failure automatically shrinks to the shortest reproducible operation sequence.
+2. **One Atomic Commit Per Bug (Zero Snapshot Churn)**:
+   - Drive fixes for each of the Undo/History/Binding bugs (`elbowArrow.ts`, `history.ts` live aliasing, `delta.ts` `applyTo` in-place neighbor mutation, `history.ts` `finally` push, `store.ts` `clear()`, `binding.ts`/`resizeElements.ts`, `actionDeleteSelected`/`actionProperties`, and `Delta.merge`/`squash` analysis) one surgical commit per bug, verifying fuzzer failures drop to `0 / 2,000+`.
+3. **Mandatory Live Chromium Verification on `http://127.0.0.1:16573`**:
+   - Right after this Undo/History/Binding batch lands, start ephemeral dev server on port `16573`, draw connected diagrams with arrows in a real browser, repeatedly Undo/Redo, verify zero anomalies & zero Console errors, capture proof screenshots, and immediately shut down server & browser.
+4. **Full Depth + Host RAM Discipline**: Spare no analytical rigor; keep heavy processes serialized (1 at a time, Vitest `--minWorkers=1 --maxWorkers=2`).
+5. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 17:27 +08:00] Human Director Decision — Per-Step `.excalidraw` JSON Round-Trip in Fuzzer, Auto-Push to `github` Fork, Collab Undo Read-Only Research & `HOURLY_BRIEF.md` Refresh
+
+1. **Upgrade Undo/Redo Fuzzer with `.excalidraw` Save/Reopen Round-Trip Oracle**:
+   - After **every single op step**, AND after **Full Undo**, AND after **Full Redo**, export the scene via `.excalidraw` JSON (`serializeAsJSON`) and re-import (`restore` / `restoreElements(..., { repairBindings: true })`), asserting 100% equivalence with pre-export live state (catching polluted undo/binding state that only manifests on save -> close -> reopen).
+2. **One Atomic Commit Per Shrunk Bug + Live `:16573` Verification**:
+   - Lock baseline failures from the upgraded 2,000-sequence fuzzer + `ddmin` shrinker, fix one bug per atomic red-team-approved commit, then immediately run live real-Chromium verification on `http://127.0.0.1:16573` (draw connected shapes & arrows, move/rotate/delete/undo/redo, zero Console errors, screenshots, immediate teardown).
+3. **GitHub Fork Push Policy (MANDATORY AFTER EVERY COMMIT)**:
+   - Remote `github` points to `https://github.com/hezhaoqian1/excalidraw.git` (fork).
+   - After every `git commit`, run `git push github ai-lab/excalidraw-pro`.
+   - **STRICTLY FORBIDDEN**: never force-push (`--force` / `--force-with-lease`), never push to any other branch, and NEVER push anything to `origin` (`excalidraw/excalidraw`).
+4. **Multiplayer Collaboration + Independent Undo/Redo (Read-Only Research First)**:
+   - `reviewer-agent` conducts a read-only archaeology & risk assessment of concurrent 2-peer collaboration + independent Undo/Redo (`reconcile.ts`, `delta.ts` `resolveConflicts`, `store.ts`, `history.ts`, `excalidraw-app/collab/`) before any implementation.
+5. **`HOURLY_BRIEF.md` Refresh & Subagent Sync**:
+   - Refresh `HOURLY_BRIEF.md` (<= 120 lines), `MEMORY.md`, and `BASELINE.md`, and broadcast all decisions to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 17:57 +08:00] Hour-3 Architect Inspection & Next-Hour Strike Plan
+
+1. **100% `.excalidraw` & SVG Export Backward Compatibility**: Locked via per-step + post-Undo + post-Redo `.excalidraw` JSON export->re-import round-trip oracle (`16,837` round-trips across 2,000 sequences) and zero native `.snap` churn.
+2. **Next-Hour Concentrated Strike Plan (Aligned with 16:57 & 17:27 Human Directives)**:
+   - Finish atomic Priority 1 Undo/History/Binding Commits **#7–#12** (`history.ts`, `delta.ts`, `store.ts`, `binding.ts`+`heading.ts`, `resizeElements.ts`, `actionDeleteSelected.tsx`+`actionProperties.tsx`), pushing every commit to `github/ai-lab/excalidraw-pro`, until the 2,000-sequence + JSON round-trip fuzzer hits **`2,000 / 2,000` (0 failures)**.
+   - Immediately launch ephemeral `http://127.0.0.1:16573` and drive real Playwright Chromium (`verify_16573_undo_redo.mjs`) to draw connected shapes & simple/elbow arrows, bind text, move/rotate/resize/delete, full Undo/Redo, verify **0 Console errors** & pixel-exact Redo screenshots, then immediately tear down server & browser.
+   - Immediately strike **Priority 2 (Rotated Element Collision, Bounds, `mutateElement`, Distribute)** and **Priority 3 (2,000-Element Viewport Culling, Frame Overlap, Snapping & Drag Perf)** with before/after benchmark proof.
+3. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 21:15 +08:00] Human Director Decision — Drive Fuzzer to `2,000/2,000` by User Impact, Commit Lab Suites Promptly & Archive `:16573` Screenshots + `.excalidraw` Export Check in Repo
+
+1. **User-Impact Ordering to `2,000 / 2,000`**:
+   - Order remaining Priority 1 fixes by highest real-user encounter frequency: arrows bound to shapes + Undo, containers with bound text + move + Undo, delete + Redo -> land `binding.ts`+`heading.ts` (Commit #10), then `actionDeleteSelected.tsx`+`actionProperties.tsx` (Commit #11, eliminating ~351+ delete/redo/binding/arrow-type failures!), then `resizeElements.ts` (Commit #12, eliminating the final 5 zero-dim `NaN` failures) to reach **`2,000 / 2,000` (0 failures)**.
+2. **Commit Lab Test Suites Promptly**:
+   - Do not leave reviewed lab test suites sitting uncommitted: commit `undoRedoStateMachine.fuzz.test.ts` + `elbowAndBinding.fuzz.test.ts` immediately once Priority 1 hits `2,000 / 2,000` green, and commit each remaining Priority 2/3 lab suite right alongside its corresponding green fix so every commit keeps the entire test suite 100% green with zero lingering untracked suites.
+3. **Live `:16573` Playwright Verification + Repo-Archived Screenshots + `.excalidraw` Export Check**:
+   - Immediately after fuzzer hits `2,000 / 2,000`, launch `http://127.0.0.1:16573`, drive real Playwright Chromium (shapes, simple & elbow arrows, bound text, move/rotate/resize/delete, full Undo -> full Redo), verify **both** visual canvas equivalence (`s4 === s2`) **and** exported `.excalidraw` JSON equivalence, **0 Console errors**, and archive proof screenshots directly inside the repo (`lab-verification/screenshots/`) committed & pushed to `github/ai-lab/excalidraw-pro`. Shut down server & browser immediately afterward.
+4. **Multiplayer Collaboration (`reconcile.ts`)**:
+   - Continue deep read-only archaeology & safe-fix design on `reconcile.ts` / concurrent 2-peer Undo via `reviewer-agent` before modifying any collab production code.
+5. **GitHub Auto-Push**: Keep running `git push github ai-lab/excalidraw-pro` after every single commit.
+6. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 21:45 +08:00] Human Director Decision — Bundle Green Lab Tests Per Fix & Prioritize Live `:16573` 2,000-Element Frame-Drag Stutter Reproduction + Optimization Next
+
+1. **Bundle Green Lab Tests With Each Fix Commit**:
+   - Do not accumulate uncommitted lab suites or doc changes: commit `elbowAndBinding.fuzz.test.ts` (14/14 green) with Commit #12 (`resizeElements.ts`), commit `undoRedoStateMachine.fuzz.test.ts` (`2,000 / 2,000`) immediately upon hitting `2,000 / 2,000`, and commit each remaining lab test suite directly alongside its corresponding fix commit.
+2. **Next Major Priority Immediately After `2,000 / 2,000` + `:16573` Undo/Redo Verification — Large-Canvas (2,000-Element + Frame) Drag Stutter (`440 ms` Frame Overlap Bottleneck)**:
+   - **Step 1 (Real-Browser Stutter Reproduction FIRST)**: Launch `http://127.0.0.1:16573` with a 2,000-element scene containing frames, run real Playwright pointer drags measuring actual Chromium frame times / dropped frames / long tasks to confirm the bottleneck live BEFORE optimizing.
+   - **Step 2 (Optimize With 100% Export Equivalence)**: Optimize `frame.ts` (`elementOverlapsWithFrame` / `isElementIntersectingFrame` inclusive AABB early-out, `groupByFrameLikes`, `filterElementsEligibleAsFrameChildren`), `Renderer.ts` / `sizeHelpers.ts`, `dragElements.ts`, `snapping.ts`, and `renderElement.ts` while keeping exported `.excalidraw` & SVG output 100% identical and zero native `.snap` churn.
+   - **Step 3 (Before/After Proof)**: Re-measure both live Chromium drag FPS/frame times on `:16573` and `largeCanvas.perf.test.ts` (shutting down `:16573` & Chromium immediately after each run per Host RAM Policy).
+3. **GitHub Auto-Push**: Continue `git push github ai-lab/excalidraw-pro` after every commit.
+4. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.

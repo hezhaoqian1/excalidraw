@@ -37,3 +37,22 @@ Measured by `geom-test-agent` via [largeCanvas.perf.test.ts](file:///D:/oss-labs
 | Milestone | Native Tests | Lab Fuzz / Edge / Round-Trip Tests | Total Passing Tests |
 | --- | --- | --- | --- |
 | Round 0 Baseline (`dabd83c`) | 2,731 | 0 | 2,731 |
+| PR-1A Math + Bench + Commit #6 (`59c0791`) | 2,731 (`0` `.snap` diffs) | 33 committed (`26` math fuzz + `7` 2k-el perf) | 2,764 |
+
+---
+
+## 4. Undo/Redo State-Machine Fuzzer Baseline (Pre-Fix Priority 1)
+
+Measured via [undoRedoStateMachine.fuzz.test.ts](file:///D:/oss-labs/excalidraw/packages/excalidraw/tests/lab/undoRedoStateMachine.fuzz.test.ts) (`2,000` randomized multi-op sequences, `ops=12,839`, `undos=12,994`, `redos=12,401`, **`.excalidraw` JSON save/reopen round-trips = `16,837`**, automatic `ddmin` shrinker, `--minWorkers=1 --maxWorkers=1`, runtime `28.72s`) on Commit `59c0791` BEFORE Commits #7–#12:
+
+- **Overall Baseline**: **`560 / 2,000` passed, `1,440 / 2,000` failed**
+- **`ddmin`-Shrunk Failure Categories (`9` distinct classes)**:
+  1. `[stack-alias-leak]`: `1,378 / 2,000` (shrunk `11 -> 1` op) — `history.ts:220` live mutable element leaked into history stack
+  2. `[redo-state-mismatch]`: `456 / 2,000` (shrunk `10 -> 2` ops) — elbow arrow jump on Full Redo after moving box + elbow arrow
+  3. `[json-roundtrip-mismatch]`: `120 / 2,000` (shrunk `10 -> 2` ops) — `.excalidraw` JSON save/reopen drift exposed by `restoreElements(..., { repairBindings: true })`
+  4. `[binding-asymmetry]`: `107 / 2,000` (shrunk `10 -> 2` ops) — `actionDeleteSelected.tsx:243-260` all-points linear delete leaves stale `boundElements` & orphan bound text
+  5. `[caller-immutability]`: `86 / 2,000` (shrunk `10 -> 4` ops) — `delta.ts:1466-1492` in-place mutation of caller's unchanged bound arrow (+ `delta.ts:2073` `finally { return }` swallowing `TypeError`s)
+  6. `[store-clear-leak]`: `58 / 2,000` (shrunk `11 -> 1` op) — `store.ts:206-209` `Store.clear()` leaks queued `scheduledMicroActions`
+  7. `[non-finite-coord]`: `5 / 2,000` (shrunk `11 -> 2` ops) — `resizeElements.ts` `getNextSingleWidthAndHeightFromPointer` returned `(NaN, NaN)` on `0x128` vertical line
+  8. `[elbow-invariant]`: `3 / 2,000` (shrunk `7 -> 2` ops) — `actionProperties.tsx:2077-2263` leaves `mode: "inside"` / stale `fixedSegments` across arrow type switches
+  9. `[thrown-exception]`: `1 / 2,000` (shrunk `9 -> 7` ops, `seed=70101`) — `"Updates to fixed segments must be either horizontal or vertical"` in `elbowFixedSegment`

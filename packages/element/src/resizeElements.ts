@@ -89,7 +89,6 @@ import type {
   ExcalidrawImageElement,
   ElementsMap,
   ExcalidrawElbowArrowElement,
-  ExcalidrawArrowElement,
 } from "./types";
 import type { ElementUpdate } from "./mutateElement";
 
@@ -311,8 +310,16 @@ export const measureFontSizeFromWidth = (
       width = getBoundTextMaxWidth(container, element);
     }
   }
+  if (
+    !Number.isFinite(width) ||
+    width <= 0 ||
+    !Number.isFinite(nextWidth) ||
+    nextWidth <= 0
+  ) {
+    return null;
+  }
   const nextFontSize = element.fontSize * (nextWidth / width);
-  if (nextFontSize < MIN_FONT_SIZE) {
+  if (!Number.isFinite(nextFontSize) || nextFontSize < MIN_FONT_SIZE) {
     return null;
   }
 
@@ -335,14 +342,26 @@ export const resizeSingleTextElement = (
 
   // a corner follows the axis it grows most, as keeping the aspect ratio
   // does (which text always does)
-  if (transformHandleType.length === 2) {
+  if (transformHandleType.length === 2 && origElement.width > 0) {
     nextHeight = Math.max(
       nextHeight,
       (nextWidth / origElement.width) * origElement.height,
     );
   }
 
-  const metricsWidth = element.width * (nextHeight / element.height);
+  const metricsWidth =
+    element.height > 0
+      ? element.width * (nextHeight / element.height)
+      : nextWidth;
+
+  if (
+    !Number.isFinite(metricsWidth) ||
+    metricsWidth <= 0 ||
+    !Number.isFinite(nextHeight) ||
+    nextHeight <= 0
+  ) {
+    return;
+  }
 
   const metrics = measureFontSizeFromWidth(element, elementsMap, metricsWidth);
   if (metrics === null) {
@@ -819,12 +838,19 @@ export const resizeSingleElement = (
     nextHeight = Math.max(nextHeight, minSize.height);
     if (shouldMaintainAspectRatio) {
       // Both dimensions must use the same scale even at the minimum size.
-      const scale = Math.max(
-        nextWidth / origElement.width,
-        nextHeight / origElement.height,
-      );
-      nextWidth = origElement.width * scale;
-      nextHeight = origElement.height * scale;
+      const widthScale =
+        origElement.width > 0 ? nextWidth / origElement.width : 0;
+      const heightScale =
+        origElement.height > 0 ? nextHeight / origElement.height : 0;
+      const scale = Math.max(widthScale, heightScale);
+      if (scale > 0 && Number.isFinite(scale)) {
+        if (origElement.width > 0) {
+          nextWidth = origElement.width * scale;
+        }
+        if (origElement.height > 0) {
+          nextHeight = origElement.height * scale;
+        }
+      }
     }
   }
 
@@ -932,9 +958,14 @@ export const resizeSingleElement = (
     boundTextElement &&
     shouldMaintainAspectRatio
   ) {
-    const fontSize =
-      (Math.abs(nextWidth) / latestElement.width) * boundTextElement.fontSize;
-    if (fontSize < MIN_FONT_SIZE) {
+    const scale =
+      latestElement.width > 0
+        ? Math.abs(nextWidth) / latestElement.width
+        : latestElement.height > 0
+        ? Math.abs(nextHeight) / latestElement.height
+        : 1;
+    const fontSize = scale * boundTextElement.fontSize;
+    if (!Number.isFinite(fontSize) || fontSize < MIN_FONT_SIZE) {
       return;
     }
     boundTextFont.fontSize = fontSize;
@@ -943,10 +974,12 @@ export const resizeSingleElement = (
   if (
     nextWidth !== 0 &&
     nextHeight !== 0 &&
+    Number.isFinite(nextWidth) &&
+    Number.isFinite(nextHeight) &&
     Number.isFinite(newOrigin.x) &&
     Number.isFinite(newOrigin.y)
   ) {
-    let updates: ElementUpdate<ExcalidrawElement> = {
+    const updates: ElementUpdate<ExcalidrawElement> = {
       ...newOrigin,
       width: Math.abs(nextWidth),
       height: Math.abs(nextHeight),
@@ -955,20 +988,11 @@ export const resizeSingleElement = (
 
     if (isBindingElement(latestElement)) {
       if (latestElement.startBinding) {
-        updates = {
-          ...updates,
-        } as ElementUpdate<ExcalidrawArrowElement>;
-
-        if (latestElement.startBinding) {
-          unbindBindingElement(latestElement, "start", scene);
-        }
+        unbindBindingElement(latestElement, "start", scene);
       }
 
       if (latestElement.endBinding) {
-        updates = {
-          ...updates,
-          endBinding: null,
-        } as ElementUpdate<ExcalidrawArrowElement>;
+        unbindBindingElement(latestElement, "end", scene);
       }
     }
 
@@ -1060,26 +1084,44 @@ export const getNextSingleWidthAndHeightFromPointer = (
   // otherwise previous dimensions affected by modifiers will be taken into account.
   const atStartBoundsWidth = startBottomRight[0] - startTopLeft[0];
   const atStartBoundsHeight = startBottomRight[1] - startTopLeft[1];
-  let scaleX = atStartBoundsWidth / boundsCurrentWidth;
-  let scaleY = atStartBoundsHeight / boundsCurrentHeight;
-
-  if (handleDirection.includes("e")) {
-    scaleX = (rotatedPointer[0] - startTopLeft[0]) / boundsCurrentWidth;
-  }
-  if (handleDirection.includes("s")) {
-    scaleY = (rotatedPointer[1] - startTopLeft[1]) / boundsCurrentHeight;
-  }
-  if (handleDirection.includes("w")) {
-    scaleX = (startBottomRight[0] - rotatedPointer[0]) / boundsCurrentWidth;
-  }
-  if (handleDirection.includes("n")) {
-    scaleY = (startBottomRight[1] - rotatedPointer[1]) / boundsCurrentHeight;
-  }
 
   // We have to use dimensions of element on screen, otherwise the scaling of the
   // dimensions won't match the cursor for linear elements.
-  let nextWidth = latestElement.width * scaleX;
-  let nextHeight = latestElement.height * scaleY;
+  let nextWidth: number;
+  if (boundsCurrentWidth > 0) {
+    let scaleX = atStartBoundsWidth / boundsCurrentWidth;
+    if (handleDirection.includes("e")) {
+      scaleX = (rotatedPointer[0] - startTopLeft[0]) / boundsCurrentWidth;
+    }
+    if (handleDirection.includes("w")) {
+      scaleX = (startBottomRight[0] - rotatedPointer[0]) / boundsCurrentWidth;
+    }
+    nextWidth = latestElement.width * scaleX;
+  } else if (handleDirection.includes("e")) {
+    nextWidth = rotatedPointer[0] - startTopLeft[0];
+  } else if (handleDirection.includes("w")) {
+    nextWidth = startBottomRight[0] - rotatedPointer[0];
+  } else {
+    nextWidth = origElement.width;
+  }
+
+  let nextHeight: number;
+  if (boundsCurrentHeight > 0) {
+    let scaleY = atStartBoundsHeight / boundsCurrentHeight;
+    if (handleDirection.includes("s")) {
+      scaleY = (rotatedPointer[1] - startTopLeft[1]) / boundsCurrentHeight;
+    }
+    if (handleDirection.includes("n")) {
+      scaleY = (startBottomRight[1] - rotatedPointer[1]) / boundsCurrentHeight;
+    }
+    nextHeight = latestElement.height * scaleY;
+  } else if (handleDirection.includes("s")) {
+    nextHeight = rotatedPointer[1] - startTopLeft[1];
+  } else if (handleDirection.includes("n")) {
+    nextHeight = startBottomRight[1] - rotatedPointer[1];
+  } else {
+    nextHeight = origElement.height;
+  }
 
   if (shouldResizeFromCenter) {
     nextWidth = 2 * nextWidth - origElement.width;
@@ -1088,16 +1130,26 @@ export const getNextSingleWidthAndHeightFromPointer = (
 
   // adjust dimensions to keep sides ratio
   if (shouldMaintainAspectRatio) {
-    const widthRatio = Math.abs(nextWidth) / origElement.width;
-    const heightRatio = Math.abs(nextHeight) / origElement.height;
     if (handleDirection.length === 1) {
+      const widthRatio =
+        origElement.width > 0 ? Math.abs(nextWidth) / origElement.width : 1;
+      const heightRatio =
+        origElement.height > 0 ? Math.abs(nextHeight) / origElement.height : 1;
       nextHeight *= widthRatio;
       nextWidth *= heightRatio;
     }
     if (handleDirection.length === 2) {
+      const widthRatio =
+        origElement.width > 0 ? Math.abs(nextWidth) / origElement.width : 0;
+      const heightRatio =
+        origElement.height > 0 ? Math.abs(nextHeight) / origElement.height : 0;
       const ratio = Math.max(widthRatio, heightRatio);
-      nextWidth = origElement.width * ratio * Math.sign(nextWidth);
-      nextHeight = origElement.height * ratio * Math.sign(nextHeight);
+      if (origElement.width > 0) {
+        nextWidth = origElement.width * ratio * Math.sign(nextWidth);
+      }
+      if (origElement.height > 0) {
+        nextHeight = origElement.height * ratio * Math.sign(nextHeight);
+      }
     }
   }
 
@@ -1184,8 +1236,8 @@ const getNextMultipleWidthAndHeightFromPointer = (
 
   const scale =
     Math.max(
-      Math.abs(pointerX - anchorX) / width || 0,
-      Math.abs(pointerY - anchorY) / height || 0,
+      width > 0 ? Math.abs(pointerX - anchorX) / width : 0,
+      height > 0 ? Math.abs(pointerY - anchorY) / height : 0,
     ) * resizeFromCenterScale;
 
   let nextWidth =
@@ -1348,10 +1400,14 @@ export const resizeMultipleElements = (
 
   if (shouldMaintainAspectRatio) {
     if (nextWidth === undefined) {
-      nextWidth = nextHeight! * (width / height);
+      nextWidth = height > 0 ? nextHeight! * (width / height) : width;
     } else if (nextHeight === undefined) {
-      nextHeight = nextWidth! * (height / width);
-    } else if (Math.abs(nextWidth / nextHeight - width / height) > 0.001) {
+      nextHeight = width > 0 ? nextWidth! * (height / width) : height;
+    } else if (
+      nextHeight !== 0 &&
+      height > 0 &&
+      Math.abs(nextWidth / nextHeight - width / height) > 0.001
+    ) {
       nextWidth = nextHeight * (width / height);
     }
   }
@@ -1359,11 +1415,15 @@ export const resizeMultipleElements = (
   if (nextWidth && nextHeight) {
     let scaleX =
       handleDirection.includes("e") || handleDirection.includes("w")
-        ? Math.abs(nextWidth) / width
+        ? width > 0
+          ? Math.abs(nextWidth) / width
+          : 1
         : 1;
     let scaleY =
       handleDirection.includes("n") || handleDirection.includes("s")
-        ? Math.abs(nextHeight) / height
+        ? height > 0
+          ? Math.abs(nextHeight) / height
+          : 1
         : 1;
 
     let scale: number;
@@ -1375,8 +1435,8 @@ export const resizeMultipleElements = (
           : scaleY;
     } else {
       scale = Math.max(
-        Math.abs(nextWidth) / width || 0,
-        Math.abs(nextHeight) / height || 0,
+        width > 0 ? Math.abs(nextWidth) / width : 0,
+        height > 0 ? Math.abs(nextHeight) / height : 0,
       );
     }
 
@@ -1503,11 +1563,20 @@ export const resizeMultipleElements = (
           };
         }
         if (orig.fixedSegments && rescaledPoints.points) {
-          update.fixedSegments = orig.fixedSegments.map((segment) => ({
-            ...segment,
-            start: rescaledPoints.points[segment.index - 1],
-            end: rescaledPoints.points[segment.index],
-          }));
+          const rescaled = rescaledPoints.points;
+          update.fixedSegments = orig.fixedSegments
+            .filter(
+              (segment) => segment.index > 0 && segment.index < rescaled.length,
+            )
+            .map((segment) => {
+              const startPt = rescaled[segment.index - 1];
+              const endPt = rescaled[segment.index];
+              return {
+                ...segment,
+                start: pointFrom<LocalPoint>(startPt[0], startPt[1]),
+                end: pointFrom<LocalPoint>(endPt[0], endPt[1]),
+              };
+            });
         }
       }
 
@@ -1534,13 +1603,23 @@ export const resizeMultipleElements = (
       if (boundTextElement && !isStickyNoteElement(orig)) {
         if (keepAspectRatio) {
           const newFontSize = boundTextElement.fontSize * scale;
-          if (newFontSize < MIN_FONT_SIZE) {
+          if (!Number.isFinite(newFontSize) || newFontSize < MIN_FONT_SIZE) {
             return;
           }
           update.boundTextFontSize = newFontSize;
         } else {
           update.boundTextFontSize = boundTextElement.fontSize;
         }
+      }
+
+      if (
+        !Number.isFinite(update.x) ||
+        !Number.isFinite(update.y) ||
+        !Number.isFinite(update.width) ||
+        !Number.isFinite(update.height) ||
+        !Number.isFinite(update.angle)
+      ) {
+        return;
       }
 
       elementsAndUpdates.push({
