@@ -205,6 +205,7 @@ export class Store {
    */
   public clear(): void {
     this.snapshot = StoreSnapshot.empty();
+    this.scheduledMicroActions = [];
     this.scheduledMacroActions = new Set();
   }
 
