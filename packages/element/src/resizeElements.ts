@@ -13,6 +13,7 @@ import {
   STICKY_NOTE_MIN_SIZE,
   rescalePoints,
   getFontString,
+  getSizeFromPoints,
 } from "@excalidraw/common";
 
 import type { GlobalPoint } from "@excalidraw/math";
@@ -894,6 +895,13 @@ export const resizeSingleElement = (
     nextHeight,
     true,
   );
+  const rescaledSize = rescaledPoints.points?.length
+    ? getSizeFromPoints(rescaledPoints.points)
+    : null;
+  const effectiveWidth =
+    rescaledSize && rescaledSize.width === 0 ? 0 : nextWidth;
+  const effectiveHeight =
+    rescaledSize && rescaledSize.height === 0 ? 0 : nextHeight;
 
   let previousOrigin = pointFrom<GlobalPoint>(origElement.x, origElement.y);
 
@@ -909,8 +917,8 @@ export const resizeSingleElement = (
     previousOrigin,
     origElement.width,
     origElement.height,
-    nextWidth,
-    nextHeight,
+    effectiveWidth,
+    effectiveHeight,
     origElement.angle,
     handleDirection,
     shouldMaintainAspectRatio!!,
@@ -936,11 +944,11 @@ export const resizeSingleElement = (
   }
 
   // flipping
-  if (nextWidth < 0) {
-    newOrigin.x = newOrigin.x + nextWidth;
+  if (effectiveWidth < 0) {
+    newOrigin.x = newOrigin.x + effectiveWidth;
   }
-  if (nextHeight < 0) {
-    newOrigin.y = newOrigin.y + nextHeight;
+  if (effectiveHeight < 0) {
+    newOrigin.y = newOrigin.y + effectiveHeight;
   }
 
   if ("scale" in latestElement && "scale" in origElement) {
@@ -984,6 +992,7 @@ export const resizeSingleElement = (
       width: Math.abs(nextWidth),
       height: Math.abs(nextHeight),
       ...rescaledPoints,
+      ...(rescaledSize ?? {}),
     };
 
     if (isBindingElement(latestElement)) {
@@ -1531,6 +1540,9 @@ export const resizeMultipleElements = (
         height,
         angle,
         ...rescaledPoints,
+        ...(rescaledPoints.points?.length
+          ? getSizeFromPoints(rescaledPoints.points)
+          : {}),
       };
 
       if (isElbowArrow(orig)) {

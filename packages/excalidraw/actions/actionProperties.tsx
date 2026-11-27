@@ -39,6 +39,7 @@ import {
   calculateFixedPointForElbowArrowBinding,
   calculateFixedPointForNonElbowArrowBinding,
   updateBoundElements,
+  updateBoundPoint,
 } from "@excalidraw/element";
 
 import { LinearElementEditor } from "@excalidraw/element";
@@ -2277,14 +2278,61 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
               }
             : null;
 
-        newElement =
-          newElement === el
-            ? newElementWith(newElement, { startBinding, endBinding })
-            : {
-                ...newElement,
-                startBinding,
-                endBinding,
-              };
+        if (el.elbowed && (startBinding || endBinding)) {
+          const candidate: NonDeleted<ExcalidrawArrowElement> = {
+            ...newElement,
+            startBinding,
+            endBinding,
+          };
+          const nextStart =
+            startBinding && startElement
+              ? updateBoundPoint(
+                  candidate,
+                  "startBinding",
+                  startBinding,
+                  startElement,
+                  elementsMap,
+                )
+              : null;
+          const nextEnd =
+            endBinding && endElement
+              ? updateBoundPoint(
+                  candidate,
+                  "endBinding",
+                  endBinding,
+                  endElement,
+                  elementsMap,
+                )
+              : null;
+          if (nextStart || nextEnd) {
+            const rawPoints: readonly LocalPoint[] = [
+              nextStart ?? candidate.points[0],
+              nextEnd ?? candidate.points[candidate.points.length - 1],
+            ];
+            const [ox, oy] = rawPoints[0];
+            const normalizedPoints = rawPoints.map((p) =>
+              pointFrom<LocalPoint>(p[0] - ox, p[1] - oy),
+            );
+            newElement = {
+              ...candidate,
+              x: candidate.x + ox,
+              y: candidate.y + oy,
+              points: normalizedPoints,
+              ...getSizeFromPoints(normalizedPoints),
+            };
+          } else {
+            newElement = candidate;
+          }
+        } else {
+          newElement =
+            newElement === el
+              ? newElementWith(newElement, { startBinding, endBinding })
+              : {
+                  ...newElement,
+                  startBinding,
+                  endBinding,
+                };
+        }
       }
 
       return newElement;
