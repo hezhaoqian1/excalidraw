@@ -1,0 +1,39 @@
+# Native Baseline Metrics (`BASELINE.md`)
+
+> Branch: `ai-lab/excalidraw-pro` Base commit: `dabd83c` (`master`: `fix(editor): keep the split-paste preference in the app state, not in localStorage (#12742)`) Environment: Windows x64, Node.js `v24.19.0`, Yarn `1.22.22` (invoked via `yarn.cmd` under PowerShell) Recorded at: `2026-11-27 12:54 +08:00`
+
+---
+
+## 1. Native Quality Gates (Untouched `master` `dabd83c`)
+
+| Check | Command | Status | Real Baseline Metric | Wall Time |
+| --- | --- | --- | --- | --- |
+| TypeScript | `yarn.cmd test:typecheck` (`tsc`) | PASS | `0` errors | `41.14s` |
+| ESLint | `yarn.cmd test:code` (`eslint --max-warnings=0`) | PASS | `0` errors, `0` warnings | `171.02s` |
+| Prettier | `yarn.cmd test:other` (`prettier --list-different`) | PASS | `0` formatting diffs | `14.85s` |
+| Native Unit Tests | `yarn.cmd test:app --watch=false` (Vitest `v3.0.6`) | PASS | **155 test files passed**; **2,731 passed** (`47 skipped`, `1 todo` native = `2,779` total) | `327.12s` |
+| Package Builds | `yarn.cmd build:packages` | PASS | All 6 ESM packages + `.d.ts` types built cleanly | `159.67s` |
+
+---
+
+## 2. Large-Canvas (2,000+ Elements) Quantitative Baseline Benchmarks
+
+Measured by `geom-test-agent` via [largeCanvas.perf.test.ts](file:///D:/oss-labs/excalidraw/packages/excalidraw/tests/lab/largeCanvas.perf.test.ts) (deterministic Mulberry32 `seed=42`, 50x40 grid = 2,000 elements, `--minWorkers=1 --maxWorkers=1`) on untouched Wave-2 rendering/snapping/culling/drag/undo hot paths:
+
+| Benchmark Scenario (2,000 Elements) | Runs | Baseline Median | Baseline P95 | Min / Max | Notes |
+| --- | :-: | --: | --: | --: | --- |
+| 1. Viewport Culling (`Renderer.getRenderableElements`, 20 pan/zoom frames) | 1w/5m | **27.50 ms** | **28.90 ms** | 23.05 / 29.19 ms | visible/frame: min=46, avg=253.8, max=750 |
+| 2. Marquee Overlap Selection (`elementsOverlappingBBox`, `includeStroke: true`) | 1w/5m | **4.06 ms** | **7.09 ms** | 3.23 / 7.67 ms | selected=471 / 2000 (rotated rects + ellipses + lines) |
+| 3. Alignment Snapping (`SnapCache` setup + 10x `snapDraggedElements`, 400 visible els) | 1w/3m | **106.05 ms** | **128.24 ms** | 100.34 / 130.70 ms | **7,788 gaps** (3,634 H + 4,154 V), 1,910 ref points |
+| 4. Frame Overlap Filtering (`elementOverlapsWithFrame`, 1,999 els vs corner frame) | 1w/5m | **439.88 ms** | **526.27 ms** | 434.92 / 527.12 ms | overlapping=22 / 1,999 (missing AABB early-out + 90-seg ellipse) |
+| 5a. Group Resolution (`getMaximumGroups` + `selectGroupsFromGivenElements`, 20x100) | 1w/5m | **10.25 ms** | **13.04 ms** | 9.90 / 13.44 ms | 20 groups x 100 elements |
+| 5b. Bulk Drag (`dragSelectedElements`, 300 els in 2,000-el scene) | 1w/5m | **58.24 ms** | **60.25 ms** | 47.92 / 60.56 ms | 300 unbatched `triggerUpdate()` calls |
+| 6. Bulk Undo/Redo Bound Arrows (`ElementsDelta.applyTo` undo + redo) | 1w/3m | **195.06 ms** | **210.24 ms** | 188.67 / 211.93 ms | 200 bound shapes + 100 arrows ($O(K \cdot N)$ map clone) |
+
+---
+
+## 3. Lab Verification Suite Growth Tracker
+
+| Milestone | Native Tests | Lab Fuzz / Edge / Round-Trip Tests | Total Passing Tests |
+| --- | --- | --- | --- |
+| Round 0 Baseline (`dabd83c`) | 2,731 | 0 | 2,731 |
