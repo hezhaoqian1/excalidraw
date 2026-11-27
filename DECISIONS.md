@@ -134,3 +134,15 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
    - **Step 3 (Before/After Proof)**: Re-measure both live Chromium drag FPS/frame times on `:16573` and `largeCanvas.perf.test.ts` (shutting down `:16573` & Chromium immediately after each run per Host RAM Policy).
 3. **GitHub Auto-Push**: Continue `git push github ai-lab/excalidraw-pro` after every commit.
 4. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 22:15 +08:00] Human Director Check-In — Refresh `HOURLY_BRIEF.md`, Lock Frame-Drag Per-Frame Metrics (`p50`/`p95`/`max`) & Byte-for-Byte `.excalidraw` Export Invariance
+
+1. **Refresh `HOURLY_BRIEF.md` & Track Remaining Fuzzer Failures Explicitly**:
+   - Updated `HOURLY_BRIEF.md` through Commit #14 (`0037048`) with exact per-category breakdown (`1,948 / 2,000` passing, **only 1 category left: `52 / 2,000` `[redo-state-mismatch]` `seed=70106`**, `0 / 16,819` `.excalidraw` JSON drift).
+2. **Commit Green Lab Suites With Their Fixes**:
+   - `elbowAndBinding.fuzz.test.ts` (14/14 green) already merged in Commit #12 (`a65102f`); `undoRedoStateMachine.fuzz.test.ts` merges right alongside the `seed=70106` fix (`2,000 / 2,000`); remaining 4 Priority 2/3 lab suites merge with their fixes.
+3. **Large-Canvas Frame-Drag Reproduction & Optimization Contract**:
+   - Reproduce live on `http://127.0.0.1:16573` FIRST and record per-frame drag duration distribution (**`p50`, `p95`, `max` frame time**), optimize, and re-measure on the **exact same deterministic 2,000-element + Frame scene**.
+   - Exported `.excalidraw` JSON MUST be **byte-for-byte identical** before vs after optimization (`SHA-256` equality).
+4. **GitHub Auto-Push**: Continue `git push github ai-lab/excalidraw-pro` after every commit.
+5. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.

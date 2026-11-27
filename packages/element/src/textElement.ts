@@ -246,6 +246,14 @@ export const handleBindTextResize = (
       });
     }
 
+    if (!isArrowElement(container) && nextWidth > maxWidth) {
+      const containerWidth = computeContainerDimensionForBoundText(
+        nextWidth,
+        container.type,
+      );
+      scene.mutateElement(container, { width: containerWidth });
+    }
+
     scene.mutateElement(textElement, {
       text,
       width: nextWidth,

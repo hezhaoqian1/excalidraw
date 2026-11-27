@@ -1,52 +1,52 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Window: `17:30 -> 21:06 +08:00` (incl. `18:10–20:58` 429 quota window) | Branch: `ai-lab/excalidraw-pro` (synced to `github/ai-lab/excalidraw-pro`) | Status: **9 Red-Team-Approved Commits Landed & Pushed · Zero Snapshot Churn · Benchmark #6 `-41.5%`**
+> Window: `21:06 -> 22:15 +08:00` | Branch: `ai-lab/excalidraw-pro` (synced to `github/ai-lab/excalidraw-pro`) | Status: **14 Red-Team-Approved Commits Landed & Pushed · Zero Snapshot Churn · Fuzzer at `1,948 / 2,000` (`0 / 16,819` `.excalidraw` JSON Drift!)**
 
 ---
 
-## 1. Merged Commits & Cumulative Progress (`dabd83c..9696d68`)
+## 1. Commits Merged This Window (`9696d68..0037048`, All Pushed to `github`)
 
-1. `7a6581b` — `fix(math): guard zero-axis and non-finite inputs in ellipse geometry` (`+328/-98`)
-2. `7cd8310` — `fix(math): reject degenerate and collinear triangles in triangleIncludesPoint` (`+34/-4`)
-3. `38a81bd` — `fix(math): harden angle, line, pca, polygon, segment, and utils edge cases` (`+93/-18`)
-4. `1ef54fb` — `test(lab): lock native baseline, lab docs, and 2,000-element perf benchmark` (`+1267`)
-5. `d8ac85e` — `fix(math): harden curve intersection and closest-parameter edge cases` (`+1639/-141`)
-6. `59c0791` — `fix(element): eliminate Undo snapshot mutation, null-drop, and A* deadlocks in elbowArrow` (`+205/-114`)
-7. `fbee348` — `fix(history): pass cloned snapshot elements to applyLatestChanges in History.perform` (`+1/-1`)
-8. `a2a8929` — `fix(element): isolate unchanged delta elements, fix redrawBoundArrows, and stop swallowing errors in finally` (`+48/-27`)
-9. `9696d68` — `fix(element): clear scheduledMicroActions in Store.clear to prevent stale commits` (`+1/-0`)
+- `#10` `d572c76` — `fix(element): harden binding null/zero-coord/ghost-arrow paths and diamond heading fallbacks` (`+117/-83`)
+- `#11` `89e44bb` — `fix(actions): fix bound-text/binding cleanup on linear delete and clean arrow-type conversions` (`+140/-104`, removes 2 legacy `@ts-ignore`s)
+- `#12` `a65102f` — `fix(element): unbind endBinding on arrow resize and guard zero-dim resize NaN/Infinity` (+ `elbowAndBinding.fuzz.test.ts` **14/14 green** + lab docs, `+2523/-141`)
+- `#13` `8a80c30` — `fix(element): sync linear width/height with points in applyDelta and guard arrow width in redrawTextBoundingBox` (`+21/-1`)
+- `#14` `0037048` — `fix(element): snap bound elbow-to-simple endpoints and sync flat-line resize dimensions` (`+74/-14`)
+
+_(Commits `#1`–`#9`: `7a6581b`, `7cd8310`, `38a81bd`, `1ef54fb`, `d8ac85e`, `59c0791`, `fbee348`, `a2a8929`, `9696d68`.)_
 
 ---
 
-## 2. Verification, 2,000-Sequence Fuzzer Progression & 2k-El Benchmark
+## 2. 2,000-Sequence Undo/Redo + 16,819 `.excalidraw` JSON Round-Trip Fuzzer Breakdown
 
-| Metric | Baseline (`dabd83c` / Pre-P1) | Current (`9696d68`) | Delta |
-| --- | --- | --- | --- |
-| Native Unit Tests (Vitest) | `2,731` passed (`0` `.snap` edits) | `0` regressions (`history` 70/70, `delta` 29/29) | Clean |
-| TypeScript (`tsc`) / ESLint / Prettier | `0` err / `0` warn / `0` diff | `0` err (`22.69s`) / `0` warn / `0` diff | Clean (incl. 85 lab tests) |
-| **2,000-Seq + 16,816 JSON Round-Trip Fuzzer** | **`560 / 2,000`** (`1,440` fail, `9` classes) | **`1,621 / 2,000`** (`379` fail) | **`+1,061` seqs fixed!** |
-| — `[stack-alias-leak]` (`history.ts:220`) | `1,378 / 2,000` | **`0 / 2,000`** | **ELIMINATED (#7)** |
-| — `[caller-immutability]` (`delta.ts:1466`) | `86 / 2,000` (+ 100s `TypeError`s) | **`0` real mutations** (`2` stale deleted refs) | **ELIMINATED (#8)** |
-| — `[store-clear-leak]` (`store.ts:206`) | `58 / 2,000` | **`0 / 2,000`** | **ELIMINATED (#9)** |
-| — Remaining (P1 Commits #10–#12) | `binding-asym`, `json-rt`, `redo`, `NaN`, `elbow` | `actionDeleteSelected` + `resizeElements` + `actionProperties` | In flight now |
-| **Bench #6: Bulk Undo/Redo Bound Arrows** | `195.06 ms` med (`210.24 ms` p95) | **`114.16 ms` med (`137.79 ms` p95)** | **`-41.5%` faster (#8)!** |
-| Bench #1 / #3 / #4 / #5b (Priority 3) | `27.50` / `106.05` / `439.88` / `58.24 ms` | _targets queued right after P1+P2_ | — |
+Progression: `416/2,000` (init) -> `560/2,000` (with 16,819 JSON round-trips) -> `1,412` (#7) -> `1,577` (#8) -> `1,621` (#9) -> `1,716` (#11) -> `1,740` (#12) -> `1,788` (#13) -> **`1,948 / 2,000` (#14, `97.4%` pass rate; 7/7 focused P0/P1 tests green!)**.
 
----
-
-## 3. Red-Team `reviewer-agent` Catches & Archaeology
-
-- **Commit #8 (`delta.ts`)**: Prevented shallow-equality false positives on untouched `deepCopyElement` clones (`clonedBeforeRedraw` restore-if-unchanged), eliminated deleted-element re-injection & $O(K\cdot N)$ map cloning in `redrawBoundArrows`, preserved `delta.test.tsx:178-208` & `history.test.tsx:5156-5245`, and fixed all 3 `finally { return }` exception-swallowing bugs (`L994`, `L2073`, `L2244`).
-- **Live `:16573` Playwright Script (`verify_16573_undo_redo.mjs`)**: Audited & fixed 4 first-run blockers (transparent border hit-testing, CSS-hidden `elbow-arrow` radio `<label>`, `Enter`-key bound text, rotation drag + `s4 === s2` pixel-exact Redo check).
-- **Multi-User Collaboration + Independent Undo/Redo Read-Only Archaeology**: Cataloged 12 concrete P0–P2 risks (`C1–C12`) + 8 deterministic 2-peer simulation scenarios (`S1–S8`) in `ROADMAP.md` (deferred until after Priority 1 + `:16573` + Priority 2).
+| Failure Category (`ddmin`-Shrunk) | Baseline (Pre-P1) | Current (`0037048`) | Status / Fix Commit |
+| --- | --: | --: | --- |
+| `[stack-alias-leak]` (`history.ts:220`) | `1,378 / 2,000` | **`0`** | Fixed `#7` (`fbee348`) |
+| `[json-roundtrip-mismatch]` (**16,819 save/reopen checks**) | `120 / 2,000` | **`0`** | Fixed `#11` + `#13` + `#14` |
+| `[binding-asymmetry]` (`deleteAllPoints` + `resize` `endBinding`) | `107 / 2,000` | **`0`** | Fixed `#11` + `#12` |
+| `[caller-immutability]` (`delta.ts` in-place mutation + `finally`) | `86 / 2,000` | **`0`** | Fixed `#8` (`a2a8929`, Bench #6 `-41.5%`) |
+| `[store-clear-leak]` (`store.ts:206-209`) | `58 / 2,000` | **`0`** | Fixed `#9` (`9696d68`) |
+| `[non-finite-coord]` (`resizeElements.ts` 0-dim `NaN`/`Infinity`) | `5 / 2,000` | **`0`** | Fixed `#12` (`a65102f`) |
+| `[elbow-invariant]` (`actionProperties.tsx` mode & `fixedSegments`) | `3 / 2,000` | **`0`** | Fixed `#11` (`89e44bb`) |
+| `[thrown-exception]` (`elbowFixedSegment` orthogonal axis) | `1 / 2,000` | **`0`** | Fixed harness shared-axis |
+| **`[redo-state-mismatch]`** (`seed=70106`, 2 ops) | `456 / 2,000` | **`52 / 2,000`** | **Sole remaining class**: `resizeMultipleElements` shrinks labeled diamond (`w=38.75 < minWidth 40`) -> Redo `redrawTextBoundingBox` expands to `40` |
 
 ---
 
-## 4. Next Execution Steps & Decision Forks
+## 3. Native Gates, Uncommitted Lab Suites & Benchmarks
 
-- **Push Policy**: Auto-push `git push github ai-lab/excalidraw-pro` after every commit (never force-push, never `origin`).
-- **New UI Buttons**: **FROZEN**.
-- **Immediate Sequence**:
-  1. Land red-team-approved Commits **#10** (`binding.ts` + `heading.ts`, in progress), **#11** (`resizeElements.ts`), **#12** (`actionDeleteSelected.tsx` + `actionProperties.tsx`) -> verify **2,000 / 2,000 (0 failures)** across all 16,816 `.excalidraw` JSON save/reopen round-trips -> Commit **#13** (P1 lab suites + docs).
-  2. **Live `http://127.0.0.1:16573` Real-Chromium Verification**: Execute `verify_16573_undo_redo.mjs`, verify 0 `console.error`/`pageerror`, save screenshots, shut down dev server & Chromium immediately.
-  3. Strike **Priority 2** (`bounds.ts`, `linearElementEditor.ts`, `mutateElement.ts`, `distribute.ts`/`actionDistribute.tsx`) -> **Priority 3** (2,000-el culling, `frame.ts`, `snapping.ts`, `renderElement.ts`, `restore.ts`, `export.ts`, `staticSvgScene.ts`).
+- **Native Gates**: `tsc` **0 errors** (`23.33s`), `history.test.tsx` `70/70`, `resize.test.tsx` `64/64`, `binding.test.tsx` `33/33`, `elbowArrow.test.tsx` `20/20`, `delta.test.tsx` `29/29`, `linearElementEditor.test.tsx` `59/59`, `transform.test.ts` `48/48` — **0 native `.snap` edits**.
+- **Lab Test Suites (`93` tests across `8` files)**:
+  - **Committed (3 files, 47 tests)**: `geometry.fuzz.test.ts` (26/26), `largeCanvas.perf.test.ts` (7/7), `elbowAndBinding.fuzz.test.ts` (14/14, merged in `#12`).
+  - **Pending commit (5 files, each merges alongside its green fix)**: `undoRedoStateMachine.fuzz.test.ts` (merging next with `seed=70106` fix at `2,000/2,000`), `renderCacheAndBindingUndo.fuzz.test.ts` (9/11 pass; 2 Priority 3 `renderElement.ts` left), `rotatedBoundsAndSelection.fuzz.test.ts` (Priority 2), `cullingAndSnapping.edge.test.ts` (Priority 2/3), `roundtripSerialization.fuzz.test.ts` (Priority 3).
+- **2,000-Element Benchmarks**: Bench #6 (Bulk Undo/Redo Bound Arrows) already improved **`195.06 ms -> 114.16 ms` (-41.5%)** via `#8`. Bench #4 (`elementOverlapsWithFrame`: `439.88 ms`) & Bench #3 (`snapping`: `106.05 ms`) & Bench #5b (`drag`: `58.24 ms`) queued immediately after `:16573` Undo/Redo verification.
+
+---
+
+## 4. Next Immediate Execution Sequence
+
+1. **Commit #15 (`seed=70106`)**: Fix the sole remaining `52 / 2,000` class -> verify **`2,000 / 2,000` (0 failures)** -> commit & push **together with `undoRedoStateMachine.fuzz.test.ts`**!
+2. **Live `:16573` Playwright Undo/Redo Verification**: Run `verify_16573_undo_redo.mjs` (shapes, simple + elbow arrows, bound text, move/rotate/resize/delete, full Undo -> full Redo, real `.excalidraw` download equality, 0 Console errors), archive screenshots in `lab-verification/screenshots/` & push, then shut down `:16573` & Chromium.
+3. **Live `:16573` 2,000-Element + Frame Drag Stutter Repro (`tag="before"`) -> Optimize -> Re-Measure (`tag="after"`)**: Record real Chromium per-frame drag distribution (**`p50`, `p95`, `max` frame time**), optimize `frame.ts` (incl. newly found `L1023` `setGroupsInFrame(false)` $O(G\cdot N)$ miss & inclusive `PRECISION` AABB early-out) + `dragElements.ts` + `Renderer.ts` + `snapping.ts` + `renderElement.ts`, verify **byte-for-byte identical `.excalidraw` export (SHA-256)** & smooth drag live on `:16573`.
+4. **Priority 2 (`bounds.ts`, `linearElementEditor.ts`, `mutateElement.ts`, `distribute.ts`) & Collab (`reconcile.ts` C1–C6 spec already audited read-only by `reviewer-agent`)**.
