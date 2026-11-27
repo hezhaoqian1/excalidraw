@@ -1292,7 +1292,7 @@ const getElbowArrowData = (
     startGlobalPoint,
     endGlobalPoint,
     hoveredStartElement,
-    origStartGlobalPoint,
+    options?.isDragging ? origStartGlobalPoint : startGlobalPoint,
     elementsMap,
     zoom,
   );
@@ -1300,7 +1300,7 @@ const getElbowArrowData = (
     endGlobalPoint,
     startGlobalPoint,
     hoveredEndElement,
-    origEndGlobalPoint,
+    options?.isDragging ? origEndGlobalPoint : endGlobalPoint,
     elementsMap,
     zoom,
   );

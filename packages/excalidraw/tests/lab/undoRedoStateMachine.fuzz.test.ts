@@ -1,0 +1,4241 @@
+import {
+  ARROW_TYPE,
+  DEFAULT_FONT_FAMILY,
+  ROUNDNESS,
+  arrayToMap,
+  getSizeFromPoints,
+} from "@excalidraw/common";
+import {
+  CaptureUpdateAction,
+  ElementsDelta,
+  LinearElementEditor,
+  Scene,
+  ShapeCache,
+  Store,
+  bindBindingElement,
+  computeContainerDimensionForBoundText,
+  dragSelectedElements,
+  getBoundTextElement,
+  getNextSingleWidthAndHeightFromPointer,
+  getTextElementWithAccuratePosition,
+  isArrowElement,
+  isBindableElement,
+  isBoundToContainer,
+  isElbowArrow,
+  isLinearElement,
+  isTextElement,
+  mutateElement,
+  newArrowElement,
+  newElement,
+  newElementWith,
+  newLinearElement,
+  newTextElement,
+  redrawTextBoundingBox,
+  resizeMultipleElements,
+  resizeSingleElement,
+  syncInvalidIndices,
+  unbindBindingElement,
+  updateBoundArrow,
+  updateBoundElements,
+  updateElbowArrowPoints,
+} from "@excalidraw/element";
+import { pointFrom } from "@excalidraw/math";
+
+import type { Mutable } from "@excalidraw/common/utility-types";
+import type { ApplyToOptions, StoreDelta } from "@excalidraw/element";
+import type {
+  BindMode,
+  BoundElement,
+  ElementsMap,
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
+  ExcalidrawElement,
+  ExcalidrawLineElement,
+  ExcalidrawRectangleElement,
+  ExcalidrawTextElement,
+  ExcalidrawTextElementWithContainer,
+  FixedPointBinding,
+  FixedSegment,
+  FontFamilyValues,
+  NonDeleted,
+  NonDeletedExcalidrawElement,
+  Ordered,
+  SceneElementsMap,
+} from "@excalidraw/element/types";
+import type { LocalPoint, Radians } from "@excalidraw/math";
+
+import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import { actionChangeArrowType } from "../../actions/actionProperties";
+import { getDefaultAppState } from "../../appState";
+import { serializeAsJSON } from "../../data/json";
+import { restoreAppState, restoreElements } from "../../data/restore";
+import { History, HistoryDelta } from "../../history";
+
+import type { ActionResult } from "../../actions/types";
+import type App from "../../components/App";
+import type { ImportedDataState } from "../../data/types";
+import type {
+  AppClassProperties,
+  AppState,
+  NormalizedZoomValue,
+  PointerDownState,
+} from "../../types";
+
+// -----------------------------------------------------------------------------
+// Deterministic PRNG & Utility Helpers
+// -----------------------------------------------------------------------------
+
+const createMulberry32 = (initialSeed: number) => {
+  let state = initialSeed | 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+const randRange = (rand: () => number, min: number, max: number): number =>
+  min + rand() * (max - min);
+
+const randInt = (
+  rand: () => number,
+  min: number,
+  maxInclusive: number,
+): number => min + Math.floor(rand() * (maxInclusive - min + 1));
+
+const deepFreeze = <T>(value: T): T => {
+  if (value && typeof value === "object") {
+    Object.freeze(value);
+    for (const prop of Object.values(value as Record<string, unknown>)) {
+      if (prop && typeof prop === "object" && !Object.isFrozen(prop)) {
+        deepFreeze(prop);
+      }
+    }
+  }
+  return value;
+};
+
+const isSyncActionResult = (
+  res: ActionResult | Promise<ActionResult>,
+): res is Exclude<ActionResult, false> =>
+  res !== false && !(res instanceof Promise);
+
+const createAppState = (overrides: Partial<AppState> = {}): AppState => ({
+  ...getDefaultAppState(),
+  offsetLeft: 0,
+  offsetTop: 0,
+  width: 1200,
+  height: 800,
+  zoom: { value: 1 as NormalizedZoomValue },
+  isBindingEnabled: true,
+  bindMode: "orbit",
+  ...overrides,
+});
+
+interface MockHarnessApp {
+  scene: Scene;
+  state: AppState;
+  dismissLinearEditor: () => void;
+}
+
+const createMockAppPair = (
+  scene: Scene,
+  getState: () => AppState,
+  setState: (next: AppState) => void,
+): { appForStore: App; appForActions: AppClassProperties } => {
+  const harness: MockHarnessApp = {
+    scene,
+    get state() {
+      return getState();
+    },
+    set state(next: AppState) {
+      setState(next);
+    },
+    dismissLinearEditor: () => {
+      setState({
+        ...getState(),
+        selectedLinearElement: null,
+      });
+    },
+  };
+  return {
+    appForStore: harness as unknown as App,
+    appForActions: harness as unknown as AppClassProperties,
+  };
+};
+
+// -----------------------------------------------------------------------------
+// Normalized Frozen Scene Snapshot & Oracle Comparison
+// -----------------------------------------------------------------------------
+
+interface NormalizedBinding {
+  readonly elementId: string;
+  readonly fixedPoint: readonly [number, number] | null;
+  readonly mode: BindMode;
+}
+
+interface NormalizedFixedSegment {
+  readonly index: number;
+  readonly start: readonly [number, number];
+  readonly end: readonly [number, number];
+}
+
+interface NormalizedElementSnapshot {
+  readonly id: string;
+  readonly type: ExcalidrawElement["type"];
+  readonly isDeleted: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly angle: number;
+  readonly roundnessType: number | null;
+  readonly roundnessValue: number | null;
+  readonly strokeColor: string;
+  readonly backgroundColor: string;
+  readonly opacity: number;
+  readonly strokeWidth: number;
+  readonly roughness: number;
+  readonly groupIds: readonly string[];
+  readonly frameId: string | null;
+  readonly boundElements: readonly BoundElement[];
+  readonly containerId: string | null;
+  readonly text: string | null;
+  readonly originalText: string | null;
+  readonly points: readonly (readonly [number, number])[] | null;
+  readonly elbowed: boolean | null;
+  readonly startBinding: NormalizedBinding | null;
+  readonly endBinding: NormalizedBinding | null;
+  readonly startArrowhead: string | null;
+  readonly endArrowhead: string | null;
+  readonly fixedSegments: readonly NormalizedFixedSegment[] | null;
+  readonly startIsSpecial: boolean;
+  readonly endIsSpecial: boolean;
+}
+
+type NormalizedSceneSnapshot = ReadonlyMap<string, NormalizedElementSnapshot>;
+
+const normalizeBinding = (
+  binding: FixedPointBinding | null,
+): NormalizedBinding | null =>
+  binding
+    ? {
+        elementId: binding.elementId,
+        fixedPoint: binding.fixedPoint
+          ? [binding.fixedPoint[0], binding.fixedPoint[1]]
+          : null,
+        mode: binding.mode,
+      }
+    : null;
+
+const normalizeFixedSegments = (
+  raw: unknown,
+): readonly NormalizedFixedSegment[] | null => {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return null;
+  }
+  return raw.map((seg: FixedSegment) => ({
+    index: seg.index,
+    start: [seg.start[0], seg.start[1]],
+    end: [seg.end[0], seg.end[1]],
+  }));
+};
+
+const captureFrozenSnapshot = (
+  elementsMap: SceneElementsMap,
+): NormalizedSceneSnapshot => {
+  const result = new Map<string, NormalizedElementSnapshot>();
+  let liveElementsLookup: ElementsMap | null = null;
+  for (const [id, el] of elementsMap.entries()) {
+    if (el.isDeleted) {
+      continue;
+    }
+    const sortedBound: BoundElement[] = el.boundElements
+      ? [...el.boundElements]
+          .map((b) => ({ id: b.id, type: b.type }))
+          .sort((a, b) => a.id.localeCompare(b.id))
+      : [];
+    const linear = isLinearElement(el) ? el : null;
+    const arrow = isArrowElement(el) ? el : null;
+    const textEl = isTextElement(el) ? el : null;
+
+    // Arrow-bound labels derive their rendered coordinates from the arrow path
+    // rather than eagerly persisting x/y on every resize/move (`textElement.ts:255-260, 461-488`).
+    // All non-arrow-bound text (rect/ellipse/diamond/standalone) and all other elements
+    // retain raw stored x/y so shape-container label drift is caught strictly.
+    let posX = el.x;
+    let posY = el.y;
+    if (textEl && isBoundToContainer(textEl)) {
+      const container = elementsMap.get(textEl.containerId);
+      if (container && !container.isDeleted && isArrowElement(container)) {
+        if (!liveElementsLookup) {
+          liveElementsLookup = new Map<string, ExcalidrawElement>();
+          for (const [liveId, liveEl] of elementsMap.entries()) {
+            if (!liveEl.isDeleted) {
+              liveElementsLookup.set(liveId, liveEl);
+            }
+          }
+        }
+        const accurate = getTextElementWithAccuratePosition(
+          textEl,
+          liveElementsLookup,
+        );
+        posX = accurate.x;
+        posY = accurate.y;
+      }
+    }
+
+    const snap: NormalizedElementSnapshot = {
+      id: el.id,
+      type: el.type,
+      isDeleted: el.isDeleted,
+      x: posX,
+      y: posY,
+      width: el.width,
+      height: el.height,
+      angle: el.angle,
+      roundnessType: el.roundness ? el.roundness.type : null,
+      roundnessValue: el.roundness?.value ?? null,
+      strokeColor: el.strokeColor,
+      backgroundColor: el.backgroundColor,
+      opacity: el.opacity,
+      strokeWidth: el.strokeWidth,
+      roughness: el.roughness,
+      groupIds: [...el.groupIds],
+      frameId: el.frameId,
+      boundElements: sortedBound,
+      containerId: textEl ? textEl.containerId : null,
+      text: textEl ? textEl.text : null,
+      originalText: textEl ? textEl.originalText : null,
+      points: linear ? linear.points.map((p) => [p[0], p[1]] as const) : null,
+      elbowed: arrow ? arrow.elbowed : null,
+      startBinding: arrow ? normalizeBinding(arrow.startBinding) : null,
+      endBinding: arrow ? normalizeBinding(arrow.endBinding) : null,
+      startArrowhead: linear ? linear.startArrowhead : null,
+      endArrowhead: linear ? linear.endArrowhead : null,
+      fixedSegments: arrow
+        ? normalizeFixedSegments(Reflect.get(arrow, "fixedSegments"))
+        : null,
+      startIsSpecial: arrow
+        ? Boolean(Reflect.get(arrow, "startIsSpecial"))
+        : false,
+      endIsSpecial: arrow ? Boolean(Reflect.get(arrow, "endIsSpecial")) : false,
+    };
+    result.set(id, deepFreeze(snap));
+  }
+  return result;
+};
+
+const GEOM_EPS = 1e-3;
+const FIXED_POINT_EPS = 1e-3;
+
+const approxEqual = (a: number, b: number, eps = GEOM_EPS): boolean =>
+  Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= eps;
+
+const compareBindings = (
+  a: NormalizedBinding | null,
+  b: NormalizedBinding | null,
+  field: string,
+): string | null => {
+  if (a === null && b === null) {
+    return null;
+  }
+  if (a === null || b === null) {
+    return `${field} mismatch: actual=${JSON.stringify(
+      a,
+    )} expected=${JSON.stringify(b)}`;
+  }
+  if (a.elementId !== b.elementId || a.mode !== b.mode) {
+    return `${field} target/mode mismatch: actual=${JSON.stringify(
+      a,
+    )} expected=${JSON.stringify(b)}`;
+  }
+  if ((a.fixedPoint === null) !== (b.fixedPoint === null)) {
+    return `${field}.fixedPoint nullability mismatch`;
+  }
+  if (
+    a.fixedPoint &&
+    b.fixedPoint &&
+    (!approxEqual(a.fixedPoint[0], b.fixedPoint[0], FIXED_POINT_EPS) ||
+      !approxEqual(a.fixedPoint[1], b.fixedPoint[1], FIXED_POINT_EPS))
+  ) {
+    return `${field}.fixedPoint drift: actual=[${a.fixedPoint[0].toFixed(
+      4,
+    )},${a.fixedPoint[1].toFixed(4)}] expected=[${b.fixedPoint[0].toFixed(
+      4,
+    )},${b.fixedPoint[1].toFixed(4)}]`;
+  }
+  return null;
+};
+
+const diffSnapshots = (
+  actual: NormalizedSceneSnapshot,
+  expected: NormalizedSceneSnapshot,
+): string | null => {
+  if (actual.size !== expected.size) {
+    const actualIds = Array.from(actual.keys()).sort();
+    const expectedIds = Array.from(expected.keys()).sort();
+    return `non-deleted element count mismatch: actual=${
+      actual.size
+    } (${actualIds.join(",")}) expected=${expected.size} (${expectedIds.join(
+      ",",
+    )})`;
+  }
+
+  for (const [id, exp] of expected.entries()) {
+    const act = actual.get(id);
+    if (!act) {
+      return `missing non-deleted element ${id}`;
+    }
+    if (act.type !== exp.type) {
+      return `${id}.type mismatch: actual=${act.type} expected=${exp.type}`;
+    }
+    if (
+      !approxEqual(act.x, exp.x) ||
+      !approxEqual(act.y, exp.y) ||
+      !approxEqual(act.width, exp.width) ||
+      !approxEqual(act.height, exp.height) ||
+      !approxEqual(act.angle, exp.angle)
+    ) {
+      return `${id} geometry drift: actual=(x=${act.x.toFixed(
+        3,
+      )},y=${act.y.toFixed(3)},w=${act.width.toFixed(3)},h=${act.height.toFixed(
+        3,
+      )},a=${act.angle.toFixed(4)}) expected=(x=${exp.x.toFixed(
+        3,
+      )},y=${exp.y.toFixed(3)},w=${exp.width.toFixed(3)},h=${exp.height.toFixed(
+        3,
+      )},a=${exp.angle.toFixed(4)})`;
+    }
+    if (
+      act.roundnessType !== exp.roundnessType ||
+      act.roundnessValue !== exp.roundnessValue
+    ) {
+      return `${id}.roundness mismatch: actual=(${act.roundnessType},${act.roundnessValue}) expected=(${exp.roundnessType},${exp.roundnessValue})`;
+    }
+    if (
+      act.strokeColor !== exp.strokeColor ||
+      act.backgroundColor !== exp.backgroundColor ||
+      !approxEqual(act.opacity, exp.opacity) ||
+      !approxEqual(act.strokeWidth, exp.strokeWidth) ||
+      !approxEqual(act.roughness, exp.roughness)
+    ) {
+      return `${id} style mismatch: actual=(stroke=${act.strokeColor},bg=${act.backgroundColor},opacity=${act.opacity}) expected=(stroke=${exp.strokeColor},bg=${exp.backgroundColor},opacity=${exp.opacity})`;
+    }
+    if (
+      act.groupIds.length !== exp.groupIds.length ||
+      act.groupIds.some((g, idx) => g !== exp.groupIds[idx])
+    ) {
+      return `${id}.groupIds mismatch: actual=${JSON.stringify(
+        act.groupIds,
+      )} expected=${JSON.stringify(exp.groupIds)}`;
+    }
+    if (act.frameId !== exp.frameId) {
+      return `${id}.frameId mismatch: actual=${act.frameId} expected=${exp.frameId}`;
+    }
+    if (act.containerId !== exp.containerId) {
+      return `${id}.containerId mismatch: actual=${act.containerId} expected=${exp.containerId}`;
+    }
+    if (act.text !== exp.text || act.originalText !== exp.originalText) {
+      return `${id}.text mismatch: actual=${JSON.stringify(
+        act.text,
+      )} expected=${JSON.stringify(exp.text)}`;
+    }
+    if (act.boundElements.length !== exp.boundElements.length) {
+      return `${id}.boundElements mismatch: actual=${JSON.stringify(
+        act.boundElements,
+      )} expected=${JSON.stringify(exp.boundElements)}`;
+    }
+    for (let i = 0; i < exp.boundElements.length; i++) {
+      if (
+        act.boundElements[i].id !== exp.boundElements[i].id ||
+        act.boundElements[i].type !== exp.boundElements[i].type
+      ) {
+        return `${id}.boundElements[${i}] mismatch: actual=${JSON.stringify(
+          act.boundElements,
+        )} expected=${JSON.stringify(exp.boundElements)}`;
+      }
+    }
+    if (act.elbowed !== exp.elbowed) {
+      return `${id}.elbowed mismatch: actual=${act.elbowed} expected=${exp.elbowed}`;
+    }
+    if (
+      act.startArrowhead !== exp.startArrowhead ||
+      act.endArrowhead !== exp.endArrowhead
+    ) {
+      return `${id} arrowheads mismatch`;
+    }
+    const startBindDiff = compareBindings(
+      act.startBinding,
+      exp.startBinding,
+      `${id}.startBinding`,
+    );
+    if (startBindDiff) {
+      return startBindDiff;
+    }
+    const endBindDiff = compareBindings(
+      act.endBinding,
+      exp.endBinding,
+      `${id}.endBinding`,
+    );
+    if (endBindDiff) {
+      return endBindDiff;
+    }
+    if ((act.points === null) !== (exp.points === null)) {
+      return `${id}.points nullability mismatch`;
+    }
+    if (act.points && exp.points) {
+      if (act.points.length !== exp.points.length) {
+        return `${id}.points.length mismatch: actual=${act.points.length} expected=${exp.points.length}`;
+      }
+      for (let i = 0; i < exp.points.length; i++) {
+        if (
+          !approxEqual(act.points[i][0], exp.points[i][0]) ||
+          !approxEqual(act.points[i][1], exp.points[i][1])
+        ) {
+          return `${id}.points[${i}] drift: actual=[${act.points[i][0].toFixed(
+            3,
+          )},${act.points[i][1].toFixed(3)}] expected=[${exp.points[
+            i
+          ][0].toFixed(3)},${exp.points[i][1].toFixed(3)}]`;
+        }
+      }
+    }
+    if ((act.fixedSegments === null) !== (exp.fixedSegments === null)) {
+      return `${id}.fixedSegments nullability mismatch: actual=${JSON.stringify(
+        act.fixedSegments,
+      )} expected=${JSON.stringify(exp.fixedSegments)}`;
+    }
+    if (act.fixedSegments && exp.fixedSegments) {
+      if (act.fixedSegments.length !== exp.fixedSegments.length) {
+        return `${id}.fixedSegments.length mismatch: actual=${act.fixedSegments.length} expected=${exp.fixedSegments.length}`;
+      }
+      for (let i = 0; i < exp.fixedSegments.length; i++) {
+        const aSeg = act.fixedSegments[i];
+        const eSeg = exp.fixedSegments[i];
+        if (
+          aSeg.index !== eSeg.index ||
+          !approxEqual(aSeg.start[0], eSeg.start[0]) ||
+          !approxEqual(aSeg.start[1], eSeg.start[1]) ||
+          !approxEqual(aSeg.end[0], eSeg.end[0]) ||
+          !approxEqual(aSeg.end[1], eSeg.end[1])
+        ) {
+          return `${id}.fixedSegments[${i}] mismatch: actual=${JSON.stringify(
+            aSeg,
+          )} expected=${JSON.stringify(eSeg)}`;
+        }
+      }
+    }
+  }
+
+  return null;
+};
+
+// -----------------------------------------------------------------------------
+// Universal Scene, Binding, Elbow & Stack Invariant Checks
+// -----------------------------------------------------------------------------
+
+type FailureCategory =
+  | "non-finite-coord"
+  | "negative-version"
+  | "binding-asymmetry"
+  | "elbow-invariant"
+  | "stack-alias-leak"
+  | "caller-immutability"
+  | "undo-state-mismatch"
+  | "redo-state-mismatch"
+  | "redo-truncation-leak"
+  | "json-roundtrip-mismatch"
+  | "store-clear-leak"
+  | "thrown-exception";
+
+interface OracleViolation {
+  readonly category: FailureCategory;
+  readonly detail: string;
+}
+
+const checkUniversalInvariants = (
+  elementsMap: SceneElementsMap,
+  phase: string,
+): OracleViolation[] => {
+  const violations: OracleViolation[] = [];
+
+  for (const el of elementsMap.values()) {
+    // 1. Finite numeric coordinates & dimensions (both deleted & live)
+    if (
+      !Number.isFinite(el.x) ||
+      !Number.isFinite(el.y) ||
+      !Number.isFinite(el.width) ||
+      !Number.isFinite(el.height) ||
+      !Number.isFinite(el.angle) ||
+      !Number.isFinite(el.opacity)
+    ) {
+      violations.push({
+        category: "non-finite-coord",
+        detail: `${phase}: ${el.id} has non-finite base fields (x=${el.x},y=${el.y},w=${el.width},h=${el.height},a=${el.angle})`,
+      });
+    }
+
+    // 2. Non-negative version
+    if (!Number.isFinite(el.version) || el.version < 0) {
+      violations.push({
+        category: "negative-version",
+        detail: `${phase}: ${el.id} has invalid version=${el.version}`,
+      });
+    }
+
+    if (isArrowElement(el)) {
+      for (let i = 0; i < el.points.length; i++) {
+        const pt = el.points[i];
+        if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+          violations.push({
+            category: "non-finite-coord",
+            detail: `${phase}: ${el.id}.points[${i}] is non-finite (${pt[0]}, ${pt[1]})`,
+          });
+        }
+      }
+      if (
+        el.startBinding?.fixedPoint &&
+        (!Number.isFinite(el.startBinding.fixedPoint[0]) ||
+          !Number.isFinite(el.startBinding.fixedPoint[1]))
+      ) {
+        violations.push({
+          category: "non-finite-coord",
+          detail: `${phase}: ${el.id}.startBinding.fixedPoint is non-finite`,
+        });
+      }
+      if (
+        el.endBinding?.fixedPoint &&
+        (!Number.isFinite(el.endBinding.fixedPoint[0]) ||
+          !Number.isFinite(el.endBinding.fixedPoint[1]))
+      ) {
+        violations.push({
+          category: "non-finite-coord",
+          detail: `${phase}: ${el.id}.endBinding.fixedPoint is non-finite`,
+        });
+      }
+
+      if (!el.isDeleted) {
+        // 3. Elbow arrow invariants
+        if (el.elbowed) {
+          if (el.angle !== 0) {
+            violations.push({
+              category: "elbow-invariant",
+              detail: `${phase}: elbow ${el.id} has non-zero angle=${el.angle}`,
+            });
+          }
+          if (el.roundness !== null) {
+            violations.push({
+              category: "elbow-invariant",
+              detail: `${phase}: elbow ${el.id} has non-null roundness`,
+            });
+          }
+          if (el.startBinding?.mode === "inside") {
+            violations.push({
+              category: "elbow-invariant",
+              detail: `${phase}: elbow ${el.id}.startBinding.mode === "inside" (must be "orbit")`,
+            });
+          }
+          if (el.endBinding?.mode === "inside") {
+            violations.push({
+              category: "elbow-invariant",
+              detail: `${phase}: elbow ${el.id}.endBinding.mode === "inside" (must be "orbit")`,
+            });
+          }
+        } else {
+          const rawFixed = Reflect.get(el, "fixedSegments");
+          const rawStartSpecial = Reflect.get(el, "startIsSpecial");
+          const rawEndSpecial = Reflect.get(el, "endIsSpecial");
+          if (
+            (Array.isArray(rawFixed) && rawFixed.length > 0) ||
+            Boolean(rawStartSpecial) ||
+            Boolean(rawEndSpecial)
+          ) {
+            violations.push({
+              category: "elbow-invariant",
+              detail: `${phase}: non-elbow arrow ${
+                el.id
+              } retained stale elbow fields (fixedSegments=${JSON.stringify(
+                rawFixed,
+              )}, startIsSpecial=${String(
+                rawStartSpecial,
+              )}, endIsSpecial=${String(rawEndSpecial)})`,
+            });
+          }
+        }
+
+        // 4a. Arrow -> Shape binding symmetry
+        for (const endName of ["startBinding", "endBinding"] as const) {
+          const binding = el[endName];
+          if (binding) {
+            const target = elementsMap.get(binding.elementId);
+            if (!target || target.isDeleted) {
+              violations.push({
+                category: "binding-asymmetry",
+                detail: `${phase}: live arrow ${el.id}.${endName} points to missing/deleted target ${binding.elementId}`,
+              });
+            } else if (
+              !(target.boundElements ?? []).some(
+                (b) => b.id === el.id && b.type === "arrow",
+              )
+            ) {
+              violations.push({
+                category: "binding-asymmetry",
+                detail: `${phase}: live arrow ${el.id}.${endName} -> ${target.id} missing from ${target.id}.boundElements`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (!el.isDeleted) {
+      // 4b. Container -> BoundElement symmetry
+      for (const bound of el.boundElements ?? []) {
+        const ref = elementsMap.get(bound.id);
+        if (!ref || ref.isDeleted) {
+          violations.push({
+            category: "binding-asymmetry",
+            detail: `${phase}: live ${el.id}.boundElements contains missing/deleted ${bound.type} ${bound.id}`,
+          });
+        } else if (bound.type === "arrow") {
+          if (
+            !isArrowElement(ref) ||
+            (ref.startBinding?.elementId !== el.id &&
+              ref.endBinding?.elementId !== el.id)
+          ) {
+            violations.push({
+              category: "binding-asymmetry",
+              detail: `${phase}: live ${el.id}.boundElements lists arrow ${ref.id} which is not bound back to ${el.id}`,
+            });
+          }
+        } else if (bound.type === "text") {
+          if (!isTextElement(ref) || ref.containerId !== el.id) {
+            violations.push({
+              category: "binding-asymmetry",
+              detail: `${phase}: live ${el.id}.boundElements lists text ${
+                ref.id
+              } whose containerId=${
+                isTextElement(ref) ? ref.containerId : "non-text"
+              }`,
+            });
+          }
+        }
+      }
+
+      // 4c. Text -> Container symmetry
+      if (isTextElement(el) && el.containerId) {
+        const container = elementsMap.get(el.containerId);
+        if (!container || container.isDeleted) {
+          violations.push({
+            category: "binding-asymmetry",
+            detail: `${phase}: live bound text ${el.id} references missing/deleted container ${el.containerId}`,
+          });
+        } else if (
+          !(container.boundElements ?? []).some(
+            (b) => b.id === el.id && b.type === "text",
+          )
+        ) {
+          violations.push({
+            category: "binding-asymmetry",
+            detail: `${phase}: live bound text ${el.id} -> ${container.id} missing from container.boundElements`,
+          });
+        }
+      }
+    }
+  }
+
+  return violations;
+};
+
+const checkDeltaNotAliasingLiveElements = (
+  delta: StoreDelta | undefined,
+  liveMap: SceneElementsMap,
+  phase: string,
+): OracleViolation | null => {
+  if (!delta) {
+    return null;
+  }
+  const buckets = [
+    delta.elements.added,
+    delta.elements.removed,
+    delta.elements.updated,
+  ];
+  for (const bucket of buckets) {
+    for (const [id, entry] of Object.entries(bucket)) {
+      const liveEl = liveMap.get(id);
+      if (!liveEl) {
+        continue;
+      }
+      for (const sideName of ["deleted", "inserted"] as const) {
+        const partial = entry[sideName];
+        for (const prop of [
+          "points",
+          "fixedSegments",
+          "boundElements",
+        ] as const) {
+          const liveVal = Reflect.get(liveEl, prop);
+          const storedVal = Reflect.get(partial, prop);
+          if (
+            liveVal !== null &&
+            liveVal !== undefined &&
+            typeof liveVal === "object" &&
+            liveVal === storedVal
+          ) {
+            return {
+              category: "stack-alias-leak",
+              detail: `${phase}: history stack entry for ${id}.${sideName}.${prop} shares direct mutable reference with live scene element`,
+            };
+          }
+        }
+      }
+    }
+  }
+  return null;
+};
+
+const checkJsonRoundTrip = (
+  elements: readonly Ordered<ExcalidrawElement>[],
+  appState: AppState,
+  phase: string,
+): OracleViolation | null => {
+  const json = serializeAsJSON(elements, appState, {}, "local");
+  const parsed = JSON.parse(json) as ImportedDataState;
+  const restoredElements = restoreElements(parsed.elements, null, {
+    repairBindings: true,
+  });
+  const restoredAppState = restoreAppState(parsed.appState, null);
+
+  if (restoredAppState.viewBackgroundColor !== appState.viewBackgroundColor) {
+    return {
+      category: "json-roundtrip-mismatch",
+      detail: `${phase}: appState.viewBackgroundColor drifted after .excalidraw round-trip (${restoredAppState.viewBackgroundColor} !== ${appState.viewBackgroundColor})`,
+    };
+  }
+
+  for (const el of restoredElements) {
+    if (el.isDeleted) {
+      continue;
+    }
+    if (
+      !Number.isFinite(el.x) ||
+      !Number.isFinite(el.y) ||
+      !Number.isFinite(el.width) ||
+      !Number.isFinite(el.height) ||
+      !Number.isFinite(el.angle) ||
+      !Number.isFinite(el.opacity) ||
+      !Number.isFinite(el.strokeWidth) ||
+      !Number.isFinite(el.roughness)
+    ) {
+      return {
+        category: "json-roundtrip-mismatch",
+        detail: `${phase}: restored element ${el.id} has non-finite numeric fields after .excalidraw round-trip`,
+      };
+    }
+    if (isLinearElement(el)) {
+      for (const pt of el.points) {
+        if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+          return {
+            category: "json-roundtrip-mismatch",
+            detail: `${phase}: restored linear element ${el.id} has non-finite point after .excalidraw round-trip`,
+          };
+        }
+      }
+    }
+  }
+
+  const preSnap = captureFrozenSnapshot(
+    arrayToMap(elements) as SceneElementsMap,
+  );
+  const postSnap = captureFrozenSnapshot(
+    arrayToMap(restoredElements) as SceneElementsMap,
+  );
+  const diff = diffSnapshots(postSnap, preSnap);
+  if (diff) {
+    return {
+      category: "json-roundtrip-mismatch",
+      detail: `${phase}: .excalidraw JSON save/reopen drift: ${diff}`,
+    };
+  }
+
+  return null;
+};
+
+const syncBoundLabels = (
+  scene: Scene,
+  containerIds: readonly string[],
+): void => {
+  const visited = new Set<string>();
+  for (const cid of containerIds) {
+    if (visited.has(cid)) {
+      continue;
+    }
+    visited.add(cid);
+    const liveMap = scene.getNonDeletedElementsMap();
+    const container = liveMap.get(cid);
+    if (!container) {
+      continue;
+    }
+    const label = getBoundTextElement(container, liveMap);
+    if (label) {
+      redrawTextBoundingBox(label, container, scene);
+    }
+    for (const bound of container.boundElements ?? []) {
+      if (bound.type === "arrow" && !visited.has(bound.id)) {
+        visited.add(bound.id);
+        const arrow = scene.getNonDeletedElementsMap().get(bound.id);
+        if (arrow) {
+          const arrowLabel = getBoundTextElement(
+            arrow,
+            scene.getNonDeletedElementsMap(),
+          );
+          if (arrowLabel) {
+            redrawTextBoundingBox(arrowLabel, arrow, scene);
+          }
+        }
+      }
+    }
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Symbolic Operation Algebra (100% Shrinkable via ddmin)
+// -----------------------------------------------------------------------------
+
+type ResizeHandle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+type ResizeOpMode = "singleDirect" | "singleFromPointer" | "multiSelect";
+
+type StateMachineOp =
+  | {
+      readonly kind: "createShape";
+      readonly shapeType: "rectangle" | "ellipse" | "diamond" | "text" | "line";
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+      readonly angle: Radians;
+      readonly rounded: boolean;
+      readonly withBoundLabel: boolean;
+    }
+  | {
+      readonly kind: "createBoundArrow";
+      readonly elbowed: boolean;
+      readonly bindEnd: boolean;
+      readonly bindMode: BindMode;
+      readonly startSlot: number;
+      readonly endSlot: number;
+      readonly withBoundLabel: boolean;
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | {
+      readonly kind: "moveElements";
+      readonly startSlot: number;
+      readonly count: number;
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | {
+      readonly kind: "resizeElement";
+      readonly targetSlot: number;
+      readonly secondSlot: number;
+      readonly resizeMode: ResizeOpMode;
+      readonly maintainAspectRatio: boolean;
+      readonly nextWidth: number;
+      readonly nextHeight: number;
+      readonly handle: ResizeHandle;
+    }
+  | {
+      readonly kind: "rotateElements";
+      readonly targetSlot: number;
+      readonly includeGroup: boolean;
+      readonly deltaAngle: number;
+    }
+  | {
+      readonly kind: "groupOrUngroup";
+      readonly slotA: number;
+      readonly slotB: number;
+      readonly mode: "group" | "nestedGroup" | "ungroup";
+    }
+  | {
+      readonly kind: "editText";
+      readonly targetSlot: number;
+      readonly nextText: string;
+    }
+  | {
+      readonly kind: "elbowFixedSegment";
+      readonly targetSlot: number;
+      readonly action: "fixMiddle" | "releaseOne" | "clearNull";
+      readonly shift: number;
+    }
+  | {
+      readonly kind: "deleteElement";
+      readonly targetSlot: number;
+      readonly deleteMode: "softDelete" | "deleteAllLinearPoints";
+    }
+  | {
+      readonly kind: "changeArrowType";
+      readonly targetSlot: number;
+      readonly arrowType: keyof typeof ARROW_TYPE;
+    }
+  | {
+      readonly kind: "partialUndoAndBranch";
+      readonly steps: number;
+      readonly redoBeforeBranch: boolean;
+    }
+  | {
+      readonly kind: "storeClearCheck";
+    };
+
+const formatOp = (op: StateMachineOp): string => {
+  switch (op.kind) {
+    case "createShape":
+      return `createShape(${op.shapeType}${
+        op.withBoundLabel ? "+label" : ""
+      }, w=${op.width.toFixed(0)}, h=${op.height.toFixed(
+        0,
+      )}, a=${op.angle.toFixed(2)})`;
+    case "createBoundArrow":
+      return `createBoundArrow(${op.elbowed ? "elbow" : "simple"}, ends=${
+        op.bindEnd ? 2 : 1
+      }, mode=${op.bindMode}${op.withBoundLabel ? "+label" : ""})`;
+    case "moveElements":
+      return `moveElements(slot=${op.startSlot}, n=${
+        op.count
+      }, dx=${op.dx.toFixed(0)}, dy=${op.dy.toFixed(0)})`;
+    case "resizeElement":
+      return `resizeElement(${op.resizeMode}, slot=${
+        op.targetSlot
+      }, ar=${String(op.maintainAspectRatio)}, w=${op.nextWidth.toFixed(
+        1,
+      )}, h=${op.nextHeight.toFixed(1)}, ${op.handle})`;
+    case "rotateElements":
+      return `rotateElements(slot=${op.targetSlot}, group=${
+        op.includeGroup
+      }, dAngle=${op.deltaAngle.toFixed(2)})`;
+    case "groupOrUngroup":
+      return `groupOrUngroup(${op.mode}, slots=${op.slotA},${op.slotB})`;
+    case "editText":
+      return `editText(slot=${op.targetSlot}, "${op.nextText}")`;
+    case "elbowFixedSegment":
+      return `elbowFixedSegment(slot=${op.targetSlot}, ${
+        op.action
+      }, shift=${op.shift.toFixed(0)})`;
+    case "deleteElement":
+      return `deleteElement(slot=${op.targetSlot}, ${op.deleteMode})`;
+    case "changeArrowType":
+      return `changeArrowType(slot=${op.targetSlot}, ->${op.arrowType})`;
+    case "partialUndoAndBranch":
+      return `partialUndoAndBranch(steps=${op.steps}, redo=${String(
+        op.redoBeforeBranch,
+      )})`;
+    case "storeClearCheck":
+      return "storeClearCheck()";
+  }
+};
+
+const generateRandomSequence = (
+  seed: number,
+  length: number,
+): readonly StateMachineOp[] => {
+  const rand = createMulberry32(seed);
+  const ops: StateMachineOp[] = [];
+  const shapeTypes = [
+    "rectangle",
+    "ellipse",
+    "diamond",
+    "text",
+    "line",
+  ] as const;
+  const handles: readonly ResizeHandle[] = [
+    "n",
+    "s",
+    "e",
+    "w",
+    "ne",
+    "nw",
+    "se",
+    "sw",
+  ];
+  const resizeModes: readonly ResizeOpMode[] = [
+    "singleDirect",
+    "singleFromPointer",
+    "multiSelect",
+  ];
+  const arrowTypes: readonly (keyof typeof ARROW_TYPE)[] = [
+    "sharp",
+    "round",
+    "elbow",
+  ];
+  const groupModes = ["group", "nestedGroup", "ungroup"] as const;
+  const elbowActions = ["fixMiddle", "releaseOne", "clearNull"] as const;
+
+  for (let i = 0; i < length; i++) {
+    // Bias the first 2 ops toward creating shapes & bound arrows so later ops have rich targets
+    const r = rand();
+    if (i === 0 || (i === 1 && r < 0.45)) {
+      ops.push({
+        kind: "createShape",
+        shapeType: shapeTypes[randInt(rand, 0, 2)],
+        x: Math.round(randRange(rand, -200, 350)),
+        y: Math.round(randRange(rand, -200, 350)),
+        width: Math.round(randRange(rand, 60, 180)),
+        height: Math.round(randRange(rand, 50, 140)),
+        angle: (rand() < 0.4 ? randRange(rand, 0, Math.PI * 2) : 0) as Radians,
+        rounded: rand() < 0.5,
+        withBoundLabel: rand() < 0.25,
+      });
+      continue;
+    }
+
+    if (r < 0.14) {
+      const shapeType = shapeTypes[randInt(rand, 0, shapeTypes.length - 1)];
+      const zeroAxisLine = shapeType === "line" && rand() < 0.5;
+      const horizontalLine = zeroAxisLine && rand() < 0.5;
+      ops.push({
+        kind: "createShape",
+        shapeType,
+        x: Math.round(randRange(rand, -250, 450)),
+        y: Math.round(randRange(rand, -250, 450)),
+        width:
+          zeroAxisLine && !horizontalLine
+            ? 0
+            : Math.round(randRange(rand, 50, 180)),
+        height:
+          zeroAxisLine && horizontalLine
+            ? 0
+            : Math.round(randRange(rand, 40, 140)),
+        angle: (rand() < 0.4 ? randRange(rand, 0, Math.PI * 2) : 0) as Radians,
+        rounded: rand() < 0.5,
+        withBoundLabel:
+          shapeType !== "text" && shapeType !== "line" && rand() < 0.25,
+      });
+    } else if (r < 0.31) {
+      const elbowed = rand() < 0.45;
+      ops.push({
+        kind: "createBoundArrow",
+        elbowed,
+        bindEnd: rand() < 0.75,
+        bindMode: elbowed ? "orbit" : rand() < 0.4 ? "inside" : "orbit",
+        startSlot: randInt(rand, 0, 7),
+        endSlot: randInt(rand, 0, 7),
+        withBoundLabel: rand() < 0.25,
+        dx: Math.round(randRange(rand, 80, 260)),
+        dy: Math.round(randRange(rand, -120, 120)),
+      });
+    } else if (r < 0.45) {
+      ops.push({
+        kind: "moveElements",
+        startSlot: randInt(rand, 0, 7),
+        count: randInt(rand, 1, 3),
+        dx: Math.round(randRange(rand, -120, 120)),
+        dy: Math.round(randRange(rand, -120, 120)),
+      });
+    } else if (r < 0.57) {
+      const extremeZero = rand() < 0.08;
+      ops.push({
+        kind: "resizeElement",
+        targetSlot: randInt(rand, 0, 7),
+        secondSlot: randInt(rand, 0, 7),
+        resizeMode: resizeModes[randInt(rand, 0, resizeModes.length - 1)],
+        maintainAspectRatio: rand() < 0.4,
+        nextWidth: extremeZero ? 0 : Math.round(randRange(rand, 24, 220)),
+        nextHeight:
+          extremeZero && rand() < 0.5
+            ? 0
+            : Math.round(randRange(rand, 24, 180)),
+        handle: handles[randInt(rand, 0, handles.length - 1)],
+      });
+    } else if (r < 0.65) {
+      ops.push({
+        kind: "rotateElements",
+        targetSlot: randInt(rand, 0, 7),
+        includeGroup: rand() < 0.35,
+        deltaAngle: randRange(rand, 0.2, Math.PI * 1.4),
+      });
+    } else if (r < 0.71) {
+      ops.push({
+        kind: "groupOrUngroup",
+        slotA: randInt(rand, 0, 7),
+        slotB: randInt(rand, 0, 7),
+        mode: groupModes[randInt(rand, 0, groupModes.length - 1)],
+      });
+    } else if (r < 0.76) {
+      ops.push({
+        kind: "editText",
+        targetSlot: randInt(rand, 0, 7),
+        nextText: `Label-${seed}-${i}`,
+      });
+    } else if (r < 0.85) {
+      ops.push({
+        kind: "elbowFixedSegment",
+        targetSlot: randInt(rand, 0, 7),
+        action: elbowActions[randInt(rand, 0, elbowActions.length - 1)],
+        shift: Math.round(randRange(rand, -45, 45)),
+      });
+    } else if (r < 0.91) {
+      ops.push({
+        kind: "deleteElement",
+        targetSlot: randInt(rand, 0, 7),
+        deleteMode: rand() < 0.7 ? "softDelete" : "deleteAllLinearPoints",
+      });
+    } else if (r < 0.95) {
+      ops.push({
+        kind: "changeArrowType",
+        targetSlot: randInt(rand, 0, 7),
+        arrowType: arrowTypes[randInt(rand, 0, arrowTypes.length - 1)],
+      });
+    } else if (r < 0.995) {
+      ops.push({
+        kind: "partialUndoAndBranch",
+        steps: randInt(rand, 1, 3),
+        redoBeforeBranch: rand() < 0.45,
+      });
+    } else {
+      ops.push({ kind: "storeClearCheck" });
+    }
+  }
+
+  return ops;
+};
+
+// -----------------------------------------------------------------------------
+// State-Machine Execution Engine + Oracle
+// -----------------------------------------------------------------------------
+
+interface SequenceRunReport {
+  readonly violations: readonly OracleViolation[];
+  readonly appliedOps: number;
+  readonly undoSteps: number;
+  readonly redoSteps: number;
+  readonly jsonRoundTrips: number;
+}
+
+const cloneSceneMapForCallerProbe = (
+  source: SceneElementsMap,
+): SceneElementsMap =>
+  new Map(
+    Array.from(source.entries(), ([id, el]) => [
+      id,
+      isArrowElement(el)
+        ? {
+            ...el,
+            points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])),
+            ...(isElbowArrow(el) && el.fixedSegments
+              ? {
+                  fixedSegments: el.fixedSegments.map((seg) => ({
+                    ...seg,
+                    start: pointFrom<LocalPoint>(seg.start[0], seg.start[1]),
+                    end: pointFrom<LocalPoint>(seg.end[0], seg.end[1]),
+                  })),
+                }
+              : {}),
+          }
+        : {
+            ...el,
+            boundElements: el.boundElements
+              ? el.boundElements.map((b) => ({ ...b }))
+              : el.boundElements,
+          },
+    ]),
+  ) as SceneElementsMap;
+
+const runSequenceOracle = (
+  seed: number,
+  ops: readonly StateMachineOp[],
+): SequenceRunReport => {
+  const violations: OracleViolation[] = [];
+  const seenCategories = new Set<FailureCategory>();
+
+  const recordViolation = (v: OracleViolation) => {
+    if (!seenCategories.has(v.category)) {
+      seenCategories.add(v.category);
+      violations.push(v);
+    }
+  };
+
+  let idCounter = 0;
+  const nextId = (prefix: string): string =>
+    `s${seed}-${prefix}-${idCounter++}`;
+  const nextElementSeed = (): number => seed * 97 + idCounter * 13 + 7;
+
+  // Initialize deterministic base scene S0 with 1 anchor rectangle so early ops immediately interact
+  const baseRect = newElement({
+    type: "rectangle",
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 80,
+    seed: nextElementSeed(),
+    version: 1,
+    versionNonce: nextElementSeed(),
+    created: 1,
+  }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+  baseRect.id = nextId("base");
+
+  const scene = new Scene(syncInvalidIndices([baseRect]));
+  let appState = createAppState();
+  const { appForStore, appForActions } = createMockAppPair(
+    scene,
+    () => appState,
+    (next) => {
+      appState = next;
+    },
+  );
+  const store = new Store(appForStore);
+  const history = new History(store);
+  let lastCommitRecordedElementDelta = false;
+  store.onDurableIncrementEmitter.on((increment) => {
+    if (
+      !(increment.delta instanceof HistoryDelta) &&
+      !increment.delta.elements.isEmpty()
+    ) {
+      lastCommitRecordedElementDelta = true;
+    }
+    history.record(increment.delta);
+  });
+
+  // Establish initial committed S0 snapshot with cloned Map & deep-copied elements (no undo entry)
+  store.scheduleAction(CaptureUpdateAction.NEVER);
+  store.commit(scene.getElementsMapIncludingDeleted(), appState);
+  history.clear();
+  const s0Snapshot = captureFrozenSnapshot(
+    scene.getElementsMapIncludingDeleted(),
+  );
+
+  let expectRedoTruncatedOnNextElementCommit = false;
+
+  const commitCurrent = (phase: string) => {
+    lastCommitRecordedElementDelta = false;
+    store.scheduleCapture();
+    store.commit(scene.getElementsMapIncludingDeleted(), appState);
+    if (
+      expectRedoTruncatedOnNextElementCommit &&
+      lastCommitRecordedElementDelta
+    ) {
+      if (!history.isRedoStackEmpty) {
+        recordViolation({
+          category: "redo-truncation-leak",
+          detail: `${phase}: branching element commit failed to clear redoStack (redoStack.length=${history.redoStack.length})`,
+        });
+      }
+      expectRedoTruncatedOnNextElementCommit = false;
+    }
+  };
+
+  const applyHistoryStep = (
+    direction: "undo" | "redo",
+    phase: string,
+  ): boolean => {
+    const res =
+      direction === "undo"
+        ? history.undo(scene.getElementsMapIncludingDeleted(), appState)
+        : history.redo(scene.getElementsMapIncludingDeleted(), appState);
+    if (!res) {
+      return false;
+    }
+    const [nextElements, nextAppState] = res;
+    scene.replaceAllElements(nextElements);
+    appState = nextAppState;
+    store.commit(scene.getElementsMapIncludingDeleted(), appState);
+
+    // Check stack entry isolation against live elements (catches history.ts:220!)
+    const oppositeStack =
+      direction === "undo" ? history.redoStack : history.undoStack;
+    const topEntry = oppositeStack[oppositeStack.length - 1];
+    const aliasLeak = checkDeltaNotAliasingLiveElements(
+      topEntry,
+      scene.getElementsMapIncludingDeleted(),
+      phase,
+    );
+    if (aliasLeak) {
+      recordViolation(aliasLeak);
+    }
+
+    for (const v of checkUniversalInvariants(
+      scene.getElementsMapIncludingDeleted(),
+      phase,
+    )) {
+      recordViolation(v);
+    }
+    return true;
+  };
+
+  let appliedOps = 0;
+  let undoSteps = 0;
+  let redoSteps = 0;
+  let jsonRoundTrips = 0;
+  let probedCallerImmutability = false;
+  let groupCounter = 0;
+
+  try {
+    for (let opIdx = 0; opIdx < ops.length; opIdx++) {
+      const op = ops[opIdx];
+      const phase = `op[${opIdx}]:${op.kind}`;
+      const liveElements = scene.getNonDeletedElements();
+      const bindables = liveElements.filter(
+        (el): el is Ordered<NonDeleted<ExcalidrawBindableElement>> =>
+          isBindableElement(el),
+      );
+      const arrows = liveElements.filter(
+        (el): el is Ordered<NonDeleted<ExcalidrawArrowElement>> =>
+          isArrowElement(el),
+      );
+      const elbowArrows = arrows.filter(
+        (el): el is Ordered<NonDeleted<ExcalidrawElbowArrowElement>> =>
+          isElbowArrow(el),
+      );
+      const texts = liveElements.filter(
+        (el): el is Ordered<NonDeleted<ExcalidrawTextElement>> =>
+          isTextElement(el),
+      );
+
+      let didMutate = false;
+
+      if (op.kind === "createShape") {
+        if (liveElements.length >= 10) {
+          continue;
+        }
+        const newElems: Mutable<NonDeleted<ExcalidrawElement>>[] = [];
+        const elSeed = nextElementSeed();
+
+        let createdContainerWithLabelId: string | null = null;
+
+        if (op.shapeType === "text") {
+          const t = newTextElement({
+            x: op.x,
+            y: op.y,
+            text: `Text ${opIdx}`,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 20,
+            seed: elSeed,
+            version: 1,
+            versionNonce: elSeed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+          t.id = nextId("txt");
+          newElems.push(t);
+        } else if (op.shapeType === "line") {
+          const line = newLinearElement({
+            type: "line",
+            x: op.x,
+            y: op.y,
+            width: op.width,
+            height: op.height,
+            angle: op.angle,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(op.width, op.height),
+            ],
+            roundness: op.rounded
+              ? { type: ROUNDNESS.PROPORTIONAL_RADIUS }
+              : null,
+            seed: elSeed,
+            version: 1,
+            versionNonce: elSeed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+          line.id = nextId("lin");
+          newElems.push(line);
+        } else {
+          const shapeId = nextId(op.shapeType.slice(0, 4));
+          const labelId = op.withBoundLabel ? nextId("lbl") : null;
+          const shape = newElement({
+            type: op.shapeType,
+            x: op.x,
+            y: op.y,
+            width: op.width,
+            height: op.height,
+            angle: op.angle,
+            roundness: op.rounded ? { type: ROUNDNESS.ADAPTIVE_RADIUS } : null,
+            boundElements: labelId
+              ? [{ id: labelId, type: "text" as const }]
+              : null,
+            seed: elSeed,
+            version: 1,
+            versionNonce: elSeed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawElement>>;
+          shape.id = shapeId;
+          newElems.push(shape);
+
+          if (labelId) {
+            createdContainerWithLabelId = shapeId;
+            const label = newTextElement({
+              x: op.x + 10,
+              y: op.y + 10,
+              text: `L${opIdx}`,
+              containerId: shapeId,
+              fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+              fontSize: 16,
+              seed: elSeed + 1,
+              version: 1,
+              versionNonce: elSeed + 1,
+              created: 1,
+            }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+            label.id = labelId;
+            newElems.push(label);
+          }
+        }
+
+        scene.replaceAllElements([
+          ...scene.getElementsIncludingDeleted(),
+          ...newElems,
+        ]);
+        if (createdContainerWithLabelId) {
+          syncBoundLabels(scene, [createdContainerWithLabelId]);
+        }
+        didMutate = true;
+      } else if (op.kind === "createBoundArrow") {
+        if (bindables.length === 0 || liveElements.length >= 11) {
+          continue;
+        }
+        const startTarget = bindables[op.startSlot % bindables.length];
+        const otherBindables = bindables.filter((b) => b.id !== startTarget.id);
+        const endTarget =
+          op.bindEnd && otherBindables.length > 0
+            ? otherBindables[op.endSlot % otherBindables.length]
+            : null;
+
+        const sx = startTarget.x + startTarget.width;
+        const sy = startTarget.y + startTarget.height / 2;
+        const ex = endTarget ? endTarget.x : sx + op.dx;
+        const ey = endTarget ? endTarget.y + endTarget.height / 2 : sy + op.dy;
+        const relX = Math.abs(ex - sx) < 20 ? 120 : ex - sx;
+        const relY = ey - sy;
+
+        const arrowId = nextId(op.elbowed ? "elb" : "arr");
+        const labelId = op.withBoundLabel ? nextId("albl") : null;
+        const elSeed = nextElementSeed();
+        const arrowPoints: LocalPoint[] = op.elbowed
+          ? [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(relX / 2, 0),
+              pointFrom<LocalPoint>(relX / 2, relY),
+              pointFrom<LocalPoint>(relX, relY),
+            ]
+          : [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(relX, relY)];
+
+        const arrow = newArrowElement({
+          type: "arrow",
+          x: sx,
+          y: sy,
+          width: Math.abs(relX),
+          height: Math.abs(relY),
+          points: arrowPoints,
+          endArrowhead: "arrow",
+          elbowed: op.elbowed,
+          roundness: null,
+          boundElements: labelId
+            ? [{ id: labelId, type: "text" as const }]
+            : null,
+          seed: elSeed,
+          version: 1,
+          versionNonce: elSeed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = arrowId;
+
+        const toAdd: ExcalidrawElement[] = [arrow];
+        if (labelId) {
+          const label = newTextElement({
+            x: sx + relX / 2,
+            y: sy + relY / 2,
+            text: `A${opIdx}`,
+            containerId: arrowId,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: elSeed + 1,
+            version: 1,
+            versionNonce: elSeed + 1,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          label.id = labelId;
+          toAdd.push(label);
+        }
+
+        scene.replaceAllElements([
+          ...scene.getElementsIncludingDeleted(),
+          ...toAdd,
+        ]);
+
+        const liveArrow = scene.getNonDeletedElement(arrowId);
+        const liveStart = scene.getNonDeletedElement(startTarget.id);
+        if (
+          liveArrow &&
+          isArrowElement(liveArrow) &&
+          liveStart &&
+          isBindableElement(liveStart)
+        ) {
+          bindBindingElement(
+            liveArrow,
+            liveStart,
+            op.elbowed ? "orbit" : op.bindMode,
+            "start",
+            scene,
+            appState.zoom,
+          );
+          if (endTarget) {
+            const liveEnd = scene.getNonDeletedElement(endTarget.id);
+            if (liveEnd && isBindableElement(liveEnd)) {
+              bindBindingElement(
+                liveArrow,
+                liveEnd,
+                op.elbowed ? "orbit" : op.bindMode,
+                "end",
+                scene,
+                appState.zoom,
+              );
+            }
+          }
+          updateBoundArrow(liveArrow, scene, scene.getNonDeletedElementsMap());
+          if (labelId) {
+            syncBoundLabels(scene, [arrowId]);
+          }
+          didMutate = true;
+        }
+      } else if (op.kind === "moveElements") {
+        // Route drag/translate through REAL dragSelectedElements so bound elbow/simple arrow rules match production 100%
+        const movables = liveElements.filter(
+          (el) => !(isTextElement(el) && el.containerId !== null),
+        );
+        if (movables.length === 0) {
+          continue;
+        }
+        const count = Math.min(op.count, movables.length);
+        const movedIds = new Set<string>();
+        const selectedToDrag: NonDeletedExcalidrawElement[] = [];
+        for (let k = 0; k < count; k++) {
+          const target = movables[(op.startSlot + k) % movables.length];
+          if (!movedIds.has(target.id)) {
+            movedIds.add(target.id);
+            selectedToDrag.push(target);
+          }
+        }
+        const beforeMoveMap = cloneSceneMapForCallerProbe(
+          scene.getElementsMapIncludingDeleted(),
+        );
+        const pointerDownState = {
+          originalElements: new Map<string, NonDeletedExcalidrawElement>(
+            scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+          ),
+        } as PointerDownState;
+        const nonceBefore = scene.getSceneNonce();
+
+        dragSelectedElements(
+          pointerDownState,
+          selectedToDrag,
+          { x: op.dx, y: op.dy },
+          scene,
+          { x: 0, y: 0 },
+          null,
+        );
+        syncBoundLabels(scene, Array.from(movedIds));
+        const dragChangedScene = scene.getSceneNonce() !== nonceBefore;
+
+        // Probe transactional immutability on a shape-only move delta if a bound arrow was NOT in movedIds
+        if (!probedCallerImmutability && movedIds.size === 1) {
+          const [singleId] = Array.from(movedIds);
+          const movedEl = scene.getNonDeletedElement(singleId);
+          const boundArrowRef = (movedEl?.boundElements ?? []).find(
+            (b) => b.type === "arrow" && !movedIds.has(b.id),
+          );
+          if (movedEl && boundArrowRef) {
+            probedCallerImmutability = true;
+            const singleMoveAfter = cloneSceneMapForCallerProbe(beforeMoveMap);
+            const origSingle = singleMoveAfter.get(singleId);
+            if (origSingle) {
+              singleMoveAfter.set(
+                singleId,
+                newElementWith(origSingle, {
+                  x: origSingle.x + op.dx,
+                  y: origSingle.y + op.dy,
+                }),
+              );
+              const singleDelta = ElementsDelta.calculate(
+                beforeMoveMap,
+                singleMoveAfter,
+              );
+              const frozenCallerMap =
+                cloneSceneMapForCallerProbe(beforeMoveMap);
+              const frozenArrow = frozenCallerMap.get(boundArrowRef.id);
+              if (frozenArrow) {
+                const origX = frozenArrow.x;
+                const origY = frozenArrow.y;
+                deepFreeze(frozenArrow);
+                const opts: ApplyToOptions = {
+                  excludedProperties: new Set(["version", "versionNonce"]),
+                };
+                try {
+                  const [nextAfterApply] = singleDelta.applyTo(
+                    frozenCallerMap,
+                    beforeMoveMap,
+                    opts,
+                  );
+                  if (
+                    frozenArrow.x !== origX ||
+                    frozenArrow.y !== origY ||
+                    nextAfterApply.get(boundArrowRef.id) === frozenArrow
+                  ) {
+                    recordViolation({
+                      category: "caller-immutability",
+                      detail: `${phase}: ElementsDelta.applyTo mutated or aliased caller's unchanged bound arrow ${boundArrowRef.id}`,
+                    });
+                  }
+                } catch (err) {
+                  recordViolation({
+                    category: "caller-immutability",
+                    detail: `${phase}: ElementsDelta.applyTo threw when mutating deep-frozen caller bound arrow ${
+                      boundArrowRef.id
+                    }: ${err instanceof Error ? err.message : String(err)}`,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        didMutate = dragChangedScene;
+      } else if (op.kind === "resizeElement") {
+        // Resize shapes, 2-point lines, or non-elbow arrows (excluding bound text)
+        const resizables = liveElements.filter(
+          (el) =>
+            (isBindableElement(el) ||
+              (isLinearElement(el) && !isElbowArrow(el))) &&
+            !(isTextElement(el) && el.containerId !== null),
+        );
+        if (resizables.length === 0) {
+          continue;
+        }
+        const origMap = new Map(
+          scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+        ) as ElementsMap;
+
+        if (op.resizeMode === "multiSelect" && resizables.length >= 2) {
+          const firstIdx = op.targetSlot % resizables.length;
+          const rawSecondIdx = op.secondSlot % resizables.length;
+          const secondIdx =
+            rawSecondIdx === firstIdx
+              ? (firstIdx + 1) % resizables.length
+              : rawSecondIdx;
+          const selected = [resizables[firstIdx], resizables[secondIdx]];
+          resizeMultipleElements(
+            selected,
+            scene.getNonDeletedElementsMap(),
+            op.handle,
+            scene,
+            origMap,
+            {
+              nextWidth: op.nextWidth,
+              nextHeight: op.nextHeight,
+              shouldMaintainAspectRatio: op.maintainAspectRatio,
+            },
+          );
+          didMutate = true;
+        } else {
+          const target = resizables[op.targetSlot % resizables.length];
+          const origTarget = { ...target };
+          let resolvedW = op.nextWidth;
+          let resolvedH = op.nextHeight;
+
+          if (op.resizeMode === "singleFromPointer") {
+            const computed = getNextSingleWidthAndHeightFromPointer(
+              target,
+              origTarget,
+              op.handle,
+              origTarget.x + op.nextWidth,
+              origTarget.y + op.nextHeight,
+              {
+                shouldMaintainAspectRatio: op.maintainAspectRatio,
+              },
+            );
+            if (
+              !Number.isFinite(computed.nextWidth) ||
+              !Number.isFinite(computed.nextHeight)
+            ) {
+              recordViolation({
+                category: "non-finite-coord",
+                detail: `${phase}: getNextSingleWidthAndHeightFromPointer returned non-finite (${computed.nextWidth}, ${computed.nextHeight}) for ${target.id} (w=${target.width}, h=${target.height})`,
+              });
+              continue;
+            }
+            resolvedW = computed.nextWidth;
+            resolvedH = computed.nextHeight;
+          }
+
+          resizeSingleElement(
+            resolvedW,
+            resolvedH,
+            target,
+            origTarget,
+            origMap,
+            scene,
+            op.handle,
+            {
+              shouldMaintainAspectRatio: op.maintainAspectRatio,
+            },
+          );
+          didMutate = true;
+        }
+      } else if (op.kind === "rotateElements") {
+        const rotatables = liveElements.filter(
+          (el) =>
+            !isElbowArrow(el) &&
+            !(isTextElement(el) && el.containerId !== null),
+        );
+        if (rotatables.length === 0) {
+          continue;
+        }
+        const primary = rotatables[op.targetSlot % rotatables.length];
+        const targets: NonDeletedExcalidrawElement[] =
+          op.includeGroup && primary.groupIds.length > 0
+            ? rotatables.filter((el) =>
+                el.groupIds.includes(primary.groupIds[0]),
+              )
+            : [primary];
+
+        for (const t of targets) {
+          // Match production rotateSingleElement (`resizeElements.ts:247-258`):
+          // rotating a bound arrow always unbinds both ends first.
+          if (isArrowElement(t)) {
+            if (t.startBinding) {
+              unbindBindingElement(t, "start", scene);
+            }
+            if (t.endBinding) {
+              unbindBindingElement(t, "end", scene);
+            }
+          }
+          scene.mutateElement(t, {
+            angle: ((t.angle + op.deltaAngle) % (Math.PI * 2)) as Radians,
+          });
+          updateBoundElements(t, scene, { simultaneouslyUpdated: targets });
+        }
+        syncBoundLabels(
+          scene,
+          targets.map((t) => t.id),
+        );
+        didMutate = targets.length > 0;
+      } else if (op.kind === "groupOrUngroup") {
+        const groupables = liveElements.filter(
+          (el) => !(isTextElement(el) && el.containerId !== null),
+        );
+        if (groupables.length < 2) {
+          continue;
+        }
+        const a = groupables[op.slotA % groupables.length];
+        const b =
+          groupables[
+            op.slotB % (groupables.length - 1) === op.slotA % groupables.length
+              ? (op.slotA + 1) % groupables.length
+              : op.slotB % groupables.length
+          ];
+        if (a.id === b.id) {
+          continue;
+        }
+
+        if (op.mode === "ungroup") {
+          if (a.groupIds.length === 0) {
+            continue;
+          }
+          const outerGroup = a.groupIds[a.groupIds.length - 1];
+          for (const el of groupables) {
+            if (el.groupIds.includes(outerGroup)) {
+              scene.mutateElement(el, {
+                groupIds: el.groupIds.filter((g) => g !== outerGroup),
+              });
+            }
+          }
+          didMutate = true;
+        } else {
+          const gid = `g-${seed}-${groupCounter++}`;
+          scene.mutateElement(a, { groupIds: [...a.groupIds, gid] });
+          scene.mutateElement(b, { groupIds: [...b.groupIds, gid] });
+          if (op.mode === "nestedGroup") {
+            const outerGid = `g-${seed}-${groupCounter++}`;
+            scene.mutateElement(a, { groupIds: [...a.groupIds, outerGid] });
+            scene.mutateElement(b, { groupIds: [...b.groupIds, outerGid] });
+          }
+          didMutate = true;
+        }
+      } else if (op.kind === "editText") {
+        if (texts.length === 0) {
+          continue;
+        }
+        const t = texts[op.targetSlot % texts.length];
+        scene.mutateElement(t, {
+          text: op.nextText,
+          originalText: op.nextText,
+        });
+        const container = t.containerId
+          ? scene.getNonDeletedElement(t.containerId) ?? null
+          : null;
+        const bindableTarget = container ?? t;
+        const prevWidth = bindableTarget.width;
+        const prevHeight = bindableTarget.height;
+        redrawTextBoundingBox(t, container, scene);
+        if (
+          isBindableElement(bindableTarget) &&
+          (bindableTarget.width !== prevWidth ||
+            bindableTarget.height !== prevHeight)
+        ) {
+          updateBoundElements(bindableTarget, scene);
+        }
+        didMutate = true;
+      } else if (op.kind === "elbowFixedSegment") {
+        if (elbowArrows.length === 0) {
+          continue;
+        }
+        const elbow = elbowArrows[op.targetSlot % elbowArrows.length];
+        const liveMap = scene.getNonDeletedElementsMap();
+
+        if (op.action === "clearNull") {
+          if (elbow.fixedSegments && elbow.fixedSegments.length > 0) {
+            mutateElement(elbow, liveMap, { fixedSegments: null });
+            syncBoundLabels(scene, [elbow.id]);
+            didMutate = true;
+          }
+        } else if (op.action === "releaseOne") {
+          if (elbow.fixedSegments && elbow.fixedSegments.length >= 2) {
+            const remaining = deepFreeze(
+              elbow.fixedSegments.slice(1).map((seg) => ({
+                index: seg.index,
+                start: pointFrom<LocalPoint>(seg.start[0], seg.start[1]),
+                end: pointFrom<LocalPoint>(seg.end[0], seg.end[1]),
+              })),
+            );
+            const routed = updateElbowArrowPoints(elbow, liveMap, {
+              fixedSegments: remaining,
+            });
+            scene.mutateElement<ExcalidrawElbowArrowElement>(elbow, routed);
+            syncBoundLabels(scene, [elbow.id]);
+            didMutate = true;
+          }
+        } else if (elbow.points.length >= 4) {
+          const buildShiftedSegment = (
+            segIndex: number,
+            shiftAmt: number,
+          ): FixedSegment => {
+            const pA = elbow.points[segIndex - 1];
+            const pB = elbow.points[segIndex];
+            const isVertical =
+              Math.abs(pA[0] - pB[0]) < Math.abs(pA[1] - pB[1]);
+            if (isVertical) {
+              // Match linearElementEditor.ts:2328-2338: assign one shared orthogonal X to both endpoints
+              const sharedX = pA[0] + shiftAmt;
+              return {
+                index: segIndex,
+                start: pointFrom<LocalPoint>(sharedX, pA[1]),
+                end: pointFrom<LocalPoint>(sharedX, pB[1]),
+              };
+            }
+            const sharedY = pA[1] + shiftAmt;
+            return {
+              index: segIndex,
+              start: pointFrom<LocalPoint>(pA[0], sharedY),
+              end: pointFrom<LocalPoint>(pB[0], sharedY),
+            };
+          };
+
+          const existing = elbow.fixedSegments ?? [];
+          let nextFixed: FixedSegment[];
+
+          if (elbow.points.length >= 5 && existing.length === 1) {
+            // Append a 2nd distinct interior segment so handleSegmentRelease ("releaseOne") fires frequently
+            const usedIndex = existing[0].index;
+            let secondIndex = -1;
+            for (let idx = 2; idx <= elbow.points.length - 2; idx++) {
+              if (idx !== usedIndex) {
+                secondIndex = idx;
+                break;
+              }
+            }
+            if (secondIndex !== -1) {
+              const firstCloned: FixedSegment = {
+                index: existing[0].index,
+                start: pointFrom<LocalPoint>(
+                  existing[0].start[0],
+                  existing[0].start[1],
+                ),
+                end: pointFrom<LocalPoint>(
+                  existing[0].end[0],
+                  existing[0].end[1],
+                ),
+              };
+              nextFixed = [
+                firstCloned,
+                buildShiftedSegment(secondIndex, op.shift),
+              ].sort((a, b) => a.index - b.index);
+            } else {
+              nextFixed = [buildShiftedSegment(2, op.shift)];
+            }
+          } else if (
+            elbow.points.length >= 5 &&
+            existing.length === 0 &&
+            Math.abs(op.shift) % 2 === 1
+          ) {
+            nextFixed = [
+              buildShiftedSegment(2, op.shift),
+              buildShiftedSegment(3, -op.shift),
+            ];
+          } else {
+            nextFixed = [buildShiftedSegment(2, op.shift)];
+          }
+
+          const frozenNext = deepFreeze(nextFixed);
+          scene.mutateElement(elbow, { fixedSegments: frozenNext });
+          syncBoundLabels(scene, [elbow.id]);
+          didMutate = true;
+        }
+      } else if (op.kind === "deleteElement") {
+        if (op.deleteMode === "deleteAllLinearPoints") {
+          if (arrows.length === 0) {
+            continue;
+          }
+          const targetArrow = arrows[op.targetSlot % arrows.length];
+          const editor = new LinearElementEditor(
+            targetArrow,
+            scene.getNonDeletedElementsMap(),
+            true,
+          );
+          (editor as Mutable<LinearElementEditor>).selectedPointsIndices =
+            targetArrow.points.map((_, idx) => idx);
+          appState = {
+            ...appState,
+            selectedElementIds: { [targetArrow.id]: true },
+            selectedLinearElement: editor,
+          };
+
+          const rawRes = actionDeleteSelected.perform(
+            scene.getElementsIncludingDeleted(),
+            appState,
+            null,
+            appForActions,
+          );
+          if (isSyncActionResult(rawRes) && rawRes.elements) {
+            scene.replaceAllElements(rawRes.elements);
+            if (rawRes.appState) {
+              appState = { ...appState, ...rawRes.appState };
+            }
+            didMutate = true;
+          }
+        } else {
+          // Route standard soft-delete through REAL actionDeleteSelected.perform(...)
+          const deletables = liveElements.filter(
+            (el) => !(isTextElement(el) && el.containerId !== null),
+          );
+          if (deletables.length === 0) {
+            continue;
+          }
+          const target = deletables[op.targetSlot % deletables.length];
+          appState = {
+            ...appState,
+            selectedElementIds: { [target.id]: true },
+            selectedLinearElement: null,
+          };
+          const rawRes = actionDeleteSelected.perform(
+            scene.getElementsIncludingDeleted(),
+            appState,
+            null,
+            appForActions,
+          );
+          if (isSyncActionResult(rawRes) && rawRes.elements) {
+            scene.replaceAllElements(rawRes.elements);
+            if (rawRes.appState) {
+              appState = { ...appState, ...rawRes.appState };
+            }
+            didMutate = true;
+          }
+        }
+      } else if (op.kind === "changeArrowType") {
+        if (arrows.length === 0) {
+          continue;
+        }
+        const targetArrow = arrows[op.targetSlot % arrows.length];
+        appState = {
+          ...appState,
+          selectedElementIds: { [targetArrow.id]: true },
+          selectedLinearElement: null,
+        };
+        const rawRes = actionChangeArrowType.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          op.arrowType,
+          appForActions,
+        );
+        if (isSyncActionResult(rawRes) && rawRes.elements) {
+          scene.replaceAllElements(rawRes.elements);
+          if (rawRes.appState) {
+            appState = { ...appState, ...rawRes.appState };
+          }
+          syncBoundLabels(scene, [targetArrow.id]);
+          didMutate = true;
+        }
+      } else if (op.kind === "partialUndoAndBranch") {
+        for (let u = 0; u < op.steps && !history.isUndoStackEmpty; u++) {
+          if (applyHistoryStep("undo", `${phase}.undo[${u}]`)) {
+            undoSteps++;
+          }
+        }
+        if (op.redoBeforeBranch && !history.isRedoStackEmpty) {
+          if (applyHistoryStep("redo", `${phase}.redoBeforeBranch`)) {
+            redoSteps++;
+          }
+        }
+        if (!history.isRedoStackEmpty) {
+          expectRedoTruncatedOnNextElementCommit = true;
+        }
+        continue;
+      } else if (op.kind === "storeClearCheck") {
+        const scratchScene = new Scene(scene.getElementsIncludingDeleted());
+        const scratchState = createAppState();
+        const { appForStore: scratchApp } = createMockAppPair(
+          scratchScene,
+          () => scratchState,
+          () => {},
+        );
+        const scratchStore = new Store(scratchApp);
+        scratchStore.scheduleAction(CaptureUpdateAction.NEVER);
+        scratchStore.commit(
+          scratchScene.getElementsMapIncludingDeleted(),
+          scratchState,
+        );
+        let leaked = 0;
+        scratchStore.onDurableIncrementEmitter.on(() => {
+          leaked++;
+        });
+        const firstEl = scratchScene.getElementsIncludingDeleted()[0];
+        if (firstEl) {
+          scratchStore.scheduleMicroAction({
+            action: CaptureUpdateAction.IMMEDIATELY,
+            elements: [newElementWith(firstEl, { x: firstEl.x + 123 })],
+            appState: scratchState,
+          });
+          scratchStore.clear();
+          scratchStore.commit(undefined, undefined);
+          if (leaked > 0 || scratchStore.snapshot.elements.size > 0) {
+            recordViolation({
+              category: "store-clear-leak",
+              detail: `${phase}: Store.clear() leaked ${leaked} micro-action increment(s) and snapshot.size=${scratchStore.snapshot.elements.size}`,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (didMutate) {
+        appliedOps++;
+        commitCurrent(phase);
+        for (const v of checkUniversalInvariants(
+          scene.getElementsMapIncludingDeleted(),
+          phase,
+        )) {
+          recordViolation(v);
+        }
+        jsonRoundTrips++;
+        const stepJsonViolation = checkJsonRoundTrip(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          phase,
+        );
+        if (stepJsonViolation) {
+          recordViolation(stepJsonViolation);
+        }
+      }
+    }
+
+    // Capture frozen ground-truth final state Sk and any pre-existing abandoned
+    // redoStack entries (e.g., when partialUndoAndBranch was the last op) so
+    // Phase 2 stops cleanly at Sk instead of redoing past Sk into abandoned futures.
+    const skSnapshot = captureFrozenSnapshot(
+      scene.getElementsMapIncludingDeleted(),
+    );
+    const preFullUndoRedoStackLen = history.redoStack.length;
+
+    // Phase 1: Full Undo (K -> 0)
+    let safetyUndo = 0;
+    let fullUndoCount = 0;
+    while (!history.isUndoStackEmpty && safetyUndo < 64) {
+      safetyUndo++;
+      if (applyHistoryStep("undo", `fullUndo[${safetyUndo}]`)) {
+        undoSteps++;
+        fullUndoCount++;
+      }
+    }
+
+    const afterFullUndo = captureFrozenSnapshot(
+      scene.getElementsMapIncludingDeleted(),
+    );
+    const undoDiff = diffSnapshots(afterFullUndo, s0Snapshot);
+    if (undoDiff) {
+      recordViolation({
+        category: "undo-state-mismatch",
+        detail: `Full Undo != S0: ${undoDiff}`,
+      });
+    }
+    jsonRoundTrips++;
+    const postUndoJsonViolation = checkJsonRoundTrip(
+      scene.getElementsIncludingDeleted(),
+      appState,
+      "postFullUndo(S0)",
+    );
+    if (postUndoJsonViolation) {
+      recordViolation(postUndoJsonViolation);
+    }
+
+    // Phase 2: Full Redo (0 -> K) — replay only the entries undone in Phase 1
+    for (
+      let r = 0;
+      r < fullUndoCount && history.redoStack.length > preFullUndoRedoStackLen;
+      r++
+    ) {
+      if (applyHistoryStep("redo", `fullRedo[${r + 1}]`)) {
+        redoSteps++;
+      }
+    }
+
+    const afterFullRedo = captureFrozenSnapshot(
+      scene.getElementsMapIncludingDeleted(),
+    );
+    const redoDiff = diffSnapshots(afterFullRedo, skSnapshot);
+    if (redoDiff) {
+      recordViolation({
+        category: "redo-state-mismatch",
+        detail: `Full Redo != Sk: ${redoDiff}`,
+      });
+    }
+    jsonRoundTrips++;
+    const postRedoJsonViolation = checkJsonRoundTrip(
+      scene.getElementsIncludingDeleted(),
+      appState,
+      "postFullRedo(Sk)",
+    );
+    if (postRedoJsonViolation) {
+      recordViolation(postRedoJsonViolation);
+    }
+  } catch (err) {
+    recordViolation({
+      category: "thrown-exception",
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return { violations, appliedOps, undoSteps, redoSteps, jsonRoundTrips };
+};
+
+// -----------------------------------------------------------------------------
+// Automatic Delta-Debugging Minimal-Counterexample Shrinker (ddmin)
+// -----------------------------------------------------------------------------
+
+const shrinkFailingSequence = <T>(
+  items: readonly T[],
+  failsPredicate: (candidate: readonly T[]) => boolean,
+): readonly T[] => {
+  if (items.length <= 1 || !failsPredicate(items)) {
+    return items;
+  }
+
+  let current = [...items];
+  let granularity = 2;
+
+  while (current.length >= 2) {
+    const chunkSize = Math.ceil(current.length / granularity);
+    let reduced = false;
+
+    // 1. Try keeping only a single chunk (fast binary reduction)
+    for (let i = 0; i < current.length; i += chunkSize) {
+      const subset = current.slice(i, i + chunkSize);
+      if (subset.length < current.length && failsPredicate(subset)) {
+        current = subset;
+        granularity = 2;
+        reduced = true;
+        break;
+      }
+    }
+    if (reduced) {
+      continue;
+    }
+
+    // 2. Try removing one chunk (complement reduction)
+    for (let i = 0; i < current.length; i += chunkSize) {
+      const complement = [
+        ...current.slice(0, i),
+        ...current.slice(i + chunkSize),
+      ];
+      if (
+        complement.length > 0 &&
+        complement.length < current.length &&
+        failsPredicate(complement)
+      ) {
+        current = complement;
+        granularity = Math.max(granularity - 1, 2);
+        reduced = true;
+        break;
+      }
+    }
+    if (reduced) {
+      continue;
+    }
+
+    if (granularity < current.length) {
+      granularity = Math.min(current.length, granularity * 2);
+    } else {
+      break;
+    }
+  }
+
+  // Final single-element greedy pass guarantees 1-minimality
+  let changed = true;
+  while (changed && current.length > 1) {
+    changed = false;
+    for (let i = 0; i < current.length; i++) {
+      const withoutI = [...current.slice(0, i), ...current.slice(i + 1)];
+      if (failsPredicate(withoutI)) {
+        current = withoutI;
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  return current;
+};
+
+// -----------------------------------------------------------------------------
+// Test Suites
+// -----------------------------------------------------------------------------
+
+describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P0/P1 Integrity Suite", () => {
+  afterEach(() => {
+    ShapeCache.destroy();
+  });
+
+  describe("1. Focused P0/P1 History, Store & Action Data-Integrity Repro Tests", () => {
+    it("History.perform isolates redoStack from subsequent live in-place mutations on undone elbow arrows (history.ts:220)", () => {
+      const initialFixed: FixedSegment[] = [
+        {
+          index: 2,
+          start: pointFrom<LocalPoint>(110, 0),
+          end: pointFrom<LocalPoint>(110, 140),
+        },
+      ];
+      const movedFixed: FixedSegment[] = [
+        {
+          index: 2,
+          start: pointFrom<LocalPoint>(145, 0),
+          end: pointFrom<LocalPoint>(145, 140),
+        },
+      ];
+
+      const elbow0 = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 140,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(110, 0),
+          pointFrom<LocalPoint>(110, 140),
+          pointFrom<LocalPoint>(220, 140),
+        ],
+        fixedSegments: initialFixed,
+        endArrowhead: "arrow",
+        elbowed: true,
+        seed: 1001,
+        version: 1,
+        versionNonce: 1001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow0.id = "hist-iso-elbow";
+
+      const scene = new Scene(syncInvalidIndices([elbow0]));
+      let appState = createAppState();
+      const { appForStore } = createMockAppPair(
+        scene,
+        () => appState,
+        (next) => {
+          appState = next;
+        },
+      );
+      const store = new Store(appForStore);
+      const history = new History(store);
+      store.onDurableIncrementEmitter.on((inc) => history.record(inc.delta));
+      store.scheduleAction(CaptureUpdateAction.NEVER);
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      history.clear();
+
+      // Step 1: Move fixed segment from x=110 to x=145 and record
+      const live0 = scene
+        .getElementsMapIncludingDeleted()
+        .get(elbow0.id) as Ordered<ExcalidrawElbowArrowElement>;
+      const elbow1 = newElementWith(live0, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(145, 0),
+          pointFrom<LocalPoint>(145, 140),
+          pointFrom<LocalPoint>(220, 140),
+        ],
+        fixedSegments: movedFixed,
+      });
+      scene.replaceAllElements([elbow1]);
+      store.scheduleCapture();
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(history.undoStack).toHaveLength(1);
+
+      // Step 2: Undo back to x=110
+      const undoRes = history.undo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(undoRes).toBeDefined();
+      const [undoneMap, undoneState] = undoRes!;
+      scene.replaceAllElements(undoneMap);
+      appState = undoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(history.redoStack).toHaveLength(1);
+
+      // Stack entry MUST NOT alias live element's fixedSegments or points
+      const liveUndone = scene
+        .getElementsMapIncludingDeleted()
+        .get(elbow0.id) as Mutable<Ordered<ExcalidrawElbowArrowElement>>;
+      const aliasLeak = checkDeltaNotAliasingLiveElements(
+        history.redoStack[0],
+        scene.getElementsMapIncludingDeleted(),
+        "after-undo",
+      );
+      expect(aliasLeak).toBeNull();
+
+      // Mutate the live element's fixedSegments & points in place (simulating elbowArrow.ts live drag)
+      const mutableSegs = liveUndone.fixedSegments ?? [];
+      expect(mutableSegs.length).toBeGreaterThan(0);
+      Reflect.set(mutableSegs[0].start, 0, 9999);
+      Reflect.set(liveUndone.points[1], 0, 9999);
+
+      // Redo -> Undo again MUST restore original x=110 (NEVER 9999!)
+      const redoRes = history.redo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(redoRes).toBeDefined();
+      const [redoneMap, redoneState] = redoRes!;
+      scene.replaceAllElements(redoneMap);
+      appState = redoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+
+      const undo2Res = history.undo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(undo2Res).toBeDefined();
+      const [undone2Map] = undo2Res!;
+      const finalElbow = undone2Map.get(
+        elbow0.id,
+      ) as ExcalidrawElbowArrowElement;
+      expect(finalElbow.fixedSegments?.[0].start[0]).toBeCloseTo(110, 4);
+      expect(finalElbow.points[1][0]).toBeCloseTo(110, 4);
+    });
+
+    it("Store.clear() discards pending scheduledMicroActions so commit() emits zero stale increments (store.ts:206-209)", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 80,
+        seed: 1101,
+        version: 1,
+        versionNonce: 1101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = "store-clear-rect";
+
+      const scene = new Scene(syncInvalidIndices([rect]));
+      let appState = createAppState();
+      const { appForStore } = createMockAppPair(
+        scene,
+        () => appState,
+        (next) => {
+          appState = next;
+        },
+      );
+      const store = new Store(appForStore);
+      store.scheduleAction(CaptureUpdateAction.NEVER);
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+
+      let durableCount = 0;
+      let totalCount = 0;
+      store.onDurableIncrementEmitter.on(() => {
+        durableCount++;
+      });
+      store.onStoreIncrementEmitter.on(() => {
+        totalCount++;
+      });
+
+      const orderedRect = scene.getElementsIncludingDeleted()[0];
+      store.scheduleMicroAction({
+        action: CaptureUpdateAction.IMMEDIATELY,
+        elements: [newElementWith(orderedRect, { x: 400 })],
+        appState,
+      });
+
+      // Clear store before next commit (e.g. loading a brand-new empty scene)
+      store.clear();
+      store.commit(undefined, undefined);
+
+      expect(durableCount).toBe(0);
+      expect(totalCount).toBe(0);
+      expect(store.snapshot.elements.size).toBe(0);
+    });
+
+    it("actionDeleteSelected all-points linear delete cleans bound text label AND both bound target shapes' boundElements (actionDeleteSelected.tsx:243-260)", () => {
+      const rectA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "del-lin-arrow", type: "arrow" }],
+        seed: 1201,
+        version: 1,
+        versionNonce: 1201,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectA.id = "del-lin-rect-a";
+
+      const rectB = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 0,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "del-lin-arrow", type: "arrow" }],
+        seed: 1202,
+        version: 1,
+        versionNonce: 1202,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectB.id = "del-lin-rect-b";
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 106,
+        y: 40,
+        width: 208,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(208, 0)],
+        endArrowhead: "arrow",
+        boundElements: [{ id: "del-lin-label", type: "text" }],
+        seed: 1203,
+        version: 1,
+        versionNonce: 1203,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = "del-lin-arrow";
+      arrow.startBinding = {
+        elementId: rectA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      arrow.endBinding = {
+        elementId: rectB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const label = newTextElement({
+        x: 180,
+        y: 25,
+        text: "Connector Label",
+        containerId: arrow.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 1204,
+        version: 1,
+        versionNonce: 1204,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = "del-lin-label";
+
+      const scene = new Scene(syncInvalidIndices([rectA, rectB, arrow, label]));
+      const editor = new LinearElementEditor(
+        scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        scene.getNonDeletedElementsMap(),
+        true,
+      );
+      (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [0, 1];
+
+      let appState = createAppState({
+        selectedElementIds: { [arrow.id]: true },
+        selectedLinearElement: editor,
+      });
+      const { appForActions } = createMockAppPair(
+        scene,
+        () => appState,
+        (next) => {
+          appState = next;
+        },
+      );
+
+      const rawRes = actionDeleteSelected.perform(
+        scene.getElementsIncludingDeleted(),
+        appState,
+        null,
+        appForActions,
+      );
+      expect(isSyncActionResult(rawRes)).toBe(true);
+      if (isSyncActionResult(rawRes)) {
+        expect(rawRes.elements).toBeDefined();
+        const nextMap = arrayToMap(rawRes.elements ?? []);
+        const nextArrow = nextMap.get(arrow.id);
+        const nextLabel = nextMap.get(label.id);
+        const nextRectA = nextMap.get(rectA.id);
+        const nextRectB = nextMap.get(rectB.id);
+
+        expect(nextArrow?.isDeleted).toBe(true);
+        expect(nextLabel?.isDeleted).toBe(true);
+        expect(
+          (nextRectA?.boundElements ?? []).some((b) => b.id === arrow.id),
+        ).toBe(false);
+        expect(
+          (nextRectB?.boundElements ?? []).some((b) => b.id === arrow.id),
+        ).toBe(false);
+        expect(rawRes.appState?.selectedLinearElement).toBeNull();
+      }
+    });
+
+    it("actionChangeArrowType strips elbow fields on elbow->sharp/round and enforces mode='orbit' + angle=0 on inside-bound->elbow (actionProperties.tsx:2077-2263)", () => {
+      const rectA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "cvt-elbow", type: "arrow" }],
+        seed: 1301,
+        version: 1,
+        versionNonce: 1301,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectA.id = "cvt-rect-a";
+
+      const rectB = newElement({
+        type: "rectangle",
+        x: 340,
+        y: 120,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "cvt-elbow", type: "arrow" }],
+        seed: 1302,
+        version: 1,
+        versionNonce: 1302,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectB.id = "cvt-rect-b";
+
+      // (a) Bound elbow arrow with a vertical U-detour (bbox height=210 > 2-pt span height=120),
+      //     fixedSegments + startIsSpecial/endIsSpecial -> sharp & round
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: 106,
+        y: 40,
+        width: 228,
+        height: 210,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(0, -90),
+          pointFrom<LocalPoint>(228, -90),
+          pointFrom<LocalPoint>(228, 120),
+        ],
+        fixedSegments: [
+          {
+            index: 2,
+            start: pointFrom<LocalPoint>(0, -90),
+            end: pointFrom<LocalPoint>(228, -90),
+          },
+        ],
+        endArrowhead: "arrow",
+        elbowed: true,
+        seed: 1303,
+        version: 1,
+        versionNonce: 1303,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow.id = "cvt-elbow";
+      elbow.startIsSpecial = true;
+      elbow.endIsSpecial = true;
+      elbow.startBinding = {
+        elementId: rectA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      elbow.endBinding = {
+        elementId: rectB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      for (const targetType of [ARROW_TYPE.sharp, ARROW_TYPE.round] as const) {
+        const scene = new Scene(syncInvalidIndices([rectA, rectB, elbow]));
+        let appState = createAppState({
+          selectedElementIds: { [elbow.id]: true },
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const rawRes = actionChangeArrowType.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          targetType,
+          appForActions,
+        );
+        expect(isSyncActionResult(rawRes)).toBe(true);
+        if (isSyncActionResult(rawRes)) {
+          const converted = arrayToMap(rawRes.elements ?? []).get(
+            elbow.id,
+          ) as ExcalidrawArrowElement;
+          expect(converted).toBeDefined();
+          expect(converted.elbowed).toBe(false);
+          expect(
+            targetType === ARROW_TYPE.round
+              ? converted.roundness?.type
+              : converted.roundness,
+          ).toBe(
+            targetType === ARROW_TYPE.round
+              ? ROUNDNESS.PROPORTIONAL_RADIUS
+              : null,
+          );
+          const expectedSize = getSizeFromPoints(converted.points);
+          expect(converted.points).toHaveLength(2);
+          expect(converted.width).toBeCloseTo(expectedSize.width, 4);
+          expect(converted.height).toBeCloseTo(expectedSize.height, 4);
+          expect(converted.height).toBeCloseTo(120, 4);
+
+          const staleFixed = Reflect.get(converted, "fixedSegments");
+          expect(
+            staleFixed == null ||
+              (Array.isArray(staleFixed) && staleFixed.length === 0),
+          ).toBe(true);
+          expect(Boolean(Reflect.get(converted, "startIsSpecial"))).toBe(false);
+          expect(Boolean(Reflect.get(converted, "endIsSpecial"))).toBe(false);
+        }
+      }
+
+      // (b) Bound rotated regular arrow with mode: "inside" -> round preserves mode: "inside"
+      //     even when appState.bindMode === "orbit"
+      const rectC = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "cvt-inside-arrow", type: "arrow" }],
+        seed: 1304,
+        version: 1,
+        versionNonce: 1304,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectC.id = "cvt-rect-c";
+
+      const rectD = newElement({
+        type: "rectangle",
+        x: 340,
+        y: 120,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "cvt-inside-arrow", type: "arrow" }],
+        seed: 1305,
+        version: 1,
+        versionNonce: 1305,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectD.id = "cvt-rect-d";
+
+      const insideArrow = newArrowElement({
+        type: "arrow",
+        x: 50,
+        y: 40,
+        width: 340,
+        height: 120,
+        angle: 0.35 as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(340, 120)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 1306,
+        version: 1,
+        versionNonce: 1306,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      insideArrow.id = "cvt-inside-arrow";
+      insideArrow.startBinding = {
+        elementId: rectC.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "inside",
+      };
+      insideArrow.endBinding = {
+        elementId: rectD.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "inside",
+      };
+
+      const sceneRound = new Scene(
+        syncInvalidIndices([{ ...rectC }, { ...rectD }, { ...insideArrow }]),
+      );
+      let appStateRound = createAppState({
+        bindMode: "orbit",
+        selectedElementIds: { [insideArrow.id]: true },
+      });
+      const { appForActions: appForRound } = createMockAppPair(
+        sceneRound,
+        () => appStateRound,
+        (next) => {
+          appStateRound = next;
+        },
+      );
+      const rawResRound = actionChangeArrowType.perform(
+        sceneRound.getElementsIncludingDeleted(),
+        appStateRound,
+        ARROW_TYPE.round,
+        appForRound,
+      );
+      expect(isSyncActionResult(rawResRound)).toBe(true);
+      if (isSyncActionResult(rawResRound)) {
+        const convertedRound = arrayToMap(rawResRound.elements ?? []).get(
+          insideArrow.id,
+        ) as ExcalidrawArrowElement;
+        expect(convertedRound.elbowed).toBe(false);
+        expect(convertedRound.roundness?.type).toBe(
+          ROUNDNESS.PROPORTIONAL_RADIUS,
+        );
+        expect(convertedRound.startBinding?.mode).toBe("inside");
+        expect(convertedRound.endBinding?.mode).toBe("inside");
+      }
+
+      // (c) Bound rotated regular arrow with mode: "inside" -> elbow enforces mode: "orbit" + angle: 0
+      //     AND survives Store + History Undo -> Redo cleanly
+      const scene2 = new Scene(syncInvalidIndices([rectC, rectD, insideArrow]));
+      let appState2 = createAppState({
+        selectedElementIds: { [insideArrow.id]: true },
+      });
+      const { appForStore: appForStore2, appForActions: appForActions2 } =
+        createMockAppPair(
+          scene2,
+          () => appState2,
+          (next) => {
+            appState2 = next;
+          },
+        );
+      const store2 = new Store(appForStore2);
+      const history2 = new History(store2);
+      store2.onDurableIncrementEmitter.on((inc) => history2.record(inc.delta));
+      store2.scheduleAction(CaptureUpdateAction.NEVER);
+      store2.commit(scene2.getElementsMapIncludingDeleted(), appState2);
+      history2.clear();
+
+      const rawRes2 = actionChangeArrowType.perform(
+        scene2.getElementsIncludingDeleted(),
+        appState2,
+        ARROW_TYPE.elbow,
+        appForActions2,
+      );
+      expect(isSyncActionResult(rawRes2)).toBe(true);
+      if (isSyncActionResult(rawRes2)) {
+        const convertedElbow = arrayToMap(rawRes2.elements ?? []).get(
+          insideArrow.id,
+        ) as ExcalidrawArrowElement;
+        expect(isElbowArrow(convertedElbow)).toBe(true);
+        expect(convertedElbow.angle).toBe(0);
+        expect(convertedElbow.roundness).toBeNull();
+        expect(convertedElbow.startBinding?.mode).toBe("orbit");
+        expect(convertedElbow.endBinding?.mode).toBe("orbit");
+        expect(convertedElbow.points.length).toBeGreaterThanOrEqual(2);
+        for (let i = 0; i < convertedElbow.points.length; i++) {
+          expect(Number.isFinite(convertedElbow.points[i][0])).toBe(true);
+          expect(Number.isFinite(convertedElbow.points[i][1])).toBe(true);
+          if (i > 0) {
+            const dx = Math.abs(
+              convertedElbow.points[i][0] - convertedElbow.points[i - 1][0],
+            );
+            const dy = Math.abs(
+              convertedElbow.points[i][1] - convertedElbow.points[i - 1][1],
+            );
+            expect(Math.min(dx, dy)).toBeLessThan(1e-3);
+          }
+        }
+
+        // Commit to Store + verify Undo -> Redo symmetry
+        scene2.replaceAllElements(rawRes2.elements ?? []);
+        if (rawRes2.appState) {
+          appState2 = { ...appState2, ...rawRes2.appState };
+        }
+        store2.scheduleCapture();
+        store2.commit(scene2.getElementsMapIncludingDeleted(), appState2);
+        expect(history2.undoStack).toHaveLength(1);
+
+        const undoRes = history2.undo(
+          scene2.getElementsMapIncludingDeleted(),
+          appState2,
+        );
+        expect(undoRes).toBeDefined();
+        const [undoneMap, undoneState] = undoRes!;
+        scene2.replaceAllElements(undoneMap);
+        appState2 = undoneState;
+        store2.commit(scene2.getElementsMapIncludingDeleted(), appState2);
+
+        const undoneArrow = scene2
+          .getElementsMapIncludingDeleted()
+          .get(insideArrow.id) as ExcalidrawArrowElement;
+        expect(undoneArrow.elbowed).toBe(false);
+        expect(undoneArrow.angle).toBeCloseTo(0.35, 4);
+        expect(undoneArrow.startBinding?.mode).toBe("inside");
+        expect(undoneArrow.endBinding?.mode).toBe("inside");
+
+        const redoRes = history2.redo(
+          scene2.getElementsMapIncludingDeleted(),
+          appState2,
+        );
+        expect(redoRes).toBeDefined();
+        const [redoneMap, redoneState] = redoRes!;
+        scene2.replaceAllElements(redoneMap);
+        appState2 = redoneState;
+        store2.commit(scene2.getElementsMapIncludingDeleted(), appState2);
+
+        const redoneArrow = scene2
+          .getElementsMapIncludingDeleted()
+          .get(insideArrow.id) as ExcalidrawArrowElement;
+        expect(isElbowArrow(redoneArrow)).toBe(true);
+        expect(redoneArrow.angle).toBe(0);
+        expect(redoneArrow.roundness).toBeNull();
+        expect(redoneArrow.startBinding?.mode).toBe("orbit");
+        expect(redoneArrow.endBinding?.mode).toBe("orbit");
+      }
+    });
+
+    it("ElementsDelta.applyDelta keeps linear width/height synced with points on points-only patches and redrawTextBoundingBox does not corrupt arrow.width (seed=70386 / delta.ts:1816 + textElement.ts:138)", () => {
+      // (a) Direct seed=70386 repro: vertical-only resize records `points` + `height` without `width`;
+      //     applying that delta onto an arrow whose live `width` diverged (164.347 vs 312.076) must
+      //     re-sync `width`/`height` with `getSizeFromPoints(points)` immediately and round-trip JSON cleanly.
+      const rawArrow = newArrowElement({
+        type: "arrow",
+        x: 40,
+        y: 60,
+        width: 312.076,
+        height: 120,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(312.076, 120),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 1401,
+        version: 1,
+        versionNonce: 1401,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      rawArrow.id = "s70386-direct-arr";
+
+      const [beforeArrow] = syncInvalidIndices([rawArrow]);
+      const beforeMap = arrayToMap([beforeArrow]) as SceneElementsMap;
+
+      // Vertical-only resize: `points` and `height` change while `width` (312.076) is unchanged
+      const afterVerticalArrow = newElementWith(beforeArrow, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(312.076, 80),
+        ],
+        height: 80,
+      });
+      const afterVerticalMap = arrayToMap([
+        afterVerticalArrow,
+      ]) as SceneElementsMap;
+
+      const verticalDelta = ElementsDelta.calculate(
+        beforeMap,
+        afterVerticalMap,
+      );
+      expect(verticalDelta.updated[beforeArrow.id]).toBeDefined();
+      expect("points" in verticalDelta.updated[beforeArrow.id].inserted).toBe(
+        true,
+      );
+      expect("width" in verticalDelta.updated[beforeArrow.id].inserted).toBe(
+        false,
+      );
+
+      // Diverged live arrow (matching postRedo3 state in seed=70386 before applying D3_redo)
+      const divergedArrow = newElementWith(beforeArrow, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(164.347, 120),
+        ],
+        width: 164.347,
+        height: 120,
+      });
+      const divergedMap = arrayToMap([divergedArrow]) as SceneElementsMap;
+
+      const [appliedVerticalMap] = verticalDelta.applyTo(
+        divergedMap,
+        beforeMap,
+      );
+      const appliedVertical = appliedVerticalMap.get(beforeArrow.id);
+      expect(Boolean(appliedVertical && isArrowElement(appliedVertical))).toBe(
+        true,
+      );
+      if (appliedVertical && isArrowElement(appliedVertical)) {
+        const expectedSize = getSizeFromPoints(appliedVertical.points);
+        expect(expectedSize.width).toBeCloseTo(312.076, 3);
+        expect(expectedSize.height).toBeCloseTo(80, 3);
+        expect(appliedVertical.width).toBeCloseTo(expectedSize.width, 3);
+        expect(appliedVertical.height).toBeCloseTo(expectedSize.height, 3);
+      }
+      expect(
+        checkJsonRoundTrip(
+          Array.from(appliedVerticalMap.values()),
+          createAppState(),
+          "seed70386-applyDelta-width",
+        ),
+      ).toBeNull();
+
+      // (b) Both-axes `points`-only delta (mirroring point preserves both width & height in delta):
+      //     applying onto an element whose live width AND height both diverged must re-sync both.
+      const mirroredArrow = newElementWith(beforeArrow, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(-312.076, -120),
+        ],
+      });
+      const mirroredDelta = ElementsDelta.calculate(
+        beforeMap,
+        arrayToMap([mirroredArrow]) as SceneElementsMap,
+      );
+      expect("points" in mirroredDelta.updated[beforeArrow.id].inserted).toBe(
+        true,
+      );
+      expect("width" in mirroredDelta.updated[beforeArrow.id].inserted).toBe(
+        false,
+      );
+      expect("height" in mirroredDelta.updated[beforeArrow.id].inserted).toBe(
+        false,
+      );
+
+      const divergedBoth = newElementWith(beforeArrow, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(164.347, 55),
+        ],
+        width: 164.347,
+        height: 55,
+      });
+      const [appliedBothMap] = mirroredDelta.applyTo(
+        arrayToMap([divergedBoth]) as SceneElementsMap,
+        beforeMap,
+      );
+      const appliedBoth = appliedBothMap.get(beforeArrow.id);
+      expect(Boolean(appliedBoth && isArrowElement(appliedBoth))).toBe(true);
+      if (appliedBoth && isArrowElement(appliedBoth)) {
+        const expectedBoth = getSizeFromPoints(appliedBoth.points);
+        expect(expectedBoth.width).toBeCloseTo(312.076, 3);
+        expect(expectedBoth.height).toBeCloseTo(120, 3);
+        expect(appliedBoth.width).toBeCloseTo(expectedBoth.width, 3);
+        expect(appliedBoth.height).toBeCloseTo(expectedBoth.height, 3);
+      }
+      expect(
+        checkJsonRoundTrip(
+          Array.from(appliedBothMap.values()),
+          createAppState(),
+          "seed70386-applyDelta-both-axes",
+        ),
+      ).toBeNull();
+
+      // (c) Long unbreakable bound text on an arrow: redrawTextBoundingBox (textElement.ts:138)
+      //     must NEVER mutate arrow.width independently of arrow.points.
+      const labeledArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: "long-arrow-lbl", type: "text" }],
+        seed: 1402,
+        version: 1,
+        versionNonce: 1402,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      labeledArrow.id = "long-arrow-container";
+
+      const longLabel = newTextElement({
+        x: 20,
+        y: -10,
+        text: "SUPERLONGUNBREAKABLEARROWLABELTOKENWITHOUTSPACES",
+        containerId: labeledArrow.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 1403,
+        version: 1,
+        versionNonce: 1403,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      longLabel.id = "long-arrow-lbl";
+
+      const labelScene = new Scene(
+        syncInvalidIndices([labeledArrow, longLabel]),
+      );
+      const liveLabeledArrow = labelScene.getNonDeletedElement(labeledArrow.id);
+      const liveLongLabel = labelScene.getNonDeletedElement(longLabel.id);
+      expect(
+        Boolean(
+          liveLabeledArrow &&
+            isArrowElement(liveLabeledArrow) &&
+            liveLongLabel &&
+            isTextElement(liveLongLabel),
+        ),
+      ).toBe(true);
+      if (
+        liveLabeledArrow &&
+        isArrowElement(liveLabeledArrow) &&
+        liveLongLabel &&
+        isTextElement(liveLongLabel)
+      ) {
+        redrawTextBoundingBox(liveLongLabel, liveLabeledArrow, labelScene);
+        const arrowPointsSize = getSizeFromPoints(liveLabeledArrow.points);
+        expect(liveLabeledArrow.width).toBeCloseTo(arrowPointsSize.width, 3);
+        expect(liveLabeledArrow.width).toBeCloseTo(120, 3);
+        expect(
+          checkJsonRoundTrip(
+            labelScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "arrow-long-label-redraw",
+          ),
+        ).toBeNull();
+      }
+
+      // (d) End-to-end replay of exact fuzz seeds 70386 and 70023 through full Undo -> Redo -> JSON
+      for (const targetSeed of [70_386, 70_023] as const) {
+        const lenRand = createMulberry32(targetSeed ^ 0x9e3779b9);
+        const seqLength = randInt(lenRand, 5, 11);
+        const report = runSequenceOracle(
+          targetSeed,
+          generateRandomSequence(targetSeed, seqLength),
+        );
+        expect(report.violations).toEqual([]);
+      }
+    });
+
+    it("resizeSingleElement & resizeMultipleElements keep flat horizontal (58x0) and flat vertical (0x58) lines synced with getSizeFromPoints(points) and zero JSON round-trip drift (seed=71565 / resizeElements.ts:982-987, 1527-1534)", () => {
+      // (a) Flat horizontal rotated line (58x0, angle=3.12) resized directly with non-zero perpendicular nextHeight=84
+      const flatHorizRot = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 58,
+        height: 0,
+        angle: 3.12 as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(58, 0)],
+        roundness: null,
+        seed: 1501,
+        version: 1,
+        versionNonce: 1501,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      flatHorizRot.id = "flat-h-rot";
+
+      const horizRotScene = new Scene(syncInvalidIndices([flatHorizRot]));
+      const liveHorizRot = horizRotScene.getNonDeletedElement(flatHorizRot.id);
+      expect(Boolean(liveHorizRot && isLinearElement(liveHorizRot))).toBe(true);
+      if (liveHorizRot && isLinearElement(liveHorizRot)) {
+        const origHorizRot = { ...liveHorizRot };
+        const origMap = new Map<string, ExcalidrawElement>([
+          [liveHorizRot.id, origHorizRot],
+        ]);
+        resizeSingleElement(
+          206,
+          84,
+          liveHorizRot,
+          origHorizRot,
+          origMap,
+          horizRotScene,
+          "w",
+          { shouldMaintainAspectRatio: false },
+        );
+        const size = getSizeFromPoints(liveHorizRot.points);
+        expect(size.width).toBeCloseTo(206, 3);
+        expect(size.height).toBeCloseTo(0, 3);
+        expect(liveHorizRot.width).toBeCloseTo(size.width, 3);
+        expect(liveHorizRot.height).toBeCloseTo(size.height, 3);
+        expect(liveHorizRot.height).toBeCloseTo(0, 3);
+        expect(
+          checkJsonRoundTrip(
+            horizRotScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "flat-h-rot-direct",
+          ),
+        ).toBeNull();
+      }
+
+      // (b) Live pointer-drag repro: unrotated flat horizontal (58x0) & vertical (0x58) lines
+      //     (both roughness=1 default on "se" and roughness=0 clean where boundsCurrentHeight/Width === 0 on "s"/"e"/"se")
+      const flatHoriz = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 58,
+        height: 0,
+        angle: 0 as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(58, 0)],
+        roundness: null,
+        seed: 1502,
+        version: 1,
+        versionNonce: 1502,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      flatHoriz.id = "flat-h-ptr";
+
+      const horizPtrScene = new Scene(syncInvalidIndices([flatHoriz]));
+      const liveHorizPtr = horizPtrScene.getNonDeletedElement(flatHoriz.id);
+      expect(Boolean(liveHorizPtr && isLinearElement(liveHorizPtr))).toBe(true);
+      if (liveHorizPtr && isLinearElement(liveHorizPtr)) {
+        const origHorizPtr = { ...liveHorizPtr };
+        const computedSe = getNextSingleWidthAndHeightFromPointer(
+          liveHorizPtr,
+          origHorizPtr,
+          "se",
+          origHorizPtr.x + 206,
+          origHorizPtr.y + 84,
+        );
+        expect(Number.isFinite(computedSe.nextWidth)).toBe(true);
+        expect(Number.isFinite(computedSe.nextHeight)).toBe(true);
+        resizeSingleElement(
+          computedSe.nextWidth,
+          computedSe.nextHeight,
+          liveHorizPtr,
+          origHorizPtr,
+          new Map<string, ExcalidrawElement>([[liveHorizPtr.id, origHorizPtr]]),
+          horizPtrScene,
+          "se",
+        );
+        const sizeSe = getSizeFromPoints(liveHorizPtr.points);
+        expect(liveHorizPtr.width).toBeCloseTo(sizeSe.width, 3);
+        expect(liveHorizPtr.height).toBeCloseTo(sizeSe.height, 3);
+        expect(liveHorizPtr.height).toBeCloseTo(0, 3);
+        expect(
+          checkJsonRoundTrip(
+            horizPtrScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "flat-h-ptr-se",
+          ),
+        ).toBeNull();
+      }
+
+      const flatHorizClean = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 58,
+        height: 0,
+        angle: 0 as Radians,
+        roughness: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(58, 0)],
+        roundness: null,
+        seed: 1506,
+        version: 1,
+        versionNonce: 1506,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      flatHorizClean.id = "flat-h-clean-s";
+
+      const horizCleanScene = new Scene(syncInvalidIndices([flatHorizClean]));
+      const liveHorizClean = horizCleanScene.getNonDeletedElement(
+        flatHorizClean.id,
+      );
+      expect(Boolean(liveHorizClean && isLinearElement(liveHorizClean))).toBe(
+        true,
+      );
+      if (liveHorizClean && isLinearElement(liveHorizClean)) {
+        const origHorizClean = { ...liveHorizClean };
+        const computedS = getNextSingleWidthAndHeightFromPointer(
+          liveHorizClean,
+          origHorizClean,
+          "s",
+          origHorizClean.x + 206,
+          origHorizClean.y + 84,
+        );
+        expect(computedS.nextWidth).toBeCloseTo(58, 3);
+        expect(computedS.nextHeight).toBeCloseTo(84, 3);
+        resizeSingleElement(
+          computedS.nextWidth,
+          computedS.nextHeight,
+          liveHorizClean,
+          origHorizClean,
+          new Map<string, ExcalidrawElement>([
+            [liveHorizClean.id, origHorizClean],
+          ]),
+          horizCleanScene,
+          "s",
+        );
+        const sizeS = getSizeFromPoints(liveHorizClean.points);
+        expect(liveHorizClean.width).toBeCloseTo(sizeS.width, 3);
+        expect(liveHorizClean.height).toBeCloseTo(sizeS.height, 3);
+        expect(liveHorizClean.height).toBeCloseTo(0, 3);
+        expect(
+          checkJsonRoundTrip(
+            horizCleanScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "flat-h-clean-s",
+          ),
+        ).toBeNull();
+      }
+
+      const flatVert = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 0,
+        height: 58,
+        angle: 0 as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 58)],
+        roundness: null,
+        seed: 1503,
+        version: 1,
+        versionNonce: 1503,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      flatVert.id = "flat-v-ptr";
+
+      const vertPtrScene = new Scene(syncInvalidIndices([flatVert]));
+      const liveVertPtr = vertPtrScene.getNonDeletedElement(flatVert.id);
+      expect(Boolean(liveVertPtr && isLinearElement(liveVertPtr))).toBe(true);
+      if (liveVertPtr && isLinearElement(liveVertPtr)) {
+        const origVertPtr = { ...liveVertPtr };
+        const computedSe = getNextSingleWidthAndHeightFromPointer(
+          liveVertPtr,
+          origVertPtr,
+          "se",
+          origVertPtr.x + 84,
+          origVertPtr.y + 206,
+        );
+        expect(Number.isFinite(computedSe.nextWidth)).toBe(true);
+        expect(Number.isFinite(computedSe.nextHeight)).toBe(true);
+        resizeSingleElement(
+          computedSe.nextWidth,
+          computedSe.nextHeight,
+          liveVertPtr,
+          origVertPtr,
+          new Map<string, ExcalidrawElement>([[liveVertPtr.id, origVertPtr]]),
+          vertPtrScene,
+          "se",
+        );
+        const sizeSe = getSizeFromPoints(liveVertPtr.points);
+        expect(liveVertPtr.width).toBeCloseTo(sizeSe.width, 3);
+        expect(liveVertPtr.width).toBeCloseTo(0, 3);
+        expect(liveVertPtr.height).toBeCloseTo(sizeSe.height, 3);
+        expect(
+          checkJsonRoundTrip(
+            vertPtrScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "flat-v-ptr-se",
+          ),
+        ).toBeNull();
+      }
+
+      const flatVertClean = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 0,
+        height: 58,
+        angle: 0 as Radians,
+        roughness: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 58)],
+        roundness: null,
+        seed: 1507,
+        version: 1,
+        versionNonce: 1507,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      flatVertClean.id = "flat-v-clean-e";
+
+      const vertCleanScene = new Scene(syncInvalidIndices([flatVertClean]));
+      const liveVertClean = vertCleanScene.getNonDeletedElement(
+        flatVertClean.id,
+      );
+      expect(Boolean(liveVertClean && isLinearElement(liveVertClean))).toBe(
+        true,
+      );
+      if (liveVertClean && isLinearElement(liveVertClean)) {
+        const origVertClean = { ...liveVertClean };
+        const computedE = getNextSingleWidthAndHeightFromPointer(
+          liveVertClean,
+          origVertClean,
+          "e",
+          origVertClean.x + 84,
+          origVertClean.y + 206,
+        );
+        expect(computedE.nextWidth).toBeCloseTo(84, 3);
+        expect(computedE.nextHeight).toBeCloseTo(58, 3);
+        resizeSingleElement(
+          computedE.nextWidth,
+          computedE.nextHeight,
+          liveVertClean,
+          origVertClean,
+          new Map<string, ExcalidrawElement>([
+            [liveVertClean.id, origVertClean],
+          ]),
+          vertCleanScene,
+          "e",
+        );
+        const sizeE = getSizeFromPoints(liveVertClean.points);
+        expect(liveVertClean.width).toBeCloseTo(sizeE.width, 3);
+        expect(liveVertClean.width).toBeCloseTo(0, 3);
+        expect(liveVertClean.height).toBeCloseTo(sizeE.height, 3);
+        expect(liveVertClean.height).toBeCloseTo(58, 3);
+        expect(
+          checkJsonRoundTrip(
+            vertCleanScene.getElementsIncludingDeleted(),
+            createAppState(),
+            "flat-v-clean-e",
+          ),
+        ).toBeNull();
+      }
+
+      // (c) Multi-select resize with a flat horizontal line + rectangle
+      const multiLine = newLinearElement({
+        type: "line",
+        x: 0,
+        y: 0,
+        width: 58,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(58, 0)],
+        roundness: null,
+        seed: 1504,
+        version: 1,
+        versionNonce: 1504,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      multiLine.id = "flat-h-multi";
+
+      const multiRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 20,
+        width: 100,
+        height: 80,
+        seed: 1505,
+        version: 1,
+        versionNonce: 1505,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      multiRect.id = "flat-h-multi-rect";
+
+      const multiScene = new Scene(syncInvalidIndices([multiLine, multiRect]));
+      const multiTargets = multiScene.getNonDeletedElements();
+      const multiOrigMap = new Map<string, ExcalidrawElement>(
+        multiTargets.map((el) => [el.id, { ...el }]),
+      );
+      resizeMultipleElements(
+        multiTargets,
+        multiScene.getNonDeletedElementsMap(),
+        "se",
+        multiScene,
+        multiOrigMap,
+        {
+          nextWidth: 260,
+          nextHeight: 160,
+          shouldMaintainAspectRatio: false,
+        },
+      );
+      const liveMultiLine = multiScene.getNonDeletedElement(multiLine.id);
+      expect(Boolean(liveMultiLine && isLinearElement(liveMultiLine))).toBe(
+        true,
+      );
+      if (liveMultiLine && isLinearElement(liveMultiLine)) {
+        const size = getSizeFromPoints(liveMultiLine.points);
+        expect(liveMultiLine.width).toBeCloseTo(size.width, 3);
+        expect(liveMultiLine.height).toBeCloseTo(size.height, 3);
+        expect(liveMultiLine.height).toBeCloseTo(0, 3);
+      }
+      expect(
+        checkJsonRoundTrip(
+          multiScene.getElementsIncludingDeleted(),
+          createAppState(),
+          "flat-h-multi-se",
+        ),
+      ).toBeNull();
+
+      // (d) End-to-end replay of exact fuzz seeds 71565 and 70037
+      for (const targetSeed of [71_565, 70_037] as const) {
+        const lenRand = createMulberry32(targetSeed ^ 0x9e3779b9);
+        const seqLength = randInt(lenRand, 5, 11);
+        const report = runSequenceOracle(
+          targetSeed,
+          generateRandomSequence(targetSeed, seqLength),
+        );
+        expect(report.violations).toEqual([]);
+      }
+    });
+
+    it("handleBindTextResize enforces container min-width on multi-select shrink of labeled diamond & rectangle so Undo/Redo matches Sk with zero drift (seed=70106 / textElement.ts:223-247)", () => {
+      // (a) Multi-select shrinking a labeled diamond ("L0") and labeled rectangle ("L0WIDE")
+      //     below their bound text's minimum container width must expand container.width
+      //     immediately in handleBindTextResize so Undo -> Redo matches Sk with zero drift.
+      const cases = [
+        { shapeType: "diamond" as const, labelText: "L0", seedOffset: 0 },
+        {
+          shapeType: "rectangle" as const,
+          labelText: "L0WIDE",
+          seedOffset: 10,
+        },
+      ];
+
+      for (const { shapeType, labelText, seedOffset } of cases) {
+        const shapeId = `s70106-${shapeType}`;
+        const labelId = `s70106-${shapeType}-lbl`;
+        const companionId = `s70106-${shapeType}-peer`;
+
+        const container = newElement({
+          type: shapeType,
+          x: 20,
+          y: 20,
+          width: 124,
+          height: 121,
+          boundElements: [{ id: labelId, type: "text" }],
+          seed: 1601 + seedOffset,
+          version: 1,
+          versionNonce: 1601 + seedOffset,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawElement>>;
+        container.id = shapeId;
+
+        const label = newTextElement({
+          x: 40,
+          y: 60,
+          text: labelText,
+          containerId: shapeId,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 1602 + seedOffset,
+          version: 1,
+          versionNonce: 1602 + seedOffset,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        label.id = labelId;
+
+        const companion = newElement({
+          type: "rectangle",
+          x: 220,
+          y: 20,
+          width: 100,
+          height: 80,
+          seed: 1603 + seedOffset,
+          version: 1,
+          versionNonce: 1603 + seedOffset,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        companion.id = companionId;
+
+        const scene = new Scene(
+          syncInvalidIndices([container, label, companion]),
+        );
+        const initContainer = scene.getNonDeletedElement(shapeId);
+        const initLabel = scene.getNonDeletedElement(labelId);
+        if (initContainer && initLabel && isTextElement(initLabel)) {
+          redrawTextBoundingBox(initLabel, initContainer, scene);
+        }
+
+        let appState = createAppState();
+        const { appForStore } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+        const store = new Store(appForStore);
+        const history = new History(store);
+        store.onDurableIncrementEmitter.on((inc) => history.record(inc.delta));
+        store.scheduleAction(CaptureUpdateAction.NEVER);
+        store.commit(scene.getElementsMapIncludingDeleted(), appState);
+        history.clear();
+
+        const s0Snap = captureFrozenSnapshot(
+          scene.getElementsMapIncludingDeleted(),
+        );
+
+        const liveContainer = scene.getNonDeletedElement(shapeId)!;
+        const liveCompanion = scene.getNonDeletedElement(companionId)!;
+        const origMap = new Map<string, ExcalidrawElement>(
+          scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+        );
+
+        // Shrink total group width 300 -> 90 (scaleX = 0.3 => raw shape width ~37.2 < minWidth)
+        resizeMultipleElements(
+          [liveContainer, liveCompanion],
+          scene.getNonDeletedElementsMap(),
+          "e",
+          scene,
+          origMap,
+          {
+            nextWidth: 90,
+            nextHeight: 121,
+            shouldMaintainAspectRatio: false,
+          },
+        );
+
+        store.scheduleCapture();
+        store.commit(scene.getElementsMapIncludingDeleted(), appState);
+        expect(history.undoStack).toHaveLength(1);
+
+        const afterShrinkContainer = scene.getNonDeletedElement(shapeId);
+        const afterShrinkLabel = scene.getNonDeletedElement(labelId);
+        expect(
+          Boolean(
+            afterShrinkContainer &&
+              afterShrinkLabel &&
+              isTextElement(afterShrinkLabel),
+          ),
+        ).toBe(true);
+        if (
+          afterShrinkContainer &&
+          afterShrinkLabel &&
+          isTextElement(afterShrinkLabel)
+        ) {
+          const requiredMinWidth = computeContainerDimensionForBoundText(
+            afterShrinkLabel.width,
+            shapeType,
+          );
+          expect(afterShrinkContainer.width).toBeGreaterThanOrEqual(
+            requiredMinWidth - 1e-3,
+          );
+        }
+
+        const skSnap = captureFrozenSnapshot(
+          scene.getElementsMapIncludingDeleted(),
+        );
+        expect(
+          checkJsonRoundTrip(
+            scene.getElementsIncludingDeleted(),
+            appState,
+            `s70106-${shapeType}-Sk`,
+          ),
+        ).toBeNull();
+
+        // Full Undo -> S0
+        const undoRes = history.undo(
+          scene.getElementsMapIncludingDeleted(),
+          appState,
+        );
+        expect(undoRes).toBeDefined();
+        const [undoneMap, undoneState] = undoRes!;
+        scene.replaceAllElements(undoneMap);
+        appState = undoneState;
+        store.commit(scene.getElementsMapIncludingDeleted(), appState);
+        expect(
+          diffSnapshots(
+            captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+            s0Snap,
+          ),
+        ).toBeNull();
+
+        // Full Redo -> Sk (must match Sk with zero width expansion drift!)
+        const redoRes = history.redo(
+          scene.getElementsMapIncludingDeleted(),
+          appState,
+        );
+        expect(redoRes).toBeDefined();
+        const [redoneMap, redoneState] = redoRes!;
+        scene.replaceAllElements(redoneMap);
+        appState = redoneState;
+        store.commit(scene.getElementsMapIncludingDeleted(), appState);
+        expect(
+          diffSnapshots(
+            captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+            skSnap,
+          ),
+        ).toBeNull();
+        expect(
+          checkJsonRoundTrip(
+            scene.getElementsIncludingDeleted(),
+            appState,
+            `s70106-${shapeType}-redo`,
+          ),
+        ).toBeNull();
+      }
+
+      // (b) End-to-end replay of exact fuzz seed 70106
+      const lenRand = createMulberry32(70_106 ^ 0x9e3779b9);
+      const seqLength = randInt(lenRand, 5, 11);
+      const report = runSequenceOracle(
+        70_106,
+        generateRandomSequence(70_106, seqLength),
+      );
+      expect(report.violations).toEqual([]);
+    });
+
+    it("resizeMultipleElements routes bound elbow arrows against final text-expanded container bounds so Undo/Redo matches Sk with zero drift (seed=70130 / resizeElements.ts:1675-1713)", () => {
+      // (a) Multi-select shrink of a labeled ellipse bound to an elbow arrow:
+      //     handleBindTextResize expands the ellipse to fit its bound text, and
+      //     updateBoundElements must route the elbow arrow against those FINAL
+      //     expanded bounds immediately so Full Undo -> Full Redo matches Sk with zero drift.
+      const ellipseId = "s70130-ell";
+      const labelId = "s70130-ell-lbl";
+      const peerId = "s70130-peer";
+      const elbowId = "s70130-elb";
+
+      const ellipse = newElement({
+        type: "ellipse",
+        x: 20,
+        y: 20,
+        width: 120,
+        height: 100,
+        boundElements: [{ id: labelId, type: "text" }],
+        seed: 1701,
+        version: 1,
+        versionNonce: 1701,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElement>>;
+      ellipse.id = ellipseId;
+
+      const label = newTextElement({
+        x: 45,
+        y: 55,
+        text: "ELL0",
+        containerId: ellipseId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 1702,
+        version: 1,
+        versionNonce: 1702,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = labelId;
+
+      const peer = newElement({
+        type: "rectangle",
+        x: 340,
+        y: 40,
+        width: 100,
+        height: 80,
+        seed: 1703,
+        version: 1,
+        versionNonce: 1703,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      peer.id = peerId;
+
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: 140,
+        y: 70,
+        width: 200,
+        height: 10,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 10),
+          pointFrom<LocalPoint>(200, 10),
+        ],
+        endArrowhead: "arrow",
+        elbowed: true,
+        roundness: null,
+        seed: 1704,
+        version: 1,
+        versionNonce: 1704,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow.id = elbowId;
+
+      const scene = new Scene(
+        syncInvalidIndices([ellipse, label, peer, elbow]),
+      );
+      let appState = createAppState();
+      const liveEll0 = scene.getNonDeletedElement(ellipseId);
+      const liveLbl0 = scene.getNonDeletedElement(labelId);
+      const livePeer0 = scene.getNonDeletedElement(peerId);
+      const liveElb0 = scene.getNonDeletedElement(elbowId);
+      expect(
+        Boolean(
+          liveEll0 &&
+            isBindableElement(liveEll0) &&
+            liveLbl0 &&
+            isTextElement(liveLbl0) &&
+            livePeer0 &&
+            isBindableElement(livePeer0) &&
+            liveElb0 &&
+            isElbowArrow(liveElb0),
+        ),
+      ).toBe(true);
+      if (
+        liveEll0 &&
+        isBindableElement(liveEll0) &&
+        liveLbl0 &&
+        isTextElement(liveLbl0) &&
+        livePeer0 &&
+        isBindableElement(livePeer0) &&
+        liveElb0 &&
+        isElbowArrow(liveElb0)
+      ) {
+        redrawTextBoundingBox(liveLbl0, liveEll0, scene);
+        bindBindingElement(
+          liveElb0,
+          liveEll0,
+          "orbit",
+          "start",
+          scene,
+          appState.zoom,
+        );
+        bindBindingElement(
+          liveElb0,
+          livePeer0,
+          "orbit",
+          "end",
+          scene,
+          appState.zoom,
+        );
+        const initialRouted = updateElbowArrowPoints(
+          liveElb0,
+          scene.getNonDeletedElementsMap(),
+          { points: liveElb0.points },
+        );
+        scene.mutateElement<ExcalidrawElbowArrowElement>(
+          liveElb0,
+          initialRouted,
+        );
+      }
+
+      const { appForStore } = createMockAppPair(
+        scene,
+        () => appState,
+        (next) => {
+          appState = next;
+        },
+      );
+      const store = new Store(appForStore);
+      const history = new History(store);
+      store.onDurableIncrementEmitter.on((inc) => history.record(inc.delta));
+      store.scheduleAction(CaptureUpdateAction.NEVER);
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      history.clear();
+
+      const s0Snap = captureFrozenSnapshot(
+        scene.getElementsMapIncludingDeleted(),
+      );
+
+      const resizeEll = scene.getNonDeletedElement(ellipseId)!;
+      const resizePeer = scene.getNonDeletedElement(peerId)!;
+      const origMap = new Map<string, ExcalidrawElement>(
+        scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+      );
+
+      // Multi-select shrink below the labeled ellipse's minimum text bounds
+      resizeMultipleElements(
+        [resizeEll, resizePeer],
+        scene.getNonDeletedElementsMap(),
+        "se",
+        scene,
+        origMap,
+        {
+          nextWidth: 120,
+          nextHeight: 40,
+          shouldMaintainAspectRatio: false,
+        },
+      );
+
+      store.scheduleCapture();
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(history.undoStack).toHaveLength(1);
+
+      const skSnap = captureFrozenSnapshot(
+        scene.getElementsMapIncludingDeleted(),
+      );
+      expect(
+        checkJsonRoundTrip(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          "s70130-Sk",
+        ),
+      ).toBeNull();
+
+      // Full Undo -> S0
+      const undoRes = history.undo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(undoRes).toBeDefined();
+      const [undoneMap, undoneState] = undoRes!;
+      scene.replaceAllElements(undoneMap);
+      appState = undoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(
+        diffSnapshots(
+          captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+          s0Snap,
+        ),
+      ).toBeNull();
+
+      // Full Redo -> Sk: bound elbow arrow must match Sk identically (zero stale-route drift!)
+      const redoRes = history.redo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(redoRes).toBeDefined();
+      const [redoneMap, redoneState] = redoRes!;
+      scene.replaceAllElements(redoneMap);
+      appState = redoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(
+        diffSnapshots(
+          captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+          skSnap,
+        ),
+      ).toBeNull();
+      expect(
+        checkJsonRoundTrip(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          "s70130-redo",
+        ),
+      ).toBeNull();
+
+      // (b) End-to-end replay of exact fuzz seed 70130
+      const lenRand = createMulberry32(70_130 ^ 0x9e3779b9);
+      const seqLength = randInt(lenRand, 5, 11);
+      const report = runSequenceOracle(
+        70_130,
+        generateRandomSequence(70_130, seqLength),
+      );
+      expect(report.violations).toEqual([]);
+    });
+
+    it("ElementsDelta.redrawBoundArrows does not spuriously re-route untouched sibling/surviving bound elbow arrows on Undo/Redo (seed=70245 & seed=70061 / delta.ts:2152-2166)", () => {
+      // (a) 2-end bound 4-point elbow arrow (base-0 -> diam-1):
+      //     soft-deleting diam-1 leaves base-0 stationary and elb-2 at 4 points in Sk;
+      //     Full Undo -> Full Redo must not fire redrawBoundArrows on stationary base-0
+      //     to spuriously collapse elb-2 from 4 points down to 3 points.
+      const baseId = "s70245-direct-base";
+      const diamId = "s70245-direct-diam";
+      const elbowId = "s70245-direct-elb";
+
+      const base = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        seed: 1801,
+        version: 1,
+        versionNonce: 1801,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      base.id = baseId;
+
+      const diam = newElement({
+        type: "diamond",
+        x: 240,
+        y: 120,
+        width: 63,
+        height: 117,
+        seed: 1802,
+        version: 1,
+        versionNonce: 1802,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElement>>;
+      diam.id = diamId;
+
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 40,
+        width: 140,
+        height: 138.5,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(70, 0),
+          pointFrom<LocalPoint>(70, 138.5),
+          pointFrom<LocalPoint>(140, 138.5),
+        ],
+        endArrowhead: "arrow",
+        elbowed: true,
+        roundness: null,
+        seed: 1803,
+        version: 1,
+        versionNonce: 1803,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow.id = elbowId;
+
+      const scene = new Scene(syncInvalidIndices([base, diam, elbow]));
+      let appState = createAppState();
+
+      const liveBase0 = scene.getNonDeletedElement(baseId);
+      const liveDiam0 = scene.getNonDeletedElement(diamId);
+      const liveElb0 = scene.getNonDeletedElement(elbowId);
+      expect(
+        Boolean(
+          liveBase0 &&
+            isBindableElement(liveBase0) &&
+            liveDiam0 &&
+            isBindableElement(liveDiam0) &&
+            liveElb0 &&
+            isElbowArrow(liveElb0),
+        ),
+      ).toBe(true);
+      if (
+        liveBase0 &&
+        isBindableElement(liveBase0) &&
+        liveDiam0 &&
+        isBindableElement(liveDiam0) &&
+        liveElb0 &&
+        isElbowArrow(liveElb0)
+      ) {
+        bindBindingElement(
+          liveElb0,
+          liveBase0,
+          "orbit",
+          "start",
+          scene,
+          appState.zoom,
+        );
+        bindBindingElement(
+          liveElb0,
+          liveDiam0,
+          "orbit",
+          "end",
+          scene,
+          appState.zoom,
+        );
+        updateBoundArrow(liveElb0, scene, scene.getNonDeletedElementsMap());
+        expect(liveElb0.points.length).toBe(4);
+      }
+
+      const { appForStore, appForActions } = createMockAppPair(
+        scene,
+        () => appState,
+        (next) => {
+          appState = next;
+        },
+      );
+      const store = new Store(appForStore);
+      const history = new History(store);
+      store.onDurableIncrementEmitter.on((inc) => history.record(inc.delta));
+      store.scheduleAction(CaptureUpdateAction.NEVER);
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      history.clear();
+
+      const s0Snap = captureFrozenSnapshot(
+        scene.getElementsMapIncludingDeleted(),
+      );
+
+      // Soft-delete diam-1 via real actionDeleteSelected
+      appState = {
+        ...appState,
+        selectedElementIds: { [diamId]: true },
+        selectedLinearElement: null,
+      };
+      const delRes = actionDeleteSelected.perform(
+        scene.getElementsIncludingDeleted(),
+        appState,
+        null,
+        appForActions,
+      );
+      expect(isSyncActionResult(delRes)).toBe(true);
+      if (isSyncActionResult(delRes) && delRes.elements) {
+        scene.replaceAllElements(delRes.elements);
+        if (delRes.appState) {
+          appState = { ...appState, ...delRes.appState };
+        }
+      }
+      store.scheduleCapture();
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(history.undoStack).toHaveLength(1);
+
+      const afterDelElb = scene.getNonDeletedElement(elbowId);
+      expect(Boolean(afterDelElb && isElbowArrow(afterDelElb))).toBe(true);
+      if (afterDelElb && isElbowArrow(afterDelElb)) {
+        expect(afterDelElb.startBinding?.elementId).toBe(baseId);
+        expect(afterDelElb.endBinding).toBeNull();
+        expect(afterDelElb.points.length).toBe(4);
+      }
+
+      const skSnap = captureFrozenSnapshot(
+        scene.getElementsMapIncludingDeleted(),
+      );
+
+      // Full Undo -> S0
+      const undoRes = history.undo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(undoRes).toBeDefined();
+      const [undoneMap, undoneState] = undoRes!;
+      scene.replaceAllElements(undoneMap);
+      appState = undoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+      expect(
+        diffSnapshots(
+          captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+          s0Snap,
+        ),
+      ).toBeNull();
+
+      // Full Redo -> Sk: elb-2 must keep its exact 4-point route with zero drift!
+      const redoRes = history.redo(
+        scene.getElementsMapIncludingDeleted(),
+        appState,
+      );
+      expect(redoRes).toBeDefined();
+      const [redoneMap, redoneState] = redoRes!;
+      scene.replaceAllElements(redoneMap);
+      appState = redoneState;
+      store.commit(scene.getElementsMapIncludingDeleted(), appState);
+
+      const redoneElb = scene.getNonDeletedElement(elbowId);
+      expect(Boolean(redoneElb && isElbowArrow(redoneElb))).toBe(true);
+      if (redoneElb && isElbowArrow(redoneElb)) {
+        expect(redoneElb.points.length).toBe(4);
+      }
+      expect(
+        diffSnapshots(
+          captureFrozenSnapshot(scene.getElementsMapIncludingDeleted()),
+          skSnap,
+        ),
+      ).toBeNull();
+      expect(
+        checkJsonRoundTrip(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          "s70245-redo",
+        ),
+      ).toBeNull();
+
+      // (b) End-to-end replay of exact fuzz seeds 70245 and 70061
+      for (const targetSeed of [70_245, 70_061] as const) {
+        const lenRand = createMulberry32(targetSeed ^ 0x9e3779b9);
+        const seqLength = randInt(lenRand, 5, 11);
+        const report = runSequenceOracle(
+          targetSeed,
+          generateRandomSequence(targetSeed, seqLength),
+        );
+        expect(report.violations).toEqual([]);
+      }
+    });
+
+    it("ddmin shrinker reduces a 12-op failing sequence down to its exact 2-op minimal counterexample", () => {
+      const syntheticOps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+      // Failure requires op 3 followed later by op 8
+      const fails = (seq: readonly number[]): boolean => {
+        const idx3 = seq.indexOf(3);
+        const idx8 = seq.indexOf(8);
+        return idx3 !== -1 && idx8 !== -1 && idx3 < idx8;
+      };
+      const shrunk = shrinkFailingSequence(syntheticOps, fails);
+      expect(shrunk).toEqual([3, 8]);
+    });
+  });
+
+  describe("2. 2,000-Sequence Randomized Undo/Redo State-Machine Fuzzer with Automatic ddmin Shrinking", () => {
+    it("verifies 2,000 randomized multi-op sequences (~16,000+ Undo/Redo transitions) with zero corruption and shrinks every distinct failure category to minimal counterexamples", () => {
+      const parsedCount = Number.parseInt(process.env.LAB_FUZZ_COUNT ?? "", 10);
+      const parsedBase = Number.parseInt(
+        process.env.LAB_FUZZ_SEED_BASE ?? "",
+        10,
+      );
+      const NUM_SEQUENCES =
+        Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 2_000;
+      const BASE_SEED = Number.isInteger(parsedBase) ? parsedBase : 70_000;
+
+      const categoryCounts = new Map<FailureCategory, number>();
+      const categoryFirstSample = new Map<
+        FailureCategory,
+        {
+          readonly seed: number;
+          readonly ops: readonly StateMachineOp[];
+          readonly detail: string;
+        }
+      >();
+
+      let totalAppliedOps = 0;
+      let totalUndoSteps = 0;
+      let totalRedoSteps = 0;
+      let totalJsonRoundTrips = 0;
+      let failedSequences = 0;
+
+      for (let seqIdx = 0; seqIdx < NUM_SEQUENCES; seqIdx++) {
+        const seed = BASE_SEED + seqIdx;
+        const lenRand = createMulberry32(seed ^ 0x9e3779b9);
+        const seqLength = randInt(lenRand, 5, 11);
+        const ops = generateRandomSequence(seed, seqLength);
+
+        const report = runSequenceOracle(seed, ops);
+        totalAppliedOps += report.appliedOps;
+        totalUndoSteps += report.undoSteps;
+        totalRedoSteps += report.redoSteps;
+        totalJsonRoundTrips += report.jsonRoundTrips;
+
+        if (report.violations.length > 0) {
+          failedSequences++;
+          for (const v of report.violations) {
+            categoryCounts.set(
+              v.category,
+              (categoryCounts.get(v.category) ?? 0) + 1,
+            );
+            if (!categoryFirstSample.has(v.category)) {
+              categoryFirstSample.set(v.category, {
+                seed,
+                ops,
+                detail: v.detail,
+              });
+            }
+          }
+        }
+      }
+
+      if (failedSequences > 0) {
+        const lines: string[] = [
+          `Undo/Redo State-Machine Fuzzer Summary: ${
+            NUM_SEQUENCES - failedSequences
+          }/${NUM_SEQUENCES} passed, ${failedSequences} failed (ops=${totalAppliedOps}, undos=${totalUndoSteps}, redos=${totalRedoSteps}, jsonRoundTrips=${totalJsonRoundTrips})`,
+        ];
+
+        for (const [category, sample] of categoryFirstSample.entries()) {
+          const count = categoryCounts.get(category) ?? 0;
+          const shrunk = shrinkFailingSequence(sample.ops, (candidate) =>
+            runSequenceOracle(sample.seed, candidate).violations.some(
+              (v) => v.category === category,
+            ),
+          );
+          const shrunkDetail =
+            runSequenceOracle(sample.seed, shrunk).violations.find(
+              (v) => v.category === category,
+            )?.detail ?? sample.detail;
+          lines.push(
+            `  - [${category}] occurrences=${count}/${NUM_SEQUENCES} | seed=${
+              sample.seed
+            } | shrunk ${sample.ops.length} -> ${shrunk.length} ops: [${shrunk
+              .map(formatOp)
+              .join(" -> ")}] | detail: ${shrunkDetail}`,
+          );
+        }
+
+        throw new Error(lines.join("\n"));
+      }
+
+      expect(totalAppliedOps).toBeGreaterThan(Math.floor(NUM_SEQUENCES * 4));
+      expect(totalUndoSteps).toBeGreaterThan(Math.floor(NUM_SEQUENCES * 4));
+      expect(totalRedoSteps).toBeGreaterThan(Math.floor(NUM_SEQUENCES * 4));
+      expect(totalJsonRoundTrips).toBeGreaterThan(
+        Math.floor(NUM_SEQUENCES * 5),
+      );
+      expect(failedSequences).toBe(0);
+    }, 180_000);
+  });
+});

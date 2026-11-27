@@ -2231,7 +2231,10 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
             fixedSegments: null,
           }),
         } as typeof newElement;
-      } else if (newElement.startBinding || newElement.endBinding) {
+      } else if (
+        el.elbowed &&
+        (newElement.startBinding || newElement.endBinding)
+      ) {
         const rawStartElement = newElement.startBinding
           ? elementsMap.get(newElement.startBinding.elementId)
           : undefined;
@@ -2278,7 +2281,7 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
               }
             : null;
 
-        if (el.elbowed && (startBinding || endBinding)) {
+        if (startBinding || endBinding) {
           const candidate: NonDeleted<ExcalidrawArrowElement> = {
             ...newElement,
             startBinding,

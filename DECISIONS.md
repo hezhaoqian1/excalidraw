@@ -146,3 +146,22 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
    - Exported `.excalidraw` JSON MUST be **byte-for-byte identical** before vs after optimization (`SHA-256` equality).
 4. **GitHub Auto-Push**: Continue `git push github ai-lab/excalidraw-pro` after every commit.
 5. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+### [2026-11-27 23:15 +08:00] Human Director Decision — Anti-Overfitting 4,000-Sequence Fresh-Seed Gate & Explicit Merge Plan for Remaining Lab Suites
+
+1. **Anti-Overfitting 2× Fresh-Seed Verification Gate (Before Playwright `:16573`)**:
+   - After Commit #17 hits **`2,000 / 2,000`** on the primary seed range (`70001..72000`), run a **brand-new unseen seed batch at 2× scale (`4,000` unseen sequences)** to prove fixes generalize with zero overfitting before starting `:16573` Playwright verification & screenshots.
+2. **Explicit Merge Timing for Uncommitted Lab Suites**:
+   - Document in `HOURLY_BRIEF.md` the exact commit/phase each of the 5 currently uncommitted lab suites will merge with (every suite merges the moment its target fix lands green).
+3. **GitHub Auto-Push**: Continue `git push github ai-lab/excalidraw-pro` after every commit.
+4. **Broadcast**: Synchronized to `canvas-core-agent`, `geom-test-agent`, and `reviewer-agent`.
+
+## 2026-11-28 02:42 — Dual-Gate Commit #17 Rule & 4,000 Unseen-Seed Verification
+
+1. **Commit #17 Dual-Gate Rule (Human Director)**: Commit #17 (`delta.ts` + `elbowArrow.ts` + `actionProperties.tsx` + bundled `undoRedoStateMachine.fuzz.test.ts`) merges and pushes to `github/ai-lab/excalidraw-pro` ONLY after BOTH the `2,000/2,000` baseline fuzzer AND the `4,000/4,000` unseen-seed (`LAB_FUZZ_SEED_BASE=900001`, `LAB_FUZZ_COUNT=4000`) gate pass with zero failures and zero `.snap` diffs.
+2. **Unseen-Seed Discovery Policy**: If the `4,000` unseen-seed run exposes any new failure category, hold Commit #17, document exact counts & `ddmin` minimal repros in `HOURLY_BRIEF.md`, fix each root cause cleanly, and re-pass both gates before committing.
+3. **Post-#17 Immediate Target**: Ephemeral `http://127.0.0.1:16573` Playwright live Undo/Redo verification & archived screenshots in `lab-verification/screenshots/`, plus 2,000-element Frame-drag stutter `before` baseline.
+
+## 2026-11-28 03:12 — Small-Step Merge Policy (Never Hold Approved Zero-Regression Commits)
+
+1. **Merge #17 Immediately Once Verified (Human Director)**: Never let a red-team-approved, zero-native-regression, `2,000/2,000`-green commit pile up in the working tree while chasing tail unseen-seed edge cases; land #17 cleanly, push to `github/ai-lab/excalidraw-pro`, and isolate any remaining unseen-seed tail into a small follow-up commit until `4,000/4,000` hits 100%, then immediately proceed to `:16573` Playwright verification + screenshots, then Frame drag optimization.

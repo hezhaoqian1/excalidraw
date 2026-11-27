@@ -9,12 +9,16 @@ import {
   randomInteger,
 } from "@excalidraw/common";
 
+import { pointDistance } from "@excalidraw/math";
+
 import type {
+  ElementsMap,
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
   NonDeleted,
+  NonDeletedExcalidrawElement,
   Ordered,
   OrderedExcalidrawElement,
   SceneElementsMap,
@@ -40,7 +44,9 @@ import {
   BoundElement,
   BindableElement,
   bindingProperties,
+  getBindingGap,
   updateBoundElements,
+  updateBoundPoint,
 } from "./binding";
 import { deepCopyElement } from "./duplicate";
 import { LinearElementEditor } from "./linearElementEditor";
@@ -51,6 +57,7 @@ import {
   isArrowElement,
   isBindableElement,
   isBoundToContainer,
+  isElbowArrow,
   isFreeDrawElement,
   isLinearElement,
   isTextElement,
@@ -1403,6 +1410,8 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
   ): [SceneElementsMap, boolean] {
     let nextElements = new Map(elements) as SceneElementsMap;
     let changedElements: Map<string, OrderedExcalidrawElement>;
+    let directlyChangedIds: Set<string>;
+    let affectedIds: Set<string>;
 
     const flags: ApplyToFlags = {
       containsVisibleDifference: false,
@@ -1429,6 +1438,13 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
         nextElements,
         flags.applyDirection,
       );
+
+      directlyChangedIds = new Set<string>([
+        ...addedElements.keys(),
+        ...removedElements.keys(),
+        ...updatedElements.keys(),
+      ]);
+      affectedIds = new Set<string>(affectedElements.keys());
 
       // TODO: #7348 validate elements semantically and syntactically the changed elements, in case they would result data integrity issues
       changedElements = new Map([
@@ -1534,6 +1550,12 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
         nextElements,
         changedElements,
         options?.renderEnvironment,
+        {
+          previousElements,
+          directlyChangedIds,
+          affectedIds,
+          updatedDeltas: this.updated,
+        },
       );
 
       if (versionsBeforeRedraw) {
@@ -2019,9 +2041,8 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       Array.from(prevElements).filter(([id]) => nextAffectedElements.has(id)),
     );
 
-    // calculate complete deltas for affected elements, and squash them back to the current deltas
+    // calculate complete deltas for affected elements and squash them back to the current deltas
     this.squash(
-      // technically we could do better here if perf. would become an issue
       ElementsDelta.calculate(prevAffectedElements, nextAffectedElements),
     );
 
@@ -2090,6 +2111,12 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     nextElements: SceneElementsMap,
     changedElements: Map<string, OrderedExcalidrawElement>,
     renderEnvironment?: RenderEnvironment,
+    context?: {
+      previousElements: ReadonlyMap<string, OrderedExcalidrawElement>;
+      directlyChangedIds: ReadonlySet<string>;
+      affectedIds: ReadonlySet<string>;
+      updatedDeltas: Readonly<Record<string, Delta<ElementPartial>>>;
+    },
   ) {
     try {
       // we don't have an up-to-date scene, as we can be just in the middle of applying history entry
@@ -2097,7 +2124,7 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       // so we are creating a temp scene just to query and mutate elements
       const tempScene = new Scene(nextElements, { skipValidation: true });
 
-      ElementsDelta.redrawTextBoundingBoxes(
+      const textResizedContainerIds = ElementsDelta.redrawTextBoundingBoxes(
         tempScene,
         changedElements,
         renderEnvironment,
@@ -2108,6 +2135,8 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
         tempScene,
         changedElements,
         renderEnvironment,
+        context,
+        textResizedContainerIds,
       );
     } catch (e) {
       console.error(`Couldn't redraw elements`, e);
@@ -2159,24 +2188,336 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       }
     }
 
+    const resizedContainerIds = new Set<string>();
     for (const { container, boundText } of boxesToRedraw.values()) {
       if (container.isDeleted || boundText.isDeleted) {
         // skip redraw if one of them is deleted, as it would not result in a meaningful redraw
         continue;
       }
 
+      const prevWidth = container.width;
+      const prevHeight = container.height;
       redrawTextBoundingBox(boundText, container, scene, renderEnvironment);
+      if (container.width !== prevWidth || container.height !== prevHeight) {
+        resizedContainerIds.add(container.id);
+      }
     }
+
+    return resizedContainerIds;
+  }
+
+  private static hasBindableOutlineDiff(
+    prev: ExcalidrawElement,
+    next: ExcalidrawElement,
+  ) {
+    return (
+      !ElementsDelta.areValuesEqual(prev.x, next.x) ||
+      !ElementsDelta.areValuesEqual(prev.y, next.y) ||
+      !ElementsDelta.areValuesEqual(prev.width, next.width) ||
+      !ElementsDelta.areValuesEqual(prev.height, next.height) ||
+      !ElementsDelta.areValuesEqual(prev.angle, next.angle) ||
+      !ElementsDelta.areValuesEqual(prev.strokeWidth, next.strokeWidth) ||
+      !ElementsDelta.areValuesEqual(prev.roundness, next.roundness) ||
+      prev.type !== next.type
+    );
+  }
+
+  private static hasOnlyVersionDiff(
+    prev: ExcalidrawElement,
+    next: ExcalidrawElement,
+  ) {
+    return Delta.getDifferences(prev, next).every(
+      (key) => key === "version" || key === "versionNonce" || key === "updated",
+    );
+  }
+
+  private static areValuesEqual(
+    a: unknown,
+    b: unknown,
+    numericEpsilon = 0,
+  ): boolean {
+    if (Object.is(a, b)) {
+      return true;
+    }
+    if (
+      numericEpsilon > 0 &&
+      typeof a === "number" &&
+      typeof b === "number" &&
+      Number.isFinite(a) &&
+      Number.isFinite(b) &&
+      Math.abs(a - b) <= numericEpsilon
+    ) {
+      return true;
+    }
+    if (
+      typeof a !== "object" ||
+      typeof b !== "object" ||
+      a === null ||
+      b === null
+    ) {
+      return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+        return false;
+      }
+      for (let i = 0; i < a.length; i++) {
+        if (!ElementsDelta.areValuesEqual(a[i], b[i], numericEpsilon)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) {
+      return false;
+    }
+    for (const key of keysA) {
+      if (
+        !Object.prototype.hasOwnProperty.call(b, key) ||
+        !ElementsDelta.areValuesEqual(
+          Reflect.get(a, key),
+          Reflect.get(b, key),
+          numericEpsilon,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static hasGeometryDiff(
+    prev: ExcalidrawElement,
+    next: ExcalidrawElement,
+  ) {
+    return (
+      !ElementsDelta.areValuesEqual(prev.x, next.x) ||
+      !ElementsDelta.areValuesEqual(prev.y, next.y) ||
+      !ElementsDelta.areValuesEqual(prev.width, next.width) ||
+      !ElementsDelta.areValuesEqual(prev.height, next.height) ||
+      !ElementsDelta.areValuesEqual(prev.angle, next.angle) ||
+      !ElementsDelta.areValuesEqual(
+        Reflect.get(prev, "points"),
+        Reflect.get(next, "points"),
+      )
+    );
+  }
+
+  private static matchesDeletedState(
+    prev: ExcalidrawElement,
+    delta: Delta<ElementPartial> | undefined,
+  ) {
+    if (!delta) {
+      return false;
+    }
+
+    if (delta.deleted.boundElements?.length) {
+      const prevBoundIds = new Set((prev.boundElements ?? []).map((b) => b.id));
+      for (const binding of delta.deleted.boundElements) {
+        if (!prevBoundIds.has(binding.id)) {
+          return false;
+        }
+      }
+    }
+
+    for (const [key, expected] of Object.entries(delta.deleted)) {
+      if (
+        key === "version" ||
+        key === "versionNonce" ||
+        key === "updated" ||
+        key === "index" ||
+        key === "boundElements"
+      ) {
+        continue;
+      }
+      if (
+        !ElementsDelta.areValuesEqual(Reflect.get(prev, key), expected, 1e-9)
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  private static isArrowEndpointNearBindableElement(
+    arrow: NonDeletedExcalidrawElement,
+    bindable: NonDeletedExcalidrawElement,
+    elementsMap: ElementsMap,
+  ) {
+    if (!isArrowElement(arrow) || !isBindableElement(bindable)) {
+      return false;
+    }
+    const maxGap = getBindingGap(bindable);
+    let matchedAny = false;
+    for (const prop of ["startBinding", "endBinding"] as const) {
+      const binding = arrow[prop];
+      if (!binding || binding.elementId !== bindable.id) {
+        continue;
+      }
+      matchedAny = true;
+      const expected = updateBoundPoint(
+        arrow,
+        prop,
+        binding,
+        bindable,
+        elementsMap,
+      );
+      if (!expected) {
+        return false;
+      }
+      const actual =
+        prop === "startBinding"
+          ? arrow.points[0]
+          : arrow.points[arrow.points.length - 1];
+      if (!actual || pointDistance(actual, expected) > maxGap) {
+        return false;
+      }
+    }
+    return matchedAny;
   }
 
   private static redrawBoundArrows(
     scene: Scene,
     changed: Map<string, OrderedExcalidrawElement>,
     renderEnvironment?: RenderEnvironment,
+    context?: {
+      previousElements: ReadonlyMap<string, OrderedExcalidrawElement>;
+      directlyChangedIds: ReadonlySet<string>;
+      affectedIds: ReadonlySet<string>;
+      updatedDeltas: Readonly<Record<string, Delta<ElementPartial>>>;
+    },
+    textResizedContainerIds?: ReadonlySet<string>,
   ) {
     for (const id of changed.keys()) {
       const element = scene.getNonDeletedElement(id);
       if (element && isBindableElement(element)) {
+        const prev = context?.previousElements.get(id);
+        if (
+          prev &&
+          !prev.isDeleted &&
+          !ElementsDelta.hasBindableOutlineDiff(prev, element)
+        ) {
+          const prevBoundIds = new Set(
+            (prev.boundElements ?? []).map((b) => b.id),
+          );
+          const nextBound = element.boundElements ?? [];
+
+          if (
+            ElementsDelta.hasOnlyVersionDiff(prev, element) &&
+            context?.directlyChangedIds.has(id) &&
+            !context.affectedIds.has(id)
+          ) {
+            updateBoundElements(element, scene, {
+              renderEnvironment,
+            });
+            continue;
+          }
+
+          let hasArrowNeedingRedraw = false;
+          const skippedArrows: NonDeletedExcalidrawElement[] = [];
+          for (const b of nextBound) {
+            if (b.type !== "arrow") {
+              continue;
+            }
+            const nextArrow = scene.getNonDeletedElement(b.id);
+            if (!nextArrow) {
+              continue;
+            }
+            const prevArrow = context?.previousElements.get(b.id);
+            const isAlreadyBoundLivePreservedArrow =
+              prevBoundIds.has(b.id) &&
+              prevArrow != null &&
+              !prevArrow.isDeleted &&
+              (!ElementsDelta.hasGeometryDiff(prevArrow, nextArrow) ||
+                (isElbowArrow(nextArrow) &&
+                  isArrowElement(prevArrow) &&
+                  prevArrow.startBinding?.elementId ===
+                    nextArrow.startBinding?.elementId &&
+                  prevArrow.endBinding?.elementId ===
+                    nextArrow.endBinding?.elementId));
+            const containerDelta = context?.updatedDeltas[id];
+            const isContainerUntouched =
+              containerDelta != null &&
+              prev.version === containerDelta.deleted.version &&
+              prev.versionNonce === containerDelta.deleted.versionNonce;
+            const isJointReboundLiveArrow =
+              !prevBoundIds.has(b.id) &&
+              prevArrow != null &&
+              !prevArrow.isDeleted &&
+              Boolean(context?.directlyChangedIds.has(id)) &&
+              Boolean(context?.directlyChangedIds.has(b.id)) &&
+              ElementsDelta.hasGeometryDiff(prevArrow, nextArrow) &&
+              ElementsDelta.matchesDeletedState(
+                prevArrow,
+                context?.updatedDeltas[b.id],
+              ) &&
+              (isContainerUntouched ||
+                ElementsDelta.isArrowEndpointNearBindableElement(
+                  nextArrow,
+                  element,
+                  scene.getNonDeletedElementsMap(),
+                ));
+            if (isAlreadyBoundLivePreservedArrow || isJointReboundLiveArrow) {
+              skippedArrows.push(nextArrow);
+            } else {
+              hasArrowNeedingRedraw = true;
+            }
+          }
+
+          if (!hasArrowNeedingRedraw) {
+            continue;
+          }
+
+          updateBoundElements(element, scene, {
+            simultaneouslyUpdated: skippedArrows,
+            renderEnvironment,
+          });
+          continue;
+        }
+
+        if (
+          context &&
+          prev &&
+          !prev.isDeleted &&
+          !textResizedContainerIds?.has(id) &&
+          ElementsDelta.matchesDeletedState(prev, context.updatedDeltas[id])
+        ) {
+          const prevBoundIds = new Set(
+            (prev.boundElements ?? []).map((b) => b.id),
+          );
+          const coTransformedArrows: NonDeletedExcalidrawElement[] = [];
+          for (const b of element.boundElements ?? []) {
+            if (b.type !== "arrow" || !prevBoundIds.has(b.id)) {
+              continue;
+            }
+            const prevArrow = context.previousElements.get(b.id);
+            const nextArrow = scene.getNonDeletedElement(b.id);
+            if (
+              prevArrow &&
+              !prevArrow.isDeleted &&
+              nextArrow &&
+              ElementsDelta.hasGeometryDiff(prevArrow, nextArrow) &&
+              ElementsDelta.matchesDeletedState(
+                prevArrow,
+                context.updatedDeltas[b.id],
+              )
+            ) {
+              coTransformedArrows.push(nextArrow);
+            }
+          }
+
+          if (coTransformedArrows.length > 0) {
+            updateBoundElements(element, scene, {
+              simultaneouslyUpdated: coTransformedArrows,
+              renderEnvironment,
+            });
+            continue;
+          }
+        }
+
         // TODO: with precise bindings this is quite expensive, so consider optimisation so it's only triggered when the arrow does not intersect (imprecise) element bounds
         updateBoundElements(element, scene, {
           renderEnvironment,
