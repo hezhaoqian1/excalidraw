@@ -110,7 +110,7 @@ const getCanvasPadding = (element: ExcalidrawElement) => {
     case "text":
       return element.fontSize / 2;
     case "arrow":
-      if (element.endArrowhead || element.endArrowhead) {
+      if (element.startArrowhead || element.endArrowhead) {
         return 40;
       }
       return 20;
@@ -217,7 +217,6 @@ export interface ExcalidrawElementWithCanvas {
   canvasOffsetX: number;
   canvasOffsetY: number;
   imageCrop: ExcalidrawImageElement["crop"] | null;
-  containingFrameOpacity: number;
 }
 
 const cappedElementCanvasSize = (
@@ -338,8 +337,6 @@ const generateElementCanvas = (
     zoomValue: zoom.value,
     canvasOffsetX,
     canvasOffsetY,
-    containingFrameOpacity:
-      getContainingFrame(element, elementsMap)?.opacity || 100,
     imageCrop: isImageElement(element) ? element.crop : null,
   };
 };
@@ -661,58 +658,60 @@ const drawElementOnCanvas = (
         const rtl = isRTL(element.text);
         // NOTE: `isConnected === false` rather than `!isConnected` -- a
         // non-DOM canvas (node-canvas et al) has no such property, and must
-        // not be handed to `document.body`
+        // not be handed to `ownerDocument.body`
+        const ownerBody = context.canvas.ownerDocument?.body;
         const shouldTemporarilyAttach =
-          rtl &&
-          context.canvas.isConnected === false &&
-          typeof document !== "undefined";
-        if (shouldTemporarilyAttach) {
+          rtl && context.canvas.isConnected === false && Boolean(ownerBody);
+        if (shouldTemporarilyAttach && ownerBody) {
           // to correctly render RTL text mixed with LTR, we have to append it
           // to the DOM
-          document.body.appendChild(context.canvas);
+          ownerBody.appendChild(context.canvas);
         }
-        if (typeof context.canvas.setAttribute === "function") {
-          context.canvas.setAttribute("dir", rtl ? "rtl" : "ltr");
-        }
-        withSavedContext(context, () => {
-          context.font = getFontString(element);
-          context.fillStyle = applyDarkModeFilter(
-            element.strokeColor,
-            renderConfig.theme === THEME.DARK,
-          );
-          context.textAlign = element.textAlign as CanvasTextAlign;
-
-          // Canvas does not support multiline text by default
-          const lines = element.text.replace(/\r\n?/g, "\n").split("\n");
-
-          const horizontalOffset =
-            element.textAlign === "center"
-              ? element.width / 2
-              : element.textAlign === "right"
-              ? element.width
-              : 0;
-
-          const lineHeightPx = getLineHeightInPx(
-            element.fontSize,
-            element.lineHeight,
-          );
-
-          const verticalOffset = getVerticalOffset(
-            element.fontFamily,
-            element.fontSize,
-            lineHeightPx,
-          );
-
-          for (let index = 0; index < lines.length; index++) {
-            context.fillText(
-              lines[index],
-              horizontalOffset,
-              index * lineHeightPx + verticalOffset,
-            );
+        try {
+          if (typeof context.canvas.setAttribute === "function") {
+            context.canvas.setAttribute("dir", rtl ? "rtl" : "ltr");
           }
-        });
-        if (shouldTemporarilyAttach) {
-          context.canvas.remove();
+          withSavedContext(context, () => {
+            context.font = getFontString(element);
+            context.fillStyle = applyDarkModeFilter(
+              element.strokeColor,
+              renderConfig.theme === THEME.DARK,
+            );
+            context.textAlign = element.textAlign as CanvasTextAlign;
+
+            // Canvas does not support multiline text by default
+            const lines = element.text.replace(/\r\n?/g, "\n").split("\n");
+
+            const horizontalOffset =
+              element.textAlign === "center"
+                ? element.width / 2
+                : element.textAlign === "right"
+                ? element.width
+                : 0;
+
+            const lineHeightPx = getLineHeightInPx(
+              element.fontSize,
+              element.lineHeight,
+            );
+
+            const verticalOffset = getVerticalOffset(
+              element.fontFamily,
+              element.fontSize,
+              lineHeightPx,
+            );
+
+            for (let index = 0; index < lines.length; index++) {
+              context.fillText(
+                lines[index],
+                horizontalOffset,
+                index * lineHeightPx + verticalOffset,
+              );
+            }
+          });
+        } finally {
+          if (shouldTemporarilyAttach) {
+            context.canvas.remove();
+          }
         }
       } else {
         throw new Error(`Unimplemented type ${element.type}`);
@@ -743,17 +742,13 @@ const generateElementWithCanvas = (
     !appState?.shouldCacheIgnoreZoom;
   const imageCrop = isImageElement(element) ? element.crop : null;
 
-  const containingFrameOpacity =
-    getContainingFrame(element, elementsMap)?.opacity || 100;
-
   if (
     !prevElementWithCanvas ||
     shouldRegenerateBecauseZoom ||
     prevElementWithCanvas.theme !== appState.theme ||
     prevElementWithCanvas.deviceScale !== renderConfig.scale ||
     prevElementWithCanvas.environment !== renderEnvironment ||
-    prevElementWithCanvas.imageCrop !== imageCrop ||
-    prevElementWithCanvas.containingFrameOpacity !== containingFrameOpacity
+    prevElementWithCanvas.imageCrop !== imageCrop
   ) {
     const elementWithCanvas = generateElementCanvas(
       element,
@@ -870,24 +865,31 @@ const drawElementFromCanvas = (
       context.clip("evenodd");
     }
 
-    // we translate context to element center so that rotation and scale
-    // originates from the element center
-    context.translate(cx, cy);
-
-    context.rotate(element.angle);
-
-    if (
+    const hasNonIdentityScale =
       "scale" in elementWithCanvas.element &&
-      !isPendingImageElement(element, renderConfig)
-    ) {
-      context.scale(
-        elementWithCanvas.element.scale[0],
-        elementWithCanvas.element.scale[1],
-      );
-    }
+      !isPendingImageElement(element, renderConfig) &&
+      (elementWithCanvas.element.scale[0] !== 1 ||
+        elementWithCanvas.element.scale[1] !== 1);
 
-    // revert afterwards we don't have account for it during drawing
-    context.translate(-cx, -cy);
+    if (element.angle !== 0 || hasNonIdentityScale) {
+      // we translate context to element center so that rotation and scale
+      // originates from the element center
+      context.translate(cx, cy);
+
+      if (element.angle !== 0) {
+        context.rotate(element.angle);
+      }
+
+      if (hasNonIdentityScale && "scale" in elementWithCanvas.element) {
+        context.scale(
+          elementWithCanvas.element.scale[0],
+          elementWithCanvas.element.scale[1],
+        );
+      }
+
+      // revert afterwards we don't have account for it during drawing
+      context.translate(-cx, -cy);
+    }
 
     // the blit origin, in the space the context is in here (scaled by
     // canvas scale × zoom ÷ devicePixelRatio)
@@ -1042,31 +1044,49 @@ export const renderElement = (
     !appState.selectedElementIds[element.id] &&
     !appState.hoveredElementIds[element.id];
 
-  context.save();
-  context.globalAlpha =
+  const nextAlpha =
     renderState.opacity *
     (reduceAlphaForSelection ? DEFAULT_REDUCED_GLOBAL_ALPHA : 1);
-  // Cached bitmaps apply the offset before pixel snapping. Moving it into
-  // the canvas transform first loses precision at half-device-pixel ties.
-  if (
-    (renderConfig.isExporting || isFrameLikeElement(element)) &&
-    (renderState.offset.x || renderState.offset.y)
-  ) {
-    context.translate(renderState.offset.x, renderState.offset.y);
-  }
-  try {
-    drawElement(
-      element,
-      elementsMap,
-      allElementsMap,
-      rc,
-      context,
-      renderConfig,
-      appState,
-      renderState,
-    );
-  } finally {
-    context.restore();
+
+  if (renderConfig.isExporting || isFrameLikeElement(element)) {
+    context.save();
+    context.globalAlpha = nextAlpha;
+    // Cached bitmaps apply the offset before pixel snapping. Moving it into
+    // the canvas transform first loses precision at half-device-pixel ties.
+    if (renderState.offset.x || renderState.offset.y) {
+      context.translate(renderState.offset.x, renderState.offset.y);
+    }
+    try {
+      drawElement(
+        element,
+        elementsMap,
+        allElementsMap,
+        rc,
+        context,
+        renderConfig,
+        appState,
+        renderState,
+      );
+    } finally {
+      context.restore();
+    }
+  } else {
+    const prevAlpha = context.globalAlpha;
+    context.globalAlpha = nextAlpha;
+    try {
+      drawElement(
+        element,
+        elementsMap,
+        allElementsMap,
+        rc,
+        context,
+        renderConfig,
+        appState,
+        renderState,
+      );
+    } finally {
+      context.globalAlpha = prevAlpha;
+    }
   }
 };
 
@@ -1269,91 +1289,93 @@ const drawElement = (
 
         const currentImageSmoothingStatus = context.imageSmoothingEnabled;
 
-        // see `canSnapElement` for why not during zoom gestures or at
-        // other angles
-        if (canSnapElement(element, appState)) {
-          // Disabling smoothing makes output much sharper, especially for
-          // text. Unless for non-right angles, where the aliasing is really
-          // terrible on Chromium.
-          //
-          // Note that `context.imageSmoothingQuality="high"` has almost
-          // zero effect.
-          //
-          context.imageSmoothingEnabled = false;
-        }
+        try {
+          // see `canSnapElement` for why not during zoom gestures or at
+          // other angles
+          if (canSnapElement(element, appState)) {
+            // Disabling smoothing makes output much sharper, especially for
+            // text. Unless for non-right angles, where the aliasing is really
+            // terrible on Chromium.
+            //
+            // Note that `context.imageSmoothingQuality="high"` has almost
+            // zero effect.
+            //
+            context.imageSmoothingEnabled = false;
+          }
 
-        const uncroppedElementCanvas =
-          element.id === appState.croppingElementId &&
-          isImageElement(elementWithCanvas.element) &&
-          elementWithCanvas.element.crop !== null
-            ? generateElementCanvas(
-                getUncroppedImageElement(
-                  elementWithCanvas.element,
-                  elementsMap,
-                ) as NonDeleted<ExcalidrawImageElement>,
-                allElementsMap,
-                appState.zoom,
+          const uncroppedElementCanvas =
+            element.id === appState.croppingElementId &&
+            isImageElement(elementWithCanvas.element) &&
+            elementWithCanvas.element.crop !== null
+              ? generateElementCanvas(
+                  getUncroppedImageElement(
+                    elementWithCanvas.element,
+                    elementsMap,
+                  ) as NonDeleted<ExcalidrawImageElement>,
+                  allElementsMap,
+                  appState.zoom,
+                  renderConfig,
+                  appState,
+                )
+              : null;
+
+          if (uncroppedElementCanvas) {
+            // the crop editor shows the uncropped image, faded outside the
+            // crop: one bitmap, so cropping moves only the crop's edges over it
+            // (the cropped image's own bitmap snaps to whole pixels by its own
+            // corner, shifting the image by a pixel as that corner moves)
+            withSavedContext(context, () => {
+              context.globalAlpha = 0.1;
+              drawElementFromCanvas(
+                uncroppedElementCanvas,
+                context,
                 renderConfig,
                 appState,
-              )
-            : null;
+                allElementsMap,
+                // The crop editor's uncropped preview stays at document coordinates.
+                ZERO_RENDER_OFFSET,
+              );
+            });
 
-        if (uncroppedElementCanvas) {
-          // the crop editor shows the uncropped image, faded outside the
-          // crop: one bitmap, so cropping moves only the crop's edges over it
-          // (the cropped image's own bitmap snaps to whole pixels by its own
-          // corner, shifting the image by a pixel as that corner moves)
-          withSavedContext(context, () => {
-            context.globalAlpha = 0.1;
-            drawElementFromCanvas(
-              uncroppedElementCanvas,
-              context,
-              renderConfig,
-              appState,
+            const [x1, y1, x2, y2] = getElementAbsoluteCoords(
+              elementWithCanvas.element,
               allElementsMap,
-              // The crop editor's uncropped preview stays at document coordinates.
-              ZERO_RENDER_OFFSET,
             );
-          });
-
-          const [x1, y1, x2, y2] = getElementAbsoluteCoords(
-            elementWithCanvas.element,
-            allElementsMap,
-          );
-          withSavedContext(context, () => {
-            // (built in the element's rotated box: save/restore leaves the path)
-            context.save();
-            context.translate(
-              (x1 + x2) / 2 + renderState.offset.x + appState.scrollX,
-              (y1 + y2) / 2 + renderState.offset.y + appState.scrollY,
-            );
-            context.rotate(elementWithCanvas.element.angle);
-            context.beginPath();
-            context.rect((x1 - x2) / 2, (y1 - y2) / 2, x2 - x1, y2 - y1);
-            context.restore();
-            context.clip();
+            withSavedContext(context, () => {
+              // (built in the element's rotated box: save/restore leaves the path)
+              context.save();
+              context.translate(
+                (x1 + x2) / 2 + renderState.offset.x + appState.scrollX,
+                (y1 + y2) / 2 + renderState.offset.y + appState.scrollY,
+              );
+              context.rotate(elementWithCanvas.element.angle);
+              context.beginPath();
+              context.rect((x1 - x2) / 2, (y1 - y2) / 2, x2 - x1, y2 - y1);
+              context.restore();
+              context.clip();
+              drawElementFromCanvas(
+                uncroppedElementCanvas,
+                context,
+                renderConfig,
+                appState,
+                allElementsMap,
+                renderState.offset,
+              );
+            });
+          } else {
             drawElementFromCanvas(
-              uncroppedElementCanvas,
+              elementWithCanvas,
               context,
               renderConfig,
               appState,
               allElementsMap,
               renderState.offset,
             );
-          });
-        } else {
-          drawElementFromCanvas(
-            elementWithCanvas,
-            context,
-            renderConfig,
-            appState,
-            allElementsMap,
-            renderState.offset,
-          );
+          }
+        } finally {
+          // reset
+          context.imageSmoothingEnabled = currentImageSmoothingStatus;
         }
-
-        // reset
-        context.imageSmoothingEnabled = currentImageSmoothingStatus;
       }
       break;
     }

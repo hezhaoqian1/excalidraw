@@ -24,7 +24,6 @@ import {
   getRenderElementWithPositionOverride,
   resolveElementRenderState,
   renderElement,
-  withSavedContext,
 } from "@excalidraw/element";
 
 import { getRenderEnvironment } from "@excalidraw/element/renderEnvironment";
@@ -399,23 +398,23 @@ const _renderStaticScene = ({
 
   const groupsToBeAddedToFrame = new Set<string>();
 
-  visibleElements.forEach((element) => {
-    if (
-      element.groupIds.length > 0 &&
-      appState.frameToHighlight &&
-      appState.selectedElementIds[element.id] &&
-      (elementOverlapsWithFrame(
-        element,
-        appState.frameToHighlight,
-        elementsMap,
-      ) ||
-        element.groupIds.find((groupId) => groupsToBeAddedToFrame.has(groupId)))
-    ) {
-      element.groupIds.forEach((groupId) =>
-        groupsToBeAddedToFrame.add(groupId),
-      );
-    }
-  });
+  if (appState.frameToHighlight) {
+    const highlightedFrame = appState.frameToHighlight;
+    visibleElements.forEach((element) => {
+      if (
+        element.groupIds.length > 0 &&
+        appState.selectedElementIds[element.id] &&
+        (elementOverlapsWithFrame(element, highlightedFrame, elementsMap) ||
+          element.groupIds.find((groupId) =>
+            groupsToBeAddedToFrame.has(groupId),
+          ))
+      ) {
+        element.groupIds.forEach((groupId) =>
+          groupsToBeAddedToFrame.add(groupId),
+        );
+      }
+    });
+  }
 
   const inFrameGroupsMap = new Map<string, boolean>();
 
@@ -430,18 +429,18 @@ const _renderStaticScene = ({
   const clipElementToFrame = (
     element: NonDeletedExcalidrawElement,
     renderState: ElementRenderState,
-  ) => {
+  ): boolean => {
     if (
       !(element.frameId || appState.frameToHighlight?.id) ||
       !appState.frameRendering.enabled ||
       !appState.frameRendering.clip ||
       !isFrameClippable(element, elementsMap)
     ) {
-      return;
+      return false;
     }
     const targetFrame = getTargetFrame(element, elementsMap, appState);
     if (!targetFrame) {
-      return;
+      return false;
     }
     const frameState = getRenderState(targetFrame);
     const frame = getRenderElementWithPositionOverride(
@@ -461,53 +460,129 @@ const _renderStaticScene = ({
         inFrameGroupsMap,
       )
     ) {
-      frameClip(frame, context, renderConfig, appState);
+      context.save();
+      try {
+        frameClip(frame, context, renderConfig, appState);
+      } catch (error) {
+        context.restore();
+        throw error;
+      }
+      return true;
     }
+    return false;
   };
 
-  // Paint visible elements
-  visibleElements
-    .filter((el) => !isIframeLikeElement(el))
-    .forEach((element) => {
+  // Paint visible elements (collecting iframe-like elements in the same pass)
+  const iframeElements: NonDeletedExcalidrawElement[] = [];
+  for (const element of visibleElements) {
+    if (isIframeLikeElement(element)) {
+      iframeElements.push(element);
+      continue;
+    }
+    try {
+      if (
+        isTextElement(element) &&
+        element.containerId &&
+        elementsMap.has(element.containerId)
+      ) {
+        // will be rendered with the container
+        continue;
+      }
+
+      const boundTextElement = getBoundTextElement(element, elementsMap);
+
+      const renderState = getRenderState(element);
+      const didClip = clipElementToFrame(element, renderState);
       try {
-        if (
-          isTextElement(element) &&
-          element.containerId &&
-          elementsMap.has(element.containerId)
-        ) {
-          // will be rendered with the container
-          return;
-        }
+        renderElement(
+          element,
+          elementsMap,
+          allElementsMap,
+          rc,
+          context,
+          renderConfig,
+          appState,
+          renderState,
+        );
 
-        const boundTextElement = getBoundTextElement(element, elementsMap);
-
-        const renderState = getRenderState(element);
-        withSavedContext(context, () => {
-          clipElementToFrame(element, renderState);
+        if (boundTextElement) {
           renderElement(
-            element,
+            boundTextElement,
             elementsMap,
             allElementsMap,
             rc,
             context,
             renderConfig,
             appState,
-            renderState,
           );
+        }
+      } finally {
+        if (didClip) {
+          context.restore();
+        }
+      }
 
-          if (boundTextElement) {
-            renderElement(
-              boundTextElement,
-              elementsMap,
-              allElementsMap,
-              rc,
-              context,
-              renderConfig,
-              appState,
-            );
-          }
-        });
+      if (!isExporting && renderConfig.renderLinks !== false) {
+        renderLinkIcon(
+          element,
+          context,
+          appState,
+          elementsMap,
+          renderState,
+          scale,
+          getRenderEnvironment(renderConfig.renderEnvironment),
+        );
+      }
+    } catch (error) {
+      logElementRenderError(error, element);
+    }
+  }
 
+  // render embeddables on top
+  for (const element of iframeElements) {
+    try {
+      const renderState = getRenderState(element);
+      const didClip = clipElementToFrame(element, renderState);
+      try {
+        renderElement(
+          element,
+          elementsMap,
+          allElementsMap,
+          rc,
+          context,
+          renderConfig,
+          appState,
+          renderState,
+        );
+
+        if (
+          isIframeLikeElement(element) &&
+          (isExporting ||
+            (isEmbeddableElement(element) &&
+              renderConfig.embedsValidationStatus.get(element.id) !== true)) &&
+          element.width &&
+          element.height
+        ) {
+          const label = {
+            ...createPlaceholderEmbeddableLabel(
+              element,
+              renderConfig.renderEnvironment,
+            ),
+            // Synthetic visual: resolve overrides and frame opacity through
+            // its owner, without creating another animation target.
+            id: element.id,
+            frameId: element.frameId,
+          };
+          renderElement(
+            label,
+            elementsMap,
+            allElementsMap,
+            rc,
+            context,
+            renderConfig,
+            appState,
+          );
+        }
         if (!isExporting && renderConfig.renderLinks !== false) {
           renderLinkIcon(
             element,
@@ -519,75 +594,15 @@ const _renderStaticScene = ({
             getRenderEnvironment(renderConfig.renderEnvironment),
           );
         }
-      } catch (error: any) {
-        logElementRenderError(error, element);
+      } finally {
+        if (didClip) {
+          context.restore();
+        }
       }
-    });
-
-  // render embeddables on top
-  visibleElements
-    .filter((el) => isIframeLikeElement(el))
-    .forEach((element) => {
-      try {
-        const renderState = getRenderState(element);
-        withSavedContext(context, () => {
-          clipElementToFrame(element, renderState);
-          renderElement(
-            element,
-            elementsMap,
-            allElementsMap,
-            rc,
-            context,
-            renderConfig,
-            appState,
-            renderState,
-          );
-
-          if (
-            isIframeLikeElement(element) &&
-            (isExporting ||
-              (isEmbeddableElement(element) &&
-                renderConfig.embedsValidationStatus.get(element.id) !==
-                  true)) &&
-            element.width &&
-            element.height
-          ) {
-            const label = {
-              ...createPlaceholderEmbeddableLabel(
-                element,
-                renderConfig.renderEnvironment,
-              ),
-              // Synthetic visual: resolve overrides and frame opacity through
-              // its owner, without creating another animation target.
-              id: element.id,
-              frameId: element.frameId,
-            };
-            renderElement(
-              label,
-              elementsMap,
-              allElementsMap,
-              rc,
-              context,
-              renderConfig,
-              appState,
-            );
-          }
-          if (!isExporting && renderConfig.renderLinks !== false) {
-            renderLinkIcon(
-              element,
-              context,
-              appState,
-              elementsMap,
-              renderState,
-              scale,
-              getRenderEnvironment(renderConfig.renderEnvironment),
-            );
-          }
-        });
-      } catch (error: any) {
-        logElementRenderError(error, element);
-      }
-    });
+    } catch (error) {
+      logElementRenderError(error, element);
+    }
+  }
 
   // render pending nodes for flowcharts
   renderConfig.pendingFlowchartNodes?.forEach((element) => {
