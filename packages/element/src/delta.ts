@@ -2,6 +2,7 @@ import {
   arrayToMap,
   arrayToObject,
   assertNever,
+  getSizeFromPoints,
   isDevEnv,
   isShallowEqual,
   isTestEnv,
@@ -50,6 +51,8 @@ import {
   isArrowElement,
   isBindableElement,
   isBoundToContainer,
+  isFreeDrawElement,
+  isLinearElement,
   isTextElement,
 } from "./typeChecks";
 
@@ -1811,6 +1814,23 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     if (!flags.containsZindexDifference) {
       flags.containsZindexDifference =
         delta.deleted.index !== delta.inserted.index;
+    }
+
+    if (isLinearElement(element) || isFreeDrawElement(element)) {
+      const nextPoints = (
+        directlyApplicablePartial as ElementPartial<
+          ExcalidrawFreeDrawElement | ExcalidrawLinearElement
+        >
+      ).points;
+      if (Array.isArray(nextPoints) && nextPoints.length > 0) {
+        const { width, height } = getSizeFromPoints(nextPoints);
+        if (directlyApplicablePartial.width === undefined) {
+          directlyApplicablePartial.width = width;
+        }
+        if (directlyApplicablePartial.height === undefined) {
+          directlyApplicablePartial.height = height;
+        }
+      }
     }
 
     return newElementWith(element, directlyApplicablePartial, true);
