@@ -1,6 +1,7 @@
-import { isPoint, pointDistance, pointFrom, pointFromVector } from "./point";
-import { vector, vectorNormal, vectorNormalize, vectorScale } from "./vector";
 import { LegendreGaussN24CValues, LegendreGaussN24TValues } from "./constants";
+import { isPoint, pointDistance, pointFrom, pointFromVector } from "./point";
+import { isFiniteNumber, PRECISION } from "./utils";
+import { vector, vectorNormal, vectorNormalize, vectorScale } from "./vector";
 
 import type { Curve, GlobalPoint, LineSegment, LocalPoint } from "./types";
 
@@ -21,97 +22,6 @@ export function curve<Point extends GlobalPoint | LocalPoint>(
   return [a, b, c, d] as Curve<Point>;
 }
 
-function solveWithAnalyticalJacobian<Point extends GlobalPoint | LocalPoint>(
-  curve: Curve<Point>,
-  lineSegment: LineSegment<Point>,
-  t0: number,
-  s0: number,
-  tolerance: number = 1e-3,
-  iterLimit: number = 10,
-): number[] | null {
-  let error = Infinity;
-  let iter = 0;
-
-  while (error >= tolerance) {
-    if (iter >= iterLimit) {
-      return null;
-    }
-
-    // Compute bezier point at parameter t0
-    const bt = 1 - t0;
-    const bt2 = bt * bt;
-    const bt3 = bt2 * bt;
-    const t0_2 = t0 * t0;
-    const t0_3 = t0_2 * t0;
-
-    const bezierX =
-      bt3 * curve[0][0] +
-      3 * bt2 * t0 * curve[1][0] +
-      3 * bt * t0_2 * curve[2][0] +
-      t0_3 * curve[3][0];
-    const bezierY =
-      bt3 * curve[0][1] +
-      3 * bt2 * t0 * curve[1][1] +
-      3 * bt * t0_2 * curve[2][1] +
-      t0_3 * curve[3][1];
-
-    // Compute line point at parameter s0
-    const lineX =
-      lineSegment[0][0] + s0 * (lineSegment[1][0] - lineSegment[0][0]);
-    const lineY =
-      lineSegment[0][1] + s0 * (lineSegment[1][1] - lineSegment[0][1]);
-
-    // Function values
-    const fx = bezierX - lineX;
-    const fy = bezierY - lineY;
-
-    error = Math.abs(fx) + Math.abs(fy);
-
-    if (error < tolerance) {
-      break;
-    }
-
-    // Analytical derivatives
-    const dfx_dt =
-      -3 * bt2 * curve[0][0] +
-      3 * bt2 * curve[1][0] -
-      6 * bt * t0 * curve[1][0] -
-      3 * t0_2 * curve[2][0] +
-      6 * bt * t0 * curve[2][0] +
-      3 * t0_2 * curve[3][0];
-
-    const dfy_dt =
-      -3 * bt2 * curve[0][1] +
-      3 * bt2 * curve[1][1] -
-      6 * bt * t0 * curve[1][1] -
-      3 * t0_2 * curve[2][1] +
-      6 * bt * t0 * curve[2][1] +
-      3 * t0_2 * curve[3][1];
-
-    // Line derivatives
-    const dfx_ds = -(lineSegment[1][0] - lineSegment[0][0]);
-    const dfy_ds = -(lineSegment[1][1] - lineSegment[0][1]);
-
-    // Jacobian determinant
-    const det = dfx_dt * dfy_ds - dfx_ds * dfy_dt;
-
-    if (Math.abs(det) < 1e-12) {
-      return null;
-    }
-
-    // Newton step
-    const invDet = 1 / det;
-    const dt = invDet * (dfy_ds * -fx - dfx_ds * -fy);
-    const ds = invDet * (-dfy_dt * -fx + dfx_dt * -fy);
-
-    t0 += dt;
-    s0 += ds;
-    iter += 1;
-  }
-
-  return [t0, s0];
-}
-
 export const bezierEquation = <Point extends GlobalPoint | LocalPoint>(
   c: Curve<Point>,
   t: number,
@@ -127,43 +37,212 @@ export const bezierEquation = <Point extends GlobalPoint | LocalPoint>(
       t ** 3 * c[3][1],
   );
 
-const initial_guesses: [number, number][] = [
-  [0.5, 0],
-  [0.2, 0],
-  [0.8, 0],
-];
+/**
+ * Finds all real roots of `a * t^2 + b * t + c = 0` strictly inside `(0, 1)`,
+ * sorted ascending, using scale normalization and the cancellation-free
+ * Citardauq formula.
+ */
+const solveQuadraticInOpenUnitInterval = (
+  a: number,
+  b: number,
+  c: number,
+): number[] => {
+  const maxCoeff = Math.max(Math.abs(a), Math.abs(b), Math.abs(c));
+  if (!isFiniteNumber(maxCoeff) || maxCoeff === 0) {
+    return [];
+  }
+  a /= maxCoeff;
+  b /= maxCoeff;
+  c /= maxCoeff;
 
-const calculate = <Point extends GlobalPoint | LocalPoint>(
-  [t0, s0]: [number, number],
-  l: LineSegment<Point>,
-  c: Curve<Point>,
-  tolerance: number = 1e-2,
-  iterLimit: number = 4,
-) => {
-  const solution = solveWithAnalyticalJacobian(
-    c,
-    l,
-    t0,
-    s0,
-    tolerance,
-    iterLimit,
-  );
-
-  if (!solution) {
-    return null;
+  const roots: number[] = [];
+  if (Math.abs(a) < 1e-14) {
+    if (Math.abs(b) >= 1e-14) {
+      const t = -c / b;
+      if (isFiniteNumber(t) && t > 0 && t < 1) {
+        roots.push(t);
+      }
+    }
+    return roots;
   }
 
-  const [t, s] = solution;
-
-  if (t < 0 || t > 1 || s < 0 || s > 1) {
-    return null;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) {
+    if (disc >= -1e-12) {
+      const t = -b / (2 * a);
+      if (isFiniteNumber(t) && t > 0 && t < 1) {
+        roots.push(t);
+      }
+    }
+    return roots;
   }
 
-  return bezierEquation(c, t);
+  const sqrtDisc = Math.sqrt(disc);
+  const q = -0.5 * (b + (b >= 0 ? sqrtDisc : -sqrtDisc));
+  if (q !== 0) {
+    const t1 = q / a;
+    const t2 = c / q;
+    if (isFiniteNumber(t1) && t1 > 0 && t1 < 1) {
+      roots.push(t1);
+    }
+    if (isFiniteNumber(t2) && t2 > 0 && t2 < 1 && Math.abs(t2 - t1) > 1e-12) {
+      roots.push(t2);
+    }
+  }
+
+  roots.sort((u, v) => u - v);
+  return roots;
 };
 
 /**
- * Computes the intersection between a cubic spline and a line segment.
+ * Finds the unique root of a monotonic function on `[lo, hi]` with opposite
+ * signs at the endpoints using safeguarded Newton-Bisection.
+ */
+const findMonotonicRoot = (
+  lo: number,
+  hi: number,
+  fLo: number,
+  evalY: (t: number) => number,
+  evalDY: (t: number) => number,
+): number => {
+  let a = lo;
+  let b = hi;
+  let fa = fLo;
+  let t = (a + b) / 2;
+
+  for (let iter = 0; iter < 60; iter++) {
+    const ft = evalY(t);
+    if (ft === 0 || b - a <= 1e-15) {
+      return t;
+    }
+
+    if ((fa < 0 && ft < 0) || (fa > 0 && ft > 0)) {
+      a = t;
+      fa = ft;
+    } else {
+      b = t;
+    }
+
+    const dft = evalDY(t);
+    if (dft !== 0 && isFiniteNumber(dft)) {
+      const next = t - ft / dft;
+      if (next > a && next < b) {
+        t = next;
+        continue;
+      }
+    }
+    t = (a + b) / 2;
+  }
+
+  return (a + b) / 2;
+};
+
+/**
+ * 2D analytical-Jacobian Newton pass used to preserve exact single-root
+ * numeric compatibility with legacy callers when it converges tightly within
+ * `tolerance` inside `[0, 1] x [0, 1]`.
+ */
+const solveSingleRootNewton = <Point extends GlobalPoint | LocalPoint>(
+  c: Curve<Point>,
+  l: LineSegment<Point>,
+  t0: number,
+  s0: number,
+  tolerance: number,
+  iterLimit: number,
+): [number, number] | null => {
+  let error = Infinity;
+  let iter = 0;
+
+  while (error >= tolerance) {
+    if (iter >= iterLimit) {
+      return null;
+    }
+
+    const bt = 1 - t0;
+    const bt2 = bt * bt;
+    const bt3 = bt2 * bt;
+    const t0_2 = t0 * t0;
+    const t0_3 = t0_2 * t0;
+
+    const bezierX =
+      bt3 * c[0][0] +
+      3 * bt2 * t0 * c[1][0] +
+      3 * bt * t0_2 * c[2][0] +
+      t0_3 * c[3][0];
+    const bezierY =
+      bt3 * c[0][1] +
+      3 * bt2 * t0 * c[1][1] +
+      3 * bt * t0_2 * c[2][1] +
+      t0_3 * c[3][1];
+
+    const lineX = l[0][0] + s0 * (l[1][0] - l[0][0]);
+    const lineY = l[0][1] + s0 * (l[1][1] - l[0][1]);
+
+    const fx = bezierX - lineX;
+    const fy = bezierY - lineY;
+
+    error = Math.abs(fx) + Math.abs(fy);
+
+    if (!isFiniteNumber(error)) {
+      return null;
+    }
+
+    if (error < tolerance) {
+      break;
+    }
+
+    const dfx_dt =
+      -3 * bt2 * c[0][0] +
+      3 * bt2 * c[1][0] -
+      6 * bt * t0 * c[1][0] -
+      3 * t0_2 * c[2][0] +
+      6 * bt * t0 * c[2][0] +
+      3 * t0_2 * c[3][0];
+
+    const dfy_dt =
+      -3 * bt2 * c[0][1] +
+      3 * bt2 * c[1][1] -
+      6 * bt * t0 * c[1][1] -
+      3 * t0_2 * c[2][1] +
+      6 * bt * t0 * c[2][1] +
+      3 * t0_2 * c[3][1];
+
+    const dfx_ds = -(l[1][0] - l[0][0]);
+    const dfy_ds = -(l[1][1] - l[0][1]);
+
+    const det = dfx_dt * dfy_ds - dfx_ds * dfy_dt;
+
+    if (!isFiniteNumber(det) || Math.abs(det) < 1e-12) {
+      return null;
+    }
+
+    const invDet = 1 / det;
+    const dt = invDet * (dfy_ds * -fx - dfx_ds * -fy);
+    const ds = invDet * (-dfy_dt * -fx + dfx_dt * -fy);
+
+    t0 += dt;
+    s0 += ds;
+    iter += 1;
+  }
+
+  if (
+    !isFiniteNumber(t0) ||
+    !isFiniteNumber(s0) ||
+    t0 < 0 ||
+    t0 > 1 ||
+    s0 < 0 ||
+    s0 > 1
+  ) {
+    return null;
+  }
+
+  return [t0, s0];
+};
+
+/**
+ * Computes all intersections between a cubic Bezier curve and a line segment
+ * by aligning the segment along the X axis and analytically partitioning the
+ * cubic polynomial `y(t) = 0` at its critical points.
  */
 export function curveIntersectLineSegment<
   Point extends GlobalPoint | LocalPoint,
@@ -175,40 +254,228 @@ export function curveIntersectLineSegment<
     iterLimit?: number;
   },
 ): Point[] {
-  let solution = calculate(
-    initial_guesses[0],
-    l,
-    c,
-    opts?.tolerance,
-    opts?.iterLimit,
-  );
-  if (solution) {
-    return [solution];
+  const [p0, p1, p2, p3] = c;
+  const [s0, s1] = l;
+
+  if (
+    !isFiniteNumber(p0[0]) ||
+    !isFiniteNumber(p0[1]) ||
+    !isFiniteNumber(p1[0]) ||
+    !isFiniteNumber(p1[1]) ||
+    !isFiniteNumber(p2[0]) ||
+    !isFiniteNumber(p2[1]) ||
+    !isFiniteNumber(p3[0]) ||
+    !isFiniteNumber(p3[1]) ||
+    !isFiniteNumber(s0[0]) ||
+    !isFiniteNumber(s0[1]) ||
+    !isFiniteNumber(s1[0]) ||
+    !isFiniteNumber(s1[1])
+  ) {
+    return [];
   }
 
-  solution = calculate(
-    initial_guesses[1],
-    l,
-    c,
-    opts?.tolerance,
-    opts?.iterLimit,
-  );
-  if (solution) {
-    return [solution];
+  const dx = s1[0] - s0[0];
+  const dy = s1[1] - s0[1];
+  const L = Math.hypot(dx, dy);
+
+  if (!isFiniteNumber(L)) {
+    return [];
   }
 
-  solution = calculate(
-    initial_guesses[2],
-    l,
-    c,
-    opts?.tolerance,
-    opts?.iterLimit,
-  );
-  if (solution) {
-    return [solution];
+  if (L === 0) {
+    const tol =
+      opts?.tolerance !== undefined &&
+      isFiniteNumber(opts.tolerance) &&
+      opts.tolerance > 0
+        ? opts.tolerance
+        : PRECISION;
+    return curvePointDistance(c, s0, 1e-6) <= tol
+      ? [pointFrom<Point>(s0[0], s0[1])]
+      : [];
   }
 
-  return [];
+  const ux = dx / L;
+  const uy = dy / L;
+
+  const toLocalX = (p: Point) => (p[0] - s0[0]) * ux + (p[1] - s0[1]) * uy;
+  const toLocalY = (p: Point) => -(p[0] - s0[0]) * uy + (p[1] - s0[1]) * ux;
+
+  const x0 = toLocalX(p0);
+  const x1 = toLocalX(p1);
+  const x2 = toLocalX(p2);
+  const x3 = toLocalX(p3);
+
+  const y0 = toLocalY(p0);
+  const y1 = toLocalY(p1);
+  const y2 = toLocalY(p2);
+  const y3 = toLocalY(p3);
+
+  const maxY = Math.max(Math.abs(y0), Math.abs(y1), Math.abs(y2), Math.abs(y3));
+  const scale = Math.max(L, maxY);
+
+  if (
+    !isFiniteNumber(x0) ||
+    !isFiniteNumber(x1) ||
+    !isFiniteNumber(x2) ||
+    !isFiniteNumber(x3) ||
+    !isFiniteNumber(y0) ||
+    !isFiniteNumber(y1) ||
+    !isFiniteNumber(y2) ||
+    !isFiniteNumber(y3) ||
+    !isFiniteNumber(maxY) ||
+    !isFiniteNumber(scale)
+  ) {
+    return [];
+  }
+
+  const xTol = 1e-10 * scale;
+
+  if (maxY <= 1e-12 * L) {
+    const isPointCurve =
+      p0[0] === p1[0] &&
+      p0[1] === p1[1] &&
+      p0[0] === p2[0] &&
+      p0[1] === p2[1] &&
+      p0[0] === p3[0] &&
+      p0[1] === p3[1];
+    if (isPointCurve && x0 >= -xTol && x0 <= L + xTol) {
+      return [pointFrom<Point>(p0[0], p0[1])];
+    }
+    return [];
+  }
+
+  const evalX = (t: number) => {
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const t2 = t * t;
+    return mt2 * mt * x0 + 3 * mt2 * t * x1 + 3 * mt * t2 * x2 + t2 * t * x3;
+  };
+
+  const evalY = (t: number) => {
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const t2 = t * t;
+    return mt2 * mt * y0 + 3 * mt2 * t * y1 + 3 * mt * t2 * y2 + t2 * t * y3;
+  };
+
+  const evalDY = (t: number) => {
+    const mt = 1 - t;
+    return (
+      3 * (mt * mt * (y1 - y0) + 2 * mt * t * (y2 - y1) + t * t * (y3 - y2))
+    );
+  };
+
+  const qa = y3 - 3 * y2 + 3 * y1 - y0;
+  const qb = 2 * (y2 - 2 * y1 + y0);
+  const qc = y1 - y0;
+  const criticalPoints = solveQuadraticInOpenUnitInterval(qa, qb, qc);
+
+  const partition = [0, ...criticalPoints, 1];
+  const ys = partition.map(evalY);
+  const yTol = 1e-10 * scale;
+
+  const hasSignChange = new Array<boolean>(partition.length - 1);
+  for (let i = 0; i < partition.length - 1; i++) {
+    hasSignChange[i] =
+      (ys[i] < 0 && ys[i + 1] > 0) || (ys[i] > 0 && ys[i + 1] < 0);
+  }
+
+  const candidateRoots: number[] = [];
+
+  for (let i = 0; i < partition.length; i++) {
+    const adjacentSignChange =
+      (i > 0 && hasSignChange[i - 1]) ||
+      (i < hasSignChange.length && hasSignChange[i]);
+    if (ys[i] === 0 || (Math.abs(ys[i]) <= yTol && !adjacentSignChange)) {
+      candidateRoots.push(partition[i]);
+    }
+  }
+
+  for (let i = 0; i < partition.length - 1; i++) {
+    if (hasSignChange[i]) {
+      candidateRoots.push(
+        findMonotonicRoot(partition[i], partition[i + 1], ys[i], evalY, evalDY),
+      );
+    }
+  }
+
+  if (candidateRoots.length === 0) {
+    return [];
+  }
+
+  candidateRoots.sort((u, v) => u - v);
+
+  // Deduplicate close roots, preferring the candidate with smaller |y(t)|
+  const uniqueRoots: number[] = [];
+  const tTol = 1e-6;
+  for (const t of candidateRoots) {
+    if (
+      uniqueRoots.length > 0 &&
+      Math.abs(t - uniqueRoots[uniqueRoots.length - 1]) <= tTol
+    ) {
+      if (
+        Math.abs(evalY(t)) <
+        Math.abs(evalY(uniqueRoots[uniqueRoots.length - 1]))
+      ) {
+        uniqueRoots[uniqueRoots.length - 1] = t;
+      }
+    } else {
+      uniqueRoots.push(t);
+    }
+  }
+
+  const intersections: Point[] = [];
+  for (const t of uniqueRoots) {
+    const xt = evalX(t);
+    if (xt >= -xTol && xt <= L + xTol) {
+      const pt = bezierEquation(c, t);
+      if (isFiniteNumber(pt[0]) && isFiniteNumber(pt[1])) {
+        intersections.push(
+          pointFrom<Point>(pt[0] === 0 ? 0 : pt[0], pt[1] === 0 ? 0 : pt[1]),
+        );
+      }
+    }
+  }
+
+  if (intersections.length === 1 && scale >= 1) {
+    const newtonTol =
+      opts?.tolerance !== undefined &&
+      isFiniteNumber(opts.tolerance) &&
+      opts.tolerance > 0
+        ? Math.min(opts.tolerance, 1e-4)
+        : 1e-4;
+    const newtonIterLimit =
+      opts?.iterLimit !== undefined &&
+      isFiniteNumber(opts.iterLimit) &&
+      opts.iterLimit > 0
+        ? Math.min(Math.floor(opts.iterLimit), 20)
+        : 4;
+    const maxNewtonDrift = Math.min(newtonTol * 10, 1e-3 * scale);
+    for (const tGuess of [0.5, 0.2, 0.8]) {
+      const newtonSol = solveSingleRootNewton(
+        c,
+        l,
+        tGuess,
+        0,
+        newtonTol,
+        newtonIterLimit,
+      );
+      if (newtonSol) {
+        const pt = bezierEquation(c, newtonSol[0]);
+        if (
+          isFiniteNumber(pt[0]) &&
+          isFiniteNumber(pt[1]) &&
+          pointDistance(pt, intersections[0]) <= maxNewtonDrift
+        ) {
+          return [
+            pointFrom<Point>(pt[0] === 0 ? 0 : pt[0], pt[1] === 0 ? 0 : pt[1]),
+          ];
+        }
+      }
+    }
+  }
+
+  return intersections;
 }
 
 /**
@@ -225,19 +492,22 @@ export function curveClosestParameter<Point extends GlobalPoint | LocalPoint>(
   p: Point,
   tolerance: number = 1e-3,
 ): number {
-  const localMinimum = (
-    min: number,
-    max: number,
-    f: (t: number) => number,
-    e: number = tolerance,
-  ) => {
+  const e =
+    Number.isFinite(tolerance) && tolerance > 0
+      ? Math.max(tolerance, 1e-9)
+      : 1e-4;
+
+  const distAt = (t: number) => pointDistance(p, bezierEquation(c, t));
+
+  const localMinimum = (min: number, max: number) => {
     let m = min;
     let n = max;
-    let k;
+    let k: number | undefined;
+    const maxIterations = 64;
 
-    while (n - m > e) {
+    for (let iter = 0; iter < maxIterations && n - m > e; iter++) {
       k = (n + m) / 2;
-      if (f(k - e) < f(k + e)) {
+      if (distAt(Math.max(0, k - e)) < distAt(Math.min(1, k + e))) {
         n = k;
       } else {
         m = k;
@@ -248,22 +518,50 @@ export function curveClosestParameter<Point extends GlobalPoint | LocalPoint>(
   };
 
   const maxSteps = 30;
+  const dists = new Array<number>(maxSteps + 1);
   let closestStep = 0;
-  for (let min = Infinity, step = 0; step <= maxSteps; step++) {
-    const d = pointDistance(p, bezierEquation(c, step / maxSteps));
-    if (d < min) {
-      min = d;
+  let minDist = Infinity;
+
+  for (let step = 0; step <= maxSteps; step++) {
+    const d = distAt(step / maxSteps);
+    dists[step] = d;
+    if (d < minDist) {
+      minDist = d;
       closestStep = step;
     }
   }
 
-  const t0 = Math.max((closestStep - 1) / maxSteps, 0);
-  const t1 = Math.min((closestStep + 1) / maxSteps, 1);
-  const param = localMinimum(t0, t1, (t) =>
-    pointDistance(p, bezierEquation(c, t)),
-  );
+  const refineStep = (step: number): number => {
+    const t0 = Math.max((step - 1) / maxSteps, 0);
+    const t1 = Math.min((step + 1) / maxSteps, 1);
+    return localMinimum(t0, t1) ?? step / maxSteps;
+  };
 
-  return param ?? closestStep / maxSteps;
+  let bestT = refineStep(closestStep);
+  let bestDist = distAt(bestT);
+
+  for (let step = 0; step <= maxSteps; step++) {
+    if (step === closestStep) {
+      continue;
+    }
+    const isLocalMin =
+      step === 0 ||
+      step === maxSteps ||
+      (dists[step] <= dists[step - 1] &&
+        dists[step] <= dists[step + 1] &&
+        (dists[step] < dists[step - 1] || dists[step] < dists[step + 1]));
+    if (!isLocalMin) {
+      continue;
+    }
+    const candidateT = refineStep(step);
+    const candidateDist = distAt(candidateT);
+    if (candidateDist < bestDist) {
+      bestDist = candidateDist;
+      bestT = candidateT;
+    }
+  }
+
+  return bestT;
 }
 
 /**
