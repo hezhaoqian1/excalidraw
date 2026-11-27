@@ -14,7 +14,6 @@ import type {
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
   NonDeleted,
-  NonDeletedExcalidrawElement,
   Ordered,
   OrderedExcalidrawElement,
   SceneElementsMap,
@@ -42,6 +41,7 @@ import {
   bindingProperties,
   updateBoundElements,
 } from "./binding";
+import { deepCopyElement } from "./duplicate";
 import { LinearElementEditor } from "./linearElementEditor";
 import { mutateElement, newElementWith } from "./mutateElement";
 import { getBoundTextElementId, redrawTextBoundingBox } from "./textElement";
@@ -998,9 +998,9 @@ export class AppStateDelta implements DeltaContainer<AppState> {
       if (isTestEnv() || isDevEnv()) {
         throw e;
       }
-    } finally {
-      return [deleted, inserted];
     }
+
+    return [deleted, inserted];
   }
 
   private static orderAppStateKeys(partial: Partial<ObservedAppState>) {
@@ -1213,7 +1213,7 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       if (!prevElement) {
         const deleted = {
           isDeleted: true,
-          version: nextElement.version - 1,
+          version: Math.max(0, nextElement.version - 1),
           versionNonce: randomInteger(),
         } as ElementPartial;
 
@@ -1465,11 +1465,18 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       // assertion after the redraw verifies the set is complete.
       const idsToCheck = new Set(changedElements.keys());
       // Unchanged elements are shared between `elements` and `nextElements`,
-      // and layout mutates them in place — their "before" must be a shallow
-      // copy taken now. Changed elements already have a fresh instance in
-      // `nextElements`, so the instance in `elements` is their "before" as
-      // is. Only `idsToCheck` is saved; the whole scene is never copied.
+      // and layout mutates them in place — isolate them with a deep copy in
+      // `nextElements` so caller-owned `elements` are never mutated, then
+      // restore untouched clones after redraw to avoid spurious diffs.
       const previousElements = new Map<string, OrderedExcalidrawElement>();
+      const clonedBeforeRedraw = new Map<
+        string,
+        {
+          previous: OrderedExcalidrawElement;
+          isolatedNext: OrderedExcalidrawElement;
+          versionBefore: number;
+        }
+      >();
       for (const id of idsToCheck) {
         const previous = elements.get(id);
         const next = nextElements.get(id);
@@ -1484,10 +1491,16 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
           }
         }
         if (previous) {
-          previousElements.set(
-            id,
-            previous === next ? { ...previous } : previous,
-          );
+          if (previous === next) {
+            const isolatedNext = deepCopyElement(previous);
+            nextElements.set(id, isolatedNext);
+            clonedBeforeRedraw.set(id, {
+              previous,
+              isolatedNext,
+              versionBefore: previous.version,
+            });
+          }
+          previousElements.set(id, previous);
         }
       }
 
@@ -1530,6 +1543,18 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
               `Redrawn element "${id}" is missing from idsToCheck`,
             );
           }
+        }
+      }
+
+      for (const [
+        id,
+        { previous, isolatedNext, versionBefore },
+      ] of clonedBeforeRedraw) {
+        if (
+          nextElements.get(id) === isolatedNext &&
+          isolatedNext.version === versionBefore
+        ) {
+          nextElements.set(id, previous);
         }
       }
 
@@ -1911,7 +1936,7 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       const nextVersion =
         applyDirection === "forward"
           ? nextElement.version + 1
-          : nextElement.version - 1;
+          : Math.max(0, nextElement.version - 1);
 
       const elementUpdates = updates as ElementUpdate<OrderedExcalidrawElement>;
 
@@ -2070,9 +2095,9 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       if (isTestEnv() || isDevEnv()) {
         throw e;
       }
-    } finally {
-      return nextElements;
     }
+
+    return nextElements;
   }
 
   private static redrawTextBoundingBoxes(
@@ -2129,17 +2154,13 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     changed: Map<string, OrderedExcalidrawElement>,
     renderEnvironment?: RenderEnvironment,
   ) {
-    for (const element of changed.values()) {
-      if (!element.isDeleted && isBindableElement(element)) {
+    for (const id of changed.keys()) {
+      const element = scene.getNonDeletedElement(id);
+      if (element && isBindableElement(element)) {
         // TODO: with precise bindings this is quite expensive, so consider optimisation so it's only triggered when the arrow does not intersect (imprecise) element bounds
-        updateBoundElements(
-          element as NonDeletedExcalidrawElement, // NOTE: Assumed correct, no runtime check for isDeleted due to performance reasons
-          scene,
-          {
-            changedElements: changed,
-            renderEnvironment,
-          },
-        );
+        updateBoundElements(element, scene, {
+          renderEnvironment,
+        });
       }
     }
   }
@@ -2248,9 +2269,9 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       if (isTestEnv() || isDevEnv()) {
         throw e;
       }
-    } finally {
-      return [deleted, inserted];
     }
+
+    return [deleted, inserted];
   }
 
   private static stripIrrelevantProps(
