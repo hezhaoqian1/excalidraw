@@ -60,16 +60,13 @@ export const dragSelectedElements = (
     return;
   }
 
+  const selectedElementIds = new Set(_selectedElements.map((el) => el.id));
   const selectedElements = _selectedElements.filter((element) => {
     if (isElbowArrow(element) && element.startBinding && element.endBinding) {
-      const startElement = _selectedElements.find(
-        (el) => el.id === element.startBinding?.elementId,
+      return (
+        selectedElementIds.has(element.startBinding.elementId) &&
+        selectedElementIds.has(element.endBinding.elementId)
       );
-      const endElement = _selectedElements.find(
-        (el) => el.id === element.endBinding?.elementId,
-      );
-
-      return startElement && endElement;
     }
 
     return true;
@@ -81,13 +78,13 @@ export const dragSelectedElements = (
   const elementsToUpdate = new Set<NonDeletedExcalidrawElement>(
     selectedElements,
   );
-  const frames = selectedElements
-    .filter((e) => isFrameLikeElement(e))
-    .map((f) => f.id);
+  const frameIds = new Set(
+    selectedElements.filter((e) => isFrameLikeElement(e)).map((f) => f.id),
+  );
 
-  if (frames.length > 0) {
+  if (frameIds.size > 0) {
     for (const element of scene.getNonDeletedElements()) {
-      if (element.frameId !== null && frames.includes(element.frameId)) {
+      if (element.frameId !== null && frameIds.has(element.frameId)) {
         elementsToUpdate.add(element);
       }
     }
@@ -106,7 +103,7 @@ export const dragSelectedElements = (
   }
 
   const adjustedOffset = calculateOffset(
-    getCommonBounds(origElements),
+    getCommonBounds(origElements, pointerDownState.originalElements),
     offset,
     snapOffset,
     gridSize,
@@ -119,6 +116,8 @@ export const dragSelectedElements = (
     elementsToUpdateArray,
   );
   const frameArrowIds = getFrameArrowIdsToReattach(elementsToUpdateArray);
+  const elementsMap = scene.getNonDeletedElementsMap();
+  let didMutate = false;
 
   elementsToUpdate.forEach((element) => {
     if (frameArrowIds.has(element.id)) {
@@ -126,20 +125,25 @@ export const dragSelectedElements = (
       return;
     }
     if (!isArrowElement(element)) {
-      updateElementCoords(pointerDownState, element, scene, adjustedOffset);
+      if (
+        updateElementCoords(pointerDownState, element, scene, adjustedOffset)
+      ) {
+        didMutate = true;
+      }
 
       // skip arrow labels since we calculate its position during render
-      const textElement = getBoundTextElement(
-        element,
-        scene.getNonDeletedElementsMap(),
-      );
+      const textElement = getBoundTextElement(element, elementsMap);
       if (textElement) {
-        updateElementCoords(
-          pointerDownState,
-          textElement,
-          scene,
-          adjustedOffset,
-        );
+        if (
+          updateElementCoords(
+            pointerDownState,
+            textElement,
+            scene,
+            adjustedOffset,
+          )
+        ) {
+          didMutate = true;
+        }
       }
       updateBoundElements(element, scene, {
         simultaneouslyUpdated: elementsToUpdateArray,
@@ -154,7 +158,11 @@ export const dragSelectedElements = (
         DRAGGING_THRESHOLD ||
       (!element.startBinding && !element.endBinding)
     ) {
-      updateElementCoords(pointerDownState, element, scene, adjustedOffset);
+      if (
+        updateElementCoords(pointerDownState, element, scene, adjustedOffset)
+      ) {
+        didMutate = true;
+      }
 
       const shouldUnbindStart = element.startBinding
         ? !elementsToUpdateIds.has(element.startBinding.elementId)
@@ -181,6 +189,10 @@ export const dragSelectedElements = (
     originalElements: pointerDownState.originalElements,
     renderEnvironment,
   });
+
+  if (didMutate) {
+    scene.triggerUpdate();
+  }
 };
 
 const calculateOffset = (
@@ -219,17 +231,26 @@ const updateElementCoords = (
   element: ExcalidrawElement,
   scene: Scene,
   dragOffset: { x: number; y: number },
-) => {
+): boolean => {
   const originalElement =
     pointerDownState.originalElements.get(element.id) ?? element;
 
   const nextX = originalElement.x + dragOffset.x;
   const nextY = originalElement.y + dragOffset.y;
 
-  scene.mutateElement(element, {
-    x: nextX,
-    y: nextY,
-  });
+  const prevVersion = element.version;
+  scene.mutateElement(
+    element,
+    {
+      x: nextX,
+      y: nextY,
+    },
+    {
+      informMutation: false,
+      isDragging: false,
+    },
+  );
+  return element.version !== prevVersion;
 };
 
 export const getDragOffsetXY = (

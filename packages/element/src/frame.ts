@@ -35,8 +35,10 @@ import { syncMovedIndices } from "./fractionalIndex";
 import { LinearElementEditor } from "./linearElementEditor";
 import {
   isArrowElement,
+  isElbowArrow,
   isFrameElement,
   isFrameLikeElement,
+  isLineElement,
   isTextElement,
 } from "./typeChecks";
 
@@ -80,22 +82,70 @@ export const bindElementsToFramesAfterDuplication = (
   }
 };
 
+const getFrameOverlapTolerance = (element: ExcalidrawElement) => {
+  if (element.type === "diamond") {
+    return 2;
+  }
+  if (isElbowArrow(element)) {
+    return Infinity;
+  }
+  if (isLineElement(element) && !element.roundness && element.roughness > 0) {
+    return PRECISION + Math.SQRT2 * 2 * element.roughness;
+  }
+  return PRECISION;
+};
+
+const boundsOverlapWithTolerance = (
+  bounds1: Bounds,
+  bounds2: Bounds,
+  tolerance: number = PRECISION,
+): boolean => {
+  if (!Number.isFinite(tolerance)) {
+    return true;
+  }
+  return (
+    bounds1[0] <= bounds2[2] + tolerance &&
+    bounds1[2] >= bounds2[0] - tolerance &&
+    bounds1[1] <= bounds2[3] + tolerance &&
+    bounds1[3] >= bounds2[1] - tolerance
+  );
+};
+
+const isElementSegmentsIntersectingFrame = (
+  element: ExcalidrawElement,
+  frame: ExcalidrawFrameLikeElement,
+  elementsMap: ElementsMap,
+) => {
+  const frameLineSegments = getElementLineSegments(frame, elementsMap);
+
+  const elementLineSegments = getElementLineSegments(element, elementsMap);
+
+  return frameLineSegments.some((frameLineSegment) =>
+    elementLineSegments.some((elementLineSegment) =>
+      segmentsIntersectAt(frameLineSegment, elementLineSegment),
+    ),
+  );
+};
+
 export function isElementIntersectingFrame(
   element: ExcalidrawElement,
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
 ) {
-  const frameLineSegments = getElementLineSegments(frame, elementsMap);
+  const elementBounds = getElementBounds(element, elementsMap);
+  const frameBounds = getElementBounds(frame, elementsMap);
 
-  const elementLineSegments = getElementLineSegments(element, elementsMap);
+  if (
+    !boundsOverlapWithTolerance(
+      elementBounds,
+      frameBounds,
+      getFrameOverlapTolerance(element),
+    )
+  ) {
+    return false;
+  }
 
-  const intersecting = frameLineSegments.some((frameLineSegment) =>
-    elementLineSegments.some((elementLineSegment) =>
-      segmentsIntersectAt(frameLineSegment, elementLineSegment),
-    ),
-  );
-
-  return intersecting;
+  return isElementSegmentsIntersectingFrame(element, frame, elementsMap);
 }
 
 /**
@@ -163,8 +213,10 @@ export const elementsAreInFrameBounds = (
     elementsMap,
   );
 
-  const [elementX1, elementY1, elementX2, elementY2] =
-    getCommonBounds(elements);
+  const [elementX1, elementY1, elementX2, elementY2] = getCommonBounds(
+    elements,
+    elementsMap,
+  );
 
   return (
     frameX1 <= elementX1 &&
@@ -179,11 +231,33 @@ export const elementOverlapsWithFrame = (
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
 ) => {
-  return (
-    elementsAreInFrameBounds([element], frame, elementsMap) ||
-    isElementIntersectingFrame(element, frame, elementsMap) ||
-    isElementContainingFrame(element, frame, elementsMap)
-  );
+  const elementBounds = getElementBounds(element, elementsMap);
+  const frameBounds = getElementBounds(frame, elementsMap);
+
+  if (
+    !boundsOverlapWithTolerance(
+      elementBounds,
+      frameBounds,
+      getFrameOverlapTolerance(element),
+    )
+  ) {
+    return false;
+  }
+
+  if (
+    frameBounds[0] - PRECISION <= elementBounds[0] &&
+    frameBounds[1] - PRECISION <= elementBounds[1] &&
+    frameBounds[2] + PRECISION >= elementBounds[2] &&
+    frameBounds[3] + PRECISION >= elementBounds[3]
+  ) {
+    return true;
+  }
+
+  if (boundsContainBounds(elementBounds, frameBounds)) {
+    return true;
+  }
+
+  return isElementSegmentsIntersectingFrame(element, frame, elementsMap);
 };
 
 export const isCursorInFrame = (
@@ -259,9 +333,18 @@ export const groupByFrameLikes = (elements: readonly ExcalidrawElement[]) => {
   >();
 
   for (const element of elements) {
-    const frameId = isFrameLikeElement(element) ? element.id : element.frameId;
-    if (frameId && !frameElementsMap.has(frameId)) {
-      frameElementsMap.set(frameId, getFrameChildren(elements, frameId));
+    if (isFrameLikeElement(element)) {
+      if (!frameElementsMap.has(element.id)) {
+        frameElementsMap.set(element.id, []);
+      }
+    }
+    if (element.frameId) {
+      let children = frameElementsMap.get(element.frameId);
+      if (!children) {
+        children = [];
+        frameElementsMap.set(element.frameId, children);
+      }
+      children.push(element);
     }
   }
 
@@ -502,9 +585,18 @@ export const filterElementsEligibleAsFrameChildren = (
   const elementsMap = arrayToMap(elements);
   elements = omitGroupsContainingFrameLikes(elements);
 
+  const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
   for (const element of elements) {
     if (isFrameLikeElement(element) && element.id !== frame.id) {
       otherFrames.add(element.id);
+    }
+    for (const groupId of element.groupIds) {
+      let groupBucket = elementsByGroupId.get(groupId);
+      if (!groupBucket) {
+        groupBucket = [];
+        elementsByGroupId.set(groupId, groupBucket);
+      }
+      groupBucket.push(element);
     }
   }
 
@@ -525,7 +617,7 @@ export const filterElementsEligibleAsFrameChildren = (
       const shallowestGroupId = element.groupIds.at(-1)!;
       if (!processedGroups.has(shallowestGroupId)) {
         processedGroups.add(shallowestGroupId);
-        const groupElements = getElementsInGroup(elements, shallowestGroupId);
+        const groupElements = elementsByGroupId.get(shallowestGroupId) ?? [];
         if (
           groupElements.some((el) =>
             elementOverlapsWithFrame(el, frame, elementsMap),
@@ -866,31 +958,26 @@ export const omitGroupsContainingFrameLikes = (
    */
   selectedElements?: readonly ExcalidrawElement[],
 ) => {
-  const uniqueGroupIds = new Set<string>();
   const elements = selectedElements || allElements;
+  const rejectedGroupIds = new Set<string>();
 
-  for (const el of elements.values()) {
-    const topMostGroupId = el.groupIds[el.groupIds.length - 1];
-    if (topMostGroupId) {
-      uniqueGroupIds.add(topMostGroupId);
+  for (const el of allElements.values()) {
+    if (isFrameLikeElement(el) && el.groupIds.length > 0) {
+      for (const groupId of el.groupIds) {
+        rejectedGroupIds.add(groupId);
+      }
     }
   }
 
-  const rejectedGroupIds = new Set<string>();
-  for (const groupId of uniqueGroupIds) {
-    if (
-      getElementsInGroup(allElements, groupId).some((el) =>
-        isFrameLikeElement(el),
-      )
-    ) {
-      rejectedGroupIds.add(groupId);
-    }
+  if (rejectedGroupIds.size === 0) {
+    return Array.from(elements.values());
   }
 
   const ret: ExcalidrawElement[] = [];
 
   for (const element of elements.values()) {
-    if (!rejectedGroupIds.has(element.groupIds[element.groupIds.length - 1])) {
+    const topMostGroupId = element.groupIds[element.groupIds.length - 1];
+    if (!topMostGroupId || !rejectedGroupIds.has(topMostGroupId)) {
       ret.push(element);
     }
   }
@@ -1020,6 +1107,7 @@ export const isElementInFrame = (
     }
   }
 
+  setGroupsInFrame(false);
   return false;
 };
 
