@@ -116,12 +116,21 @@ type ElbowArrowData = {
 const DEDUP_TRESHOLD = 1;
 export const BASE_PADDING = 40;
 
+const cloneFixedSegments = (
+  segments: readonly FixedSegment[],
+): FixedSegment[] =>
+  segments.map((segment) => ({
+    ...segment,
+    start: pointFrom<LocalPoint>(segment.start[0], segment.start[1]),
+    end: pointFrom<LocalPoint>(segment.end[0], segment.end[1]),
+  }));
+
 const handleSegmentRenormalization = (
   arrow: ExcalidrawElbowArrowElement,
   elementsMap: NonDeletedSceneElementsMap,
 ) => {
   const nextFixedSegments: FixedSegment[] | null = arrow.fixedSegments
-    ? arrow.fixedSegments.slice()
+    ? cloneFixedSegments(arrow.fixedSegments)
     : null;
 
   if (nextFixedSegments) {
@@ -129,34 +138,36 @@ const handleSegmentRenormalization = (
 
     arrow.points
       .map((p) => pointFrom<GlobalPoint>(arrow.x + p[0], arrow.y + p[1]))
-      .forEach((p, i, points) => {
-        if (i < 2) {
+      .forEach((p) => {
+        const currIdx = _nextPoints.length;
+        if (currIdx < 2) {
           return _nextPoints.push(p);
         }
 
-        const currentSegmentIsHorizontal = headingForPoint(p, points[i - 1]);
+        const prevPoint = _nextPoints[currIdx - 1];
+        const prevPrevPoint = _nextPoints[currIdx - 2];
+        const currentSegmentIsHorizontal = headingForPoint(p, prevPoint);
         const prevSegmentIsHorizontal = headingForPoint(
-          points[i - 1],
-          points[i - 2],
+          prevPoint,
+          prevPrevPoint,
         );
 
         if (
           // Check if previous two points are on the same line
           compareHeading(currentSegmentIsHorizontal, prevSegmentIsHorizontal)
         ) {
-          const prevSegmentIdx =
-            nextFixedSegments?.findIndex(
-              (segment) => segment.index === i - 1,
-            ) ?? -1;
-          const segmentIdx =
-            nextFixedSegments?.findIndex((segment) => segment.index === i) ??
-            -1;
+          const prevSegmentIdx = nextFixedSegments.findIndex(
+            (segment) => segment.index === currIdx - 1,
+          );
+          const segmentIdx = nextFixedSegments.findIndex(
+            (segment) => segment.index === currIdx,
+          );
 
           // If the current segment is a fixed segment, update its start point
           if (segmentIdx !== -1) {
             nextFixedSegments[segmentIdx].start = pointFrom<LocalPoint>(
-              points[i - 2][0] - arrow.x,
-              points[i - 2][1] - arrow.y,
+              prevPrevPoint[0] - arrow.x,
+              prevPrevPoint[1] - arrow.y,
             );
           }
 
@@ -172,7 +183,7 @@ const handleSegmentRenormalization = (
 
           // Update fixed point indices
           nextFixedSegments.forEach((segment) => {
-            if (segment.index > i - 1) {
+            if (segment.index > currIdx - 1) {
               segment.index -= 1;
             }
           });
@@ -183,51 +194,46 @@ const handleSegmentRenormalization = (
 
     const nextPoints: GlobalPoint[] = [];
 
-    _nextPoints.forEach((p, i, points) => {
-      if (i < 3) {
+    _nextPoints.forEach((p) => {
+      const currIdx = nextPoints.length;
+      if (currIdx < 3) {
         return nextPoints.push(p);
       }
 
+      const prevPrevPoint = nextPoints[currIdx - 2];
+      const prevPoint = nextPoints[currIdx - 1];
+
       if (
         // Remove segments that are too short
-        pointDistance(points[i - 2], points[i - 1]) < DEDUP_TRESHOLD
+        pointDistance(prevPrevPoint, prevPoint) < DEDUP_TRESHOLD
       ) {
-        const prevPrevSegmentIdx =
-          nextFixedSegments?.findIndex((segment) => segment.index === i - 2) ??
-          -1;
-        const prevSegmentIdx =
-          nextFixedSegments?.findIndex((segment) => segment.index === i - 1) ??
-          -1;
-
-        // Remove the previous fixed segment if it exists (i.e. the segment
-        // which will be removed due to being parallel or too short)
-        if (prevSegmentIdx !== -1) {
-          nextFixedSegments.splice(prevSegmentIdx, 1);
-        }
-
-        // Remove the fixed segment status from the segment 2 steps back
-        // if it is a fixed segment, because we are going to unify that
-        // segment with the current one
-        if (prevPrevSegmentIdx !== -1) {
-          nextFixedSegments.splice(prevPrevSegmentIdx, 1);
+        // Remove fixed segment statuses for both removed/unified segments
+        // iterating backwards so splicing never shifts earlier indices
+        for (let idx = nextFixedSegments.length - 1; idx >= 0; idx--) {
+          if (
+            nextFixedSegments[idx].index === currIdx - 1 ||
+            nextFixedSegments[idx].index === currIdx - 2
+          ) {
+            nextFixedSegments.splice(idx, 1);
+          }
         }
 
         nextPoints.splice(-2, 2);
 
         // Since we have to remove two segments, update any fixed segment
         nextFixedSegments.forEach((segment) => {
-          if (segment.index > i - 2) {
+          if (segment.index > currIdx - 2) {
             segment.index -= 2;
           }
         });
 
         // Remove aligned segment points
-        const isHorizontal = headingForPointIsHorizontal(p, points[i - 1]);
+        const isHorizontal = headingForPointIsHorizontal(p, prevPoint);
 
         return nextPoints.push(
           pointFrom<GlobalPoint>(
-            !isHorizontal ? points[i - 2][0] : p[0],
-            isHorizontal ? points[i - 2][1] : p[1],
+            !isHorizontal ? prevPrevPoint[0] : p[0],
+            isHorizontal ? prevPrevPoint[1] : p[1],
           ),
         );
       }
@@ -236,8 +242,7 @@ const handleSegmentRenormalization = (
     });
 
     const filteredNextFixedSegments = nextFixedSegments.filter(
-      (segment) =>
-        segment.index !== 1 && segment.index !== nextPoints.length - 1,
+      (segment) => segment.index > 1 && segment.index < nextPoints.length - 1,
     );
     if (filteredNextFixedSegments.length === 0) {
       return normalizeArrowElementUpdate(
@@ -388,7 +393,7 @@ const handleSegmentRelease = (
   const originalSegmentCountDiff =
     (nextSegment?.index ?? arrow.points.length) - (prevSegment?.index ?? 0) - 1;
 
-  const nextFixedSegments = fixedSegments.map((segment) => {
+  const nextFixedSegments = cloneFixedSegments(fixedSegments).map((segment) => {
     if (segment.index > deletedIdx) {
       return {
         ...segment,
@@ -402,37 +407,43 @@ const handleSegmentRelease = (
     return segment;
   });
 
-  const simplifiedPoints = nextPoints.flatMap((p, i) => {
+  const simplifiedPoints: GlobalPoint[] = [];
+  let indexDelta = 0;
+
+  for (let i = 0; i < nextPoints.length; i++) {
+    const p = nextPoints[i];
     const prev = nextPoints[i - 1];
     const next = nextPoints[i + 1];
 
     if (prev && next) {
       const prevHeading = headingForPoint(p, prev);
       const nextHeading = headingForPoint(next, p);
+      const currentIdx = i + indexDelta;
 
       if (compareHeading(prevHeading, nextHeading)) {
         // Update subsequent fixed segment indices
         nextFixedSegments.forEach((segment) => {
-          if (segment.index > i) {
+          if (segment.index > currentIdx) {
             segment.index -= 1;
           }
         });
-
-        return [];
+        indexDelta -= 1;
+        continue;
       } else if (compareHeading(prevHeading, flipHeading(nextHeading))) {
         // Update subsequent fixed segment indices
         nextFixedSegments.forEach((segment) => {
-          if (segment.index > i) {
+          if (segment.index > currentIdx) {
             segment.index += 1;
           }
         });
-
-        return [p, p];
+        indexDelta += 1;
+        simplifiedPoints.push(p, pointFrom<GlobalPoint>(p[0], p[1]));
+        continue;
       }
     }
 
-    return [p];
-  });
+    simplifiedPoints.push(p);
+  }
 
   return normalizeArrowElementUpdate(
     simplifiedPoints,
@@ -453,7 +464,8 @@ const handleSegmentMove = (
   hoveredStartElement: ExcalidrawBindableElement | null,
   hoveredEndElement: ExcalidrawBindableElement | null,
 ): ElementUpdate<ExcalidrawElbowArrowElement> => {
-  const activelyModifiedSegmentIdx = fixedSegments
+  const workingFixedSegments = cloneFixedSegments(fixedSegments);
+  const activelyModifiedSegmentIdx = workingFixedSegments
     .map((segment, i) => {
       if (
         arrow.fixedSegments == null ||
@@ -486,13 +498,13 @@ const handleSegmentMove = (
 
   // Handle special case for first segment move
   const segmentLength = pointDistance(
-    fixedSegments[activelyModifiedSegmentIdx].start,
-    fixedSegments[activelyModifiedSegmentIdx].end,
+    workingFixedSegments[activelyModifiedSegmentIdx].start,
+    workingFixedSegments[activelyModifiedSegmentIdx].end,
   );
   const segmentIsTooShort = segmentLength < BASE_PADDING + 5;
   if (
     firstSegmentIdx === -1 &&
-    fixedSegments[activelyModifiedSegmentIdx].index === 1 &&
+    workingFixedSegments[activelyModifiedSegmentIdx].index === 1 &&
     hoveredStartElement
   ) {
     const startIsHorizontal = headingIsHorizontal(startHeading);
@@ -506,18 +518,19 @@ const handleSegmentMove = (
       : segmentIsTooShort
       ? -segmentLength / 2
       : -BASE_PADDING;
-    fixedSegments[activelyModifiedSegmentIdx].start = pointFrom<LocalPoint>(
-      fixedSegments[activelyModifiedSegmentIdx].start[0] +
-        (startIsHorizontal ? padding : 0),
-      fixedSegments[activelyModifiedSegmentIdx].start[1] +
-        (!startIsHorizontal ? padding : 0),
-    );
+    workingFixedSegments[activelyModifiedSegmentIdx].start =
+      pointFrom<LocalPoint>(
+        workingFixedSegments[activelyModifiedSegmentIdx].start[0] +
+          (startIsHorizontal ? padding : 0),
+        workingFixedSegments[activelyModifiedSegmentIdx].start[1] +
+          (!startIsHorizontal ? padding : 0),
+      );
   }
 
   // Handle special case for last segment move
   if (
     lastSegmentIdx === -1 &&
-    fixedSegments[activelyModifiedSegmentIdx].index ===
+    workingFixedSegments[activelyModifiedSegmentIdx].index ===
       arrow.points.length - 1 &&
     hoveredEndElement
   ) {
@@ -532,16 +545,17 @@ const handleSegmentMove = (
       : segmentIsTooShort
       ? -segmentLength / 2
       : -BASE_PADDING;
-    fixedSegments[activelyModifiedSegmentIdx].end = pointFrom<LocalPoint>(
-      fixedSegments[activelyModifiedSegmentIdx].end[0] +
-        (endIsHorizontal ? padding : 0),
-      fixedSegments[activelyModifiedSegmentIdx].end[1] +
-        (!endIsHorizontal ? padding : 0),
-    );
+    workingFixedSegments[activelyModifiedSegmentIdx].end =
+      pointFrom<LocalPoint>(
+        workingFixedSegments[activelyModifiedSegmentIdx].end[0] +
+          (endIsHorizontal ? padding : 0),
+        workingFixedSegments[activelyModifiedSegmentIdx].end[1] +
+          (!endIsHorizontal ? padding : 0),
+      );
   }
 
   // Translate all fixed segments to global coordinates
-  const nextFixedSegments = fixedSegments.map((segment) => ({
+  const nextFixedSegments = workingFixedSegments.map((segment) => ({
     ...segment,
     start: pointFrom<GlobalPoint>(
       arrow.x + segment.start[0],
@@ -554,38 +568,40 @@ const handleSegmentMove = (
   }));
 
   // For start, clone old arrow points
-  const newPoints: GlobalPoint[] = arrow.points.map((p, i) =>
+  const newPoints: GlobalPoint[] = arrow.points.map((p) =>
     pointFrom<GlobalPoint>(arrow.x + p[0], arrow.y + p[1]),
   );
 
   const startIdx = nextFixedSegments[activelyModifiedSegmentIdx].index - 1;
   const endIdx = nextFixedSegments[activelyModifiedSegmentIdx].index;
+  if (startIdx < 0 || endIdx >= newPoints.length) {
+    return { points: arrow.points };
+  }
+
   const start = nextFixedSegments[activelyModifiedSegmentIdx].start;
   const end = nextFixedSegments[activelyModifiedSegmentIdx].end;
+  const prevPoint = startIdx > 0 ? newPoints[startIdx - 1] : undefined;
+  const nextPoint =
+    endIdx + 1 < newPoints.length ? newPoints[endIdx + 1] : undefined;
   const prevSegmentIsHorizontal =
-    newPoints[startIdx - 1] &&
-    !pointsEqual(newPoints[startIdx], newPoints[startIdx - 1])
-      ? headingForPointIsHorizontal(
-          newPoints[startIdx - 1],
-          newPoints[startIdx],
-        )
+    prevPoint && !pointsEqual(newPoints[startIdx], prevPoint)
+      ? headingForPointIsHorizontal(prevPoint, newPoints[startIdx])
       : undefined;
   const nextSegmentIsHorizontal =
-    newPoints[endIdx + 1] &&
-    !pointsEqual(newPoints[endIdx], newPoints[endIdx + 1])
-      ? headingForPointIsHorizontal(newPoints[endIdx + 1], newPoints[endIdx])
+    nextPoint && !pointsEqual(newPoints[endIdx], nextPoint)
+      ? headingForPointIsHorizontal(nextPoint, newPoints[endIdx])
       : undefined;
 
   // Override the segment points with the actively moved fixed segment
-  if (prevSegmentIsHorizontal !== undefined) {
+  if (prevSegmentIsHorizontal !== undefined && prevPoint) {
     const dir = prevSegmentIsHorizontal ? 1 : 0;
-    newPoints[startIdx - 1][dir] = start[dir];
+    prevPoint[dir] = start[dir];
   }
   newPoints[startIdx] = start;
   newPoints[endIdx] = end;
-  if (nextSegmentIsHorizontal !== undefined) {
+  if (nextSegmentIsHorizontal !== undefined && nextPoint) {
     const dir = nextSegmentIsHorizontal ? 1 : 0;
-    newPoints[endIdx + 1][dir] = end[dir];
+    nextPoint[dir] = end[dir];
   }
 
   // Override neighboring fixedSegment start/end points, if any
@@ -601,7 +617,10 @@ const handleSegmentMove = (
       ? 1
       : 0;
     nextFixedSegments[prevSegmentIdx].start[dir] = start[dir];
-    nextFixedSegments[prevSegmentIdx].end = start;
+    nextFixedSegments[prevSegmentIdx].end = pointFrom<GlobalPoint>(
+      start[0],
+      start[1],
+    );
   }
 
   const nextSegmentIdx = nextFixedSegments.findIndex(
@@ -616,7 +635,10 @@ const handleSegmentMove = (
       ? 1
       : 0;
     nextFixedSegments[nextSegmentIdx].end[dir] = end[dir];
-    nextFixedSegments[nextSegmentIdx].start = end;
+    nextFixedSegments[nextSegmentIdx].start = pointFrom<GlobalPoint>(
+      end[0],
+      end[1],
+    );
   }
 
   // First segment move needs an additional segment
@@ -959,7 +981,10 @@ export const updateElbowArrowPoints = (
     );
   }
 
-  const fixedSegments = updates.fixedSegments ?? arrow.fixedSegments ?? [];
+  const fixedSegments =
+    updates.fixedSegments === undefined
+      ? arrow.fixedSegments ?? []
+      : updates.fixedSegments ?? [];
 
   const updatedPoints: readonly LocalPoint[] = updates.points
     ? updates.points && updates.points.length === 2
@@ -1008,9 +1033,9 @@ export const updateElbowArrowPoints = (
       updatedPoints.map((p) =>
         pointFrom<GlobalPoint>(arrow.x + p[0], arrow.y + p[1]),
       ),
-      arrow.fixedSegments,
-      arrow.startIsSpecial,
-      arrow.endIsSpecial,
+      fixedSegments.length > 0 ? cloneFixedSegments(fixedSegments) : null,
+      fixedSegments.length > 0 ? arrow.startIsSpecial : null,
+      fixedSegments.length > 0 ? arrow.endIsSpecial : null,
     );
   }
 
@@ -1045,9 +1070,9 @@ export const updateElbowArrowPoints = (
       updatedPoints.map((p) =>
         pointFrom<GlobalPoint>(arrow.x + p[0], arrow.y + p[1]),
       ),
-      arrow.fixedSegments,
-      arrow.startIsSpecial,
-      arrow.endIsSpecial,
+      fixedSegments.length > 0 ? cloneFixedSegments(fixedSegments) : null,
+      fixedSegments.length > 0 ? arrow.startIsSpecial : null,
+      fixedSegments.length > 0 ? arrow.endIsSpecial : null,
     );
   }
 
@@ -1055,10 +1080,10 @@ export const updateElbowArrowPoints = (
   // 1. Renormalize the arrow
   ////
   if (
-    !updates.points &&
-    !updates.fixedSegments &&
-    !updates.startBinding &&
-    !updates.endBinding
+    updates.points === undefined &&
+    updates.fixedSegments === undefined &&
+    updates.startBinding === undefined &&
+    updates.endBinding === undefined
   ) {
     return handleSegmentRenormalization(arrow, elementsMap);
   }
@@ -1067,7 +1092,10 @@ export const updateElbowArrowPoints = (
   if (
     updates.startBinding === arrow.startBinding &&
     updates.endBinding === arrow.endBinding &&
-    (updates.points ?? []).every((p, i) =>
+    updates.fixedSegments === undefined &&
+    updates.points !== undefined &&
+    updates.points.length === arrow.points.length &&
+    updates.points.every((p, i) =>
       pointsEqual(
         p,
         arrow.points[i] ?? pointFrom<LocalPoint>(Infinity, Infinity),
@@ -1530,6 +1558,25 @@ const getSimpleRoute = (
   return [startGlobalPoint, firstTurn, lastTurn, endGlobalPoint];
 };
 
+const getOrthogonalFallbackRoute = (
+  startGlobalPoint: GlobalPoint,
+  endGlobalPoint: GlobalPoint,
+  startHeading: Heading,
+): GlobalPoint[] => {
+  if (
+    startGlobalPoint[0] === endGlobalPoint[0] ||
+    startGlobalPoint[1] === endGlobalPoint[1]
+  ) {
+    return [startGlobalPoint, endGlobalPoint];
+  }
+
+  const corner = headingIsHorizontal(startHeading)
+    ? pointFrom<GlobalPoint>(endGlobalPoint[0], startGlobalPoint[1])
+    : pointFrom<GlobalPoint>(startGlobalPoint[0], endGlobalPoint[1]);
+
+  return [startGlobalPoint, corner, endGlobalPoint];
+};
+
 /**
  * The elbow arrow's route: with one or two corners if that fits, or on the
  * grid otherwise, without short segments and the points between collinear
@@ -1539,14 +1586,22 @@ const getElbowArrowRoute = (
   arrow: ElbowArrowState,
   elbowArrowData: ElbowArrowData,
   elementsMap: ElementsMap,
-): GlobalPoint[] =>
-  getElbowArrowCornerPoints(
-    removeElbowArrowShortSegments(
-      getSimpleRoute(arrow, elbowArrowData, elementsMap) ??
-        getElbowArrowGridRoute(arrow, elbowArrowData) ??
-        [],
-    ),
+): GlobalPoint[] => {
+  const rawRoute =
+    getSimpleRoute(arrow, elbowArrowData, elementsMap) ??
+    getElbowArrowGridRoute(arrow, elbowArrowData);
+  const simplified = rawRoute
+    ? getElbowArrowCornerPoints(removeElbowArrowShortSegments(rawRoute))
+    : [];
+  if (simplified.length >= 2) {
+    return simplified;
+  }
+  return getOrthogonalFallbackRoute(
+    elbowArrowData.startGlobalPoint,
+    elbowArrowData.endGlobalPoint,
+    elbowArrowData.startHeading,
   );
+};
 
 /**
  * The elbow arrow's route on the grid, keeping a padding around the elements
@@ -1583,15 +1638,32 @@ const getElbowArrowGridRoute = (
   const endDongle =
     endDonglePosition && pointToGridNode(endDonglePosition, grid);
 
-  // Do not allow stepping on the true end or true start points
   const endNode = pointToGridNode(endGlobalPoint, grid);
-  if (endNode && hoveredEndElement) {
+  const startNode = pointToGridNode(startGlobalPoint, grid);
+
+  const start = startDongle ? startDongle : startNode;
+  const end = endDongle ? endDongle : endNode;
+
+  if (!start || !end) {
+    return null;
+  }
+
+  // Do not allow stepping on the true end or true start points unless they are
+  // themselves the A* start or goal node.
+  if (endNode && hoveredEndElement && endNode !== start && endNode !== end) {
     endNode.closed = true;
   }
-  const startNode = pointToGridNode(startGlobalPoint, grid);
-  if (startNode && arrow.startBinding) {
+  if (
+    startNode &&
+    arrow.startBinding &&
+    startNode !== start &&
+    startNode !== end
+  ) {
     startNode.closed = true;
   }
+  start.closed = false;
+  end.closed = false;
+
   const dongleOverlap =
     startDongle &&
     endDongle &&
@@ -1600,8 +1672,8 @@ const getElbowArrowGridRoute = (
 
   // Create path to end dongle from start dongle
   const path = astar(
-    startDongle ? startDongle : startNode!,
-    endDongle ? endDongle : endNode!,
+    start,
+    end,
     grid,
     startHeading ? startHeading : HEADING_RIGHT,
     endHeading ? endHeading : HEADING_RIGHT,
@@ -1659,6 +1731,7 @@ const astar = (
   aabbs: Bounds[],
 ) => {
   const bendMultiplier = m_dist(start.pos, end.pos);
+  const effectiveBendMultiplier = Math.min(bendMultiplier, 1e4);
   const open = new BinaryHeap<Node>((node) => node.f);
 
   open.push(start);
@@ -1728,7 +1801,7 @@ const astar = (
       const gScore =
         current.g +
         m_dist(neighbor.pos, current.pos) +
-        (directionChange ? Math.pow(bendMultiplier, 3) : 0);
+        (directionChange ? Math.pow(effectiveBendMultiplier, 3) : 0);
 
       const beenVisited = neighbor.visited;
 
@@ -1744,7 +1817,7 @@ const astar = (
         neighbor.parent = current;
         neighbor.h =
           m_dist(end.pos, neighbor.pos) +
-          estBendCount * Math.pow(bendMultiplier, 2);
+          estBendCount * Math.pow(effectiveBendMultiplier, 2);
         neighbor.g = gScore;
         neighbor.f = neighbor.g + neighbor.h;
         if (!beenVisited) {
@@ -2223,6 +2296,24 @@ const normalizeArrowElementUpdate = (
   startIsSpecial?: ExcalidrawElbowArrowElement["startIsSpecial"],
   endIsSpecial?: ExcalidrawElbowArrowElement["startIsSpecial"],
 ): ElementUpdate<ExcalidrawElbowArrowElement> => {
+  if (global.length < 2) {
+    const anchorX = global[0]?.[0] ?? 0;
+    const anchorY = global[0]?.[1] ?? 0;
+    const fallbackPoints = [
+      pointFrom<LocalPoint>(0, 0),
+      pointFrom<LocalPoint>(0, 0),
+    ];
+    return {
+      points: fallbackPoints,
+      x: clamp(anchorX, -1e6, 1e6),
+      y: clamp(anchorY, -1e6, 1e6),
+      fixedSegments: null,
+      ...getSizeFromPoints(fallbackPoints),
+      startIsSpecial,
+      endIsSpecial,
+    };
+  }
+
   const offsetX = global[0][0];
   const offsetY = global[0][1];
   let points = global.map((p) =>
