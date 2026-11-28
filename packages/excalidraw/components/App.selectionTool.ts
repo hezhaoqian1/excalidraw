@@ -76,7 +76,11 @@ import {
   isSomeElementSelected,
 } from "../scene";
 
-import { snapDraggedElements, snapResizingElements } from "../snapping";
+import {
+  areSnapLinesEqual,
+  snapDraggedElements,
+  snapResizingElements,
+} from "../snapping";
 
 import { selectGroupsForSelectedElements } from "./App.selection";
 
@@ -846,10 +850,6 @@ export class AppSelectionTool {
           y: pointerCoords.y - pointerDownState.drag.origin.y,
         };
 
-        const originalElements = [
-          ...pointerDownState.originalElements.values(),
-        ];
-
         // We only drag in one direction if shift is pressed
         const lockDirection = event.shiftKey;
 
@@ -973,18 +973,29 @@ export class AppSelectionTool {
         // Snap cache *must* be synchronously popuplated before initial drag,
         // otherwise the first drag even will not snap, causing a jump before
         // it snaps to its position if previously snapped already.
-        this.app.maybeCacheVisibleGaps(event, selectedElements);
-        this.app.maybeCacheReferenceSnapPoints(event, selectedElements);
+        this.app.maybeCacheSnapData(event, selectedElements);
+
+        const selectedOriginalElements: NonDeletedExcalidrawElement[] = [];
+        for (let i = 0; i < selectedElements.length; i++) {
+          const orig = pointerDownState.originalElements.get(
+            selectedElements[i].id,
+          );
+          if (orig) {
+            selectedOriginalElements.push(orig);
+          }
+        }
 
         const { snapOffset, snapLines } = snapDraggedElements(
-          originalElements,
+          selectedOriginalElements,
           dragOffset,
           this.app,
           event,
-          this.app.scene.getNonDeletedElementsMap(),
+          pointerDownState.originalElements,
         );
 
-        this.app.setState({ snapLines });
+        if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
+          this.app.setState({ snapLines });
+        }
 
         // when we're editing the name of a frame, we want the user to be
         // able to select and interact with the text input
@@ -1000,12 +1011,17 @@ export class AppSelectionTool {
           );
         }
 
-        this.app.setState({
-          selectedElementsAreBeingDragged: true,
-          // element is being dragged and selectionElement that was created on pointer down
-          // should be removed
-          selectionElement: null,
-        });
+        if (
+          !this.app.state.selectedElementsAreBeingDragged ||
+          this.app.state.selectionElement !== null
+        ) {
+          this.app.setState({
+            selectedElementsAreBeingDragged: true,
+            // element is being dragged and selectionElement that was created on pointer down
+            // should be removed
+            selectionElement: null,
+          });
+        }
 
         // We duplicate the selected element if alt is pressed on pointer move
         if (event.altKey && !pointerDownState.hit.hasBeenDuplicated) {

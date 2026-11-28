@@ -354,6 +354,7 @@ import {
   isSnappingEnabled,
   getVisibleGaps,
   getReferenceSnapPoints,
+  getReferenceSnapPointsAndVisibleGaps,
   SnapCache,
   isGridModeEnabled,
 } from "../snapping";
@@ -8958,6 +8959,55 @@ class App extends React.Component<AppProps, AppState> {
     ) {
       SnapCache.setVisibleGaps(
         getVisibleGaps(
+          this.scene.getNonDeletedElements(),
+          selectedElements,
+          this.state,
+          this.scene.getNonDeletedElementsMap(),
+        ),
+      );
+    }
+  }
+
+  public maybeCacheSnapData(
+    event: KeyboardModifiersObject,
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+    recomputeAnyways: boolean = false,
+  ) {
+    if (
+      !isSnappingEnabled({
+        event,
+        app: this,
+        selectedElements,
+      })
+    ) {
+      return;
+    }
+
+    const needsGaps = recomputeAnyways || !SnapCache.getVisibleGaps();
+    const needsPoints = recomputeAnyways || !SnapCache.getReferenceSnapPoints();
+
+    if (needsGaps && needsPoints) {
+      const { referenceSnapPoints, visibleGaps } =
+        getReferenceSnapPointsAndVisibleGaps(
+          this.scene.getNonDeletedElements(),
+          selectedElements,
+          this.state,
+          this.scene.getNonDeletedElementsMap(),
+        );
+      SnapCache.setVisibleGaps(visibleGaps);
+      SnapCache.setReferenceSnapPoints(referenceSnapPoints);
+    } else if (needsGaps) {
+      SnapCache.setVisibleGaps(
+        getVisibleGaps(
+          this.scene.getNonDeletedElements(),
+          selectedElements,
+          this.state,
+          this.scene.getNonDeletedElementsMap(),
+        ),
+      );
+    } else if (needsPoints) {
+      SnapCache.setReferenceSnapPoints(
+        getReferenceSnapPoints(
           this.scene.getNonDeletedElements(),
           selectedElements,
           this.state,

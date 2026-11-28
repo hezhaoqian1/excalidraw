@@ -9,12 +9,17 @@ import {
   dragSelectedElements,
   elementOverlapsWithFrame,
   elementsOverlappingBBox,
+  getCommonBounds,
+  getDraggedElementsBounds,
   getElementBounds,
   getElementLineSegments,
   getElementsOverlappingFrame,
   getMaximumGroups,
+  getSelectedElements,
+  getVisibleAndNonSelectedElements,
   isArrowElement,
   isBindableElement,
+  isBoundToContainer,
   isElementInFrame,
   isElementIntersectingFrame,
   isFrameClippable,
@@ -30,7 +35,14 @@ import {
   selectGroupsFromGivenElements,
   syncInvalidIndices,
 } from "@excalidraw/element";
-import { PRECISION, pointFrom, segmentsIntersectAt } from "@excalidraw/math";
+import {
+  PRECISION,
+  pointFrom,
+  rangeInclusive,
+  rangeIntersection,
+  rangesOverlap,
+  segmentsIntersectAt,
+} from "@excalidraw/math";
 
 import type { Bounds } from "@excalidraw/common";
 import type { Mutable } from "@excalidraw/common/utility-types";
@@ -53,16 +65,28 @@ import type {
   OrderedExcalidrawElement,
   SceneElementsMap,
 } from "@excalidraw/element/types";
-import type { LocalPoint, Radians } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import {
   SnapCache,
+  getElementsCorners,
   getReferenceSnapPoints,
+  getSnapDistance,
   getVisibleGaps,
+  isSnappingEnabled,
   snapDraggedElements,
 } from "../../snapping";
 import { Renderer } from "../../scene/Renderer";
 import { getDefaultAppState } from "../../appState";
+
+import type {
+  Gap,
+  GapSnap,
+  GapSnapLine,
+  PointSnapLine,
+  SnapLine,
+  Snaps,
+} from "../../snapping";
 
 import type {
   AppClassProperties,
@@ -272,6 +296,732 @@ const referenceElementOverlapsWithFrame = (
     return true;
   }
   return referenceIsElementIntersectingFrame(element, frame, elementsMap);
+};
+
+const SNAP_VISIBLE_GAPS_LIMIT_PER_AXIS = 99999;
+
+const snapRound = (x: number): number => {
+  const factor = 1_000_000;
+  return Math.round(x * factor) / factor;
+};
+
+type VisibleGapsSet = {
+  horizontalGaps: Gap[];
+  verticalGaps: Gap[];
+};
+
+/**
+ * Unoptimized pure-JS reference oracle for `getVisibleGaps`, preserving the
+ * exact `++c > VISIBLE_GAPS_LIMIT_PER_AXIS` pair-count break semantics and
+ * in-place horizontal -> vertical stable sort order.
+ */
+const referenceGetVisibleGaps = (
+  elements: readonly NonDeletedExcalidrawElement[],
+  selectedElements: readonly NonDeletedExcalidrawElement[],
+  appState: AppState,
+  elementsMap: ElementsMap,
+): VisibleGapsSet => {
+  const referenceElements: ExcalidrawElement[] =
+    getVisibleAndNonSelectedElements(
+      elements,
+      selectedElements,
+      appState,
+      elementsMap,
+    );
+
+  const referenceBounds: Bounds[] = getMaximumGroups(
+    referenceElements,
+    elementsMap,
+  )
+    .filter(
+      (elementsGroup) =>
+        !(elementsGroup.length === 1 && isBoundToContainer(elementsGroup[0])),
+    )
+    .map(
+      (group) =>
+        getCommonBounds(group).map((bound) =>
+          snapRound(bound),
+        ) as unknown as Bounds,
+    );
+
+  const horizontallySorted = referenceBounds.sort((a, b) => a[0] - b[0]);
+  const horizontalGaps: Gap[] = [];
+
+  let c = 0;
+  horizontal: for (let i = 0; i < horizontallySorted.length; i++) {
+    const startBounds = horizontallySorted[i];
+    for (let j = i + 1; j < horizontallySorted.length; j++) {
+      if (++c > SNAP_VISIBLE_GAPS_LIMIT_PER_AXIS) {
+        break horizontal;
+      }
+      const endBounds = horizontallySorted[j];
+      const [, startMinY, startMaxX, startMaxY] = startBounds;
+      const [endMinX, endMinY, , endMaxY] = endBounds;
+      if (
+        startMaxX < endMinX &&
+        rangesOverlap(
+          rangeInclusive(startMinY, startMaxY),
+          rangeInclusive(endMinY, endMaxY),
+        )
+      ) {
+        const overlap = rangeIntersection(
+          rangeInclusive(startMinY, startMaxY),
+          rangeInclusive(endMinY, endMaxY),
+        );
+        if (overlap) {
+          horizontalGaps.push({
+            startBounds,
+            endBounds,
+            startSide: [
+              pointFrom(startMaxX, startMinY),
+              pointFrom(startMaxX, startMaxY),
+            ],
+            endSide: [pointFrom(endMinX, endMinY), pointFrom(endMinX, endMaxY)],
+            length: endMinX - startMaxX,
+            overlap,
+          });
+        }
+      }
+    }
+  }
+
+  const verticallySorted = referenceBounds.sort((a, b) => a[1] - b[1]);
+  const verticalGaps: Gap[] = [];
+
+  c = 0;
+  vertical: for (let i = 0; i < verticallySorted.length; i++) {
+    const startBounds = verticallySorted[i];
+    for (let j = i + 1; j < verticallySorted.length; j++) {
+      if (++c > SNAP_VISIBLE_GAPS_LIMIT_PER_AXIS) {
+        break vertical;
+      }
+      const endBounds = verticallySorted[j];
+      const [startMinX, , startMaxX, startMaxY] = startBounds;
+      const [endMinX, endMinY, endMaxX] = endBounds;
+      if (
+        startMaxY < endMinY &&
+        rangesOverlap(
+          rangeInclusive(startMinX, startMaxX),
+          rangeInclusive(endMinX, endMaxX),
+        )
+      ) {
+        const overlap = rangeIntersection(
+          rangeInclusive(startMinX, startMaxX),
+          rangeInclusive(endMinX, endMaxX),
+        );
+        if (overlap) {
+          verticalGaps.push({
+            startBounds,
+            endBounds,
+            startSide: [
+              pointFrom(startMinX, startMaxY),
+              pointFrom(startMaxX, startMaxY),
+            ],
+            endSide: [pointFrom(endMinX, endMinY), pointFrom(endMaxX, endMinY)],
+            length: endMinY - startMaxY,
+            overlap,
+          });
+        }
+      }
+    }
+  }
+
+  return { horizontalGaps, verticalGaps };
+};
+
+const assertGapArraysEqual = (
+  actual: readonly Gap[],
+  expected: readonly Gap[],
+  label: string,
+): void => {
+  expect(actual).toHaveLength(expected.length);
+  const mismatches: string[] = [];
+
+  for (let i = 0; i < actual.length; i++) {
+    const a = actual[i];
+    const e = expected[i];
+    const sameBounds =
+      a.startBounds[0] === e.startBounds[0] &&
+      a.startBounds[1] === e.startBounds[1] &&
+      a.startBounds[2] === e.startBounds[2] &&
+      a.startBounds[3] === e.startBounds[3] &&
+      a.endBounds[0] === e.endBounds[0] &&
+      a.endBounds[1] === e.endBounds[1] &&
+      a.endBounds[2] === e.endBounds[2] &&
+      a.endBounds[3] === e.endBounds[3];
+    const sameGeom =
+      a.length === e.length &&
+      a.overlap[0] === e.overlap[0] &&
+      a.overlap[1] === e.overlap[1] &&
+      a.startSide[0][0] === e.startSide[0][0] &&
+      a.startSide[0][1] === e.startSide[0][1] &&
+      a.startSide[1][0] === e.startSide[1][0] &&
+      a.startSide[1][1] === e.startSide[1][1] &&
+      a.endSide[0][0] === e.endSide[0][0] &&
+      a.endSide[0][1] === e.endSide[0][1] &&
+      a.endSide[1][0] === e.endSide[1][0] &&
+      a.endSide[1][1] === e.endSide[1][1];
+
+    if (!sameBounds || !sameGeom) {
+      mismatches.push(
+        `${label}[${i}]: actual={start:${JSON.stringify(
+          a.startBounds,
+        )},end:${JSON.stringify(a.endBounds)},len:${
+          a.length
+        },overlap:${JSON.stringify(
+          a.overlap,
+        )}} expected={start:${JSON.stringify(
+          e.startBounds,
+        )},end:${JSON.stringify(e.endBounds)},len:${
+          e.length
+        },overlap:${JSON.stringify(e.overlap)}}`,
+      );
+      if (mismatches.length >= 5) {
+        break;
+      }
+    }
+  }
+
+  expect(mismatches).toEqual([]);
+};
+
+const assertVisibleGapsParity = (
+  actual: VisibleGapsSet,
+  expected: VisibleGapsSet,
+  label: string,
+): void => {
+  assertGapArraysEqual(
+    actual.horizontalGaps,
+    expected.horizontalGaps,
+    `${label}.horizontalGaps`,
+  );
+  assertGapArraysEqual(
+    actual.verticalGaps,
+    expected.verticalGaps,
+    `${label}.verticalGaps`,
+  );
+};
+
+const referenceDedupePoints = (points: GlobalPoint[]): GlobalPoint[] => {
+  const map = new Map<string, GlobalPoint>();
+  for (const point of points) {
+    const key = point.join(",");
+    if (!map.has(key)) {
+      map.set(key, point);
+    }
+  }
+  return Array.from(map.values());
+};
+
+const referenceCreatePointSnapLines = (
+  nearestSnapsX: Snaps,
+  nearestSnapsY: Snaps,
+): PointSnapLine[] => {
+  const snapsX: { [key: string]: GlobalPoint[] } = {};
+  const snapsY: { [key: string]: GlobalPoint[] } = {};
+
+  for (const snap of nearestSnapsX) {
+    if (snap.type === "point") {
+      const key = snapRound(snap.points[0][0]);
+      if (!snapsX[key]) {
+        snapsX[key] = [];
+      }
+      snapsX[key].push(
+        ...snap.points.map((p) =>
+          pointFrom<GlobalPoint>(snapRound(p[0]), snapRound(p[1])),
+        ),
+      );
+    }
+  }
+
+  for (const snap of nearestSnapsY) {
+    if (snap.type === "point") {
+      const key = snapRound(snap.points[0][1]);
+      if (!snapsY[key]) {
+        snapsY[key] = [];
+      }
+      snapsY[key].push(
+        ...snap.points.map((p) =>
+          pointFrom<GlobalPoint>(snapRound(p[0]), snapRound(p[1])),
+        ),
+      );
+    }
+  }
+
+  return Object.entries(snapsX)
+    .map(
+      ([key, points]): PointSnapLine => ({
+        type: "points",
+        points: referenceDedupePoints(
+          points
+            .map((p) => pointFrom<GlobalPoint>(Number(key), p[1]))
+            .sort((a, b) => a[1] - b[1]),
+        ),
+      }),
+    )
+    .concat(
+      Object.entries(snapsY).map(
+        ([key, points]): PointSnapLine => ({
+          type: "points",
+          points: referenceDedupePoints(
+            points
+              .map((p) => pointFrom<GlobalPoint>(p[0], Number(key)))
+              .sort((a, b) => a[0] - b[0]),
+          ),
+        }),
+      ),
+    );
+};
+
+const referenceCreateGapSnapLines = (
+  selectedElements: readonly NonDeletedExcalidrawElement[],
+  dragOffset: { x: number; y: number },
+  gapSnaps: readonly GapSnap[],
+): GapSnapLine[] => {
+  const [minX, minY, maxX, maxY] = getDraggedElementsBounds(
+    selectedElements,
+    dragOffset,
+  );
+  const gapSnapLines: GapSnapLine[] = [];
+
+  for (const gapSnap of gapSnaps) {
+    const [startMinX, startMinY, startMaxX, startMaxY] =
+      gapSnap.gap.startBounds;
+    const [endMinX, endMinY, endMaxX, endMaxY] = gapSnap.gap.endBounds;
+
+    const verticalIntersection = rangeIntersection(
+      rangeInclusive(minY, maxY),
+      gapSnap.gap.overlap,
+    );
+    const horizontalGapIntersection = rangeIntersection(
+      rangeInclusive(minX, maxX),
+      gapSnap.gap.overlap,
+    );
+
+    switch (gapSnap.direction) {
+      case "center_horizontal": {
+        if (verticalIntersection) {
+          const gapLineY =
+            (verticalIntersection[0] + verticalIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [
+                pointFrom(gapSnap.gap.startSide[0][0], gapLineY),
+                pointFrom(minX, gapLineY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [
+                pointFrom(maxX, gapLineY),
+                pointFrom(gapSnap.gap.endSide[0][0], gapLineY),
+              ],
+            },
+          );
+        }
+        break;
+      }
+      case "center_vertical": {
+        if (horizontalGapIntersection) {
+          const gapLineX =
+            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [
+                pointFrom(gapLineX, gapSnap.gap.startSide[0][1]),
+                pointFrom(gapLineX, minY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [
+                pointFrom(gapLineX, maxY),
+                pointFrom(gapLineX, gapSnap.gap.endSide[0][1]),
+              ],
+            },
+          );
+        }
+        break;
+      }
+      case "side_right": {
+        if (verticalIntersection) {
+          const gapLineY =
+            (verticalIntersection[0] + verticalIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [
+                pointFrom(startMaxX, gapLineY),
+                pointFrom(endMinX, gapLineY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [pointFrom(endMaxX, gapLineY), pointFrom(minX, gapLineY)],
+            },
+          );
+        }
+        break;
+      }
+      case "side_left": {
+        if (verticalIntersection) {
+          const gapLineY =
+            (verticalIntersection[0] + verticalIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [
+                pointFrom(maxX, gapLineY),
+                pointFrom(startMinX, gapLineY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "horizontal",
+              points: [
+                pointFrom(startMaxX, gapLineY),
+                pointFrom(endMinX, gapLineY),
+              ],
+            },
+          );
+        }
+        break;
+      }
+      case "side_top": {
+        if (horizontalGapIntersection) {
+          const gapLineX =
+            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [
+                pointFrom(gapLineX, maxY),
+                pointFrom(gapLineX, startMinY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [
+                pointFrom(gapLineX, startMaxY),
+                pointFrom(gapLineX, endMinY),
+              ],
+            },
+          );
+        }
+        break;
+      }
+      case "side_bottom": {
+        if (horizontalGapIntersection) {
+          const gapLineX =
+            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
+          gapSnapLines.push(
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [
+                pointFrom(gapLineX, startMaxY),
+                pointFrom(gapLineX, endMinY),
+              ],
+            },
+            {
+              type: "gap",
+              direction: "vertical",
+              points: [pointFrom(gapLineX, endMaxY), pointFrom(gapLineX, minY)],
+            },
+          );
+        }
+        break;
+      }
+    }
+  }
+
+  const deduped = new Map<string, GapSnapLine>();
+  for (const line of gapSnapLines) {
+    const roundedLine: GapSnapLine = {
+      ...line,
+      points: [
+        pointFrom<GlobalPoint>(
+          snapRound(line.points[0][0]),
+          snapRound(line.points[0][1]),
+        ),
+        pointFrom<GlobalPoint>(
+          snapRound(line.points[1][0]),
+          snapRound(line.points[1][1]),
+        ),
+      ],
+    };
+    const key = roundedLine.points
+      .flat()
+      .map((coord) => [snapRound(coord)])
+      .join(",");
+    if (!deduped.has(key)) {
+      deduped.set(key, roundedLine);
+    }
+  }
+  return Array.from(deduped.values());
+};
+
+/**
+ * Unoptimized naive linear-scan reference oracle for `snapDraggedElements`.
+ * Scans `referenceSnapPoints` and `visibleGaps` in exact original array order
+ * without consulting `SnapCache`.
+ */
+const referenceSnapDraggedElements = (
+  elements: readonly ExcalidrawElement[],
+  rawDragOffset: { x: number; y: number },
+  app: AppClassProperties,
+  event: KeyboardModifiersObject,
+  elementsMap: ElementsMap,
+  referenceSnapPoints: readonly GlobalPoint[],
+  visibleGaps: VisibleGapsSet,
+): {
+  snapOffset: { x: number; y: number };
+  snapLines: SnapLine[];
+} => {
+  const appState = app.state;
+  const selectedElements = getSelectedElements(elements, appState);
+  if (
+    !isSnappingEnabled({ app, event, selectedElements }) ||
+    selectedElements.length === 0
+  ) {
+    return { snapOffset: { x: 0, y: 0 }, snapLines: [] };
+  }
+
+  const dragOffset = {
+    x: snapRound(rawDragOffset.x),
+    y: snapRound(rawDragOffset.y),
+  };
+
+  const collectNaivePointSnaps = (
+    selectionSnapPoints: readonly GlobalPoint[],
+    nearestSnapsX: Snaps,
+    nearestSnapsY: Snaps,
+    minOffset: { x: number; y: number },
+  ) => {
+    for (const thisSnapPoint of selectionSnapPoints) {
+      for (const otherSnapPoint of referenceSnapPoints) {
+        const offsetX = snapRound(otherSnapPoint[0] - thisSnapPoint[0]);
+        const offsetY = snapRound(otherSnapPoint[1] - thisSnapPoint[1]);
+
+        if (Math.abs(offsetX) <= minOffset.x) {
+          if (Math.abs(offsetX) < minOffset.x) {
+            nearestSnapsX.length = 0;
+          }
+          nearestSnapsX.push({
+            type: "point",
+            points: [thisSnapPoint, otherSnapPoint],
+            offset: offsetX,
+          });
+          minOffset.x = Math.abs(offsetX);
+        }
+
+        if (Math.abs(offsetY) <= minOffset.y) {
+          if (Math.abs(offsetY) < minOffset.y) {
+            nearestSnapsY.length = 0;
+          }
+          nearestSnapsY.push({
+            type: "point",
+            points: [thisSnapPoint, otherSnapPoint],
+            offset: offsetY,
+          });
+          minOffset.y = Math.abs(offsetY);
+        }
+      }
+    }
+  };
+
+  const collectNaiveGapSnaps = (
+    offset: { x: number; y: number },
+    nearestSnapsX: Snaps,
+    nearestSnapsY: Snaps,
+    minOffset: { x: number; y: number },
+  ) => {
+    const [minX, minY, maxX, maxY] = getDraggedElementsBounds(
+      selectedElements,
+      offset,
+    ).map((bound) => snapRound(bound));
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+
+    for (const gap of visibleGaps.horizontalGaps) {
+      if (!rangesOverlap(rangeInclusive(minY, maxY), gap.overlap)) {
+        continue;
+      }
+
+      const gapMidX = gap.startSide[0][0] + gap.length / 2;
+      const centerOffset = snapRound(gapMidX - centerX);
+      const gapIsLargerThanSelection = gap.length > maxX - minX;
+      if (gapIsLargerThanSelection && Math.abs(centerOffset) <= minOffset.x) {
+        if (Math.abs(centerOffset) < minOffset.x) {
+          nearestSnapsX.length = 0;
+        }
+        minOffset.x = Math.abs(centerOffset);
+        nearestSnapsX.push({
+          type: "gap",
+          direction: "center_horizontal",
+          gap,
+          offset: centerOffset,
+        });
+        continue;
+      }
+
+      const [, , endMaxX] = gap.endBounds;
+      const sideOffsetRight = snapRound(gap.length - (minX - endMaxX));
+      if (Math.abs(sideOffsetRight) <= minOffset.x) {
+        if (Math.abs(sideOffsetRight) < minOffset.x) {
+          nearestSnapsX.length = 0;
+        }
+        minOffset.x = Math.abs(sideOffsetRight);
+        nearestSnapsX.push({
+          type: "gap",
+          direction: "side_right",
+          gap,
+          offset: sideOffsetRight,
+        });
+        continue;
+      }
+
+      const [startMinX] = gap.startBounds;
+      const sideOffsetLeft = snapRound(startMinX - maxX - gap.length);
+      if (Math.abs(sideOffsetLeft) <= minOffset.x) {
+        if (Math.abs(sideOffsetLeft) < minOffset.x) {
+          nearestSnapsX.length = 0;
+        }
+        minOffset.x = Math.abs(sideOffsetLeft);
+        nearestSnapsX.push({
+          type: "gap",
+          direction: "side_left",
+          gap,
+          offset: sideOffsetLeft,
+        });
+        continue;
+      }
+    }
+
+    for (const gap of visibleGaps.verticalGaps) {
+      if (!rangesOverlap(rangeInclusive(minX, maxX), gap.overlap)) {
+        continue;
+      }
+
+      const gapMidY = gap.startSide[0][1] + gap.length / 2;
+      const centerOffset = snapRound(gapMidY - centerY);
+      const gapIsLargerThanSelection = gap.length > maxY - minY;
+      if (gapIsLargerThanSelection && Math.abs(centerOffset) <= minOffset.y) {
+        if (Math.abs(centerOffset) < minOffset.y) {
+          nearestSnapsY.length = 0;
+        }
+        minOffset.y = Math.abs(centerOffset);
+        nearestSnapsY.push({
+          type: "gap",
+          direction: "center_vertical",
+          gap,
+          offset: centerOffset,
+        });
+        continue;
+      }
+
+      const [, startMinY] = gap.startBounds;
+      const sideOffsetTop = snapRound(startMinY - maxY - gap.length);
+      if (Math.abs(sideOffsetTop) <= minOffset.y) {
+        if (Math.abs(sideOffsetTop) < minOffset.y) {
+          nearestSnapsY.length = 0;
+        }
+        minOffset.y = Math.abs(sideOffsetTop);
+        nearestSnapsY.push({
+          type: "gap",
+          direction: "side_top",
+          gap,
+          offset: sideOffsetTop,
+        });
+        continue;
+      }
+
+      const [, , , endMaxY] = gap.endBounds;
+      const distanceToEndElementY = minY - endMaxY;
+      const sideOffsetBottom = snapRound(gap.length - distanceToEndElementY);
+      if (Math.abs(sideOffsetBottom) <= minOffset.y) {
+        if (Math.abs(sideOffsetBottom) < minOffset.y) {
+          nearestSnapsY.length = 0;
+        }
+        minOffset.y = Math.abs(sideOffsetBottom);
+        nearestSnapsY.push({
+          type: "gap",
+          direction: "side_bottom",
+          gap,
+          offset: sideOffsetBottom,
+        });
+        continue;
+      }
+    }
+  };
+
+  const nearestSnapsX: Snaps = [];
+  const nearestSnapsY: Snaps = [];
+  const snapDistance = getSnapDistance(appState.zoom.value);
+  const minOffset = { x: snapDistance, y: snapDistance };
+
+  const selectionPoints = getElementsCorners(selectedElements, elementsMap, {
+    dragOffset,
+  });
+  collectNaivePointSnaps(
+    selectionPoints,
+    nearestSnapsX,
+    nearestSnapsY,
+    minOffset,
+  );
+  collectNaiveGapSnaps(dragOffset, nearestSnapsX, nearestSnapsY, minOffset);
+
+  const snapOffset = {
+    x: nearestSnapsX[0]?.offset ?? 0,
+    y: nearestSnapsY[0]?.offset ?? 0,
+  };
+
+  minOffset.x = 0;
+  minOffset.y = 0;
+  nearestSnapsX.length = 0;
+  nearestSnapsY.length = 0;
+  const newDragOffset = {
+    x: snapRound(dragOffset.x + snapOffset.x),
+    y: snapRound(dragOffset.y + snapOffset.y),
+  };
+
+  collectNaivePointSnaps(
+    getElementsCorners(selectedElements, elementsMap, {
+      dragOffset: newDragOffset,
+    }),
+    nearestSnapsX,
+    nearestSnapsY,
+    minOffset,
+  );
+  collectNaiveGapSnaps(newDragOffset, nearestSnapsX, nearestSnapsY, minOffset);
+
+  const pointSnapLines = referenceCreatePointSnapLines(
+    nearestSnapsX,
+    nearestSnapsY,
+  );
+  const gapSnapLines = referenceCreateGapSnapLines(
+    selectedElements,
+    newDragOffset,
+    [...nearestSnapsX, ...nearestSnapsY].filter(
+      (snap): snap is GapSnap => snap.type === "gap",
+    ),
+  );
+
+  return {
+    snapOffset,
+    snapLines: [...pointSnapLines, ...gapSnapLines],
+  };
 };
 
 type LargeLabScene = {
@@ -855,6 +1605,370 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] Alignment Snapping: horizontalGaps=${horizontalGapCount}, verticalGaps=${verticalGapCount}, totalGaps=${
         horizontalGapCount + verticalGapCount
       }, referenceSnapPoints=${referencePointCount}, snapLines(10 drags)=${snapLineTotal}`,
+    );
+
+    // -------------------------------------------------------------------------
+    // Strict mathematical parity checks (outside the timed Bench #3 loop)
+    // -------------------------------------------------------------------------
+
+    // 3A. Exact `getVisibleGaps` parity against pure-JS reference oracle on Bench #3's 400 elements
+    const actualBenchGaps = getVisibleGaps(
+      visibleSubset,
+      selectedElements,
+      snapAppState,
+      subsetMap,
+    );
+    const oracleBenchGaps = referenceGetVisibleGaps(
+      visibleSubset,
+      selectedElements,
+      snapAppState,
+      subsetMap,
+    );
+    assertVisibleGapsParity(
+      actualBenchGaps,
+      oracleBenchGaps,
+      "Bench #3 400-element visibleSubset",
+    );
+
+    // 3B. Exact `++c > VISIBLE_GAPS_LIMIT_PER_AXIS` (99,999 pair-count) overflow parity probe
+    //     23 cols x 20 rows = 460 ungrouped rects => 460*459/2 = 105,570 pairs/axis > 99,999
+    const overflowCols = 23;
+    const overflowRows = 20;
+    const overflowElements: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    for (let r = 0; r < overflowRows; r++) {
+      for (let col = 0; col < overflowCols; col++) {
+        const idx = r * overflowCols + col;
+        const rect = newElement({
+          type: "rectangle",
+          x: col * 140,
+          y: r * 110,
+          width: 100,
+          height: 70,
+          seed: 31_000 + idx,
+          version: 1,
+          versionNonce: 31_000 + idx,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = `snap-overflow-${idx}`;
+        overflowElements.push(rect);
+      }
+    }
+    const overflowMap = arrayToMap(overflowElements);
+    const overflowAppState = createFullAppState({
+      width: overflowCols * 140 + 400,
+      height: overflowRows * 110 + 400,
+      scrollX: 100,
+      scrollY: 100,
+      zoom: { value: 1 as NormalizedZoomValue },
+      objectsSnapModeEnabled: true,
+      gridModeEnabled: false,
+    });
+    const actualOverflowGaps = getVisibleGaps(
+      overflowElements,
+      [],
+      overflowAppState,
+      overflowMap,
+    );
+    const oracleOverflowGaps = referenceGetVisibleGaps(
+      overflowElements,
+      [],
+      overflowAppState,
+      overflowMap,
+    );
+    // Uncapped 23x20 grid would yield 20*(23*22/2)=5060 horizontal and 23*(20*19/2)=4370 vertical gaps
+    expect(actualOverflowGaps.horizontalGaps.length).toBeGreaterThan(0);
+    expect(actualOverflowGaps.horizontalGaps.length).toBeLessThan(5_060);
+    expect(actualOverflowGaps.verticalGaps.length).toBeGreaterThan(0);
+    expect(actualOverflowGaps.verticalGaps.length).toBeLessThan(4_370);
+    assertVisibleGapsParity(
+      actualOverflowGaps,
+      oracleOverflowGaps,
+      "460-element VISIBLE_GAPS_LIMIT_PER_AXIS overflow",
+    );
+
+    // 3C. End-to-end `snapDraggedElements` naive linear-scan parity across all 10 Bench #3 drag steps
+    SnapCache.destroy();
+    SnapCache.setVisibleGaps(actualBenchGaps);
+    const actualBenchRefPoints = getReferenceSnapPoints(
+      visibleSubset,
+      selectedElements,
+      snapAppState,
+      subsetMap,
+    );
+    SnapCache.setReferenceSnapPoints(actualBenchRefPoints);
+
+    for (let step = 0; step < 10; step++) {
+      const offset = { x: step * 7 + 3, y: step * 5 + 2 };
+      const actual = snapDraggedElements(
+        mutableSubset,
+        { ...offset },
+        snapApp,
+        noModifiers,
+        subsetMap,
+      );
+      const oracle = referenceSnapDraggedElements(
+        mutableSubset,
+        { ...offset },
+        snapApp,
+        noModifiers,
+        subsetMap,
+        actualBenchRefPoints,
+        oracleBenchGaps,
+      );
+      expect(actual.snapOffset).toEqual(oracle.snapOffset);
+      expect(actual.snapLines).toEqual(oracle.snapLines);
+    }
+
+    // 3D. Targeted equal-distance tie-break parity probes (point `origIndex` + symmetric gaps)
+    const makeProbeRect = (
+      id: string,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      seed: number,
+    ): NonDeleted<ExcalidrawRectangleElement> => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width,
+        height,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      return rect;
+    };
+
+    const runTieBreakProbe = (
+      label: string,
+      sceneElements: readonly NonDeleted<ExcalidrawRectangleElement>[],
+      dragged: NonDeleted<ExcalidrawRectangleElement>,
+      dragOffset: { x: number; y: number },
+      expectedOffset: { x: number; y: number },
+    ) => {
+      const probeMap = arrayToMap(sceneElements);
+      const probeAppState = createFullAppState({
+        width: 1200,
+        height: 1200,
+        scrollX: 200,
+        scrollY: 200,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        gridModeEnabled: false,
+        selectedElementIds: { [dragged.id]: true },
+        selectedElementsAreBeingDragged: true,
+      });
+      const probeApp = createSnappingApp(probeAppState);
+
+      SnapCache.destroy();
+      const probeGaps = getVisibleGaps(
+        sceneElements,
+        [dragged],
+        probeAppState,
+        probeMap,
+      );
+      const oracleProbeGaps = referenceGetVisibleGaps(
+        sceneElements,
+        [dragged],
+        probeAppState,
+        probeMap,
+      );
+      assertVisibleGapsParity(probeGaps, oracleProbeGaps, label);
+      SnapCache.setVisibleGaps(probeGaps);
+
+      const probeRefPoints = getReferenceSnapPoints(
+        sceneElements,
+        [dragged],
+        probeAppState,
+        probeMap,
+      );
+      SnapCache.setReferenceSnapPoints(probeRefPoints);
+
+      const actual = snapDraggedElements(
+        [...sceneElements],
+        { ...dragOffset },
+        probeApp,
+        noModifiers,
+        probeMap,
+      );
+      const oracle = referenceSnapDraggedElements(
+        sceneElements,
+        { ...dragOffset },
+        probeApp,
+        noModifiers,
+        probeMap,
+        probeRefPoints,
+        oracleProbeGaps,
+      );
+
+      expect(actual.snapOffset).toEqual(expectedOffset);
+      expect(actual.snapOffset).toEqual(oracle.snapOffset);
+      expect(actual.snapLines).toEqual(oracle.snapLines);
+      expect(actual.snapLines.length).toBeGreaterThan(0);
+    };
+
+    // Probe 1: Symmetric X reference points at x = 100 and x = 110 (both ascending & descending order)
+    //          testing dragged center, left edge, and right edge equidistant +-5 around x = 105
+    const refX100 = makeProbeRect("tie-ref-x100", 0, 0, 100, 40, 32_001);
+    const refX110 = makeProbeRect("tie-ref-x110", 110, 0, 120, 40, 32_002);
+    const draggedXCenter = makeProbeRect(
+      "tie-drag-x-center",
+      85,
+      200,
+      40,
+      40,
+      32_003,
+    );
+    const draggedXLeft = makeProbeRect(
+      "tie-drag-x-left",
+      105,
+      200,
+      40,
+      40,
+      32_004,
+    );
+    const draggedXRight = makeProbeRect(
+      "tie-drag-x-right",
+      65,
+      200,
+      40,
+      40,
+      32_005,
+    );
+
+    for (const [tag, dragged] of [
+      ["center", draggedXCenter],
+      ["left-edge", draggedXLeft],
+      ["right-edge", draggedXRight],
+    ] as const) {
+      runTieBreakProbe(
+        `X-point tie (${tag}, ascending [100,110])`,
+        [refX100, refX110, dragged],
+        dragged,
+        { x: 0, y: 0 },
+        { x: -5, y: 0 },
+      );
+      runTieBreakProbe(
+        `X-point tie (${tag}, descending [110,100])`,
+        [refX110, refX100, dragged],
+        dragged,
+        { x: 0, y: 0 },
+        { x: 5, y: 0 },
+      );
+    }
+
+    // Probe 2: Symmetric Y reference points at y = 100 and y = 110 (ascending & descending order)
+    const refY100 = makeProbeRect("tie-ref-y100", 0, 0, 40, 100, 32_011);
+    const refY110 = makeProbeRect("tie-ref-y110", 0, 110, 40, 120, 32_012);
+    const draggedYCenter = makeProbeRect(
+      "tie-drag-y-center",
+      200,
+      85,
+      40,
+      40,
+      32_013,
+    );
+    runTieBreakProbe(
+      "Y-point tie (center, ascending [100,110])",
+      [refY100, refY110, draggedYCenter],
+      draggedYCenter,
+      { x: 0, y: 0 },
+      { x: 0, y: -5 },
+    );
+    runTieBreakProbe(
+      "Y-point tie (center, descending [110,100])",
+      [refY110, refY100, draggedYCenter],
+      draggedYCenter,
+      { x: 0, y: 0 },
+      { x: 0, y: 5 },
+    );
+
+    // Probe 3: Symmetric HORIZONTAL gaps with equal |offset| = 5 (both -5 first and +5 first)
+    const hGapA1 = makeProbeRect("tie-hgap-a1", 0, 0, 40, 50, 32_021);
+    const hGapA2 = makeProbeRect("tie-hgap-a2", 140, 0, 40, 50, 32_022);
+    const hGapB1After = makeProbeRect(
+      "tie-hgap-b1-after",
+      10,
+      150,
+      40,
+      50,
+      32_023,
+    );
+    const hGapB1Before = makeProbeRect(
+      "tie-hgap-b1-before",
+      -10,
+      150,
+      60,
+      50,
+      32_024,
+    );
+    const hGapB2 = makeProbeRect("tie-hgap-b2", 150, 150, 40, 50, 32_025);
+    const draggedHGap = makeProbeRect("tie-drag-hgap", 75, 35, 40, 130, 32_026);
+
+    runTieBreakProbe(
+      "Horizontal gap tie (-5 first)",
+      [hGapA1, hGapA2, hGapB1After, hGapB2, draggedHGap],
+      draggedHGap,
+      { x: 0, y: 0 },
+      { x: -5, y: 0 },
+    );
+    runTieBreakProbe(
+      "Horizontal gap tie (+5 first)",
+      [hGapA1, hGapA2, hGapB1Before, hGapB2, draggedHGap],
+      draggedHGap,
+      { x: 0, y: 0 },
+      { x: 5, y: 0 },
+    );
+
+    // Probe 4: Symmetric VERTICAL gaps with equal |offset| = 5 (both -5 first and +5 first)
+    const vGapA1 = makeProbeRect("tie-vgap-a1", 0, 0, 50, 40, 32_031);
+    const vGapA2 = makeProbeRect("tie-vgap-a2", 0, 140, 50, 40, 32_032);
+    const vGapB1After = makeProbeRect(
+      "tie-vgap-b1-after",
+      150,
+      10,
+      50,
+      40,
+      32_033,
+    );
+    const vGapB1Before = makeProbeRect(
+      "tie-vgap-b1-before",
+      150,
+      -10,
+      50,
+      60,
+      32_034,
+    );
+    const vGapB2 = makeProbeRect("tie-vgap-b2", 150, 150, 50, 40, 32_035);
+    const draggedVGap = makeProbeRect("tie-drag-vgap", 35, 75, 130, 40, 32_036);
+
+    runTieBreakProbe(
+      "Vertical gap tie (-5 first)",
+      [vGapA1, vGapA2, vGapB1After, vGapB2, draggedVGap],
+      draggedVGap,
+      { x: 0, y: 0 },
+      { x: 0, y: -5 },
+    );
+    runTieBreakProbe(
+      "Vertical gap tie (+5 first)",
+      [vGapA1, vGapA2, vGapB1Before, vGapB2, draggedVGap],
+      draggedVGap,
+      { x: 0, y: 0 },
+      { x: 0, y: 5 },
+    );
+
+    // Probe 5: Point-vs-Gap equal-|offset| precedence (+5 point snap beats -5 horizontal gap)
+    const refPointTie = makeProbeRect("tie-ref-pt", 120, 400, 40, 40, 32_041);
+    runTieBreakProbe(
+      "Point-vs-Gap equal-|offset| precedence (+5 point vs -5 gap)",
+      [hGapA1, hGapA2, hGapB1After, hGapB2, refPointTie, draggedHGap],
+      draggedHGap,
+      { x: 0, y: 0 },
+      { x: 5, y: 0 },
     );
   });
 
