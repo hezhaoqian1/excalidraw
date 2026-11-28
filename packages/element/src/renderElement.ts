@@ -808,6 +808,7 @@ const drawElementFromCanvas = (
   appState: StaticCanvasAppState | InteractiveCanvasAppState,
   allElementsMap: NonDeletedSceneElementsMap,
   positionOffset: RenderPositionOffset,
+  shouldSnap = canSnapElement(elementWithCanvas.element, appState),
 ) => {
   const element = elementWithCanvas.element;
   // the backing-store scale the cached bitmap was generated with
@@ -816,17 +817,119 @@ const drawElementFromCanvas = (
   const devicePixelRatio = renderConfig.scale;
   const padding = getCanvasPadding(element);
   const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, allElementsMap);
+
+  const boundTextElement = isArrowElement(element)
+    ? getBoundTextElement(element, allElementsMap)
+    : null;
+  const hasNonIdentityScale =
+    "scale" in element &&
+    !isPendingImageElement(element, renderConfig) &&
+    (element.scale[0] !== 1 || element.scale[1] !== 1);
+  const isDebugBBox =
+    import.meta.env.VITE_APP_DEBUG_ENABLE_TEXT_CONTAINER_BOUNDING_BOX ===
+      "true" && hasBoundTextElement(element);
+  const hasValidDpr = devicePixelRatio > 0 && Number.isFinite(devicePixelRatio);
+
+  const canvas = elementWithCanvas.canvas;
+  const drawWidth = canvas.width / elementWithCanvas.scale;
+  const drawHeight = canvas.height / elementWithCanvas.scale;
+
+  // Fast path: axis-aligned, unflipped, no arrow label clip or debug overlay.
+  // Skips `save()`/`restore()`, `scale()`, and closure allocation.
+  if (
+    element.angle === 0 &&
+    !hasNonIdentityScale &&
+    !boundTextElement &&
+    !isDebugBBox &&
+    hasValidDpr
+  ) {
+    if (shouldSnap) {
+      const {
+        a: baseA,
+        b: baseB,
+        c: baseC,
+        d: baseD,
+        e: baseE,
+        f: baseF,
+      } = context.getTransform();
+      const invDpr = devicePixelRatio === 1 ? 1 : 1 / devicePixelRatio;
+      const a = baseA * invDpr;
+      const b = baseB * invDpr;
+      const c = baseC * invDpr;
+      const d = baseD * invDpr;
+
+      const container = isTextElement(element)
+        ? getContainerElement(element, allElementsMap)
+        : null;
+      // A bound label shares its unrotated container's offset and anchor.
+      // Other bitmaps anchor to themselves.
+      const anchor = container && !container.angle ? container : element;
+      let snappedE: number;
+      let snappedF: number;
+      if (anchor === element) {
+        const anchorX =
+          (x1 + positionOffset.x + appState.scrollX) * devicePixelRatio -
+          padding;
+        const anchorY =
+          (y1 + positionOffset.y + appState.scrollY) * devicePixelRatio -
+          padding;
+        snappedE = Math.round(a * anchorX + c * anchorY + baseE);
+        snappedF = Math.round(b * anchorX + d * anchorY + baseF);
+      } else {
+        const anchorCoords = getElementAbsoluteCoords(anchor, allElementsMap);
+        const anchorSceneX = anchorCoords[0];
+        const anchorSceneY = anchorCoords[1];
+        const anchorPadding = getCanvasPadding(anchor);
+        const anchorX =
+          (anchorSceneX + positionOffset.x + appState.scrollX) *
+            devicePixelRatio -
+          anchorPadding;
+        const anchorY =
+          (anchorSceneY + positionOffset.y + appState.scrollY) *
+            devicePixelRatio -
+          anchorPadding;
+        // Form the relative vector before introducing the scroll translation.
+        const dx =
+          (x1 - anchorSceneX) * devicePixelRatio + anchorPadding - padding;
+        const dy =
+          (y1 - anchorSceneY) * devicePixelRatio + anchorPadding - padding;
+        snappedE =
+          Math.round(a * anchorX + c * anchorY + baseE) +
+          Math.round(a * dx + c * dy + SNAP_TIE_BIAS);
+        snappedF =
+          Math.round(b * anchorX + d * anchorY + baseF) +
+          Math.round(b * dx + d * dy + SNAP_TIE_BIAS);
+      }
+
+      context.setTransform(a, b, c, d, snappedE, snappedF);
+      try {
+        context.drawImage(canvas, 0, 0, drawWidth, drawHeight);
+      } finally {
+        context.setTransform(baseA, baseB, baseC, baseD, baseE, baseF);
+      }
+      return;
+    }
+
+    if (devicePixelRatio === 1) {
+      const drawX = x1 + positionOffset.x + appState.scrollX - padding;
+      const drawY = y1 + positionOffset.y + appState.scrollY - padding;
+      context.drawImage(canvas, drawX, drawY, drawWidth, drawHeight);
+      return;
+    }
+  }
+
   const cx =
     ((x1 + x2) / 2 + positionOffset.x + appState.scrollX) * devicePixelRatio;
   const cy =
     ((y1 + y2) / 2 + positionOffset.y + appState.scrollY) * devicePixelRatio;
 
-  withSavedContext(context, () => {
-    context.scale(1 / devicePixelRatio, 1 / devicePixelRatio);
+  context.save();
+  try {
+    if (devicePixelRatio !== 1) {
+      context.scale(1 / devicePixelRatio, 1 / devicePixelRatio);
+    }
 
-    const boundTextElement = getBoundTextElement(element, allElementsMap);
-
-    if (isArrowElement(element) && boundTextElement) {
+    if (boundTextElement) {
       // punch the label "hole" by clipping the arrow's blit out of the label
       // rect (even-odd) instead of baking a rotated arrow copy with a cleared
       // hole into a separate (`maxDim`-squared!) canvas. The hole stays
@@ -865,12 +968,6 @@ const drawElementFromCanvas = (
       context.clip("evenodd");
     }
 
-    const hasNonIdentityScale =
-      "scale" in elementWithCanvas.element &&
-      !isPendingImageElement(element, renderConfig) &&
-      (elementWithCanvas.element.scale[0] !== 1 ||
-        elementWithCanvas.element.scale[1] !== 1);
-
     if (element.angle !== 0 || hasNonIdentityScale) {
       // we translate context to element center so that rotation and scale
       // originates from the element center
@@ -880,11 +977,8 @@ const drawElementFromCanvas = (
         context.rotate(element.angle);
       }
 
-      if (hasNonIdentityScale && "scale" in elementWithCanvas.element) {
-        context.scale(
-          elementWithCanvas.element.scale[0],
-          elementWithCanvas.element.scale[1],
-        );
+      if (hasNonIdentityScale && "scale" in element) {
+        context.scale(element.scale[0], element.scale[1]);
       }
 
       // revert afterwards we don't have account for it during drawing
@@ -898,9 +992,7 @@ const drawElementFromCanvas = (
     let drawY =
       (y1 + positionOffset.y + appState.scrollY) * devicePixelRatio - padding;
 
-    const transform = canSnapElement(element, appState)
-      ? context.getTransform()
-      : null;
+    const transform = shouldSnap ? context.getTransform() : null;
 
     if (transform) {
       // blit the cached bitmap on whole device pixels. Nearest-neighbor at a
@@ -960,21 +1052,11 @@ const drawElementFromCanvas = (
       drawY = 0;
     }
 
-    context.drawImage(
-      elementWithCanvas.canvas!,
-      drawX,
-      drawY,
-      elementWithCanvas.canvas!.width / elementWithCanvas.scale,
-      elementWithCanvas.canvas!.height / elementWithCanvas.scale,
-    );
+    context.drawImage(canvas, drawX, drawY, drawWidth, drawHeight);
 
-    if (
-      import.meta.env.VITE_APP_DEBUG_ENABLE_TEXT_CONTAINER_BOUNDING_BOX ===
-        "true" &&
-      hasBoundTextElement(element)
-    ) {
+    if (isDebugBBox) {
       // undo the snap so the overlay is drawn in the element's frame. The
-      // normal path relies on withSavedContext to restore the transform.
+      // normal path relies on context.restore() to restore the transform.
       if (transform) {
         context.setTransform(transform);
       }
@@ -992,7 +1074,9 @@ const drawElementFromCanvas = (
         getBoundTextMaxHeight(element, textElement) * devicePixelRatio,
       );
     }
-  });
+  } finally {
+    context.restore();
+  }
 
   // Clear the nested element we appended to the DOM
 };
@@ -1072,7 +1156,10 @@ export const renderElement = (
     }
   } else {
     const prevAlpha = context.globalAlpha;
-    context.globalAlpha = nextAlpha;
+    const alphaChanged = nextAlpha !== prevAlpha;
+    if (alphaChanged) {
+      context.globalAlpha = nextAlpha;
+    }
     try {
       drawElement(
         element,
@@ -1085,7 +1172,9 @@ export const renderElement = (
         renderState,
       );
     } finally {
-      context.globalAlpha = prevAlpha;
+      if (alphaChanged) {
+        context.globalAlpha = prevAlpha;
+      }
     }
   }
 };
@@ -1287,12 +1376,15 @@ const drawElement = (
           return;
         }
 
-        const currentImageSmoothingStatus = context.imageSmoothingEnabled;
+        const shouldSnap = canSnapElement(element, appState);
+        const prevImageSmoothingStatus = shouldSnap
+          ? context.imageSmoothingEnabled
+          : false;
 
         try {
           // see `canSnapElement` for why not during zoom gestures or at
           // other angles
-          if (canSnapElement(element, appState)) {
+          if (shouldSnap) {
             // Disabling smoothing makes output much sharper, especially for
             // text. Unless for non-right angles, where the aliasing is really
             // terrible on Chromium.
@@ -1334,6 +1426,7 @@ const drawElement = (
                 allElementsMap,
                 // The crop editor's uncropped preview stays at document coordinates.
                 ZERO_RENDER_OFFSET,
+                shouldSnap,
               );
             });
 
@@ -1360,6 +1453,7 @@ const drawElement = (
                 appState,
                 allElementsMap,
                 renderState.offset,
+                shouldSnap,
               );
             });
           } else {
@@ -1370,11 +1464,14 @@ const drawElement = (
               appState,
               allElementsMap,
               renderState.offset,
+              shouldSnap,
             );
           }
         } finally {
-          // reset
-          context.imageSmoothingEnabled = currentImageSmoothingStatus;
+          if (shouldSnap) {
+            // reset
+            context.imageSmoothingEnabled = prevImageSmoothingStatus;
+          }
         }
       }
       break;
