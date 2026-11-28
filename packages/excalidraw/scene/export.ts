@@ -621,11 +621,32 @@ const configExportDimension = async ({
   // treat non-positive dimension constraints as unset (matches the previous
   // API behavior where `maxWidthOrHeight: 0` was ignored), otherwise they'd
   // result in degenerate (zero/negative) canvas dimensions
-  if (cfg.maxWidthOrHeight != null && cfg.maxWidthOrHeight <= 0) {
+  if (
+    cfg.maxWidthOrHeight != null &&
+    (!Number.isFinite(cfg.maxWidthOrHeight) || !(cfg.maxWidthOrHeight > 0))
+  ) {
     cfg.maxWidthOrHeight = undefined;
   }
-  if (cfg.widthOrHeight != null && cfg.widthOrHeight <= 0) {
+  if (
+    cfg.widthOrHeight != null &&
+    (!Number.isFinite(cfg.widthOrHeight) || !(cfg.widthOrHeight > 0))
+  ) {
     cfg.widthOrHeight = undefined;
+  }
+  if (cfg.width != null && (!Number.isFinite(cfg.width) || !(cfg.width > 0))) {
+    cfg.width = undefined;
+  }
+  if (
+    cfg.height != null &&
+    (!Number.isFinite(cfg.height) || !(cfg.height > 0))
+  ) {
+    cfg.height = undefined;
+  }
+  if (cfg.x != null && !Number.isFinite(cfg.x)) {
+    cfg.x = undefined;
+  }
+  if (cfg.y != null && !Number.isFinite(cfg.y)) {
+    cfg.y = undefined;
   }
 
   // an explicit `x`/`y` region is cropped rather than scaled by default
@@ -640,7 +661,10 @@ const configExportDimension = async ({
       ? "contain"
       : "none");
 
-  cfg.padding = cfg.padding ?? DEFAULT_EXPORT_PADDING;
+  cfg.padding =
+    cfg.padding != null && Number.isFinite(cfg.padding)
+      ? Math.max(0, cfg.padding)
+      : DEFAULT_EXPORT_PADDING;
 
   cfg.origin = cfg.origin ?? "canvas";
   cfg.position = cfg.position ?? "center";
@@ -738,16 +762,21 @@ const configExportDimension = async ({
     if (cfg.widthOrHeight != null) {
       // calculate by how much do we need to scale the canvas to fit into the
       // target dimension (e.g. target: max 50px, actual: 70x100px => scale: 0.5)
-      exportScale = cfg.widthOrHeight / max;
+      exportScale = max > 0 ? cfg.widthOrHeight / max : 1;
     } else if (cfg.maxWidthOrHeight != null) {
-      exportScale = cfg.maxWidthOrHeight < max ? cfg.maxWidthOrHeight / max : 1;
+      exportScale =
+        max > 0 && cfg.maxWidthOrHeight < max ? cfg.maxWidthOrHeight / max : 1;
+    }
+
+    if (!Number.isFinite(exportScale) || !(exportScale > 0)) {
+      exportScale = 1;
     }
 
     width *= exportScale;
     height *= exportScale;
   } else if (cfg.fit === "contain") {
-    width -= cfg.padding * 2;
-    height -= cfg.padding * 2;
+    width = Math.max(0, width - cfg.padding * 2);
+    height = Math.max(0, height - cfg.padding * 2);
 
     // scale the orig canvas to fit in the target region (a content axis of
     // zero extent, e.g. a horizontal line's height, doesn't constrain it)
@@ -755,7 +784,7 @@ const configExportDimension = async ({
       origWidth > 0 ? width / origWidth : Infinity,
       origHeight > 0 ? height / origHeight : Infinity,
     );
-    if (!Number.isFinite(exportScale)) {
+    if (!Number.isFinite(exportScale) || !(exportScale > 0)) {
       exportScale = 1;
     }
   }
@@ -794,14 +823,21 @@ const configExportDimension = async ({
   const normalizedPadding = cfg.padding / exportScale;
 
   // a `scale` function sizes the export by its dimensions at scale 1
-  const scale =
+  const rawScale =
     typeof cfg.scale === "function"
       ? cfg.scale(width + cfg.padding * 2, height + cfg.padding * 2)
       : cfg.scale ?? 1;
+  let scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
 
   // scale the whole frame by `scale` (on top of whatever canvasScale we
   // calculated above)
-  exportScale *= scale;
+  if (!Number.isFinite(exportScale * scale) || !(exportScale * scale > 0)) {
+    scale = 1;
+    exportScale =
+      Number.isFinite(exportScale) && exportScale > 0 ? exportScale : 1;
+  } else {
+    exportScale *= scale;
+  }
 
   width *= scale;
   height *= scale;

@@ -93,6 +93,7 @@ import type {
   ExcalidrawBindableElement,
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
+  ExcalidrawImageElement,
   ExcalidrawLinearElement,
   ExcalidrawSelectionElement,
   ExcalidrawTextElement,
@@ -124,6 +125,36 @@ type RestoredAppState = Omit<
 >;
 
 const MAX_LINEAR_PX = 75_000;
+
+const sanitizeFiniteNumber = (value: unknown, fallback: number): number => {
+  if (!isFiniteNumber(value)) {
+    return fallback;
+  }
+  return value === 0 ? 0 : value;
+};
+
+const sanitizePositiveFiniteNumber = (
+  value: unknown,
+  fallback: number,
+): number => {
+  return isFiniteNumber(value) && value > 0 ? value : fallback;
+};
+
+const restoreImageCrop = (
+  crop: ExcalidrawImageElement["crop"],
+): ExcalidrawImageElement["crop"] => {
+  if (!crop || typeof crop !== "object" || Array.isArray(crop)) {
+    return null;
+  }
+  return {
+    x: sanitizeFiniteNumber(crop.x, 0),
+    y: sanitizeFiniteNumber(crop.y, 0),
+    width: sanitizeFiniteNumber(crop.width, 0),
+    height: sanitizeFiniteNumber(crop.height, 0),
+    naturalWidth: sanitizeFiniteNumber(crop.naturalWidth, 0),
+    naturalHeight: sanitizeFiniteNumber(crop.naturalHeight, 0),
+  };
+};
 
 // Last resort fix for extremely large linear elements (lines / arrows), which
 // would otherwise freeze the editor while rendering — e.g. a dotted or dashed
@@ -164,7 +195,12 @@ const restoreLinearElementPoints = (
   const restoredPoints = Array.isArray(points)
     ? points.reduce<LocalPoint[]>((acc, point) => {
         if (isValidPoint(point)) {
-          acc.push(pointFrom<LocalPoint>(point[0], point[1]));
+          acc.push(
+            pointFrom<LocalPoint>(
+              sanitizeFiniteNumber(point[0], 0),
+              sanitizeFiniteNumber(point[1], 0),
+            ),
+          );
         }
         return acc;
       }, [])
@@ -174,8 +210,8 @@ const restoreLinearElementPoints = (
     ? [
         pointFrom<LocalPoint>(0, 0),
         pointFrom<LocalPoint>(
-          isFiniteNumber(width) ? width : 0,
-          isFiniteNumber(height) ? height : 0,
+          sanitizeFiniteNumber(width, 0),
+          sanitizeFiniteNumber(height, 0),
         ),
       ]
     : restoredPoints;
@@ -203,10 +239,15 @@ const restoreFreedrawPoints = (
 
   points.forEach((point, index) => {
     if (isValidPoint(point)) {
-      restoredPoints.push(pointFrom<LocalPoint>(point[0], point[1]));
+      restoredPoints.push(
+        pointFrom<LocalPoint>(
+          sanitizeFiniteNumber(point[0], 0),
+          sanitizeFiniteNumber(point[1], 0),
+        ),
+      );
       if (index in pressureValues) {
         const pressure = pressureValues[index];
-        restoredPressures.push(isFiniteNumber(pressure) ? pressure : 0.5);
+        restoredPressures.push(sanitizeFiniteNumber(pressure, 0.5));
       }
     }
   });
@@ -308,7 +349,10 @@ const getFontFamilyByName = (fontFamilyName: string): FontFamilyValues => {
 const restoreLineHeight = (
   element: ExcalidrawTextElement,
 ): ExcalidrawTextElement["lineHeight"] => {
-  const detected = element.height ? detectLineHeight(element) : null;
+  const detected =
+    isFiniteNumber(element.height) && element.height > 0
+      ? detectLineHeight(element)
+      : null;
 
   return isFiniteNumber(detected) && detected > 0
     ? detected
@@ -472,26 +516,34 @@ const restoreElementWithProperties = <
     type: extra.type || element.type,
     // all elements must have version > 0 so getSceneVersion() will pick up
     // newly added elements
-    version: element.version || 1,
-    versionNonce: element.versionNonce ?? 0,
+    version: sanitizePositiveFiniteNumber(element.version, 1),
+    versionNonce: sanitizeFiniteNumber(element.versionNonce, 0),
     index: element.index ?? null,
     isDeleted: element.isDeleted ?? false,
     id: element.id || randomId(),
     fillStyle: element.fillStyle || DEFAULT_ELEMENT_PROPS.fillStyle,
-    strokeWidth: element.strokeWidth || DEFAULT_ELEMENT_PROPS.strokeWidth,
+    strokeWidth: sanitizePositiveFiniteNumber(
+      element.strokeWidth,
+      DEFAULT_ELEMENT_PROPS.strokeWidth,
+    ),
     strokeStyle: element.strokeStyle ?? DEFAULT_ELEMENT_PROPS.strokeStyle,
-    roughness: element.roughness ?? DEFAULT_ELEMENT_PROPS.roughness,
-    opacity:
-      element.opacity == null ? DEFAULT_ELEMENT_PROPS.opacity : element.opacity,
-    angle: element.angle || (0 as Radians),
-    x: extra.x ?? element.x ?? 0,
-    y: extra.y ?? element.y ?? 0,
+    roughness: sanitizeFiniteNumber(
+      element.roughness,
+      DEFAULT_ELEMENT_PROPS.roughness,
+    ),
+    opacity: sanitizeFiniteNumber(
+      element.opacity,
+      DEFAULT_ELEMENT_PROPS.opacity,
+    ),
+    angle: sanitizeFiniteNumber(element.angle, 0) as Radians,
+    x: sanitizeFiniteNumber(extra.x ?? element.x, 0),
+    y: sanitizeFiniteNumber(extra.y ?? element.y, 0),
     strokeColor: element.strokeColor || DEFAULT_ELEMENT_PROPS.strokeColor,
     backgroundColor:
       element.backgroundColor || DEFAULT_ELEMENT_PROPS.backgroundColor,
-    width: element.width || 0,
-    height: element.height || 0,
-    seed: element.seed ?? 1,
+    width: sanitizeFiniteNumber(element.width, 0),
+    height: sanitizeFiniteNumber(element.height, 0),
+    seed: sanitizeFiniteNumber(element.seed, 1),
     groupIds: element.groupIds ?? [],
     frameId: element.frameId ?? null,
     roundness: element.roundness
@@ -508,8 +560,16 @@ const restoreElementWithProperties = <
     boundElements: element.boundElementIds
       ? element.boundElementIds.map((id) => ({ type: "arrow", id }))
       : element.boundElements ?? [],
-    updated: element.updated ?? getUpdatedTimestamp(),
-    created: element.created ?? null,
+    updated: isFiniteNumber(element.updated)
+      ? element.updated === 0
+        ? 0
+        : element.updated
+      : getUpdatedTimestamp(),
+    created: isFiniteNumber(element.created)
+      ? element.created === 0
+        ? 0
+        : element.created
+      : null,
     link: element.link ? normalizeLink(element.link) : null,
     locked: element.locked ?? false,
   };
@@ -519,14 +579,41 @@ const restoreElementWithProperties = <
       "customData" in extra ? extra.customData : element.customData;
   }
 
+  const normalizedDimensions = getNormalizedDimensions(base);
+  const sanitizedDimensions = {
+    x: sanitizeFiniteNumber(normalizedDimensions.x, 0),
+    y: sanitizeFiniteNumber(normalizedDimensions.y, 0),
+    width: sanitizeFiniteNumber(normalizedDimensions.width, 0),
+    height: sanitizeFiniteNumber(normalizedDimensions.height, 0),
+  };
+  const sanitizedExtra = {
+    ...extra,
+    ...("x" in extra
+      ? {
+          x:
+            extra.x === undefined
+              ? sanitizedDimensions.x
+              : sanitizeFiniteNumber(extra.x, 0),
+        }
+      : {}),
+    ...("y" in extra
+      ? {
+          y:
+            extra.y === undefined
+              ? sanitizedDimensions.y
+              : sanitizeFiniteNumber(extra.y, 0),
+        }
+      : {}),
+  };
+
   const ret = {
     // spread the original element properties to not lose unknown ones
     // for forward-compatibility
     ...element,
     // normalized properties
     ...base,
-    ...getNormalizedDimensions(base),
-    ...extra,
+    ...sanitizedDimensions,
+    ...sanitizedExtra,
   } as unknown as T;
 
   // strip legacy props (migrated in previous steps)
@@ -566,14 +653,15 @@ export const restoreElement = (
         fontSize = parseFloat(fontPx);
         fontFamily = getFontFamilyByName(_fontFamily);
       }
-      if (!isFiniteNumber(fontSize)) {
+      if (!isFiniteNumber(fontSize) || fontSize <= 0) {
         fontSize = DEFAULT_FONT_SIZE;
       }
       const text = (typeof element.text === "string" && element.text) || "";
 
       const lineHeight =
-        element.lineHeight ||
-        restoreLineHeight({ ...element, fontSize, fontFamily, text });
+        isFiniteNumber(element.lineHeight) && element.lineHeight > 0
+          ? element.lineHeight
+          : restoreLineHeight({ ...element, fontSize, fontFamily, text });
       element = restoreElementWithProperties(element, {
         fontSize,
         fontFamily,
@@ -620,8 +708,14 @@ export const restoreElement = (
       return restoreElementWithProperties(element, {
         status: element.status || "pending",
         fileId: element.fileId,
-        scale: element.scale || [1, 1],
-        crop: element.crop ?? null,
+        scale:
+          Array.isArray(element.scale) &&
+          element.scale.length === 2 &&
+          (element.scale[0] === 1 || element.scale[0] === -1) &&
+          (element.scale[1] === 1 || element.scale[1] === -1)
+            ? element.scale
+            : [1, 1],
+        crop: restoreImageCrop(element.crop),
       });
     case "line":
     // @ts-ignore LEGACY type
@@ -629,8 +723,8 @@ export const restoreElement = (
     case "draw":
       const startArrowhead = normalizeArrowhead(element.startArrowhead);
       const endArrowhead = normalizeArrowhead(element.endArrowhead);
-      let x = element.x;
-      let y = element.y;
+      let x = sanitizeFiniteNumber(element.x, 0);
+      let y = sanitizeFiniteNumber(element.y, 0);
       let points = restoreLinearElementPoints(
         element.points,
         element.width,
@@ -642,9 +736,11 @@ export const restoreElement = (
           LinearElementEditor.getNormalizeElementPointsAndCoords({
             ...element,
             points,
-            x: x ?? 0,
-            y: y ?? 0,
+            x,
+            y,
           } as ExcalidrawLinearElement));
+        x = sanitizeFiniteNumber(x, 0);
+        y = sanitizeFiniteNumber(y, 0);
       }
 
       const restoredLine = restoreElementWithProperties(element, {
@@ -673,8 +769,8 @@ export const restoreElement = (
         element.endArrowhead === undefined
           ? "arrow"
           : normalizeArrowhead(element.endArrowhead);
-      const x = element.x as number | undefined;
-      const y = element.y as number | undefined;
+      const x = sanitizeFiniteNumber(element.x, 0);
+      const y = sanitizeFiniteNumber(element.y, 0);
       const points = restoreLinearElementPoints(
         element.points,
         element.width,
@@ -683,8 +779,9 @@ export const restoreElement = (
       const elementWithRestoredPoints = {
         ...element,
         points,
-        x: x ?? 0,
-        y: y ?? 0,
+        x,
+        y,
+        angle: sanitizeFiniteNumber(element.angle, 0) as Radians,
       } as ExcalidrawArrowElement;
 
       const base = {
@@ -706,8 +803,8 @@ export const restoreElement = (
         startArrowhead,
         endArrowhead,
         points,
-        x: x ?? 0,
-        y: y ?? 0,
+        x,
+        y,
         elbowed: (element as ExcalidrawArrowElement).elbowed,
         ...getSizeFromPoints(points),
       };
@@ -726,11 +823,13 @@ export const restoreElement = (
           })
         : restoreElementWithProperties(element as ExcalidrawArrowElement, base);
 
+      const normalizedCoords =
+        LinearElementEditor.getNormalizeElementPointsAndCoords(restoredElement);
       const normalizedRestoredElement = {
         ...restoredElement,
-        ...LinearElementEditor.getNormalizeElementPointsAndCoords(
-          restoredElement,
-        ),
+        ...normalizedCoords,
+        x: sanitizeFiniteNumber(normalizedCoords.x, 0),
+        y: sanitizeFiniteNumber(normalizedCoords.y, 0),
       };
 
       return handleOversizedLinearElements(normalizedRestoredElement);
@@ -743,15 +842,24 @@ export const restoreElement = (
     case "iframe":
     case "embeddable":
       return restoreElementWithProperties(element, {});
-    case "stickynote":
+    case "stickynote": {
+      const legacyMaxHeight = (
+        element as typeof element & { maxHeight?: number }
+      ).maxHeight;
+      const sanitizedHeight = Math.abs(sanitizeFiniteNumber(element.height, 0));
+      const rawBaseHeight =
+        element.baseHeight ?? legacyMaxHeight ?? sanitizedHeight;
+      const baseHeight = isFiniteNumber(rawBaseHeight)
+        ? rawBaseHeight === 0
+          ? 0
+          : rawBaseHeight
+        : sanitizedHeight;
       return normalizeStickyNote(
         restoreElementWithProperties(element, {
-          baseHeight:
-            element.baseHeight ??
-            (element as typeof element & { maxHeight?: number }).maxHeight ??
-            element.height,
+          baseHeight,
         }),
       );
+    }
     case "magicframe":
     case "frame":
       return restoreElementWithProperties(element, {
@@ -791,7 +899,16 @@ const repairContainerElement = (
         if (boundElement && !boundIds.has(binding.id)) {
           boundIds.add(binding.id);
 
-          if (boundElement.isDeleted) {
+          if (container.isDeleted || boundElement.isDeleted) {
+            return acc;
+          }
+
+          if (
+            binding.type === "text" &&
+            isTextElement(boundElement) &&
+            boundElement.containerId &&
+            boundElement.containerId !== container.id
+          ) {
             return acc;
           }
 
@@ -828,14 +945,14 @@ const repairBoundElement = (
     ? elementsMap.get(boundElement.containerId)
     : null;
 
-  (boundElement as Mutable<typeof boundElement>).angle = (
-    isArrowElement(container) ? 0 : container?.angle ?? 0
-  ) as Radians;
-
-  if (!container) {
+  if (!container || (!boundElement.isDeleted && container.isDeleted)) {
     boundElement.containerId = null;
     return;
   }
+
+  (boundElement as Mutable<typeof boundElement>).angle = (
+    isArrowElement(container) ? 0 : container.angle ?? 0
+  ) as Radians;
 
   if (boundElement.isDeleted) {
     return;
@@ -894,7 +1011,7 @@ const repairFrameMembership = (
   if (element.frameId) {
     const containingFrame = elementsMap.get(element.frameId);
 
-    if (!containingFrame) {
+    if (!containingFrame || (!element.isDeleted && containingFrame.isDeleted)) {
       element.frameId = null;
     }
   }
@@ -1031,7 +1148,19 @@ export const restoreElements = <T extends ExcalidrawElement>(
   }
 
   // repair binding. Mutates elements.
+  // Pass 1 repairs container `boundElements` before Pass 2 clears orphaned
+  // `containerId`s so stale live containers cannot hijack text detached from
+  // a soft-deleted container regardless of element array order.
   const restoredElementsMap = arrayToMap(restoredElements);
+  for (const element of restoredElements) {
+    if (
+      !(isTextElement(element) && element.containerId) &&
+      element.boundElements
+    ) {
+      repairContainerElement(element, restoredElementsMap);
+    }
+  }
+
   for (const element of restoredElements) {
     if (element.frameId) {
       repairFrameMembership(element, restoredElementsMap);
@@ -1039,8 +1168,6 @@ export const restoreElements = <T extends ExcalidrawElement>(
 
     if (isTextElement(element) && element.containerId) {
       repairBoundElement(element, restoredElementsMap);
-    } else if (element.boundElements) {
-      repairContainerElement(element, restoredElementsMap);
     }
 
     if (
@@ -1060,19 +1187,27 @@ export const restoreElements = <T extends ExcalidrawElement>(
     }
 
     if (isLinearElement(element)) {
-      if (
-        element.startBinding &&
-        (!restoredElementsMap.has(element.startBinding.elementId) ||
-          !isArrowElement(element))
-      ) {
-        (element as Mutable<ExcalidrawLinearElement>).startBinding = null;
+      if (element.startBinding) {
+        const startTarget = restoredElementsMap.get(
+          element.startBinding.elementId,
+        );
+        if (
+          !startTarget ||
+          (!element.isDeleted && startTarget.isDeleted) ||
+          !isArrowElement(element)
+        ) {
+          (element as Mutable<ExcalidrawLinearElement>).startBinding = null;
+        }
       }
-      if (
-        element.endBinding &&
-        (!restoredElementsMap.has(element.endBinding.elementId) ||
-          !isArrowElement(element))
-      ) {
-        (element as Mutable<ExcalidrawLinearElement>).endBinding = null;
+      if (element.endBinding) {
+        const endTarget = restoredElementsMap.get(element.endBinding.elementId);
+        if (
+          !endTarget ||
+          (!element.isDeleted && endTarget.isDeleted) ||
+          !isArrowElement(element)
+        ) {
+          (element as Mutable<ExcalidrawLinearElement>).endBinding = null;
+        }
       }
     }
   }

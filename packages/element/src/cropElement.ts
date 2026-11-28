@@ -235,17 +235,32 @@ export const getUncroppedImageElement = (
 
     const { cropX, cropY } = adjustCropPosition(element.crop, element.scale);
 
+    const horizontalOffset =
+      Number.isFinite(element.crop.naturalWidth) &&
+      element.crop.naturalWidth > 0 &&
+      Number.isFinite(cropX) &&
+      Number.isFinite(width)
+        ? (-cropX * width) / element.crop.naturalWidth
+        : 0;
+    const verticalOffset =
+      Number.isFinite(element.crop.naturalHeight) &&
+      element.crop.naturalHeight > 0 &&
+      Number.isFinite(cropY) &&
+      Number.isFinite(height)
+        ? (-cropY * height) / element.crop.naturalHeight
+        : 0;
+
     const rotatedTopLeft = vectorAdd(
       vectorAdd(
         topLeftVector,
         vectorScale(
           topEdgeNormalized,
-          (-cropX * width) / element.crop.naturalWidth,
+          Number.isFinite(horizontalOffset) ? horizontalOffset : 0,
         ),
       ),
       vectorScale(
         leftEdgeNormalized,
-        (-cropY * height) / element.crop.naturalHeight,
+        Number.isFinite(verticalOffset) ? verticalOffset : 0,
       ),
     );
 
@@ -279,14 +294,34 @@ export const getUncroppedImageElement = (
 
 export const getUncroppedWidthAndHeight = (element: ExcalidrawImageElement) => {
   if (element.crop) {
-    const width =
-      element.width / (element.crop.width / element.crop.naturalWidth);
-    const height =
-      element.height / (element.crop.height / element.crop.naturalHeight);
+    const {
+      width: cropWidth,
+      height: cropHeight,
+      naturalWidth,
+      naturalHeight,
+    } = element.crop;
+
+    const hasValidWidth =
+      Number.isFinite(cropWidth) &&
+      cropWidth > 0 &&
+      Number.isFinite(naturalWidth) &&
+      naturalWidth > 0;
+    const hasValidHeight =
+      Number.isFinite(cropHeight) &&
+      cropHeight > 0 &&
+      Number.isFinite(naturalHeight) &&
+      naturalHeight > 0;
+
+    const width = hasValidWidth
+      ? element.width / (cropWidth / naturalWidth)
+      : element.width;
+    const height = hasValidHeight
+      ? element.height / (cropHeight / naturalHeight)
+      : element.height;
 
     return {
-      width,
-      height,
+      width: Number.isFinite(width) ? width : element.width,
+      height: Number.isFinite(height) ? height : element.height,
     };
   }
 
@@ -352,8 +387,25 @@ export const getFlipAdjustedCropPosition = (
 
   const { width, height } = getUncroppedWidthAndHeight(element);
 
+  const x =
+    Number.isFinite(crop.naturalWidth) &&
+    crop.naturalWidth > 0 &&
+    Number.isFinite(width) &&
+    width > 0 &&
+    Number.isFinite(cropX)
+      ? cropX / (crop.naturalWidth / width)
+      : 0;
+  const y =
+    Number.isFinite(crop.naturalHeight) &&
+    crop.naturalHeight > 0 &&
+    Number.isFinite(height) &&
+    height > 0 &&
+    Number.isFinite(cropY)
+      ? cropY / (crop.naturalHeight / height)
+      : 0;
+
   return {
-    x: cropX / (crop.naturalWidth / width),
-    y: cropY / (crop.naturalHeight / height),
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : 0,
   };
 };

@@ -44,7 +44,10 @@ import {
   type StickyNotePathCommand,
 } from "@excalidraw/element";
 
-import { getElementAbsoluteCoords } from "@excalidraw/element";
+import {
+  getElementAbsoluteCoords,
+  getElementBounds,
+} from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
@@ -411,8 +414,9 @@ const renderElementToSvg = (
     case "line":
     case "arrow": {
       const boundText = getBoundTextElement(element, elementsMap);
-      const maskPath = svgRoot.ownerDocument.createElementNS(SVG_NS, "mask");
+      let maskPath: SVGElement | null = null;
       if (boundText) {
+        maskPath = svgRoot.ownerDocument.createElementNS(SVG_NS, "mask");
         maskPath.setAttribute("id", `mask-${element.id}`);
         const maskRectVisible = svgRoot.ownerDocument.createElementNS(
           SVG_NS,
@@ -424,21 +428,67 @@ const renderElementToSvg = (
         // collapses to zero area for axis-aligned arrows (zero-size bbox),
         // hiding the whole line from SVG exports (#11439).
         maskPath.setAttribute("maskUnits", "userSpaceOnUse");
-        maskPath.setAttribute("x", "0");
-        maskPath.setAttribute("y", "0");
-        maskPath.setAttribute("width", `${element.width + 100 + offsetX}`);
-        maskPath.setAttribute("height", `${element.height + 100 + offsetY}`);
-        maskRectVisible.setAttribute("x", "0");
-        maskRectVisible.setAttribute("y", "0");
+
+        const MASK_BLEED = 100;
+        const [minX, minY, maxX, maxY] = getElementBounds(element, elementsMap);
+        const svgMinX = minX + renderConfig.offsetX;
+        const svgMinY = minY + renderConfig.offsetY;
+        const svgMaxX = maxX + renderConfig.offsetX;
+        const svgMaxY = maxY + renderConfig.offsetY;
+
+        let maskAreaX = 0;
+        let maskAreaY = 0;
+        let maskAreaWidth = element.width + MASK_BLEED + offsetX;
+        let maskAreaHeight = element.height + MASK_BLEED + offsetY;
+
+        const hasNegativeLocalPoint = element.points.some(
+          ([px, py]) => px < 0 || py < 0,
+        );
+        const fitsLegacyBounds =
+          element.angle === 0 &&
+          offsetX >= 0 &&
+          offsetY >= 0 &&
+          !hasNegativeLocalPoint &&
+          Number.isFinite(svgMinX) &&
+          Number.isFinite(svgMinY) &&
+          Number.isFinite(svgMaxX) &&
+          Number.isFinite(svgMaxY) &&
+          Number.isFinite(maskAreaWidth) &&
+          Number.isFinite(maskAreaHeight) &&
+          svgMinX >= 0 &&
+          svgMinY >= 0 &&
+          svgMaxX <= maskAreaWidth &&
+          svgMaxY <= maskAreaHeight;
+
+        if (!fitsLegacyBounds) {
+          const safeMinX = Number.isFinite(svgMinX) ? svgMinX : offsetX;
+          const safeMinY = Number.isFinite(svgMinY) ? svgMinY : offsetY;
+          const safeMaxX = Number.isFinite(svgMaxX)
+            ? svgMaxX
+            : offsetX +
+              (Number.isFinite(element.width) ? Math.max(0, element.width) : 0);
+          const safeMaxY = Number.isFinite(svgMaxY)
+            ? svgMaxY
+            : offsetY +
+              (Number.isFinite(element.height)
+                ? Math.max(0, element.height)
+                : 0);
+
+          maskAreaX = safeMinX - MASK_BLEED;
+          maskAreaY = safeMinY - MASK_BLEED;
+          maskAreaWidth = Math.max(0, safeMaxX - safeMinX) + MASK_BLEED * 2;
+          maskAreaHeight = Math.max(0, safeMaxY - safeMinY) + MASK_BLEED * 2;
+        }
+
+        maskPath.setAttribute("x", `${maskAreaX}`);
+        maskPath.setAttribute("y", `${maskAreaY}`);
+        maskPath.setAttribute("width", `${maskAreaWidth}`);
+        maskPath.setAttribute("height", `${maskAreaHeight}`);
+        maskRectVisible.setAttribute("x", `${maskAreaX}`);
+        maskRectVisible.setAttribute("y", `${maskAreaY}`);
         maskRectVisible.setAttribute("fill", "#fff");
-        maskRectVisible.setAttribute(
-          "width",
-          `${element.width + 100 + offsetX}`,
-        );
-        maskRectVisible.setAttribute(
-          "height",
-          `${element.height + 100 + offsetY}`,
-        );
+        maskRectVisible.setAttribute("width", `${maskAreaWidth}`);
+        maskRectVisible.setAttribute("height", `${maskAreaHeight}`);
 
         maskPath.appendChild(maskRectVisible);
         const maskRectInvisible = svgRoot.ownerDocument.createElementNS(
@@ -504,19 +554,21 @@ const renderElementToSvg = (
         group.appendChild(node);
       });
 
+      const nodesToWrap = maskPath ? [group, maskPath] : [group];
       const g = maybeWrapNodesInFrameClipPath(
         element,
         root,
-        [group, maskPath],
+        nodesToWrap,
         renderConfig.frameRendering,
         elementsMap,
       );
       if (g) {
         addToRoot(g, element);
-        root.appendChild(g);
       } else {
         addToRoot(group, element);
-        root.append(maskPath);
+        if (maskPath) {
+          root.append(maskPath);
+        }
       }
       break;
     }
@@ -637,10 +689,22 @@ const renderElementToSvg = (
         if (element.crop) {
           const { width: uncroppedWidth, height: uncroppedHeight } =
             getUncroppedWidthAndHeight(element);
-          normalizedCropX =
-            element.crop.x / (element.crop.naturalWidth / uncroppedWidth);
-          normalizedCropY =
-            element.crop.y / (element.crop.naturalHeight / uncroppedHeight);
+          const nextCropX =
+            Number.isFinite(element.crop.naturalWidth) &&
+            element.crop.naturalWidth > 0 &&
+            Number.isFinite(uncroppedWidth) &&
+            uncroppedWidth > 0
+              ? element.crop.x / (element.crop.naturalWidth / uncroppedWidth)
+              : 0;
+          const nextCropY =
+            Number.isFinite(element.crop.naturalHeight) &&
+            element.crop.naturalHeight > 0 &&
+            Number.isFinite(uncroppedHeight) &&
+            uncroppedHeight > 0
+              ? element.crop.y / (element.crop.naturalHeight / uncroppedHeight)
+              : 0;
+          normalizedCropX = Number.isFinite(nextCropX) ? nextCropX : 0;
+          normalizedCropY = Number.isFinite(nextCropY) ? nextCropY : 0;
         }
 
         const adjustedCenterX = cx + normalizedCropX;
@@ -679,6 +743,11 @@ const renderElementToSvg = (
         if (element.crop) {
           const mask = svgRoot.ownerDocument.createElementNS(SVG_NS, "mask");
           mask.setAttribute("id", `mask-image-crop-${element.id}`);
+          mask.setAttribute("maskUnits", "userSpaceOnUse");
+          mask.setAttribute("x", `${normalizedCropX}`);
+          mask.setAttribute("y", `${normalizedCropY}`);
+          mask.setAttribute("width", `${width}`);
+          mask.setAttribute("height", `${height}`);
           mask.setAttribute("fill", "#fff");
           const maskRect = svgRoot.ownerDocument.createElementNS(
             SVG_NS,
