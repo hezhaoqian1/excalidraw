@@ -17,6 +17,7 @@ type StateChangeListener = {
   predicate: (appState: AppState, prevState: AppState) => boolean;
   getValue: (appState: AppState) => unknown;
   callback: (value: any, appState: AppState) => void;
+  watchedKeys: ReadonlySet<keyof AppState> | null;
   once: boolean;
 };
 
@@ -24,6 +25,7 @@ type NormalizedStateChange = {
   predicate: StateChangeListener["predicate"];
   getValue: StateChangeListener["getValue"];
   callback?: StateChangeListener["callback"];
+  watchedKeys: StateChangeListener["watchedKeys"];
   once: boolean;
   matchesImmediately: boolean;
 };
@@ -91,6 +93,7 @@ export class AppStateObserver {
     let predicate: StateChangeListener["predicate"];
     let getValue: StateChangeListener["getValue"];
     let normalizedCallback = callback;
+    let watchedKeys: StateChangeListener["watchedKeys"] = null;
     let once = opts?.once ?? false;
     let matchesImmediately = false;
 
@@ -115,11 +118,13 @@ export class AppStateObserver {
       getValue = (appState: AppState) => selector(appState);
     } else if (Array.isArray(propOrOpts)) {
       const keys = propOrOpts;
+      watchedKeys = new Set(keys);
       predicate = (appState: AppState, prevState: AppState) =>
         keys.some((key) => appState[key] !== prevState[key]);
       getValue = (appState: AppState) => appState;
     } else {
       const key = propOrOpts;
+      watchedKeys = new Set([key]);
       predicate = (appState: AppState, prevState: AppState) =>
         appState[key] !== prevState[key];
       getValue = (appState: AppState) => appState[key];
@@ -129,6 +134,7 @@ export class AppStateObserver {
       predicate,
       getValue,
       callback: normalizedCallback,
+      watchedKeys,
       once,
       matchesImmediately,
     };
@@ -143,6 +149,7 @@ export class AppStateObserver {
       predicate,
       getValue,
       callback: stateChangeCallback,
+      watchedKeys,
       once,
       matchesImmediately,
     } = this.normalize(propOrOpts, callback, opts);
@@ -162,6 +169,7 @@ export class AppStateObserver {
         predicate,
         getValue,
         callback: stateChangeCallback,
+        watchedKeys,
         once,
       });
     }
@@ -175,21 +183,30 @@ export class AppStateObserver {
         predicate,
         getValue,
         callback: (value) => resolve(value),
+        watchedKeys,
         once: true,
       });
     });
   }) as OnStateChange;
 
-  public flush(prevState: AppState) {
+  private flushListeners(
+    prevState: AppState,
+    state: AppState,
+    key?: keyof AppState,
+  ) {
     if (!this.listeners.length) {
       return;
     }
 
-    const state = this.getState();
     const listenersToKeep: StateChangeListener[] = [];
 
     for (const listener of this.listeners) {
-      if (listener.predicate(state, prevState)) {
+      if (
+        (key === undefined ||
+          listener.watchedKeys === null ||
+          listener.watchedKeys.has(key)) &&
+        listener.predicate(state, prevState)
+      ) {
         listener.callback(listener.getValue(state), state);
         if (!listener.once) {
           listenersToKeep.push(listener);
@@ -200,6 +217,18 @@ export class AppStateObserver {
     }
 
     this.listeners = listenersToKeep;
+  }
+
+  public flush(prevState: AppState, nextState: AppState = this.getState()) {
+    this.flushListeners(prevState, nextState);
+  }
+
+  public flushForKey(
+    key: keyof AppState,
+    prevState: AppState,
+    nextState: AppState = this.getState(),
+  ) {
+    this.flushListeners(prevState, nextState, key);
   }
 
   public clear() {

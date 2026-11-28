@@ -348,6 +348,7 @@ import { Fonts } from "../fonts";
 import { editorJotaiStore, type WritableAtom } from "../editor-jotai";
 import { ImageSceneDataError } from "../errors";
 import {
+  areSnapLinesEqual,
   getSnapLinesAtPointer,
   isActiveToolNonLinearSnappable,
   snapNewElement,
@@ -680,7 +681,9 @@ class App extends React.Component<AppProps, AppState> {
     typeof editorLifecycleEventBehavior
   >["on"];
 
-  private appStateObserver = new AppStateObserver(() => this.state);
+  private appStateObserver = new AppStateObserver(() =>
+    this.getEffectiveAppState(),
+  );
 
   public onStateChange: OnStateChange = this.appStateObserver.onStateChange;
 
@@ -790,6 +793,101 @@ class App extends React.Component<AppProps, AppState> {
     { current: null };
   private directCanvasBatchDepth = 0;
   private directCanvasPendingSceneUpdate = false;
+  private directCanvasPendingInteractiveUpdate = false;
+  private commitDidUpdateDepth = 0;
+  private directSnapLines: AppState["snapLines"] | null = null;
+  private directSnapLinesBase: AppState["snapLines"] | null = null;
+  private commitSnapLinesOverride: AppState["snapLines"] | null = null;
+  private commitSnapLinesOverrideState: AppState | null = null;
+  private lastNotifiedSnapLines: AppState["snapLines"] | null = null;
+
+  private clearDirectSnapLines = () => {
+    this.directSnapLines = null;
+    this.directSnapLinesBase = null;
+  };
+
+  private hasActiveDirectSnapLines = (): boolean =>
+    this.directSnapLines !== null &&
+    this.state.snapLines === this.directSnapLinesBase;
+
+  private hasCommitSnapLinesOverride = (): boolean =>
+    this.commitSnapLinesOverride !== null &&
+    this.state === this.commitSnapLinesOverrideState;
+
+  private getDirectOrStateSnapLines = (): AppState["snapLines"] =>
+    this.hasActiveDirectSnapLines()
+      ? this.directSnapLines!
+      : this.state.snapLines;
+
+  private getDirectOrStateAppState = (): AppState =>
+    this.hasActiveDirectSnapLines()
+      ? { ...this.state, snapLines: this.directSnapLines! }
+      : this.state;
+
+  public getEffectiveSnapLines = (): AppState["snapLines"] =>
+    this.hasCommitSnapLinesOverride()
+      ? this.commitSnapLinesOverride!
+      : this.getDirectOrStateSnapLines();
+
+  private getEffectiveAppState = (): AppState => {
+    const snapLines = this.hasCommitSnapLinesOverride()
+      ? this.commitSnapLinesOverride
+      : this.hasActiveDirectSnapLines()
+      ? this.directSnapLines
+      : null;
+    return snapLines !== null ? { ...this.state, snapLines } : this.state;
+  };
+
+  private getCommittedEmptySnapLines = (): AppState["snapLines"] | null => {
+    if (this.commitDidUpdateDepth === 0) {
+      return null;
+    }
+    const committedSnapLines = this.hasCommitSnapLinesOverride()
+      ? this.commitSnapLinesOverride!
+      : this.state.snapLines;
+    return committedSnapLines.length === 0 ? committedSnapLines : null;
+  };
+
+  private resolveClearedSnapLines = (
+    prevStateSnapLines: AppState["snapLines"],
+    prevDirectSnapLines: AppState["snapLines"] | null,
+    committedEmptySnapLines: AppState["snapLines"] | null = null,
+  ): AppState["snapLines"] => {
+    if (prevDirectSnapLines !== null) {
+      return prevDirectSnapLines.length > 0 ? [] : prevDirectSnapLines;
+    }
+    if (committedEmptySnapLines !== null) {
+      return committedEmptySnapLines;
+    }
+    return updateStable(prevStateSnapLines, []);
+  };
+
+  private normalizeIncomingSnapLines = (
+    snapLines: AppState["snapLines"],
+  ): AppState["snapLines"] => {
+    const hadDifferentDirectSnapLines =
+      this.hasActiveDirectSnapLines() &&
+      !areSnapLinesEqual(this.directSnapLines!, snapLines);
+    this.clearDirectSnapLines();
+    if (hadDifferentDirectSnapLines && snapLines === this.state.snapLines) {
+      return [...snapLines];
+    }
+    return snapLines;
+  };
+
+  public setDirectSnapLines = (snapLines: AppState["snapLines"]) => {
+    if (areSnapLinesEqual(this.getDirectOrStateSnapLines(), snapLines)) {
+      return;
+    }
+    if (this.directCanvasBatchDepth > 0) {
+      this.directSnapLines = snapLines;
+      this.directSnapLinesBase = this.state.snapLines;
+      this.directCanvasPendingInteractiveUpdate = true;
+      return;
+    }
+    this.clearDirectSnapLines();
+    this.setState({ snapLines });
+  };
 
   private getRenderOverrideConfig = () => ({
     elementRenderOverrides: this.elementRenderOverrides,
@@ -825,7 +923,7 @@ class App extends React.Component<AppProps, AppState> {
       getViewportOffsets: this.viewport.getOffsets,
       setElementRenderOverrides: this.setElementRenderOverrides,
       getSceneElements: this.getSceneElements,
-      getAppState: () => this.state,
+      getAppState: () => this.getEffectiveAppState(),
       getFiles: () => this.files,
       getName: this.getName,
       registerAction: (action: Action) => {
@@ -2731,7 +2829,7 @@ class App extends React.Component<AppProps, AppState> {
                               this.state.selectionElement?.versionNonce
                             }
                             scale={this.ownerWindow.devicePixelRatio}
-                            appState={this.state}
+                            appState={this.getDirectOrStateAppState()}
                             renderScrollbars={
                               this.props.renderScrollbars === true
                             }
@@ -3382,11 +3480,16 @@ class App extends React.Component<AppProps, AppState> {
       }
     });
 
-    this.setState({
+    const prevDirectSnapLines = this.hasActiveDirectSnapLines()
+      ? this.directSnapLines
+      : null;
+    const committedEmptySnapLines = this.getCommittedEmptySnapLines();
+    this.clearDirectSnapLines();
+    this.setState((prevState) => ({
       contextMenu: null,
       // keep the main menu open when entering view mode, since that's where
       // the user usually toggles it from (Preferences submenu)
-      openMenu: this.isInteractionEnabled() ? this.state.openMenu : null,
+      openMenu: this.isInteractionEnabled() ? prevState.openMenu : null,
       openPopup: null,
       cursorButton: "up",
       bindMode: "orbit",
@@ -3403,9 +3506,13 @@ class App extends React.Component<AppProps, AppState> {
       frameToHighlight: null,
       elementsToHighlight: null,
       textToolHover: null,
-      snapLines: [],
+      snapLines: this.resolveClearedSnapLines(
+        prevState.snapLines,
+        prevDirectSnapLines,
+        committedEmptySnapLines,
+      ),
       showHyperlinkPopup: false,
-    });
+    }));
     this.selection.clear();
     if (!this.isInteractionEnabled()) {
       this.setState({ originSnapOffset: null });
@@ -3584,6 +3691,7 @@ class App extends React.Component<AppProps, AppState> {
    */
   private resetScene = withBatchedUpdates(
     (opts?: { resetLoadingState: boolean }) => {
+      this.clearDirectSnapLines();
       this.elementRenderOverrides = new Map();
       this.elementRenderOffsets = new Map();
       this.scene.replaceAllElements([]);
@@ -4330,208 +4438,261 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    // must be updated *before* state change listeners are triggered below
-    if (!this._initialized && !this.state.isLoading) {
-      this._initialized = true;
-      this.editorLifecycleEvents.emit("editor:initialize", this.api);
-      this.props.onInitialize?.(this.api);
+    const commitDirectSnapLines = this.hasActiveDirectSnapLines()
+      ? this.directSnapLines
+      : null;
+    if (prevState.snapLines !== this.state.snapLines) {
+      this.clearDirectSnapLines();
     }
+    const prevCommitSnapLinesOverride = this.commitSnapLinesOverride;
+    const prevCommitSnapLinesOverrideState = this.commitSnapLinesOverrideState;
+    this.commitSnapLinesOverride = commitDirectSnapLines;
+    this.commitSnapLinesOverrideState =
+      commitDirectSnapLines !== null ? this.state : null;
+    this.commitDidUpdateDepth++;
 
-    this.handleInteractionStateChange(prevProps, prevState);
-    this.handleForcedToolChange(prevProps, prevState);
-    this.host.sync(prevProps);
+    try {
+      // must be updated *before* state change listeners are triggered below
+      if (!this._initialized && !this.state.isLoading) {
+        this._initialized = true;
+        this.editorLifecycleEvents.emit("editor:initialize", this.api);
+        this.props.onInitialize?.(this.api);
+      }
 
-    // applied before the state change listeners below are notified, for
-    // those that read theme-dependent styles
-    this.excalidrawContainerRef.current?.classList.toggle(
-      "theme--dark",
-      this.state.theme === THEME.DARK,
-    );
+      this.handleInteractionStateChange(prevProps, prevState);
+      this.handleForcedToolChange(prevProps, prevState);
+      this.host.sync(prevProps);
 
-    this.appStateObserver.flush(prevState);
-
-    this.updateEmbeddables();
-    const elements = this.scene.getElementsIncludingDeleted();
-    const elementsMap = this.scene.getElementsMapIncludingDeleted();
-
-    const shouldExportWithDarkMode =
-      (this.sessionExportThemeOverride ?? this.state.theme) === THEME.DARK;
-
-    if (this.state.exportWithDarkMode !== shouldExportWithDarkMode) {
-      this.setState({ exportWithDarkMode: shouldExportWithDarkMode });
-    }
-
-    if (!this.state.showWelcomeScreen && !elements.length) {
-      this.setState({ showWelcomeScreen: true });
-    }
-
-    // neither the text tool's hover affordance nor a pending center click
-    // may outlive the tool, however it gets left (Esc/finalize paths bypass
-    // setActiveTool) — the tool coming back mid-press must not revive them
-    if (
-      prevState.activeTool.type === "text" &&
-      this.state.activeTool.type !== "text"
-    ) {
-      this.textTool.clearHover();
-      this.textTool.cancel();
-    }
-
-    if (
-      prevState.zoom.value !== this.state.zoom.value ||
-      prevState.scrollX !== this.state.scrollX ||
-      prevState.scrollY !== this.state.scrollY
-    ) {
-      this.props?.onScrollChange?.(
-        this.state.scrollX,
-        this.state.scrollY,
-        this.state.zoom,
+      // applied before the state change listeners below are notified, for
+      // those that read theme-dependent styles
+      this.excalidrawContainerRef.current?.classList.toggle(
+        "theme--dark",
+        this.state.theme === THEME.DARK,
       );
-      this.onScrollChangeEmitter.trigger(
-        this.state.scrollX,
-        this.state.scrollY,
-        this.state.zoom,
-      );
-      // the scene moved under a still pointer: what a text-tool click would
-      // do there may have changed
-      this.textTool.refresh();
-    }
 
-    if (
-      Object.keys(this.state.selectedElementIds).length &&
-      isEraserActive(this.state)
-    ) {
-      this.setState({
-        activeTool: updateActiveTool(this.state, { type: "selection" }),
-      });
-    }
-    if (
-      this.state.activeTool.type === "eraser" &&
-      prevState.theme !== this.state.theme
-    ) {
-      this.cursor.applyForTool();
-    }
-    if (
-      this.state.activeTool.type === "bucketfill" &&
-      prevState.currentItemBackgroundColor !==
-        this.state.currentItemBackgroundColor
-    ) {
-      this.cursor.applyForTool();
-    }
-
-    // Hide hyperlink popup if shown when element type is not selection
-    if (
-      prevState.activeTool.type === "selection" &&
-      this.state.activeTool.type !== "selection" &&
-      this.state.showHyperlinkPopup
-    ) {
-      this.setState({ showHyperlinkPopup: false });
-    }
-    if (prevProps.langCode !== this.props.langCode) {
-      this.updateLanguage();
-    }
-
-    if (isEraserActive(prevState) && !isEraserActive(this.state)) {
-      this.eraserTrail.endPath();
-    }
-
-    // cleanup
-    if (
-      (prevState.openDialog?.name === "elementLinkSelector" ||
-        this.state.openDialog?.name === "elementLinkSelector") &&
-      prevState.openDialog?.name !== this.state.openDialog?.name
-    ) {
-      this.selection.clear();
-      this.setState({
-        hoveredElementIds: {},
-      });
-    }
-
-    if (prevProps.zenModeEnabled !== this.props.zenModeEnabled) {
-      this.setState({ zenModeEnabled: !!this.props.zenModeEnabled });
-    }
-
-    if (prevProps.theme !== this.props.theme && this.props.theme) {
-      this.setState({ theme: this.props.theme });
-    }
-
-    if (
-      this.state.selectedLinearElement?.isEditing &&
-      !this.state.selectedElementIds[this.state.selectedLinearElement.elementId]
-    ) {
-      // defer so that the scheduleCapture flag isn't reset via current update
-      setTimeout(() => {
-        // execute only if the condition still holds when the deferred callback
-        // executes (it can be scheduled multiple times depending on how
-        // many times the component renders)
-        if (this.state.selectedLinearElement?.isEditing) {
-          this.actionManager.executeAction(actionFinalize);
+      const isDirectGestureActive =
+        this.state.selectedElementsAreBeingDragged ||
+        this.state.isResizing ||
+        this.state.isRotating;
+      let clearedEmptyAbortWithoutCommit = false;
+      if (!isDirectGestureActive && this.hasActiveDirectSnapLines()) {
+        const abortedSnapLines = this.directSnapLines!;
+        this.clearDirectSnapLines();
+        if (abortedSnapLines.length > 0) {
+          // Gesture ended without resetting snapLines (e.g. host updateScene);
+          // commit a fresh [] so InteractiveCanvas erases the direct snap lines.
+          this.setState({ snapLines: [] });
+        } else if (this.state.snapLines.length > 0) {
+          // Direct move already cleared visible snap lines while React state
+          // still holds stale non-empty snapLines; sync state without resurrecting.
+          this.setState({ snapLines: abortedSnapLines });
+        } else {
+          clearedEmptyAbortWithoutCommit = true;
         }
-      });
-    }
+      }
 
-    // selection may only contain non-deleted elements. Resolved post-commit,
-    // so the elements we filter against are the latest.
-    const selectedElementIds = Object.keys(this.state.selectedElementIds);
-    if (selectedElementIds.length) {
-      const staleSelectedElementIds = selectedElementIds.filter((id) => {
-        const element = this.scene.getElement(id);
-        return !element || element.isDeleted;
-      });
+      const commitAppState =
+        commitDirectSnapLines !== null
+          ? { ...this.state, snapLines: commitDirectSnapLines }
+          : this.state;
+      const observerPrevState =
+        this.lastNotifiedSnapLines !== null
+          ? { ...prevState, snapLines: this.lastNotifiedSnapLines }
+          : prevState;
+      this.lastNotifiedSnapLines = clearedEmptyAbortWithoutCommit
+        ? null
+        : commitDirectSnapLines;
+      this.appStateObserver.flush(observerPrevState, commitAppState);
 
-      // only update when actually stale, so we retain the object identity
-      // `selectedElementIds` is cached on (e.g. `Scene.getSelectedElements`)
-      if (staleSelectedElementIds.length) {
-        this.setState((prevState) => {
-          const nextSelectedElementIds = { ...prevState.selectedElementIds };
-          for (const id of staleSelectedElementIds) {
-            delete nextSelectedElementIds[id];
-          }
-          return {
-            selectedElementIds: makeNextSelectedElementIds(
-              nextSelectedElementIds,
-              prevState,
-            ),
-          };
+      this.updateEmbeddables();
+      const elements = this.scene.getElementsIncludingDeleted();
+      const elementsMap = this.scene.getElementsMapIncludingDeleted();
+
+      const shouldExportWithDarkMode =
+        (this.sessionExportThemeOverride ?? this.state.theme) === THEME.DARK;
+
+      if (this.state.exportWithDarkMode !== shouldExportWithDarkMode) {
+        this.setState({ exportWithDarkMode: shouldExportWithDarkMode });
+      }
+
+      if (!this.state.showWelcomeScreen && !elements.length) {
+        this.setState({ showWelcomeScreen: true });
+      }
+
+      // neither the text tool's hover affordance nor a pending center click
+      // may outlive the tool, however it gets left (Esc/finalize paths bypass
+      // setActiveTool) — the tool coming back mid-press must not revive them
+      if (
+        prevState.activeTool.type === "text" &&
+        this.state.activeTool.type !== "text"
+      ) {
+        this.textTool.clearHover();
+        this.textTool.cancel();
+      }
+
+      if (
+        prevState.zoom.value !== this.state.zoom.value ||
+        prevState.scrollX !== this.state.scrollX ||
+        prevState.scrollY !== this.state.scrollY
+      ) {
+        this.props?.onScrollChange?.(
+          this.state.scrollX,
+          this.state.scrollY,
+          this.state.zoom,
+        );
+        this.onScrollChangeEmitter.trigger(
+          this.state.scrollX,
+          this.state.scrollY,
+          this.state.zoom,
+        );
+        // the scene moved under a still pointer: what a text-tool click would
+        // do there may have changed
+        this.textTool.refresh();
+      }
+
+      if (
+        Object.keys(this.state.selectedElementIds).length &&
+        isEraserActive(this.state)
+      ) {
+        this.setState({
+          activeTool: updateActiveTool(this.state, { type: "selection" }),
         });
       }
-    }
-
-    // failsafe in case the state is being updated in incorrect order resulting
-    // in the editingTextElement being now a deleted element. Resolved against
-    // the scene by id, since the state holds an immutable snapshot whose
-    // `isDeleted` never flips once the element is deleted.
-    if (this.state.editingTextElement) {
-      const sceneElement = this.scene.getElement(
-        this.state.editingTextElement.id,
-      );
-      if (!sceneElement || sceneElement.isDeleted) {
-        this.setState({ editingTextElement: null });
+      if (
+        this.state.activeTool.type === "eraser" &&
+        prevState.theme !== this.state.theme
+      ) {
+        this.cursor.applyForTool();
       }
-    }
+      if (
+        this.state.activeTool.type === "bucketfill" &&
+        prevState.currentItemBackgroundColor !==
+          this.state.currentItemBackgroundColor
+      ) {
+        this.cursor.applyForTool();
+      }
 
-    // Forced false while a viewport animation runs — the scroll-back-to-content
-    // button must not render mid-animation (clicking it would fight the
-    // animation, which overwrites the viewport every frame). The animation's
-    // final commit lands after the animation is unregistered, settling this
-    // on the target viewport.
-    const scrolledOutside =
-      // hide when editing text
-      this.state.editingTextElement || this.viewport.isAnimating
-        ? false
-        : !this.visibleElements.length && this.hasRenderableElements;
-    if (this.state.scrolledOutside !== scrolledOutside) {
-      this.setState({ scrolledOutside });
-    }
+      // Hide hyperlink popup if shown when element type is not selection
+      if (
+        prevState.activeTool.type === "selection" &&
+        this.state.activeTool.type !== "selection" &&
+        this.state.showHyperlinkPopup
+      ) {
+        this.setState({ showHyperlinkPopup: false });
+      }
+      if (prevProps.langCode !== this.props.langCode) {
+        this.updateLanguage();
+      }
 
-    this.store.commit(elementsMap, this.state);
+      if (isEraserActive(prevState) && !isEraserActive(this.state)) {
+        this.eraserTrail.endPath();
+      }
 
-    // Do not notify consumers if we're still loading the scene. Among other
-    // potential issues, this fixes a case where the tab isn't focused during
-    // init, which would trigger onChange with empty elements, which would then
-    // override whatever is in localStorage currently.
-    if (!this.state.isLoading) {
-      this.props.onChange?.(elements, this.state, this.files);
-      this.onChangeEmitter.trigger(elements, this.state, this.files);
+      // cleanup
+      if (
+        (prevState.openDialog?.name === "elementLinkSelector" ||
+          this.state.openDialog?.name === "elementLinkSelector") &&
+        prevState.openDialog?.name !== this.state.openDialog?.name
+      ) {
+        this.selection.clear();
+        this.setState({
+          hoveredElementIds: {},
+        });
+      }
+
+      if (prevProps.zenModeEnabled !== this.props.zenModeEnabled) {
+        this.setState({ zenModeEnabled: !!this.props.zenModeEnabled });
+      }
+
+      if (prevProps.theme !== this.props.theme && this.props.theme) {
+        this.setState({ theme: this.props.theme });
+      }
+
+      if (
+        this.state.selectedLinearElement?.isEditing &&
+        !this.state.selectedElementIds[
+          this.state.selectedLinearElement.elementId
+        ]
+      ) {
+        // defer so that the scheduleCapture flag isn't reset via current update
+        setTimeout(() => {
+          // execute only if the condition still holds when the deferred callback
+          // executes (it can be scheduled multiple times depending on how
+          // many times the component renders)
+          if (this.state.selectedLinearElement?.isEditing) {
+            this.actionManager.executeAction(actionFinalize);
+          }
+        });
+      }
+
+      // selection may only contain non-deleted elements. Resolved post-commit,
+      // so the elements we filter against are the latest.
+      const selectedElementIds = Object.keys(this.state.selectedElementIds);
+      if (selectedElementIds.length) {
+        const staleSelectedElementIds = selectedElementIds.filter((id) => {
+          const element = this.scene.getElement(id);
+          return !element || element.isDeleted;
+        });
+
+        // only update when actually stale, so we retain the object identity
+        // `selectedElementIds` is cached on (e.g. `Scene.getSelectedElements`)
+        if (staleSelectedElementIds.length) {
+          this.setState((prevState) => {
+            const nextSelectedElementIds = { ...prevState.selectedElementIds };
+            for (const id of staleSelectedElementIds) {
+              delete nextSelectedElementIds[id];
+            }
+            return {
+              selectedElementIds: makeNextSelectedElementIds(
+                nextSelectedElementIds,
+                prevState,
+              ),
+            };
+          });
+        }
+      }
+
+      // failsafe in case the state is being updated in incorrect order resulting
+      // in the editingTextElement being now a deleted element. Resolved against
+      // the scene by id, since the state holds an immutable snapshot whose
+      // `isDeleted` never flips once the element is deleted.
+      if (this.state.editingTextElement) {
+        const sceneElement = this.scene.getElement(
+          this.state.editingTextElement.id,
+        );
+        if (!sceneElement || sceneElement.isDeleted) {
+          this.setState({ editingTextElement: null });
+        }
+      }
+
+      // Forced false while a viewport animation runs — the scroll-back-to-content
+      // button must not render mid-animation (clicking it would fight the
+      // animation, which overwrites the viewport every frame). The animation's
+      // final commit lands after the animation is unregistered, settling this
+      // on the target viewport.
+      const scrolledOutside =
+        // hide when editing text
+        this.state.editingTextElement || this.viewport.isAnimating
+          ? false
+          : !this.visibleElements.length && this.hasRenderableElements;
+      if (this.state.scrolledOutside !== scrolledOutside) {
+        this.setState({ scrolledOutside });
+      }
+
+      this.store.commit(elementsMap, this.state);
+
+      // Do not notify consumers if we're still loading the scene. Among other
+      // potential issues, this fixes a case where the tab isn't focused during
+      // init, which would trigger onChange with empty elements, which would then
+      // override whatever is in localStorage currently.
+      if (!this.state.isLoading) {
+        this.props.onChange?.(elements, commitAppState, this.files);
+        this.onChangeEmitter.trigger(elements, commitAppState, this.files);
+      }
+    } finally {
+      this.commitDidUpdateDepth--;
+      this.commitSnapLinesOverride = prevCommitSnapLinesOverride;
+      this.commitSnapLinesOverrideState = prevCommitSnapLinesOverrideState;
     }
   }
 
@@ -4761,6 +4922,18 @@ class App extends React.Component<AppProps, AppState> {
     state,
     callback,
   ) => {
+    if (state && typeof state === "object" && "snapLines" in state) {
+      const nextSnapLines = this.normalizeIncomingSnapLines(
+        state.snapLines as AppState["snapLines"],
+      );
+      this.setState(
+        nextSnapLines !== state.snapLines
+          ? { ...state, snapLines: nextSnapLines }
+          : state,
+        callback,
+      );
+      return;
+    }
     this.setState(state, callback);
   };
 
@@ -5016,7 +5189,18 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (appState) {
-        this.setState(appState as Pick<AppState, K> | null);
+        if ("snapLines" in appState) {
+          const nextSnapLines = this.normalizeIncomingSnapLines(
+            appState.snapLines as AppState["snapLines"],
+          );
+          this.setState(
+            (nextSnapLines !== appState.snapLines
+              ? { ...appState, snapLines: nextSnapLines }
+              : appState) as Pick<AppState, K> | null,
+          );
+        } else {
+          this.setState(appState as Pick<AppState, K> | null);
+        }
       }
 
       if (elements) {
@@ -5105,6 +5289,7 @@ class App extends React.Component<AppProps, AppState> {
   ): boolean => {
     if (
       this.unmounted ||
+      this.commitDidUpdateDepth > 0 ||
       !this.staticCanvasDirectRenderRef.current ||
       !this.interactiveCanvasDirectRenderRef.current ||
       !this.canvas ||
@@ -5163,6 +5348,9 @@ class App extends React.Component<AppProps, AppState> {
     }
 
     const prevNonDeletedElements = this.scene.getNonDeletedElements();
+    const prevDirectSnapLines = this.directSnapLines;
+    const prevDirectSnapLinesBase = this.directSnapLinesBase;
+    const prevSnapLines = this.getDirectOrStateSnapLines();
     let didSetState = false;
     const markSetState = () => {
       didSetState = true;
@@ -5170,21 +5358,34 @@ class App extends React.Component<AppProps, AppState> {
 
     this.directCanvasBatchDepth++;
     this.directCanvasPendingSceneUpdate = false;
+    this.directCanvasPendingInteractiveUpdate = false;
     let result: T;
     let pendingSceneUpdate = false;
+    let pendingInteractiveUpdate = false;
     try {
       result = fn(markSetState);
       pendingSceneUpdate = this.directCanvasPendingSceneUpdate;
+      pendingInteractiveUpdate = this.directCanvasPendingInteractiveUpdate;
+    } catch (error) {
+      this.directSnapLines = prevDirectSnapLines;
+      this.directSnapLinesBase = prevDirectSnapLinesBase;
+      throw error;
     } finally {
       this.directCanvasPendingSceneUpdate = false;
+      this.directCanvasPendingInteractiveUpdate = false;
       this.directCanvasBatchDepth--;
     }
 
-    if (!pendingSceneUpdate) {
+    if (didSetState) {
+      if (this.hasActiveDirectSnapLines()) {
+        const pendingSnapLines = this.directSnapLines!;
+        this.clearDirectSnapLines();
+        this.setState({ snapLines: pendingSnapLines });
+      }
       return result;
     }
 
-    if (didSetState) {
+    if (!pendingSceneUpdate && !pendingInteractiveUpdate) {
       return result;
     }
 
@@ -5195,15 +5396,30 @@ class App extends React.Component<AppProps, AppState> {
     ) {
       this.renderOverridesUpdatePending = false;
       this.sceneUpdatePending = true;
-      this.forceUpdate();
+      if (this.hasActiveDirectSnapLines()) {
+        const pendingSnapLines = this.directSnapLines!;
+        this.clearDirectSnapLines();
+        this.setState({ snapLines: pendingSnapLines });
+      } else {
+        this.forceUpdate();
+      }
       return result;
     }
 
-    this.renderCanvasesDirectly();
+    this.renderCanvasesDirectly({
+      renderStatic: pendingSceneUpdate,
+      prevSnapLines: pendingInteractiveUpdate ? prevSnapLines : null,
+    });
     return result;
   };
 
-  private renderCanvasesDirectly = () => {
+  private renderCanvasesDirectly = ({
+    renderStatic,
+    prevSnapLines,
+  }: {
+    renderStatic: boolean;
+    prevSnapLines: AppState["snapLines"] | null;
+  }) => {
     const selectedElements = this.scene.getSelectedElements(this.state);
     const {
       elementsMap: renderableElementsMap,
@@ -5229,37 +5445,42 @@ class App extends React.Component<AppProps, AppState> {
 
     const allElementsMap = this.scene.getNonDeletedElementsMap();
     const scale = this.ownerWindow.devicePixelRatio;
-    const staticVisibleElements = this.elementRenderOffsets.size
-      ? this.renderer.getVisibleElementsWithRenderOffsets(
-          visibleElements,
-          renderableElementsMap,
-          this.state,
-          this.elementRenderOffsets,
-        )
-      : visibleElements;
 
-    this.staticCanvasDirectRenderRef.current?.({
-      elementsMap: renderableElementsMap,
-      allElementsMap,
-      visibleElements: staticVisibleElements,
-      canvasNonce,
-      scale,
-      appState: this.state,
-      renderConfig: {
-        imageCache: this.imageCache,
-        isExporting: false,
+    if (renderStatic) {
+      const staticVisibleElements = this.elementRenderOffsets.size
+        ? this.renderer.getVisibleElementsWithRenderOffsets(
+            visibleElements,
+            renderableElementsMap,
+            this.state,
+            this.elementRenderOffsets,
+          )
+        : visibleElements;
+
+      this.staticCanvasDirectRenderRef.current?.({
+        elementsMap: renderableElementsMap,
+        allElementsMap,
+        visibleElements: staticVisibleElements,
+        canvasNonce,
         scale,
-        renderEnvironment: this.renderEnvironment,
-        renderGrid: isGridModeEnabled(this),
-        renderLinks: this.isLinksEnabled(),
-        canvasBackgroundColor: this.state.viewBackgroundColor,
-        embedsValidationStatus: this.embedsValidationStatus,
-        elementsPendingErasure: this.elementsPendingErasure,
-        pendingFlowchartNodes: this.flowchart.pendingNodes,
-        theme: this.state.theme,
-        ...this.getRenderOverrideConfig(),
-      },
-    });
+        appState: this.state,
+        renderConfig: {
+          imageCache: this.imageCache,
+          isExporting: false,
+          scale,
+          renderEnvironment: this.renderEnvironment,
+          renderGrid: isGridModeEnabled(this),
+          renderLinks: this.isLinksEnabled(),
+          canvasBackgroundColor: this.state.viewBackgroundColor,
+          embedsValidationStatus: this.embedsValidationStatus,
+          elementsPendingErasure: this.elementsPendingErasure,
+          pendingFlowchartNodes: this.flowchart.pendingNodes,
+          theme: this.state.theme,
+          ...this.getRenderOverrideConfig(),
+        },
+      });
+    }
+
+    const interactiveAppState = this.getDirectOrStateAppState();
 
     this.interactiveCanvasDirectRenderRef.current?.({
       elementsMap: renderableElementsMap,
@@ -5269,13 +5490,26 @@ class App extends React.Component<AppProps, AppState> {
       canvasNonce,
       selectionNonce: this.state.selectionElement?.versionNonce,
       scale,
-      appState: this.state,
+      appState: interactiveAppState,
     });
+
+    if (prevSnapLines !== null) {
+      const prevObserverAppState =
+        prevSnapLines === this.state.snapLines
+          ? this.state
+          : { ...this.state, snapLines: prevSnapLines };
+      this.lastNotifiedSnapLines = interactiveAppState.snapLines;
+      this.appStateObserver.flushForKey(
+        "snapLines",
+        prevObserverAppState,
+        interactiveAppState,
+      );
+    }
 
     if (!this.state.isLoading) {
       const elements = this.scene.getElementsIncludingDeleted();
-      this.props.onChange?.(elements, this.state, this.files);
-      this.onChangeEmitter.trigger(elements, this.state, this.files);
+      this.props.onChange?.(elements, interactiveAppState, this.files);
+      this.onChangeEmitter.trigger(elements, interactiveAppState, this.files);
     }
   };
 
@@ -6026,9 +6260,16 @@ class App extends React.Component<AppProps, AppState> {
       this.onImageToolbarButtonClick();
     }
 
+    const prevDirectSnapLines = this.hasActiveDirectSnapLines()
+      ? this.directSnapLines
+      : null;
+    this.clearDirectSnapLines();
     this.setState((prevState) => {
       const commonResets = {
-        snapLines: prevState.snapLines.length ? [] : prevState.snapLines,
+        snapLines: this.resolveClearedSnapLines(
+          prevState.snapLines,
+          prevDirectSnapLines,
+        ),
         originSnapOffset: null,
         activeEmbeddable: null,
         selectedLinearElement: isSelectionLikeTool(nextActiveTool.type)
@@ -7152,6 +7393,8 @@ class App extends React.Component<AppProps, AppState> {
     } else if (
       !this.state.newElement &&
       !this.state.selectedElementsAreBeingDragged &&
+      !this.state.isResizing &&
+      !this.state.isRotating &&
       !this.state.selectionElement
     ) {
       this.setState((prevState) => {
@@ -7814,8 +8057,17 @@ class App extends React.Component<AppProps, AppState> {
       this.setState({ contextMenu: null });
     }
 
+    const prevDirectSnapLines = this.hasActiveDirectSnapLines()
+      ? this.directSnapLines
+      : null;
+    this.clearDirectSnapLines();
     if (this.state.snapLines) {
-      this.setAppState({ snapLines: [] });
+      this.setAppState((prevState) => ({
+        snapLines: this.resolveClearedSnapLines(
+          prevState.snapLines,
+          prevDirectSnapLines,
+        ),
+      }));
     }
 
     if (this.state.openPopup) {
@@ -9748,6 +10000,11 @@ class App extends React.Component<AppProps, AppState> {
       } = this.state;
 
       this.activeResizeHandle = null;
+      const prevDirectSnapLines = this.hasActiveDirectSnapLines()
+        ? this.directSnapLines
+        : null;
+      const committedEmptySnapLines = this.getCommittedEmptySnapLines();
+      this.clearDirectSnapLines();
       this.setState((prevState) => ({
         isResizing: false,
         isRotating: false,
@@ -9757,7 +10014,11 @@ class App extends React.Component<AppProps, AppState> {
         frameToHighlight: null,
         elementsToHighlight: null,
         cursorButton: "up",
-        snapLines: updateStable(prevState.snapLines, []),
+        snapLines: this.resolveClearedSnapLines(
+          prevState.snapLines,
+          prevDirectSnapLines,
+          committedEmptySnapLines,
+        ),
         originSnapOffset: null,
       }));
 

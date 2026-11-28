@@ -515,9 +515,9 @@ export class AppSelectionTool {
 
         if (
           !this.app.state.isCropping ||
-          !areSnapLinesEqual(this.app.state.snapLines, snapLines)
+          !areSnapLinesEqual(this.app.getEffectiveSnapLines(), snapLines)
         ) {
-          this.app.setState({
+          this.app.setAppState({
             isCropping: true,
             snapLines,
           });
@@ -679,12 +679,7 @@ export class AppSelectionTool {
         resizeX += snapOffset.x;
         resizeY += snapOffset.y;
 
-        if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
-          markSetState();
-          this.app.setState({
-            snapLines,
-          });
-        }
+        this.app.setDirectSnapLines(snapLines);
       }
 
       // images are proportional by default, and so is a sticky note's corner
@@ -1028,10 +1023,7 @@ export class AppSelectionTool {
             pointerDownState.originalElements,
           );
 
-          if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
-            markSetState();
-            this.app.setState({ snapLines });
-          }
+          this.app.setDirectSnapLines(snapLines);
 
           // when we're editing the name of a frame, we want the user to be
           // able to select and interact with the text input

@@ -52,6 +52,7 @@ import {
   distributeVertically,
 } from "../../actions/actionDistribute";
 import { getDefaultAppState } from "../../appState";
+import * as ReactUtils from "../../reactUtils";
 import * as RendererHelpers from "../../renderer/helpers";
 import * as InteractiveScene from "../../renderer/interactiveScene";
 import * as StaticScene from "../../renderer/staticScene";
@@ -2245,6 +2246,869 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         "#b4b0ff",
       );
       expect(getSelectionColorSpy).toHaveBeenCalled();
+    });
+
+    it("renders snapLines directly without App.render during snap-on drag, notifies AppStateObserver once per transition, and clears snapLines on pointerUp", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-dragged",
+        x: 60,
+        y: 60,
+        width: 80,
+        height: 60,
+      });
+      const targetA = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-target-a",
+        x: 200,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+      const targetB = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-target-b",
+        x: 340,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+      API.setElements([dragged, targetA, targetB]);
+      API.setSelectedElements([dragged]);
+      act(() => {
+        h.setState({
+          objectsSnapModeEnabled: true,
+        });
+      });
+
+      const observedKeySnapCounts: number[] = [];
+      const observedSelectorSnapCounts: number[] = [];
+      const unsubscribeKey = h.app.api.onStateChange("snapLines", (lines) => {
+        observedKeySnapCounts.push(lines.length);
+      });
+      const unsubscribeSelector = h.app.api.onStateChange(
+        (state) => state.snapLines.length,
+        (count) => {
+          observedSelectorSnapCounts.push(count);
+        },
+      );
+
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        const mouse = new Pointer("mouse");
+
+        // Grab center of `dragged` (100, 90) and initiate drag
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+        appRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
+        onChange.mockClear();
+        observedKeySnapCounts.length = 0;
+        observedSelectorSnapCounts.length = 0;
+
+        // Move onto targetA's left edge (x = 200 -> dx = 140 -> pointer x = 240)
+        mouse.moveTo(240, 90);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        const snapLinesA = h.app.api.getAppState().snapLines;
+        expect(snapLinesA.length).toBeGreaterThan(0);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toBe(snapLinesA);
+        expect(
+          onChange.mock.calls[onChange.mock.calls.length - 1]?.[1].snapLines,
+        ).toBe(snapLinesA);
+        expect(observedKeySnapCounts).toEqual([snapLinesA.length]);
+        expect(observedSelectorSnapCounts).toEqual([snapLinesA.length]);
+
+        // Move to an unsnapped gap between targetA and targetB (x = 270 -> pointer x = 310)
+        mouse.moveTo(310, 90);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toEqual([]);
+        expect(observedKeySnapCounts).toEqual([snapLinesA.length, 0]);
+        expect(observedSelectorSnapCounts).toEqual([snapLinesA.length, 0]);
+
+        // Move onto targetB's left edge (x = 340 -> dx = 280 -> pointer x = 380)
+        mouse.moveTo(380, 90);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        const snapLinesB = h.app.api.getAppState().snapLines;
+        expect(snapLinesB.length).toBeGreaterThan(0);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toBe(snapLinesB);
+        expect(observedKeySnapCounts).toEqual([
+          snapLinesA.length,
+          0,
+          snapLinesB.length,
+        ]);
+        expect(observedSelectorSnapCounts).toEqual([
+          snapLinesA.length,
+          0,
+          snapLinesB.length,
+        ]);
+
+        // Release pointer while snapLines are visibly rendered -> must erase on InteractiveCanvas
+        // and fire AppStateObserver exactly once with []
+        interactiveRenderSpy.mockClear();
+        mouse.upAt(380, 90);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(h.state.snapLines).toEqual([]);
+        expect(interactiveRenderSpy).toHaveBeenCalled();
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toEqual([]);
+        expect(observedKeySnapCounts).toEqual([
+          snapLinesA.length,
+          0,
+          snapLinesB.length,
+          0,
+        ]);
+        expect(observedSelectorSnapCounts).toEqual([
+          snapLinesA.length,
+          0,
+          snapLinesB.length,
+          0,
+        ]);
+      } finally {
+        unsubscribeKey();
+        unsubscribeSelector();
+      }
+    });
+
+    it("flushes direct snapLines without duplicating observer notifications when frameToHighlight triggers a React commit mid-drag", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-frame-dragged",
+        x: 40,
+        y: 40,
+        width: 80,
+        height: 60,
+      });
+      // X-axis alignment ref (left edge x = 240) and Y-axis alignment ref (top edge y = 150).
+      // Frame top border sits at y = 200 (10px clear of dragged edges y = 150/180/210)
+      // and X edges at 170/290/410 (10px clear of dragged edges x = 240/280/320).
+      const alignRefX = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-frame-ref-x",
+        x: 240,
+        y: 450,
+        width: 80,
+        height: 60,
+      });
+      const alignRefY = API.createElement({
+        type: "rectangle",
+        id: "direct-snap-frame-ref-y",
+        x: 520,
+        y: 150,
+        width: 80,
+        height: 60,
+      });
+      const frame = API.createElement({
+        type: "frame",
+        id: "direct-snap-target-frame",
+        x: 170,
+        y: 200,
+        width: 240,
+        height: 200,
+      });
+      API.setElements([frame, alignRefX, alignRefY, dragged]);
+      API.setSelectedElements([dragged]);
+      act(() => {
+        h.setState({
+          objectsSnapModeEnabled: true,
+        });
+      });
+
+      const observedSnapTransitions: number[] = [];
+      const unsubscribe = h.app.api.onStateChange("snapLines", (lines) => {
+        observedSnapTransitions.push(lines.length);
+      });
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        const mouse = new Pointer("mouse");
+        // Grab dragged near bottom center (80, 88) -> offset (+40, +48) from (40, 40)
+        mouse.downAt(80, 88);
+        mouse.moveTo(100, 88);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+        appRenderSpy.mockClear();
+        observedSnapTransitions.length = 0;
+
+        // Move A: pointer at (280, 198) -> outside frame (y < 200), snapped on BOTH X (240) and Y (150)
+        mouse.moveTo(280, 198);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.state.frameToHighlight).toBeNull();
+        const directLines = h.app.api.getAppState().snapLines;
+        expect(directLines.length).toBeGreaterThanOrEqual(2);
+        expect(observedSnapTransitions).toEqual([directLines.length]);
+
+        // Move B: pointer crosses frame top border into (280, 203), within SNAP_DISTANCE=8
+        // of y=150 so dragged stays snapped at exact (240, 150) with byte-identical snapLines.
+        // frameToHighlight triggers a React commit that must flush directLines without re-firing observer.
+        mouse.moveTo(280, 203);
+        expect(h.state.frameToHighlight?.id).toBe(frame.id);
+        expect(h.state.snapLines).toBe(directLines);
+        expect(h.app.api.getAppState().snapLines).toBe(directLines);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toBe(directLines);
+        expect(observedSnapTransitions).toEqual([directLines.length]);
+
+        mouse.upAt(280, 203);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(h.state.snapLines).toEqual([]);
+        expect(observedSnapTransitions).toEqual([directLines.length, 0]);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it("handles host gesture abort via updateScene cleanly across non-empty, stale-state, and empty directSnapLines", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "abort-snap-dragged",
+        x: 60,
+        y: 60,
+        width: 80,
+        height: 60,
+      });
+      const targetA = API.createElement({
+        type: "rectangle",
+        id: "abort-snap-target-a",
+        x: 200,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+      API.setElements([dragged, targetA]);
+      API.setSelectedElements([dragged]);
+      act(() => {
+        h.setState({ objectsSnapModeEnabled: true });
+      });
+
+      const observedSnapCounts: number[] = [];
+      const observedArrayCounts: number[] = [];
+      const unrelatedScrollCalls = vi.fn();
+      const unsubKey = h.app.api.onStateChange("snapLines", (lines) => {
+        observedSnapCounts.push(lines.length);
+      });
+      const unsubArray = h.app.api.onStateChange(
+        ["snapLines", "theme"],
+        (s) => {
+          observedArrayCounts.push(s.snapLines.length);
+        },
+      );
+      const unsubScroll = h.app.api.onStateChange(
+        ["scrollX", "scrollY", "zoom", "width", "height"],
+        unrelatedScrollCalls,
+      );
+
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        // Case A: Non-empty directSnapLines aborted by host updateScene({ selectedElementsAreBeingDragged: false })
+        const mouse = new Pointer("mouse");
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+        observedSnapCounts.length = 0;
+        observedArrayCounts.length = 0;
+        unrelatedScrollCalls.mockClear();
+
+        mouse.moveTo(240, 90);
+        const snapLenA = h.app.api.getAppState().snapLines.length;
+        expect(snapLenA).toBeGreaterThan(0);
+        expect(observedSnapCounts).toEqual([snapLenA]);
+        expect(observedArrayCounts).toEqual([snapLenA]);
+        expect(unrelatedScrollCalls).not.toHaveBeenCalled();
+
+        interactiveRenderSpy.mockClear();
+        act(() => {
+          h.app.api.updateScene({
+            appState: { selectedElementsAreBeingDragged: false },
+          });
+        });
+
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(interactiveRenderSpy).toHaveBeenCalled();
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toEqual([]);
+        expect(observedSnapCounts).toEqual([snapLenA, 0]);
+        expect(observedArrayCounts).toEqual([snapLenA, 0]);
+        mouse.upAt(240, 90);
+
+        // Case B: Empty directSnapLines over non-empty React state.snapLines (from Move 1)
+        // Aborting via updateScene must NOT resurrect stale state.snapLines or double-notify [].
+        const draggedB = API.createElement({
+          type: "rectangle",
+          id: "abort-snap-dragged-b",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([draggedB, targetA]);
+        API.setSelectedElements([draggedB]);
+
+        observedSnapCounts.length = 0;
+        onChange.mockClear();
+
+        mouse.downAt(100, 90);
+        // Move 1 jumps directly onto targetA (x = 200), committing non-empty state.snapLines
+        mouse.moveTo(240, 90);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        expect(h.state.snapLines.length).toBeGreaterThan(0);
+        const move1SnapLen = h.state.snapLines.length;
+
+        // Direct Move 2 moves into unsnapped gap -> directSnapLines = [] while state.snapLines is still non-empty
+        mouse.moveTo(310, 90);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(h.state.snapLines.length).toBe(move1SnapLen);
+        expect(observedSnapCounts).toEqual([move1SnapLen, 0]);
+
+        onChange.mockClear();
+        act(() => {
+          h.app.api.updateScene({
+            appState: { selectedElementsAreBeingDragged: false },
+          });
+        });
+
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        // Zero resurrected non-empty snapLines in observer or onChange, and zero duplicate []
+        expect(observedSnapCounts).toEqual([move1SnapLen, 0]);
+        for (const call of onChange.mock.calls) {
+          expect(call[1].snapLines).toEqual([]);
+        }
+        mouse.upAt(310, 90);
+
+        // Case C: Empty directSnapLines over empty React state.snapLines (direct [] -> A -> [])
+        // Aborting via updateScene must NOT emit a duplicate [] notification.
+        const draggedC = API.createElement({
+          type: "rectangle",
+          id: "abort-snap-dragged-c",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([draggedC, targetA]);
+        API.setSelectedElements([draggedC]);
+
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        expect(h.state.snapLines).toEqual([]);
+
+        observedSnapCounts.length = 0;
+        mouse.moveTo(240, 90);
+        const snapLenC = h.app.api.getAppState().snapLines.length;
+        expect(snapLenC).toBeGreaterThan(0);
+        mouse.moveTo(310, 90);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([snapLenC, 0]);
+
+        act(() => {
+          h.app.api.updateScene({
+            appState: { selectedElementsAreBeingDragged: false },
+          });
+        });
+        expect(h.state.snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([snapLenC, 0]);
+        mouse.upAt(310, 90);
+      } finally {
+        unsubKey();
+        unsubArray();
+        unsubScroll();
+      }
+    });
+
+    it("clears directSnapLines without duplicate notifications or stale resurrection when props.viewModeEnabled flips mid-drag", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      const { rerender } = await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          viewModeEnabled: false,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "viewmode-snap-dragged",
+        x: 60,
+        y: 60,
+        width: 80,
+        height: 60,
+      });
+      const targetA = API.createElement({
+        type: "rectangle",
+        id: "viewmode-snap-target-a",
+        x: 200,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+      API.setElements([dragged, targetA]);
+      API.setSelectedElements([dragged]);
+      act(() => {
+        h.setState({ objectsSnapModeEnabled: true });
+      });
+
+      const observedSnapCounts: number[] = [];
+      const unsub = h.app.api.onStateChange("snapLines", (lines) => {
+        observedSnapCounts.push(lines.length);
+      });
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        // Sub-case 4a: state.snapLines = [], directSnapLines = non-empty -> viewModeEnabled flips true
+        const mouse = new Pointer("mouse");
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        expect(h.state.snapLines).toEqual([]);
+
+        observedSnapCounts.length = 0;
+        mouse.moveTo(240, 90);
+        const snapLen = h.app.api.getAppState().snapLines.length;
+        expect(snapLen).toBeGreaterThan(0);
+        expect(observedSnapCounts).toEqual([snapLen]);
+
+        interactiveRenderSpy.mockClear();
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: true,
+            onChange,
+          }),
+        );
+
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toEqual([]);
+        // Must notify [] exactly once (no Commit-1 + Commit-2 duplicate [])
+        expect(observedSnapCounts).toEqual([snapLen, 0]);
+        mouse.upAt(240, 90);
+
+        // Sub-case 4b: state.snapLines = A0 (non-empty from Move 1), directSnapLines = [] (unsnapped gap)
+        // -> viewModeEnabled flips true must NOT resurrect A0 in observer or onChange
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: false,
+            onChange,
+          }),
+        );
+        const dragged2 = API.createElement({
+          type: "rectangle",
+          id: "viewmode-snap-dragged-2",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([dragged2, targetA]);
+        API.setSelectedElements([dragged2]);
+
+        observedSnapCounts.length = 0;
+        mouse.downAt(100, 90);
+        mouse.moveTo(240, 90);
+        const move1Len = h.state.snapLines.length;
+        expect(move1Len).toBeGreaterThan(0);
+
+        mouse.moveTo(310, 90);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([move1Len, 0]);
+
+        onChange.mockClear();
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: true,
+            onChange,
+          }),
+        );
+
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([move1Len, 0]);
+        for (const call of onChange.mock.calls) {
+          expect(call[1].snapLines).toEqual([]);
+        }
+        mouse.upAt(310, 90);
+      } finally {
+        unsub();
+      }
+    });
+
+    it("keeps snapLines observers and canvas clean when viewModeEnabled flips while a throttled rAF pointermove is pending", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      const { rerender } = await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          viewModeEnabled: false,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const targetA = API.createElement({
+        type: "rectangle",
+        id: "raf-abort-target-a",
+        x: 200,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+
+      const observedSnapCounts: number[] = [];
+      const unsub = h.app.api.onStateChange("snapLines", (lines) => {
+        observedSnapCounts.push(lines.length);
+      });
+
+      let deferMove = false;
+      let deferredMoveCount = 0;
+      let flushedMoveCount = 0;
+      const throttleSpy = vi
+        .spyOn(ReactUtils, "withBatchedUpdatesThrottled")
+        .mockImplementation(((fn: (event?: unknown) => void) => {
+          let lastArgs: [unknown] | null = null;
+          const ret = ((event: unknown) => {
+            if (deferMove) {
+              lastArgs = [event];
+              deferredMoveCount++;
+              return;
+            }
+            ReactUtils.withBatchedUpdates(fn)(event);
+          }) as ((event: unknown) => void) & {
+            flush: () => void;
+            cancel: () => void;
+          };
+          ret.flush = () => {
+            if (lastArgs) {
+              const args = lastArgs;
+              lastArgs = null;
+              flushedMoveCount++;
+              ReactUtils.withBatchedUpdates(fn)(args[0]);
+            }
+          };
+          ret.cancel = () => {
+            lastArgs = null;
+          };
+          return ret;
+        }) as typeof ReactUtils.withBatchedUpdatesThrottled);
+
+      try {
+        const mouse = new Pointer("mouse");
+
+        // Failure Mode 1a: Move 1 commits non-empty state.snapLines = A0; Move 2 (unsnapped)
+        // is deferred in throttleRAF; viewModeEnabled flips true -> must emit [A0.length, 0]
+        // with zero A0 resurrection in observer or onChange.
+        const dragged1a = API.createElement({
+          type: "rectangle",
+          id: "raf-abort-dragged-1a",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([dragged1a, targetA]);
+        API.setSelectedElements([dragged1a]);
+        act(() => {
+          h.setState({ objectsSnapModeEnabled: true });
+        });
+
+        observedSnapCounts.length = 0;
+        mouse.downAt(100, 90);
+        mouse.moveTo(240, 90);
+        const len1a = h.state.snapLines.length;
+        expect(len1a).toBeGreaterThan(0);
+        expect(observedSnapCounts).toEqual([len1a]);
+
+        deferMove = true;
+        deferredMoveCount = 0;
+        flushedMoveCount = 0;
+        mouse.moveTo(310, 90);
+        expect(deferredMoveCount).toBeGreaterThanOrEqual(1);
+
+        onChange.mockClear();
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: true,
+            onChange,
+          }),
+        );
+        deferMove = false;
+
+        expect(flushedMoveCount).toBe(1);
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([len1a, 0]);
+        mouse.upAt(310, 90);
+
+        // Failure Mode 1b: Move 1 unsnapped (state=E0); Move 2 snaps to A1 in deferred throttleRAF;
+        // viewModeEnabled flips true -> must emit zero spurious [] notifications.
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: false,
+            onChange,
+          }),
+        );
+        const dragged1b = API.createElement({
+          type: "rectangle",
+          id: "raf-abort-dragged-1b",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([dragged1b, targetA]);
+        API.setSelectedElements([dragged1b]);
+
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        expect(h.state.snapLines).toEqual([]);
+
+        observedSnapCounts.length = 0;
+        deferMove = true;
+        deferredMoveCount = 0;
+        flushedMoveCount = 0;
+        mouse.moveTo(240, 90);
+        expect(deferredMoveCount).toBeGreaterThanOrEqual(1);
+
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: true,
+            onChange,
+          }),
+        );
+        deferMove = false;
+
+        expect(flushedMoveCount).toBe(1);
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([]);
+        mouse.upAt(240, 90);
+
+        // Failure Mode 1c: Move 1 unsnapped (E0), Direct Move 2 snapped (A1), Direct Move 3
+        // unsnapped (directSnapLines = E1 = []), Move 4 snapped (A2) deferred in throttleRAF;
+        // viewModeEnabled flips true -> must stay [A1.length, 0] with zero duplicate [].
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: false,
+            onChange,
+          }),
+        );
+        const dragged1c = API.createElement({
+          type: "rectangle",
+          id: "raf-abort-dragged-1c",
+          x: 60,
+          y: 60,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([dragged1c, targetA]);
+        API.setSelectedElements([dragged1c]);
+
+        mouse.downAt(100, 90);
+        mouse.moveTo(120, 90);
+        observedSnapCounts.length = 0;
+
+        mouse.moveTo(240, 90);
+        const len1c = h.app.api.getAppState().snapLines.length;
+        expect(len1c).toBeGreaterThan(0);
+        mouse.moveTo(310, 90);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([len1c, 0]);
+
+        deferMove = true;
+        deferredMoveCount = 0;
+        flushedMoveCount = 0;
+        mouse.moveTo(240, 90);
+        expect(deferredMoveCount).toBeGreaterThanOrEqual(1);
+
+        rerender(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+            viewModeEnabled: true,
+            onChange,
+          }),
+        );
+        deferMove = false;
+
+        expect(flushedMoveCount).toBe(1);
+        expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().snapLines).toEqual([]);
+        expect(observedSnapCounts).toEqual([len1c, 0]);
+        mouse.upAt(240, 90);
+      } finally {
+        throttleSpy.mockRestore();
+        unsub();
+      }
     });
   });
 });
