@@ -98,6 +98,17 @@ export class Store {
 
   constructor(private readonly app: App) {}
 
+  public hasScheduledActions(): boolean {
+    return (
+      this.scheduledMacroActions.size > 0 ||
+      this.scheduledMicroActions.length > 0
+    );
+  }
+
+  public hasStoreIncrementSubscribers(): boolean {
+    return this.onStoreIncrementEmitter.subscribers.length > 0;
+  }
+
   public scheduleAction(action: CaptureUpdateActionType) {
     this.scheduledMacroActions.add(action);
     this.satisfiesScheduledActionsInvariant();

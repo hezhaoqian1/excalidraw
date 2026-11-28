@@ -437,6 +437,8 @@ import type {
 
 import type { ExportedElements } from "../data";
 import type { ContextMenuItems } from "./ContextMenu";
+import type { InteractiveCanvasDirectRenderFn } from "./canvases/InteractiveCanvas";
+import type { StaticCanvasDirectRenderFn } from "./canvases/StaticCanvas";
 
 import type {
   AppClassProperties,
@@ -781,6 +783,13 @@ class App extends React.Component<AppProps, AppState> {
   /** offsets of `elementRenderOverrides`; keeps its identity while they don't change */
   private elementRenderOffsets: ElementRenderOffsets = new Map();
   private renderOverridesUpdatePending = false;
+  private sceneUpdatePending = false;
+  private staticCanvasDirectRenderRef: React.MutableRefObject<StaticCanvasDirectRenderFn | null> =
+    { current: null };
+  private interactiveCanvasDirectRenderRef: React.MutableRefObject<InteractiveCanvasDirectRenderFn | null> =
+    { current: null };
+  private directCanvasBatchDepth = 0;
+  private directCanvasPendingSceneUpdate = false;
 
   private getRenderOverrideConfig = () => ({
     elementRenderOverrides: this.elementRenderOverrides,
@@ -2673,6 +2682,7 @@ class App extends React.Component<AppProps, AppState> {
                               theme: this.state.theme,
                               ...this.getRenderOverrideConfig(),
                             }}
+                            directRenderRef={this.staticCanvasDirectRenderRef}
                           />
                           {previewElement && (
                             <NewElementCanvas
@@ -2728,6 +2738,9 @@ class App extends React.Component<AppProps, AppState> {
                             editorInterface={this.editorInterface}
                             interactionEnabled={this.isInteractionEnabled()}
                             navigationEnabled={this.isNavigationEnabled()}
+                            directRenderRef={
+                              this.interactiveCanvasDirectRenderRef
+                            }
                             renderInteractiveSceneCallback={
                               this.renderInteractiveSceneCallback
                             }
@@ -4303,11 +4316,14 @@ class App extends React.Component<AppProps, AppState> {
 
   componentDidUpdate(prevProps: AppProps, prevState: AppState) {
     const renderOverridesUpdatePending = this.renderOverridesUpdatePending;
+    const sceneUpdatePending = this.sceneUpdatePending;
     this.renderOverridesUpdatePending = false;
+    this.sceneUpdatePending = false;
     // Only a requested visual update can skip the document pipeline. Real
     // props/state changes batched with it must still commit and notify.
     if (
       renderOverridesUpdatePending &&
+      !sceneUpdatePending &&
       prevProps === this.props &&
       prevState === this.state
     ) {
@@ -5075,8 +5091,190 @@ class App extends React.Component<AppProps, AppState> {
   ) => {
     if (force === true) {
       this.scene.triggerUpdate();
+    } else if (this.directCanvasBatchDepth > 0) {
+      this.directCanvasPendingSceneUpdate = true;
     } else {
-      this.setState({});
+      this.renderOverridesUpdatePending = false;
+      this.sceneUpdatePending = true;
+      this.forceUpdate();
+    }
+  };
+
+  private canUseDirectCanvasFrame = (
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+  ): boolean => {
+    if (
+      this.unmounted ||
+      !this.staticCanvasDirectRenderRef.current ||
+      !this.interactiveCanvasDirectRenderRef.current ||
+      !this.canvas ||
+      !this.interactiveCanvas ||
+      !(
+        this.state.selectedElementsAreBeingDragged ||
+        this.state.isResizing ||
+        this.state.isRotating
+      ) ||
+      this.state.isLoading ||
+      this.state.newElement !== null ||
+      this.toolDrag.preview !== null ||
+      this.state.contextMenu !== null ||
+      this.state.croppingElementId !== null ||
+      this.state.editingTextElement !== null ||
+      this.state.editingFrame !== null ||
+      this.elementRenderOverrides.size !== 0 ||
+      this.store.hasStoreIncrementSubscribers() ||
+      editorJotaiStore.get(convertElementTypePopupAtom) !== null
+    ) {
+      return false;
+    }
+
+    const scale = this.ownerWindow.devicePixelRatio;
+    const expectedWidth = Math.trunc(this.state.width * scale);
+    const expectedHeight = Math.trunc(this.state.height * scale);
+    if (
+      this.canvas.width !== expectedWidth ||
+      this.canvas.height !== expectedHeight ||
+      this.interactiveCanvas.width !== expectedWidth ||
+      this.interactiveCanvas.height !== expectedHeight
+    ) {
+      return false;
+    }
+
+    for (let i = 0; i < selectedElements.length; i++) {
+      const element = selectedElements[i];
+      if (isFrameLikeElement(element) || isIframeLikeElement(element)) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  public runDirectCanvasFrame = <T,>(
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+    fn: (markSetState: () => void) => T,
+  ): T => {
+    if (
+      this.directCanvasBatchDepth > 0 ||
+      !this.canUseDirectCanvasFrame(selectedElements)
+    ) {
+      return fn(() => {});
+    }
+
+    const prevNonDeletedElements = this.scene.getNonDeletedElements();
+    let didSetState = false;
+    const markSetState = () => {
+      didSetState = true;
+    };
+
+    this.directCanvasBatchDepth++;
+    this.directCanvasPendingSceneUpdate = false;
+    let result: T;
+    let pendingSceneUpdate = false;
+    try {
+      result = fn(markSetState);
+      pendingSceneUpdate = this.directCanvasPendingSceneUpdate;
+    } finally {
+      this.directCanvasPendingSceneUpdate = false;
+      this.directCanvasBatchDepth--;
+    }
+
+    if (!pendingSceneUpdate) {
+      return result;
+    }
+
+    if (didSetState) {
+      return result;
+    }
+
+    if (
+      this.scene.getNonDeletedElements() !== prevNonDeletedElements ||
+      this.store.hasScheduledActions() ||
+      this.renderOverridesUpdatePending
+    ) {
+      this.renderOverridesUpdatePending = false;
+      this.sceneUpdatePending = true;
+      this.forceUpdate();
+      return result;
+    }
+
+    this.renderCanvasesDirectly();
+    return result;
+  };
+
+  private renderCanvasesDirectly = () => {
+    const selectedElements = this.scene.getSelectedElements(this.state);
+    const {
+      elementsMap: renderableElementsMap,
+      visibleElements,
+      canvasNonce,
+    } = this.renderer.getRenderableElements({
+      zoom: this.state.zoom,
+      offsetLeft: this.state.offsetLeft,
+      offsetTop: this.state.offsetTop,
+      scrollX: this.state.scrollX,
+      scrollY: this.state.scrollY,
+      height: this.state.height,
+      width: this.state.width,
+      editingTextElement: this.state.editingTextElement,
+      newElement: this.state.newElement,
+      selectedElements,
+      selectedElementsAreBeingDragged:
+        this.state.selectedElementsAreBeingDragged,
+      frameToHighlight: this.state.frameToHighlight,
+    });
+    this.visibleElements = visibleElements;
+    this.hasRenderableElements = renderableElementsMap.size > 0;
+
+    const allElementsMap = this.scene.getNonDeletedElementsMap();
+    const scale = this.ownerWindow.devicePixelRatio;
+    const staticVisibleElements = this.elementRenderOffsets.size
+      ? this.renderer.getVisibleElementsWithRenderOffsets(
+          visibleElements,
+          renderableElementsMap,
+          this.state,
+          this.elementRenderOffsets,
+        )
+      : visibleElements;
+
+    this.staticCanvasDirectRenderRef.current?.({
+      elementsMap: renderableElementsMap,
+      allElementsMap,
+      visibleElements: staticVisibleElements,
+      canvasNonce,
+      scale,
+      appState: this.state,
+      renderConfig: {
+        imageCache: this.imageCache,
+        isExporting: false,
+        scale,
+        renderEnvironment: this.renderEnvironment,
+        renderGrid: isGridModeEnabled(this),
+        renderLinks: this.isLinksEnabled(),
+        canvasBackgroundColor: this.state.viewBackgroundColor,
+        embedsValidationStatus: this.embedsValidationStatus,
+        elementsPendingErasure: this.elementsPendingErasure,
+        pendingFlowchartNodes: this.flowchart.pendingNodes,
+        theme: this.state.theme,
+        ...this.getRenderOverrideConfig(),
+      },
+    });
+
+    this.interactiveCanvasDirectRenderRef.current?.({
+      elementsMap: renderableElementsMap,
+      visibleElements,
+      selectedElements,
+      allElementsMap,
+      canvasNonce,
+      selectionNonce: this.state.selectionElement?.versionNonce,
+      scale,
+      appState: this.state,
+    });
+
+    if (!this.state.isLoading) {
+      const elements = this.scene.getElementsIncludingDeleted();
+      this.props.onChange?.(elements, this.state, this.files);
+      this.onChangeEmitter.trigger(elements, this.state, this.files);
     }
   };
 

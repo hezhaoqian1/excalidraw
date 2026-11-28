@@ -766,16 +766,18 @@ const areEqual = (prevProps: LayerUIProps, nextProps: LayerUIProps) => {
   const { canvas: _nC, appState: nextAppState, ...next } = nextProps;
 
   return (
-    isShallowEqual(
-      // asserting AppState because we're being passed the whole AppState
-      // but resolve to only the UI-relevant props
-      stripIrrelevantAppStateProps(prevAppState as AppState),
-      stripIrrelevantAppStateProps(nextAppState as AppState),
-      {
-        selectedElementIds: isShallowEqual,
-        selectedGroupIds: isShallowEqual,
-      },
-    ) && isShallowEqual(prev, next)
+    (prevAppState === nextAppState ||
+      isShallowEqual(
+        // asserting AppState because we're being passed the whole AppState
+        // but resolve to only the UI-relevant props
+        stripIrrelevantAppStateProps(prevAppState as AppState),
+        stripIrrelevantAppStateProps(nextAppState as AppState),
+        {
+          selectedElementIds: isShallowEqual,
+          selectedGroupIds: isShallowEqual,
+        },
+      )) &&
+    isShallowEqual(prev, next)
   );
 };
 

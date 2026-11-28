@@ -121,7 +121,23 @@ const isQuotaExceededError = (error: any) => {
 
 type SavingLockTypes = "collaboration";
 
+type DeferredSaveArgs = [
+  elements: readonly ExcalidrawElement[],
+  appState: AppState,
+  files: BinaryFiles,
+  onFilesSaved: () => void,
+];
+
+const isActivePointerGesture = (appState: AppState): boolean =>
+  appState.cursorButton === "down" ||
+  appState.selectedElementsAreBeingDragged ||
+  appState.isResizing ||
+  appState.isRotating ||
+  appState.isCropping;
+
 export class LocalData {
+  private static deferredSaveArgs: DeferredSaveArgs | null = null;
+
   private static _save = debounce(
     async (
       elements: readonly ExcalidrawElement[],
@@ -149,17 +165,31 @@ export class LocalData {
   ) => {
     // we need to make the `isSavePaused` check synchronously (undebounced)
     if (!this.isSavePaused()) {
+      if (isActivePointerGesture(appState)) {
+        if (!this.deferredSaveArgs) {
+          this._save.cancel();
+        }
+        this.deferredSaveArgs = [elements, appState, files, onFilesSaved];
+        return;
+      }
+      this.deferredSaveArgs = null;
       this._save(elements, appState, files, onFilesSaved);
     }
   };
 
   static flushSave = () => {
+    if (this.deferredSaveArgs) {
+      const args = this.deferredSaveArgs;
+      this.deferredSaveArgs = null;
+      this._save(...args);
+    }
     this._save.flush();
   };
 
   private static locker = new Locker<SavingLockTypes>();
 
   static pauseSave = (lockType: SavingLockTypes) => {
+    this.deferredSaveArgs = null;
     this.locker.lock(lockType);
   };
 

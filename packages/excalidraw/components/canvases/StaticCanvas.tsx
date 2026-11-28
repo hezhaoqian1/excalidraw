@@ -17,6 +17,27 @@ import type {
 import type { AppState, StaticCanvasAppState } from "../../types";
 import type { RoughCanvas } from "roughjs/bin/canvas";
 
+export type StaticCanvasDirectRenderParams = {
+  elementsMap: RenderableElementsMap;
+  allElementsMap: NonDeletedSceneElementsMap;
+  visibleElements: readonly NonDeletedExcalidrawElement[];
+  canvasNonce: string;
+  scale: number;
+  appState: StaticCanvasAppState;
+  renderConfig: StaticCanvasRenderConfig;
+};
+
+export type StaticCanvasDirectRenderFn = (
+  params: StaticCanvasDirectRenderParams,
+) => void;
+
+type StaticRenderSnapshot = StaticCanvasDirectRenderParams & {
+  canvas: HTMLCanvasElement;
+  rc: RoughCanvas;
+  canvasWidth: number;
+  canvasHeight: number;
+};
+
 type StaticCanvasProps = {
   canvas: HTMLCanvasElement;
   rc: RoughCanvas;
@@ -28,18 +49,113 @@ type StaticCanvasProps = {
   scale: number;
   appState: StaticCanvasAppState;
   renderConfig: StaticCanvasRenderConfig;
+  directRenderRef?: React.MutableRefObject<StaticCanvasDirectRenderFn | null>;
+};
+
+const isSameStaticRender = (
+  prev: StaticRenderSnapshot | null,
+  next: StaticRenderSnapshot,
+) => {
+  if (!prev) {
+    return false;
+  }
+
+  return (
+    prev.canvas === next.canvas &&
+    prev.rc === next.rc &&
+    prev.canvasWidth === next.canvasWidth &&
+    prev.canvasHeight === next.canvasHeight &&
+    prev.canvasNonce === next.canvasNonce &&
+    prev.scale === next.scale &&
+    prev.elementsMap === next.elementsMap &&
+    prev.allElementsMap === next.allElementsMap &&
+    prev.visibleElements === next.visibleElements &&
+    (prev.appState === next.appState ||
+      isShallowEqual(
+        getRelevantAppStateProps(prev.appState as AppState),
+        getRelevantAppStateProps(next.appState as AppState),
+      )) &&
+    isShallowEqual(prev.renderConfig, next.renderConfig)
+  );
 };
 
 const StaticCanvas = (props: StaticCanvasProps) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const isComponentMounted = useRef(false);
+  const lastRenderedRef = useRef<StaticRenderSnapshot | null>(null);
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  const { directRenderRef } = props;
+
+  useEffect(() => {
+    return () => {
+      lastRenderedRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     props.canvas.style.width = `${props.appState.width}px`;
     props.canvas.style.height = `${props.appState.height}px`;
     props.canvas.width = props.appState.width * props.scale;
     props.canvas.height = props.appState.height * props.scale;
+    lastRenderedRef.current = null;
   }, [props.appState.height, props.appState.width, props.canvas, props.scale]);
+
+  useEffect(() => {
+    if (!directRenderRef) {
+      return;
+    }
+
+    directRenderRef.current = (params) => {
+      if (!isComponentMounted.current || !wrapperRef.current) {
+        return;
+      }
+
+      const { canvas, rc } = propsRef.current;
+      const expectedWidth = Math.trunc(params.appState.width * params.scale);
+      const expectedHeight = Math.trunc(params.appState.height * params.scale);
+      if (canvas.width !== expectedWidth || canvas.height !== expectedHeight) {
+        return;
+      }
+
+      const snapshot: StaticRenderSnapshot = {
+        canvas,
+        rc,
+        canvasWidth: canvas.width,
+        canvasHeight: canvas.height,
+        canvasNonce: params.canvasNonce,
+        scale: params.scale,
+        elementsMap: params.elementsMap,
+        allElementsMap: params.allElementsMap,
+        visibleElements: params.visibleElements,
+        appState: params.appState,
+        renderConfig: params.renderConfig,
+      };
+
+      if (isSameStaticRender(lastRenderedRef.current, snapshot)) {
+        return;
+      }
+
+      renderStaticScene(
+        {
+          canvas,
+          rc,
+          scale: params.scale,
+          elementsMap: params.elementsMap,
+          allElementsMap: params.allElementsMap,
+          visibleElements: params.visibleElements,
+          appState: params.appState,
+          renderConfig: params.renderConfig,
+        },
+        isRenderThrottlingEnabled(),
+      );
+      lastRenderedRef.current = snapshot;
+    };
+
+    return () => {
+      directRenderRef.current = null;
+    };
+  }, [directRenderRef]);
 
   useEffect(() => {
     const wrapper = wrapperRef.current;
@@ -56,6 +172,24 @@ const StaticCanvas = (props: StaticCanvasProps) => {
       canvas.classList.add("excalidraw__canvas", "static");
     }
 
+    const currentSnapshot: StaticRenderSnapshot = {
+      canvas,
+      rc: props.rc,
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      canvasNonce: props.canvasNonce,
+      scale: props.scale,
+      elementsMap: props.elementsMap,
+      allElementsMap: props.allElementsMap,
+      visibleElements: props.visibleElements,
+      appState: props.appState,
+      renderConfig: props.renderConfig,
+    };
+
+    if (isSameStaticRender(lastRenderedRef.current, currentSnapshot)) {
+      return;
+    }
+
     renderStaticScene(
       {
         canvas,
@@ -69,6 +203,7 @@ const StaticCanvas = (props: StaticCanvasProps) => {
       },
       isRenderThrottlingEnabled(),
     );
+    lastRenderedRef.current = currentSnapshot;
   });
 
   return <div className="excalidraw__canvas-wrapper" ref={wrapperRef} />;

@@ -50,8 +50,29 @@ const STATS_TIMEOUT = 50;
 
 export const Stats = (props: StatsProps) => {
   const appState = useExcalidrawAppState();
-  const sceneNonce = props.app.scene.getSceneNonce() || 1;
-  const selectedElements = props.app.scene.getSelectedElements({
+  const { scene } = props.app;
+  const [trackedSceneNonce, setTrackedSceneNonce] = useState(
+    () => scene.getSceneNonce() ?? 1,
+  );
+
+  useEffect(() => {
+    const syncSceneNonce = () => {
+      const nextNonce = scene.getSceneNonce();
+      if (nextNonce !== undefined) {
+        setTrackedSceneNonce(nextNonce);
+      } else {
+        setTrackedSceneNonce((prev) => prev + 1);
+      }
+    };
+    const currentNonce = scene.getSceneNonce();
+    if (currentNonce !== undefined) {
+      setTrackedSceneNonce(currentNonce);
+    }
+    return scene.onUpdate(syncSceneNonce);
+  }, [scene]);
+
+  const sceneNonce = scene.getSceneNonce() ?? trackedSceneNonce;
+  const selectedElements = scene.getSelectedElements({
     selectedElementIds: appState.selectedElementIds,
     includeBoundTextElement: false,
   });

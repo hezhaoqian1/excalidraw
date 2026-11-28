@@ -340,15 +340,28 @@ export class Renderer {
 
   private _getRenderableElementsMap = memoize(
     ({
-      canvasNonce,
+      elements,
       editingTextElement,
       newElement,
+      newElementFrameId,
     }: {
-      canvasNonce: string;
+      elements: readonly NonDeletedExcalidrawElement[];
       editingTextElement: AppState["editingTextElement"];
       newElement: AppState["newElement"];
+      newElementFrameId: ExcalidrawElement["frameId"];
     }) => {
-      const elements = this.scene.getNonDeletedElements();
+      const newElementCanvasElement = newElementFrameId ? null : newElement;
+      if (!newElementCanvasElement && editingTextElement?.type !== "text") {
+        const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+        if (nonDeletedElementsMap.size === elements.length) {
+          return {
+            elementsMap: toBrandedType<RenderableElementsMap>(
+              nonDeletedElementsMap,
+            ),
+            newElementCanvasElement: null,
+          };
+        }
+      }
 
       return this.getRenderableElementsMap({
         elements,
@@ -370,19 +383,28 @@ export class Renderer {
       width,
       editingTextElement,
       newElement,
-    }: Omit<
+      newElementFrameId,
+    }: Pick<
       GetRenderableElementsOpts,
-      | "selectedElements"
-      | "selectedElementsAreBeingDragged"
-      | "frameToHighlight"
+      | "zoom"
+      | "offsetLeft"
+      | "offsetTop"
+      | "scrollX"
+      | "scrollY"
+      | "height"
+      | "width"
+      | "editingTextElement"
+      | "newElement"
     > & {
       canvasNonce: string;
+      newElementFrameId: ExcalidrawElement["frameId"];
     }) => {
       const { elementsMap, newElementCanvasElement } =
         this._getRenderableElementsMap({
-          canvasNonce,
+          elements: this.scene.getNonDeletedElements(),
           editingTextElement,
           newElement,
+          newElementFrameId,
         });
 
       const visibleElements = this.getVisibleCanvasElements({
@@ -433,6 +455,7 @@ export class Renderer {
       width: opts.width,
       editingTextElement: opts.editingTextElement,
       newElement: opts.newElement,
+      newElementFrameId: opts.newElement?.frameId ?? null,
     });
 
     // if we're dragging elements over a frame, reorder the selected elements

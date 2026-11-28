@@ -1,3 +1,6 @@
+import React from "react";
+import { vi } from "vitest";
+
 import { DEFAULT_FONT_FAMILY, arrayToMap } from "@excalidraw/common";
 import {
   LinearElementEditor,
@@ -39,10 +42,18 @@ import type {
 import type { LocalPoint, Radians } from "@excalidraw/math";
 
 import {
+  SAVE_TO_LOCAL_STORAGE_TIMEOUT,
+  STORAGE_KEYS,
+} from "../../../../excalidraw-app/app_constants";
+import { LocalData } from "../../../../excalidraw-app/data/LocalData";
+import { Excalidraw } from "../../index";
+import {
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
 import { getDefaultAppState } from "../../appState";
+import * as InteractiveScene from "../../renderer/interactiveScene";
+import * as StaticScene from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
 import {
   SnapCache,
@@ -50,6 +61,16 @@ import {
   getVisibleGaps,
   snapDraggedElements,
 } from "../../snapping";
+import { API } from "../helpers/api";
+import { Keyboard, Pointer, UI } from "../helpers/ui";
+import {
+  GlobalTestState,
+  act,
+  mockBoundingClientRect,
+  render,
+  restoreOriginalGetBoundingClientRect,
+  waitFor,
+} from "../test-utils";
 
 import type { Action } from "../../actions/types";
 import type {
@@ -1400,6 +1421,769 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(shiftedIds.indexOf(onscreenA.id)).toBeLessThan(
         shiftedIds.indexOf(offscreenB.id),
       );
+    });
+
+    it("keeps elementsMap identity across in-place drag mutations and invalidates on replaceAllElements, editingTextElement, and newElement frameId transitions", () => {
+      const frame = newFrameElement({
+        x: 20,
+        y: 20,
+        width: 300,
+        height: 220,
+        name: "Drag Cache Frame",
+        seed: 900,
+        version: 1,
+        versionNonce: 900,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = "drag-cache-frame";
+
+      const movable = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 60,
+        width: 100,
+        height: 70,
+        seed: 901,
+        version: 1,
+        versionNonce: 901,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      movable.id = "drag-cache-rect";
+
+      const editableText = newTextElement({
+        x: 200,
+        y: 80,
+        text: "Editable",
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 902,
+        version: 1,
+        versionNonce: 902,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      editableText.id = "drag-cache-text";
+
+      const draft = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 40,
+        frameId: null,
+        seed: 903,
+        version: 1,
+        versionNonce: 903,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      draft.id = "drag-cache-draft";
+
+      const scene = new Scene(
+        syncInvalidIndices([frame, movable, editableText, draft]),
+        { skipValidation: true },
+      );
+      const renderer = new Renderer(scene);
+
+      const baseOpts = {
+        zoom: { value: 1 as NormalizedZoomValue },
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: 0,
+        scrollY: 0,
+        width: 800,
+        height: 600,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: [] as readonly NonDeletedExcalidrawElement[],
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      };
+
+      const initial = renderer.getRenderableElements(baseOpts);
+      expect(initial.elementsMap).toBe(scene.getNonDeletedElementsMap());
+
+      // In-place drag mutations change sceneNonce while keeping the nonDeletedElements array stable
+      const liveRect = scene.getNonDeletedElement(movable.id)!;
+      scene.mutateElement(
+        liveRect,
+        { x: 140, y: 120 },
+        { informMutation: true, isDragging: true },
+      );
+      const afterDrag1 = renderer.getRenderableElements(baseOpts);
+      expect(afterDrag1.canvasNonce).not.toBe(initial.canvasNonce);
+      expect(afterDrag1.elementsMap).toBe(initial.elementsMap);
+
+      // Moving completely outside viewport still recomputes visibleElements while keeping elementsMap identity
+      scene.mutateElement(
+        liveRect,
+        { x: 3_000, y: 3_000 },
+        { informMutation: true, isDragging: true },
+      );
+      const afterDragOffscreen = renderer.getRenderableElements(baseOpts);
+      expect(afterDragOffscreen.canvasNonce).not.toBe(afterDrag1.canvasNonce);
+      expect(afterDragOffscreen.elementsMap).toBe(initial.elementsMap);
+      expect(
+        afterDragOffscreen.visibleElements.some((el) => el.id === movable.id),
+      ).toBe(false);
+
+      // replaceAllElements replaces the elements array and MUST invalidate elementsMap
+      const added = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 200,
+        width: 60,
+        height: 60,
+        seed: 904,
+        version: 1,
+        versionNonce: 904,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      added.id = "drag-cache-added";
+      scene.replaceAllElements(
+        syncInvalidIndices([...scene.getNonDeletedElements(), added]),
+        { skipValidation: true },
+      );
+      const afterReplace = renderer.getRenderableElements(baseOpts);
+      expect(afterReplace.elementsMap).not.toBe(initial.elementsMap);
+      expect(afterReplace.elementsMap).toBe(scene.getNonDeletedElementsMap());
+      expect(afterReplace.elementsMap.has(added.id)).toBe(true);
+
+      // editingTextElement invalidates and excludes the edited text
+      const liveText = scene.getNonDeletedElement(
+        editableText.id,
+      ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+      const whileEditingText = renderer.getRenderableElements({
+        ...baseOpts,
+        editingTextElement: liveText,
+      });
+      expect(whileEditingText.elementsMap).not.toBe(afterReplace.elementsMap);
+      expect(whileEditingText.elementsMap.has(liveText.id)).toBe(false);
+
+      // newElement with frameId: null is excluded; mutating frameId in-place to frame.id includes it
+      const liveDraft = scene.getNonDeletedElement(draft.id) as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const unframedDraft = renderer.getRenderableElements({
+        ...baseOpts,
+        newElement: liveDraft,
+      });
+      expect(unframedDraft.elementsMap.has(liveDraft.id)).toBe(false);
+      expect(unframedDraft.newElementCanvasElement).toBe(liveDraft);
+
+      liveDraft.frameId = frame.id;
+      const framedDraft = renderer.getRenderableElements({
+        ...baseOpts,
+        newElement: liveDraft,
+      });
+      expect(framedDraft.elementsMap.has(liveDraft.id)).toBe(true);
+      expect(framedDraft.newElementCanvasElement).toBe(null);
+
+      liveDraft.frameId = null;
+      const unframedDraftAgain = renderer.getRenderableElements({
+        ...baseOpts,
+        newElement: liveDraft,
+      });
+      expect(unframedDraftAgain.elementsMap.has(liveDraft.id)).toBe(false);
+      expect(unframedDraftAgain.newElementCanvasElement).toBe(liveDraft);
+    });
+  });
+
+  describe("Drag Shot 1: LocalData deferral & steady-state direct canvas drag/resize", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      restoreOriginalGetBoundingClientRect();
+      LocalData.resumeSave("collaboration");
+    });
+
+    it("LocalData.save defers saves during active pointer gestures, flushes on pointerUp and flushSave(), and drops deferred saves on pauseSave()", () => {
+      localStorage.clear();
+      vi.useFakeTimers();
+      const saveFilesSpy = vi
+        .spyOn(LocalData.fileStorage, "saveFiles")
+        .mockResolvedValue({
+          savedFiles: new Map(),
+          erroredFiles: new Map(),
+        });
+      const setItemSpy = vi.spyOn(localStorage, "setItem");
+      const onFilesSaved = vi.fn();
+
+      const rect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 60,
+        seed: 950,
+        version: 1,
+        versionNonce: 950,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = "local-data-rect";
+
+      const idleState = createAppState({
+        cursorButton: "up",
+        selectedElementsAreBeingDragged: false,
+        isResizing: false,
+        isRotating: false,
+        isCropping: false,
+      });
+      const draggingState = createAppState({
+        cursorButton: "down",
+        selectedElementsAreBeingDragged: true,
+      });
+      const resizingState = createAppState({
+        cursorButton: "up",
+        isResizing: true,
+      });
+
+      // Schedule a normal debounced save, then start dragging before it fires
+      LocalData.save([rect], idleState, {}, onFilesSaved);
+      vi.advanceTimersByTime(SAVE_TO_LOCAL_STORAGE_TIMEOUT - 50);
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // Active drag MUST cancel the pending debounce and defer saving
+      rect.x = 75;
+      LocalData.save([rect], draggingState, {}, onFilesSaved);
+      vi.advanceTimersByTime(SAVE_TO_LOCAL_STORAGE_TIMEOUT * 3);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(saveFilesSpy).not.toHaveBeenCalled();
+
+      // Active resize MUST continue deferring
+      rect.x = 125;
+      LocalData.save([rect], resizingState, {}, onFilesSaved);
+      vi.advanceTimersByTime(SAVE_TO_LOCAL_STORAGE_TIMEOUT * 3);
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // PointerUp (idle state) schedules the debounced save normally with latest state
+      LocalData.save([rect], idleState, {}, onFilesSaved);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(SAVE_TO_LOCAL_STORAGE_TIMEOUT);
+      expect(setItemSpy).toHaveBeenCalled();
+      expect(saveFilesSpy).toHaveBeenCalledTimes(1);
+      const savedAfterUp = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.LOCAL_STORAGE_ELEMENTS) || "[]",
+      );
+      expect(savedAfterUp).toHaveLength(1);
+      expect(savedAfterUp[0].x).toBe(125);
+
+      // Mid-drag flushSave() immediately persists deferred args once
+      setItemSpy.mockClear();
+      saveFilesSpy.mockClear();
+      rect.x = 240;
+      LocalData.save([rect], draggingState, {}, onFilesSaved);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      LocalData.flushSave();
+      expect(setItemSpy).toHaveBeenCalled();
+      expect(saveFilesSpy).toHaveBeenCalledTimes(1);
+      const savedAfterFlush = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.LOCAL_STORAGE_ELEMENTS) || "[]",
+      );
+      expect(savedAfterFlush[0].x).toBe(240);
+
+      // Subsequent flushSave() with no pending data is a no-op
+      setItemSpy.mockClear();
+      saveFilesSpy.mockClear();
+      LocalData.flushSave();
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(saveFilesSpy).not.toHaveBeenCalled();
+
+      // pauseSave() clears deferred args so a later flushSave() does not write
+      rect.x = 999;
+      LocalData.save([rect], draggingState, {}, onFilesSaved);
+      LocalData.pauseSave("collaboration");
+      LocalData.flushSave();
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(saveFilesSpy).not.toHaveBeenCalled();
+    });
+
+    it("uses the direct canvas fast path across steady-state drag and resize moves while keeping Stats live and firing onChange", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "direct-drag-rect",
+        x: 100,
+        y: 100,
+        width: 120,
+        height: 80,
+      });
+      API.setElements([rect]);
+      API.setSelectedElements([rect]);
+      act(() => {
+        h.setState({
+          stats: {
+            ...h.state.stats,
+            open: true,
+          },
+        });
+      });
+
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      const mouse = new Pointer("mouse");
+
+      // Begin drag inside rectangle (150, 140)
+      mouse.downAt(150, 140);
+      // First pointerMove transitions selectedElementsAreBeingDragged -> true
+      mouse.moveTo(170, 150);
+      expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+      appRenderSpy.mockClear();
+      staticRenderSpy.mockClear();
+      interactiveRenderSpy.mockClear();
+      onChange.mockClear();
+
+      // Steady-state drag moves MUST bypass App.render() while painting both canvases,
+      // updating Stats live, and triggering onChange
+      mouse.moveTo(190, 160);
+      mouse.moveTo(210, 175);
+      mouse.moveTo(230, 190);
+      mouse.moveTo(250, 205);
+
+      expect(appRenderSpy).not.toHaveBeenCalled();
+      expect(staticRenderSpy).toHaveBeenCalledTimes(4);
+      expect(interactiveRenderSpy).toHaveBeenCalledTimes(4);
+      expect(onChange).toHaveBeenCalledTimes(4);
+
+      const draggedRect = h.elements[0];
+      expect(draggedRect.x).toBe(200);
+      expect(draggedRect.y).toBe(165);
+
+      const xInput = UI.queryStatsProperty("X")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement | null;
+      const yInput = UI.queryStatsProperty("Y")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement | null;
+      expect(xInput?.value).toBe("200");
+      expect(yInput?.value).toBe("165");
+
+      mouse.upAt(250, 205);
+      expect(h.state.selectedElementsAreBeingDragged).toBe(false);
+      expect(h.elements[0].x).toBe(200);
+      expect(h.elements[0].y).toBe(165);
+
+      // Steady-state resize from SE handle (x + width + 4 = 324, y + height + 4 = 249)
+      mouse.downAt(324, 249);
+      mouse.moveTo(344, 269);
+      expect(h.state.isResizing).toBe(true);
+
+      appRenderSpy.mockClear();
+      staticRenderSpy.mockClear();
+      interactiveRenderSpy.mockClear();
+      onChange.mockClear();
+
+      mouse.moveTo(364, 289);
+      mouse.moveTo(384, 309);
+      mouse.moveTo(404, 329);
+
+      expect(appRenderSpy).not.toHaveBeenCalled();
+      expect(staticRenderSpy).toHaveBeenCalledTimes(3);
+      expect(interactiveRenderSpy).toHaveBeenCalledTimes(3);
+      expect(onChange).toHaveBeenCalledTimes(3);
+
+      const resizedRect = h.elements[0];
+      expect(resizedRect.width).toBeGreaterThan(180);
+      expect(resizedRect.height).toBeGreaterThan(140);
+
+      const wInput = UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement | null;
+      const hInput = UI.queryStatsProperty("H")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement | null;
+      expect(wInput?.value).toBe(String(Math.round(resizedRect.width)));
+      expect(hInput?.value).toBe(String(Math.round(resizedRect.height)));
+
+      mouse.upAt(404, 329);
+      expect(h.state.isResizing).toBe(false);
+
+      // Direct canvas fast path MUST fall back when a store increment subscriber is active
+      const onIncrement = vi.fn();
+      const unsubscribeIncrement =
+        h.store.onStoreIncrementEmitter.on(onIncrement);
+      try {
+        mouse.downAt(250, 180);
+        mouse.moveTo(265, 190);
+        appRenderSpy.mockClear();
+        onIncrement.mockClear();
+        mouse.moveTo(280, 200);
+        expect(appRenderSpy).toHaveBeenCalled();
+        expect(onIncrement).toHaveBeenCalled();
+        mouse.upAt(280, 200);
+      } finally {
+        unsubscribeIncrement();
+      }
+
+      // Batched updateScene({ elements }) + setElementRenderOverrides must commit in both orders
+      const nextRect = API.createElement({
+        type: "rectangle",
+        id: "batched-override-rect",
+        x: 50,
+        y: 50,
+        width: 80,
+        height: 60,
+      });
+      onChange.mockClear();
+      act(() => {
+        h.app.api.updateScene({ elements: [h.elements[0], nextRect] });
+        h.app.api.setElementRenderOverrides(
+          new Map([[nextRect.id, { opacity: 40 }]]),
+        );
+      });
+      expect(onChange).toHaveBeenCalledTimes(1);
+
+      const thirdRect = API.createElement({
+        type: "rectangle",
+        id: "batched-override-rect-2",
+        x: 150,
+        y: 50,
+        width: 80,
+        height: 60,
+      });
+      onChange.mockClear();
+      act(() => {
+        h.app.api.setElementRenderOverrides(
+          new Map([[thirdRect.id, { opacity: 60 }]]),
+        );
+        h.app.api.updateScene({
+          elements: [h.elements[0], nextRect, thirdRect],
+        });
+      });
+      expect(onChange).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        h.app.api.setElementRenderOverrides(null);
+      });
+    });
+
+    it("mid-drag Alt-duplicate does not swallow host onChange scene updates or drop vetoed-duplicate host updates", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      // (a) Host onChange mutating scene inside flushSync on mid-drag Alt-duplicate
+      let triggerOnChangeUpdate = false;
+      let syncedExtraAdded = false;
+      const onChange = vi.fn();
+
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange: (elements, appState, files) => {
+            onChange(elements, appState, files);
+            if (triggerOnChangeUpdate && elements.length === 2) {
+              triggerOnChangeUpdate = false;
+              syncedExtraAdded = true;
+              const ownerWindow =
+                GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+              const badge = API.createElement({
+                type: "rectangle",
+                id: "onchange-added-during-alt-dup",
+                x: 400,
+                y: 400,
+                width: 40,
+                height: 40,
+              });
+              ownerWindow.h.app.api.updateScene({
+                elements: [...elements, badge],
+              });
+            }
+          },
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "mid-drag-alt-rect",
+        x: 100,
+        y: 100,
+        width: 120,
+        height: 80,
+      });
+      API.setElements([rect]);
+      API.setSelectedElements([rect]);
+
+      const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+      const mouse = new Pointer("mouse");
+
+      // Move 1 without Alt transitions selectedElementsAreBeingDragged -> true
+      mouse.downAt(150, 140);
+      mouse.moveTo(170, 150);
+      expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+      // Move 2 presses Alt mid-drag, triggering duplicateDraggedSelection + flushSync
+      triggerOnChangeUpdate = true;
+      staticRenderSpy.mockClear();
+      onChange.mockClear();
+      Keyboard.withModifierKeys({ alt: true }, () => {
+        mouse.moveTo(210, 180);
+      });
+
+      expect(syncedExtraAdded).toBe(true);
+      // The host's updateScene({ elements }) triggered inside onChange MUST be
+      // committed and rendered (not swallowed by directCanvasBatchDepth > 0).
+      expect(
+        staticRenderSpy.mock.calls.some(([config]) =>
+          config.elementsMap.has("onchange-added-during-alt-dup"),
+        ),
+      ).toBe(true);
+      expect(
+        onChange.mock.calls.some(([els]) =>
+          els.some(
+            (el: { id: string }) => el.id === "onchange-added-during-alt-dup",
+          ),
+        ),
+      ).toBe(true);
+
+      // Subsequent moves while still holding Alt MUST re-enter the direct canvas fast path
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      staticRenderSpy.mockClear();
+      onChange.mockClear();
+      Keyboard.withModifierKeys({ alt: true }, () => {
+        mouse.moveTo(230, 195);
+        mouse.moveTo(250, 210);
+      });
+      expect(appRenderSpy).not.toHaveBeenCalled();
+      expect(staticRenderSpy).toHaveBeenCalledTimes(2);
+      expect(onChange).toHaveBeenCalledTimes(2);
+      appRenderSpy.mockRestore();
+
+      mouse.upAt(250, 210);
+      staticRenderSpy.mockRestore();
+
+      // (b) Host onDuplicate vetoes duplication after calling updateScene({ elements })
+      const vetoOnChange = vi.fn();
+      let vetoTriggered = false;
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange: vetoOnChange,
+          onDuplicate: (_nextElements, prevElements) => {
+            vetoTriggered = true;
+            const win =
+              GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+            const marker = API.createElement({
+              type: "rectangle",
+              id: "veto-host-marker",
+              x: 450,
+              y: 350,
+              width: 30,
+              height: 30,
+            });
+            win.h.app.api.updateScene({
+              elements: [...prevElements, marker],
+            });
+            return [...prevElements];
+          },
+        }),
+      );
+
+      const ownerWindow2 =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const h2 = ownerWindow2.h;
+      await waitFor(() => {
+        expect(h2.state.width).toBe(800);
+        expect(h2.state.height).toBe(600);
+      });
+
+      const rect2 = API.createElement({
+        type: "rectangle",
+        id: "mid-drag-veto-rect",
+        x: 100,
+        y: 100,
+        width: 120,
+        height: 80,
+      });
+      API.setElements([rect2]);
+      API.setSelectedElements([rect2]);
+
+      const staticRenderSpy2 = vi.spyOn(StaticScene, "renderStaticScene");
+      const mouse2 = new Pointer("mouse");
+
+      mouse2.downAt(150, 140);
+      mouse2.moveTo(170, 150);
+      expect(h2.state.selectedElementsAreBeingDragged).toBe(true);
+
+      staticRenderSpy2.mockClear();
+      vetoOnChange.mockClear();
+      Keyboard.withModifierKeys({ alt: true }, () => {
+        mouse2.moveTo(220, 190);
+      });
+
+      expect(vetoTriggered).toBe(true);
+      // Both the dragged original position and host marker MUST render and emit onChange
+      expect(staticRenderSpy2).toHaveBeenCalled();
+      expect(
+        staticRenderSpy2.mock.calls.some(([config]) =>
+          config.elementsMap.has("veto-host-marker"),
+        ),
+      ).toBe(true);
+      expect(vetoOnChange).toHaveBeenCalled();
+
+      mouse2.upAt(220, 190);
+    });
+
+    it("activates the direct canvas fast path on fractional devicePixelRatio with odd viewport dimensions (Windows 125%/150% DPI)", async () => {
+      mockBoundingClientRect({
+        width: 801,
+        height: 601,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 801,
+        bottom: 601,
+      });
+
+      const onChange = vi.fn();
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      const originalDprDescriptor = Object.getOwnPropertyDescriptor(
+        ownerWindow,
+        "devicePixelRatio",
+      );
+      Object.defineProperty(ownerWindow, "devicePixelRatio", {
+        configurable: true,
+        value: 1.25,
+      });
+
+      try {
+        act(() => {
+          h.setState({ width: 801, height: 601 });
+        });
+
+        await waitFor(() => {
+          // 801 * 1.25 = 1001.25 -> canvas.width truncates to 1001
+          expect(h.app.canvas.width).toBe(1001);
+          expect(h.app.canvas.height).toBe(751);
+          expect(h.app.interactiveCanvas?.width).toBe(1001);
+          expect(h.app.interactiveCanvas?.height).toBe(751);
+        });
+
+        const rect = API.createElement({
+          type: "rectangle",
+          id: "fractional-dpr-rect",
+          x: 100,
+          y: 100,
+          width: 120,
+          height: 80,
+        });
+        API.setElements([rect]);
+        API.setSelectedElements([rect]);
+
+        const appRenderSpy = vi.spyOn(h.app, "render");
+        const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+        const interactiveRenderSpy = vi.spyOn(
+          InteractiveScene,
+          "renderInteractiveScene",
+        );
+
+        const mouse = new Pointer("mouse");
+        mouse.downAt(150, 140);
+        mouse.moveTo(170, 150);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+        appRenderSpy.mockClear();
+        staticRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
+        onChange.mockClear();
+
+        mouse.moveTo(190, 165);
+        mouse.moveTo(210, 180);
+
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(staticRenderSpy).toHaveBeenCalledTimes(2);
+        expect(interactiveRenderSpy).toHaveBeenCalledTimes(2);
+        expect(onChange).toHaveBeenCalledTimes(2);
+
+        mouse.upAt(210, 180);
+
+        // Steady-state resize on fractional DPR also stays on direct canvas fast path
+        const moved = h.elements[0];
+        mouse.downAt(moved.x + moved.width + 4, moved.y + moved.height + 4);
+        mouse.moveTo(moved.x + moved.width + 24, moved.y + moved.height + 24);
+        expect(h.state.isResizing).toBe(true);
+
+        appRenderSpy.mockClear();
+        staticRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
+        onChange.mockClear();
+
+        mouse.moveTo(moved.x + moved.width + 44, moved.y + moved.height + 44);
+        mouse.moveTo(moved.x + moved.width + 64, moved.y + moved.height + 64);
+
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(staticRenderSpy).toHaveBeenCalledTimes(2);
+        expect(interactiveRenderSpy).toHaveBeenCalledTimes(2);
+        expect(onChange).toHaveBeenCalledTimes(2);
+
+        mouse.upAt(moved.x + moved.width + 64, moved.y + moved.height + 64);
+      } finally {
+        if (originalDprDescriptor) {
+          Object.defineProperty(
+            ownerWindow,
+            "devicePixelRatio",
+            originalDprDescriptor,
+          );
+        }
+      }
     });
   });
 });

@@ -20,7 +20,6 @@ import {
   getElementsInGroup,
   getElementsInResizingFrame,
   getElementWithTransformHandleType,
-  getFrameChildren,
   getResizeArrowDirection,
   getResizeOffsetXY,
   getTransformHandleTypeFromCoords,
@@ -70,11 +69,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionToggleLinearEditor } from "../actions";
-import {
-  getElementsWithinSelection,
-  getSelectedElements,
-  isSomeElementSelected,
-} from "../scene";
+import { getElementsWithinSelection, isSomeElementSelected } from "../scene";
 
 import {
   areSnapLinesEqual,
@@ -518,10 +513,15 @@ export class AppSelectionTool {
           renderEnvironment: this.app.renderEnvironment,
         });
 
-        this.app.setState({
-          isCropping: true,
-          snapLines,
-        });
+        if (
+          !this.app.state.isCropping ||
+          !areSnapLinesEqual(this.app.state.snapLines, snapLines)
+        ) {
+          this.app.setState({
+            isCropping: true,
+            snapLines,
+          });
+        }
       }
 
       return true;
@@ -609,136 +609,165 @@ export class AppSelectionTool {
       return true;
     }
 
-    this.app.activeResizeHandle =
-      transformHandleType && transformHandleType !== "rotation"
-        ? transformHandleType
-        : null;
-    this.app.setState({
-      // TODO: rename this state field to "isScaling" to distinguish
-      // it from the generic "isResizing" which includes scaling and
-      // rotating
-      isResizing: transformHandleType && transformHandleType !== "rotation",
-      isRotating: transformHandleType === "rotation",
-      activeEmbeddable: null,
-    });
-    const pointerCoords = pointerDownState.lastCoords;
-    let [resizeX, resizeY] = getGridPoint(
-      pointerCoords.x - pointerDownState.resize.offset.x,
-      pointerCoords.y - pointerDownState.resize.offset.y,
-      event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
-    );
-
-    const frameElementsOffsetsMap = new Map<
-      string,
-      {
-        x: number;
-        y: number;
-      }
-    >();
-
-    selectedFrames.forEach((frame) => {
-      const elementsInFrame = getFrameChildren(
-        this.app.scene.getNonDeletedElements(),
-        frame.id,
+    return this.app.runDirectCanvasFrame(selectedElements, (markSetState) => {
+      const isResizing = Boolean(
+        transformHandleType && transformHandleType !== "rotation",
       );
+      const isRotating = transformHandleType === "rotation";
 
-      elementsInFrame.forEach((element) => {
-        frameElementsOffsetsMap.set(frame.id + element.id, {
-          x: element.x - frame.x,
-          y: element.y - frame.y,
+      this.app.activeResizeHandle =
+        transformHandleType && transformHandleType !== "rotation"
+          ? transformHandleType
+          : null;
+      if (
+        this.app.state.isResizing !== isResizing ||
+        this.app.state.isRotating !== isRotating ||
+        this.app.state.activeEmbeddable !== null
+      ) {
+        markSetState();
+        this.app.setState({
+          // TODO: rename this state field to "isScaling" to distinguish
+          // it from the generic "isResizing" which includes scaling and
+          // rotating
+          isResizing,
+          isRotating,
+          activeEmbeddable: null,
         });
-      });
-    });
-
-    // check needed for avoiding flickering when a key gets pressed
-    // during dragging
-    if (!this.app.state.selectedElementsAreBeingDragged) {
-      const [gridX, gridY] = getGridPoint(
-        pointerCoords.x,
-        pointerCoords.y,
+      }
+      const pointerCoords = pointerDownState.lastCoords;
+      let [resizeX, resizeY] = getGridPoint(
+        pointerCoords.x - pointerDownState.resize.offset.x,
+        pointerCoords.y - pointerDownState.resize.offset.y,
         event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
       );
 
-      const dragOffset = {
-        x: gridX - pointerDownState.originInGrid.x,
-        y: gridY - pointerDownState.originInGrid.y,
-      };
+      // check needed for avoiding flickering when a key gets pressed
+      // during dragging
+      if (!this.app.state.selectedElementsAreBeingDragged) {
+        const [gridX, gridY] = getGridPoint(
+          pointerCoords.x,
+          pointerCoords.y,
+          event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
+        );
 
-      const originalElements = [...pointerDownState.originalElements.values()];
+        const dragOffset = {
+          x: gridX - pointerDownState.originInGrid.x,
+          y: gridY - pointerDownState.originInGrid.y,
+        };
 
-      this.app.maybeCacheReferenceSnapPoints(event, selectedElements);
-
-      const { snapOffset, snapLines } = snapResizingElements(
-        selectedElements,
-        getSelectedElements(originalElements, this.app.state),
-        this.app,
-        event,
-        dragOffset,
-        transformHandleType,
-      );
-
-      resizeX += snapOffset.x;
-      resizeY += snapOffset.y;
-
-      this.app.setState({
-        snapLines,
-      });
-    }
-
-    // images are proportional by default, and so is a sticky note's corner
-    // (its label's font ceiling scales with it); Shift frees them. A note's
-    // edges stay free by default — Shift constrains them like any shape.
-    const proportionalByDefault =
-      selectedElements.some((element) => isImageElement(element)) ||
-      (selectedElements.length === 1 &&
-        isStickyNoteElement(selectedElements[0]) &&
-        typeof transformHandleType === "string" &&
-        transformHandleType.length === 2);
-
-    if (
-      transformElements(
-        pointerDownState.originalElements,
-        transformHandleType,
-        selectedElements,
-        this.app.scene,
-        shouldRotateWithDiscreteAngle(event),
-        shouldResizeFromCenter(event),
-        proportionalByDefault
-          ? !shouldMaintainAspectRatio(event)
-          : shouldMaintainAspectRatio(event),
-        resizeX,
-        resizeY,
-        pointerDownState.resize.center.x,
-        pointerDownState.resize.center.y,
-        this.app.renderEnvironment,
-      )
-    ) {
-      const elementsToHighlight = new Set<NonDeletedExcalidrawElement>();
-      selectedFrames.forEach((frame) => {
-        getElementsInResizingFrame(
-          this.app.scene.getNonDeletedElements(),
-          frame,
-          this.app.state,
-          this.app.scene.getNonDeletedElementsMap(),
-        ).forEach((element) => {
-          if (isNonDeletedElement(element)) {
-            elementsToHighlight.add(element);
-          } else {
-            // SAFETY: This should never happen, but log it just in case
-            console.error(
-              "[NONDELETED][INVARIANT] Skipped highlighting deleted element in resizing frame",
-            );
+        const selectedOriginalElements: NonDeletedExcalidrawElement[] = [];
+        for (let i = 0; i < selectedElements.length; i++) {
+          const orig = pointerDownState.originalElements.get(
+            selectedElements[i].id,
+          );
+          if (orig) {
+            selectedOriginalElements.push(orig);
           }
-        });
-      });
+        }
 
-      this.app.setState({
-        elementsToHighlight: [...elementsToHighlight],
-      });
+        this.app.maybeCacheReferenceSnapPoints(event, selectedElements);
 
-      return true;
-    }
-    return false;
+        const { snapOffset, snapLines } = snapResizingElements(
+          selectedElements,
+          selectedOriginalElements,
+          this.app,
+          event,
+          dragOffset,
+          transformHandleType,
+        );
+
+        resizeX += snapOffset.x;
+        resizeY += snapOffset.y;
+
+        if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
+          markSetState();
+          this.app.setState({
+            snapLines,
+          });
+        }
+      }
+
+      // images are proportional by default, and so is a sticky note's corner
+      // (its label's font ceiling scales with it); Shift frees them. A note's
+      // edges stay free by default — Shift constrains them like any shape.
+      const proportionalByDefault =
+        selectedElements.some((element) => isImageElement(element)) ||
+        (selectedElements.length === 1 &&
+          isStickyNoteElement(selectedElements[0]) &&
+          typeof transformHandleType === "string" &&
+          transformHandleType.length === 2);
+
+      if (
+        transformElements(
+          pointerDownState.originalElements,
+          transformHandleType,
+          selectedElements,
+          this.app.scene,
+          shouldRotateWithDiscreteAngle(event),
+          shouldResizeFromCenter(event),
+          proportionalByDefault
+            ? !shouldMaintainAspectRatio(event)
+            : shouldMaintainAspectRatio(event),
+          resizeX,
+          resizeY,
+          pointerDownState.resize.center.x,
+          pointerDownState.resize.center.y,
+          this.app.renderEnvironment,
+        )
+      ) {
+        if (selectedFrames.length === 0) {
+          if (this.app.state.elementsToHighlight?.length) {
+            markSetState();
+            this.app.setState({
+              elementsToHighlight: [],
+            });
+          }
+        } else {
+          const elementsToHighlightSet = new Set<NonDeletedExcalidrawElement>();
+          selectedFrames.forEach((frame) => {
+            getElementsInResizingFrame(
+              this.app.scene.getNonDeletedElements(),
+              frame,
+              this.app.state,
+              this.app.scene.getNonDeletedElementsMap(),
+            ).forEach((element) => {
+              if (isNonDeletedElement(element)) {
+                elementsToHighlightSet.add(element);
+              } else {
+                // SAFETY: This should never happen, but log it just in case
+                console.error(
+                  "[NONDELETED][INVARIANT] Skipped highlighting deleted element in resizing frame",
+                );
+              }
+            });
+          });
+
+          const nextElementsToHighlight = [...elementsToHighlightSet];
+          const prevElementsToHighlight = this.app.state.elementsToHighlight;
+          let didHighlightChange =
+            prevElementsToHighlight === null ||
+            prevElementsToHighlight.length !== nextElementsToHighlight.length;
+          if (!didHighlightChange && prevElementsToHighlight !== null) {
+            for (let i = 0; i < nextElementsToHighlight.length; i++) {
+              if (prevElementsToHighlight[i] !== nextElementsToHighlight[i]) {
+                didHighlightChange = true;
+                break;
+              }
+            }
+          }
+
+          if (didHighlightChange) {
+            markSetState();
+            this.app.setState({
+              elementsToHighlight: nextElementsToHighlight,
+            });
+          }
+        }
+
+        return true;
+      }
+      return false;
+    });
   };
 
   /**
@@ -794,242 +823,266 @@ export class AppSelectionTool {
         return true;
       }
 
-      const selectedElementsHasAFrame = selectedElements.some((e) =>
-        isFrameLikeElement(e),
-      );
-      const frameToHighlight = selectedElementsHasAFrame
-        ? null
-        : this.app.getTopLayerFrameAtSceneCoords(pointerCoords, {
-            currentFrameId: getCommonFrameId(selectedElements),
-            excludeElementIds: this.app.state.selectedElementIds,
-          });
-      // Only update the state if there is a difference
-      this.app.updateFrameToHighlight(frameToHighlight);
-
-      // Marking that click was used for dragging to check
-      // if elements should be deselected on pointerup
-      pointerDownState.drag.hasOccurred = true;
-
-      // prevent immediate dragging during lasso selection to avoid element displacement
-      // only allow dragging if we're not in the middle of lasso selection
-      // (on mobile, allow dragging if we hit an element)
-      if (
-        this.app.state.activeTool.type === "lasso" &&
-        this.app.lassoTrail.hasCurrentTrail &&
-        !(
-          this.app.editorInterface.formFactor !== "desktop" &&
-          pointerDownState.hit.element
-        ) &&
-        !this.app.state.activeTool.fromSelection
-      ) {
-        return true;
-      }
-
-      // Clear lasso trail when starting to drag selected elements with lasso tool
-      // Only clear if we're actually dragging (not during lasso selection)
-      if (
-        this.app.state.activeTool.type === "lasso" &&
-        selectedElements.length > 0 &&
-        pointerDownState.drag.hasOccurred &&
-        !this.app.state.activeTool.fromSelection
-      ) {
-        this.app.lassoTrail.endPath();
-      }
-
-      // prevent dragging even if we're no longer holding cmd/ctrl otherwise
-      // it would have weird results (stuff jumping all over the screen)
-      // Checking for editingTextElement to avoid jump while editing on mobile #6503
-      if (
-        selectedElements.length > 0 &&
-        !pointerDownState.withCmdOrCtrl &&
-        !this.app.state.editingTextElement &&
-        this.app.state.activeEmbeddable?.state !== "active"
-      ) {
-        const dragOffset = {
-          x: pointerCoords.x - pointerDownState.drag.origin.x,
-          y: pointerCoords.y - pointerDownState.drag.origin.y,
-        };
-
-        // We only drag in one direction if shift is pressed
-        const lockDirection = event.shiftKey;
-
-        if (lockDirection) {
-          const distanceX = Math.abs(dragOffset.x);
-          const distanceY = Math.abs(dragOffset.y);
-
-          const lockX = lockDirection && distanceX < distanceY;
-          const lockY = lockDirection && distanceX > distanceY;
-
-          if (lockX) {
-            dragOffset.x = 0;
-          }
-
-          if (lockY) {
-            dragOffset.y = 0;
-          }
+      const runSelectionDrag = (markSetState: () => void): boolean => {
+        const selectedElementsHasAFrame = selectedElements.some((e) =>
+          isFrameLikeElement(e),
+        );
+        const frameToHighlight = selectedElementsHasAFrame
+          ? null
+          : this.app.getTopLayerFrameAtSceneCoords(pointerCoords, {
+              currentFrameId: getCommonFrameId(selectedElements),
+              excludeElementIds: this.app.state.selectedElementIds,
+            });
+        // Only update the state if there is a difference
+        if (this.app.state.frameToHighlight !== frameToHighlight) {
+          markSetState();
+          this.app.updateFrameToHighlight(frameToHighlight);
         }
 
-        // #region move crop region
-        if (this.app.state.croppingElementId) {
-          const croppingElement = this.app.scene
-            .getNonDeletedElementsMap()
-            .get(this.app.state.croppingElementId);
+        // Marking that click was used for dragging to check
+        // if elements should be deselected on pointerup
+        pointerDownState.drag.hasOccurred = true;
 
-          if (
-            croppingElement &&
-            isImageElement(croppingElement) &&
-            croppingElement.crop !== null &&
-            pointerDownState.hit.element === croppingElement
-          ) {
-            const crop = croppingElement.crop;
-            const image =
-              isInitializedImageElement(croppingElement) &&
-              this.app.imageCache.get(croppingElement.fileId)?.image;
+        // prevent immediate dragging during lasso selection to avoid element displacement
+        // only allow dragging if we're not in the middle of lasso selection
+        // (on mobile, allow dragging if we hit an element)
+        if (
+          this.app.state.activeTool.type === "lasso" &&
+          this.app.lassoTrail.hasCurrentTrail &&
+          !(
+            this.app.editorInterface.formFactor !== "desktop" &&
+            pointerDownState.hit.element
+          ) &&
+          !this.app.state.activeTool.fromSelection
+        ) {
+          return true;
+        }
 
-            if (image && !(image instanceof Promise)) {
-              const uncroppedSize = getUncroppedWidthAndHeight(croppingElement);
-              // moved by what the drag moved since the previous pointer move
-              // (locked to an axis with shift, as dragging elements is), so
-              // that the image moves back right away after being dragged past
-              // its edge
-              const { lastOffset } = pointerDownState.drag;
-              const instantDragOffset = vector(
-                dragOffset.x - lastOffset.x,
-                dragOffset.y - lastOffset.y,
-              );
-              pointerDownState.drag.lastOffset = dragOffset;
+        // Clear lasso trail when starting to drag selected elements with lasso tool
+        // Only clear if we're actually dragging (not during lasso selection)
+        if (
+          this.app.state.activeTool.type === "lasso" &&
+          selectedElements.length > 0 &&
+          pointerDownState.drag.hasOccurred &&
+          !this.app.state.activeTool.fromSelection
+        ) {
+          this.app.lassoTrail.endPath();
+        }
 
-              // to reduce cursor:image drift, we need to take into account
-              // the canvas image element scaling so we can accurately
-              // track the pixels on movement
-              instantDragOffset[0] *= image.naturalWidth / uncroppedSize.width;
-              instantDragOffset[1] *=
-                image.naturalHeight / uncroppedSize.height;
+        // prevent dragging even if we're no longer holding cmd/ctrl otherwise
+        // it would have weird results (stuff jumping all over the screen)
+        // Checking for editingTextElement to avoid jump while editing on mobile #6503
+        if (
+          selectedElements.length > 0 &&
+          !pointerDownState.withCmdOrCtrl &&
+          !this.app.state.editingTextElement &&
+          this.app.state.activeEmbeddable?.state !== "active"
+        ) {
+          const dragOffset = {
+            x: pointerCoords.x - pointerDownState.drag.origin.x,
+            y: pointerCoords.y - pointerDownState.drag.origin.y,
+          };
 
-              const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
-                croppingElement,
-                elementsMap,
-              );
+          // We only drag in one direction if shift is pressed
+          const lockDirection = event.shiftKey;
 
-              const topLeft = vectorFromPoint(
-                pointRotateRads(
-                  pointFrom(x1, y1),
-                  pointFrom(cx, cy),
-                  croppingElement.angle,
-                ),
-              );
-              const topRight = vectorFromPoint(
-                pointRotateRads(
-                  pointFrom(x2, y1),
-                  pointFrom(cx, cy),
-                  croppingElement.angle,
-                ),
-              );
-              const bottomLeft = vectorFromPoint(
-                pointRotateRads(
-                  pointFrom(x1, y2),
-                  pointFrom(cx, cy),
-                  croppingElement.angle,
-                ),
-              );
-              const topEdge = vectorNormalize(
-                vectorSubtract(topRight, topLeft),
-              );
-              const leftEdge = vectorNormalize(
-                vectorSubtract(bottomLeft, topLeft),
-              );
+          if (lockDirection) {
+            const distanceX = Math.abs(dragOffset.x);
+            const distanceY = Math.abs(dragOffset.y);
 
-              // project instantDrafOffset onto leftEdge and topEdge to decompose
-              const offsetVector = vector(
-                vectorDot(instantDragOffset, topEdge),
-                vectorDot(instantDragOffset, leftEdge),
-              );
+            const lockX = lockDirection && distanceX < distanceY;
+            const lockY = lockDirection && distanceX > distanceY;
 
-              const nextCrop = {
-                ...crop,
-                x: clamp(
-                  crop.x -
-                    offsetVector[0] * Math.sign(croppingElement.scale[0]),
-                  0,
-                  image.naturalWidth - crop.width,
-                ),
-                y: clamp(
-                  crop.y -
-                    offsetVector[1] * Math.sign(croppingElement.scale[1]),
-                  0,
-                  image.naturalHeight - crop.height,
-                ),
-              };
+            if (lockX) {
+              dragOffset.x = 0;
+            }
 
-              this.app.scene.mutateElement(croppingElement, {
-                crop: nextCrop,
-              });
-
-              return true;
+            if (lockY) {
+              dragOffset.y = 0;
             }
           }
-        }
 
-        // Snap cache *must* be synchronously popuplated before initial drag,
-        // otherwise the first drag even will not snap, causing a jump before
-        // it snaps to its position if previously snapped already.
-        this.app.maybeCacheSnapData(event, selectedElements);
+          // #region move crop region
+          if (this.app.state.croppingElementId) {
+            const croppingElement = this.app.scene
+              .getNonDeletedElementsMap()
+              .get(this.app.state.croppingElementId);
 
-        const selectedOriginalElements: NonDeletedExcalidrawElement[] = [];
-        for (let i = 0; i < selectedElements.length; i++) {
-          const orig = pointerDownState.originalElements.get(
-            selectedElements[i].id,
-          );
-          if (orig) {
-            selectedOriginalElements.push(orig);
+            if (
+              croppingElement &&
+              isImageElement(croppingElement) &&
+              croppingElement.crop !== null &&
+              pointerDownState.hit.element === croppingElement
+            ) {
+              const crop = croppingElement.crop;
+              const image =
+                isInitializedImageElement(croppingElement) &&
+                this.app.imageCache.get(croppingElement.fileId)?.image;
+
+              if (image && !(image instanceof Promise)) {
+                const uncroppedSize =
+                  getUncroppedWidthAndHeight(croppingElement);
+                // moved by what the drag moved since the previous pointer move
+                // (locked to an axis with shift, as dragging elements is), so
+                // that the image moves back right away after being dragged past
+                // its edge
+                const { lastOffset } = pointerDownState.drag;
+                const instantDragOffset = vector(
+                  dragOffset.x - lastOffset.x,
+                  dragOffset.y - lastOffset.y,
+                );
+                pointerDownState.drag.lastOffset = dragOffset;
+
+                // to reduce cursor:image drift, we need to take into account
+                // the canvas image element scaling so we can accurately
+                // track the pixels on movement
+                instantDragOffset[0] *=
+                  image.naturalWidth / uncroppedSize.width;
+                instantDragOffset[1] *=
+                  image.naturalHeight / uncroppedSize.height;
+
+                const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
+                  croppingElement,
+                  elementsMap,
+                );
+
+                const topLeft = vectorFromPoint(
+                  pointRotateRads(
+                    pointFrom(x1, y1),
+                    pointFrom(cx, cy),
+                    croppingElement.angle,
+                  ),
+                );
+                const topRight = vectorFromPoint(
+                  pointRotateRads(
+                    pointFrom(x2, y1),
+                    pointFrom(cx, cy),
+                    croppingElement.angle,
+                  ),
+                );
+                const bottomLeft = vectorFromPoint(
+                  pointRotateRads(
+                    pointFrom(x1, y2),
+                    pointFrom(cx, cy),
+                    croppingElement.angle,
+                  ),
+                );
+                const topEdge = vectorNormalize(
+                  vectorSubtract(topRight, topLeft),
+                );
+                const leftEdge = vectorNormalize(
+                  vectorSubtract(bottomLeft, topLeft),
+                );
+
+                // project instantDrafOffset onto leftEdge and topEdge to decompose
+                const offsetVector = vector(
+                  vectorDot(instantDragOffset, topEdge),
+                  vectorDot(instantDragOffset, leftEdge),
+                );
+
+                const nextCrop = {
+                  ...crop,
+                  x: clamp(
+                    crop.x -
+                      offsetVector[0] * Math.sign(croppingElement.scale[0]),
+                    0,
+                    image.naturalWidth - crop.width,
+                  ),
+                  y: clamp(
+                    crop.y -
+                      offsetVector[1] * Math.sign(croppingElement.scale[1]),
+                    0,
+                    image.naturalHeight - crop.height,
+                  ),
+                };
+
+                this.app.scene.mutateElement(croppingElement, {
+                  crop: nextCrop,
+                });
+
+                return true;
+              }
+            }
           }
-        }
 
-        const { snapOffset, snapLines } = snapDraggedElements(
-          selectedOriginalElements,
-          dragOffset,
-          this.app,
-          event,
-          pointerDownState.originalElements,
-        );
+          // Snap cache *must* be synchronously popuplated before initial drag,
+          // otherwise the first drag even will not snap, causing a jump before
+          // it snaps to its position if previously snapped already.
+          this.app.maybeCacheSnapData(event, selectedElements);
 
-        if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
-          this.app.setState({ snapLines });
-        }
+          const selectedOriginalElements: NonDeletedExcalidrawElement[] = [];
+          for (let i = 0; i < selectedElements.length; i++) {
+            const orig = pointerDownState.originalElements.get(
+              selectedElements[i].id,
+            );
+            if (orig) {
+              selectedOriginalElements.push(orig);
+            }
+          }
 
-        // when we're editing the name of a frame, we want the user to be
-        // able to select and interact with the text input
-        if (!this.app.state.editingFrame) {
-          dragSelectedElements(
-            pointerDownState,
-            selectedElements,
+          const { snapOffset, snapLines } = snapDraggedElements(
+            selectedOriginalElements,
             dragOffset,
-            this.app.scene,
-            snapOffset,
-            event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
-            this.app.renderEnvironment,
+            this.app,
+            event,
+            pointerDownState.originalElements,
           );
+
+          if (!areSnapLinesEqual(this.app.state.snapLines, snapLines)) {
+            markSetState();
+            this.app.setState({ snapLines });
+          }
+
+          // when we're editing the name of a frame, we want the user to be
+          // able to select and interact with the text input
+          if (!this.app.state.editingFrame) {
+            dragSelectedElements(
+              pointerDownState,
+              selectedElements,
+              dragOffset,
+              this.app.scene,
+              snapOffset,
+              event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
+              this.app.renderEnvironment,
+            );
+          }
+
+          if (
+            !this.app.state.selectedElementsAreBeingDragged ||
+            this.app.state.selectionElement !== null
+          ) {
+            markSetState();
+            this.app.setState({
+              selectedElementsAreBeingDragged: true,
+              // element is being dragged and selectionElement that was created on pointer down
+              // should be removed
+              selectionElement: null,
+            });
+          }
+
+          // We duplicate the selected element if alt is pressed on pointer move
+          if (event.altKey && !pointerDownState.hit.hasBeenDuplicated) {
+            this.app.duplicate.duplicateDraggedSelection(
+              pointerDownState,
+              event,
+            );
+          }
+
+          return true;
         }
 
-        if (
-          !this.app.state.selectedElementsAreBeingDragged ||
-          this.app.state.selectionElement !== null
-        ) {
-          this.app.setState({
-            selectedElementsAreBeingDragged: true,
-            // element is being dragged and selectionElement that was created on pointer down
-            // should be removed
-            selectionElement: null,
-          });
-        }
+        return false;
+      };
 
-        // We duplicate the selected element if alt is pressed on pointer move
-        if (event.altKey && !pointerDownState.hit.hasBeenDuplicated) {
-          this.app.duplicate.duplicateDraggedSelection(pointerDownState, event);
-        }
-
-        return true;
+      // `duplicateDraggedSelection` invokes host `props.onDuplicate` and
+      // `flushSync` (synchronously committing and firing `onChange`), so it
+      // must not execute while `directCanvasBatchDepth > 0`. Subsequent moves
+      // after `hasBeenDuplicated` flips to `true` re-enter the fast path.
+      if (event.altKey && !pointerDownState.hit.hasBeenDuplicated) {
+        return runSelectionDrag(() => {});
       }
+
+      return this.app.runDirectCanvasFrame(selectedElements, runSelectionDrag);
     }
 
     return false;
