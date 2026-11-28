@@ -5121,6 +5121,7 @@ class App extends React.Component<AppProps, AppState> {
       this.state.croppingElementId !== null ||
       this.state.editingTextElement !== null ||
       this.state.editingFrame !== null ||
+      this.state.activeLockedId !== null ||
       this.elementRenderOverrides.size !== 0 ||
       this.store.hasStoreIncrementSubscribers() ||
       editorJotaiStore.get(convertElementTypePopupAtom) !== null

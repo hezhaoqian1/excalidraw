@@ -155,6 +155,8 @@ const InteractiveCanvas = (props: InteractiveCanvasProps) => {
   const lastRenderedRef = useRef<InteractiveRenderSnapshot | null>(null);
   const selectionColorCacheRef = useRef<{
     container: HTMLDivElement | null;
+    ownerDocument: Document | null;
+    isDarkClass: boolean;
     theme: AppState["theme"];
     color: string;
   } | null>(null);
@@ -223,10 +225,14 @@ const InteractiveCanvas = (props: InteractiveCanvasProps) => {
       }
 
       const container = currentProps.containerRef?.current ?? null;
+      const ownerDocument = container?.ownerDocument ?? null;
+      const isDarkClass = container?.classList.contains("theme--dark") ?? false;
       let selectionColor: string;
       if (
         selectionColorCacheRef.current &&
         selectionColorCacheRef.current.container === container &&
+        selectionColorCacheRef.current.ownerDocument === ownerDocument &&
+        selectionColorCacheRef.current.isDarkClass === isDarkClass &&
         selectionColorCacheRef.current.theme === params.appState.theme
       ) {
         selectionColor = selectionColorCacheRef.current.color;
@@ -234,6 +240,8 @@ const InteractiveCanvas = (props: InteractiveCanvasProps) => {
         selectionColor = getSelectionColor(container);
         selectionColorCacheRef.current = {
           container,
+          ownerDocument,
+          isDarkClass,
           theme: params.appState.theme,
           color: selectionColor,
         };

@@ -52,6 +52,7 @@ import {
   distributeVertically,
 } from "../../actions/actionDistribute";
 import { getDefaultAppState } from "../../appState";
+import * as RendererHelpers from "../../renderer/helpers";
 import * as InteractiveScene from "../../renderer/interactiveScene";
 import * as StaticScene from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
@@ -1592,6 +1593,7 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       vi.useRealTimers();
       vi.restoreAllMocks();
       restoreOriginalGetBoundingClientRect();
+      LocalData.pauseSave("collaboration");
       LocalData.resumeSave("collaboration");
     });
 
@@ -2182,8 +2184,67 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
             "devicePixelRatio",
             originalDprDescriptor,
           );
+        } else {
+          Reflect.deleteProperty(ownerWindow, "devicePixelRatio");
         }
       }
+    });
+
+    it("does not poison dark-mode selectionColor under React.StrictMode mount", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const getSelectionColorSpy = vi
+        .spyOn(RendererHelpers, "getSelectionColor")
+        .mockImplementation((el) =>
+          el?.classList.contains("theme--dark") ? "#b4b0ff" : "#6965db",
+        );
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      await render(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(Excalidraw, {
+            theme: "dark",
+            handleKeyboardGlobally: true,
+          }),
+        ),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.theme).toBe("dark");
+        expect(h.state.isLoading).toBe(false);
+        expect(
+          GlobalTestState.interactiveCanvas
+            .closest(".excalidraw")
+            ?.classList.contains("theme--dark"),
+        ).toBe(true);
+      });
+
+      const lastInteractiveCall =
+        interactiveRenderSpy.mock.calls[
+          interactiveRenderSpy.mock.calls.length - 1
+        ];
+      expect(lastInteractiveCall?.[0].renderConfig.selectionColor).toBe(
+        "#b4b0ff",
+      );
+      expect(getSelectionColorSpy).toHaveBeenCalled();
     });
   });
 });
