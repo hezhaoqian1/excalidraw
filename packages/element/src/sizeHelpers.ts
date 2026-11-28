@@ -1,6 +1,8 @@
 import {
+  FRAME_STYLE,
   SHIFT_LOCKING_ANGLE,
   viewportCoordsToSceneCoords,
+  type Bounds,
 } from "@excalidraw/common";
 import {
   normalizeRadians,
@@ -16,6 +18,7 @@ import type { AppState, Offsets, Zoom } from "@excalidraw/excalidraw/types";
 import { getCommonBounds, getElementBounds } from "./bounds";
 import {
   isArrowElement,
+  isFrameLikeElement,
   isFreeDrawElement,
   isLinearElement,
 } from "./typeChecks";
@@ -77,6 +80,9 @@ export const isInvisiblySmallElement = (
   return element.width === 0 && element.height === 0;
 };
 
+const ARROWHEAD_VIEWPORT_BLEED = 40;
+const CARDINAL_ANGLE_EPSILON = 1e-12;
+
 export const isElementInViewport = (
   element: ExcalidrawElement,
   width: number,
@@ -89,28 +95,70 @@ export const isElementInViewport = (
     scrollY: number;
   },
   elementsMap: ElementsMap,
+  viewportSceneBounds?: Bounds,
 ) => {
   const [x1, y1, x2, y2] = getElementBounds(element, elementsMap); // scene coordinates
-  const topLeftSceneCoords = viewportCoordsToSceneCoords(
-    {
-      clientX: viewTransformations.offsetLeft,
-      clientY: viewTransformations.offsetTop,
-    },
-    viewTransformations,
-  );
-  const bottomRightSceneCoords = viewportCoordsToSceneCoords(
-    {
-      clientX: viewTransformations.offsetLeft + width,
-      clientY: viewTransformations.offsetTop + height,
-    },
-    viewTransformations,
-  );
+
+  let viewMinX: number;
+  let viewMinY: number;
+  let viewMaxX: number;
+  let viewMaxY: number;
+
+  if (viewportSceneBounds) {
+    [viewMinX, viewMinY, viewMaxX, viewMaxY] = viewportSceneBounds;
+  } else {
+    const topLeftSceneCoords = viewportCoordsToSceneCoords(
+      {
+        clientX: viewTransformations.offsetLeft,
+        clientY: viewTransformations.offsetTop,
+      },
+      viewTransformations,
+    );
+    const bottomRightSceneCoords = viewportCoordsToSceneCoords(
+      {
+        clientX: viewTransformations.offsetLeft + width,
+        clientY: viewTransformations.offsetTop + height,
+      },
+      viewTransformations,
+    );
+    viewMinX = topLeftSceneCoords.x;
+    viewMinY = topLeftSceneCoords.y;
+    viewMaxX = bottomRightSceneCoords.x;
+    viewMaxY = bottomRightSceneCoords.y;
+  }
+
+  const safeStrokeWidth = Number.isFinite(element.strokeWidth)
+    ? Math.max(0, element.strokeWidth)
+    : 0;
+  let bleed = safeStrokeWidth / 2;
+
+  if (isFreeDrawElement(element)) {
+    bleed = safeStrokeWidth * 4.25;
+  } else if (
+    isArrowElement(element) &&
+    (element.startArrowhead || element.endArrowhead)
+  ) {
+    bleed = Math.max(bleed, ARROWHEAD_VIEWPORT_BLEED);
+  }
+
+  let topBleed = bleed;
+  if (isFrameLikeElement(element)) {
+    const zoomValue = viewTransformations.zoom.value;
+    const frameTitleHeight =
+      FRAME_STYLE.nameOffsetY +
+      FRAME_STYLE.nameFontSize * FRAME_STYLE.nameLineHeight;
+    const frameTitleBleed =
+      Number.isFinite(zoomValue) && zoomValue > 0
+        ? frameTitleHeight / zoomValue
+        : frameTitleHeight;
+    topBleed = Math.max(topBleed, frameTitleBleed);
+  }
 
   return (
-    topLeftSceneCoords.x <= x2 &&
-    topLeftSceneCoords.y <= y2 &&
-    bottomRightSceneCoords.x >= x1 &&
-    bottomRightSceneCoords.y >= y1
+    viewMinX <= x2 + bleed &&
+    viewMinY <= y2 + bleed &&
+    viewMaxX >= x1 - bleed &&
+    viewMaxY >= y1 - topBleed
   );
 };
 
@@ -169,7 +217,7 @@ export const getPerfectElementSize = (
     elementType === "freedraw"
   ) {
     const lockedAngle =
-      Math.round(Math.atan(absHeight / absWidth) / SHIFT_LOCKING_ANGLE) *
+      Math.round(Math.atan2(absHeight, absWidth) / SHIFT_LOCKING_ANGLE) *
       SHIFT_LOCKING_ANGLE;
     if (lockedAngle === 0) {
       height = 0;
@@ -181,7 +229,10 @@ export const getPerfectElementSize = (
   } else if (elementType !== "selection") {
     height = absWidth * Math.sign(height);
   }
-  return { width, height };
+  return {
+    width: width === 0 ? 0 : width,
+    height: height === 0 ? 0 : height,
+  };
 };
 
 export const getLockedLinearCursorAlignSize = (
@@ -226,31 +277,23 @@ export const getLockedLinearCursorAlignSize = (
     }
   }
 
-  if (lockedAngle === 0) {
+  const cos = Math.cos(lockedAngle);
+  const sin = Math.sin(lockedAngle);
+
+  if (Math.abs(sin) < CARDINAL_ANGLE_EPSILON) {
     height = 0;
-  } else if (lockedAngle === Math.PI / 2) {
+  } else if (Math.abs(cos) < CARDINAL_ANGLE_EPSILON) {
     width = 0;
   } else {
-    // locked angle line, y = mx + b => mx - y + b = 0
-    const a1 = Math.tan(lockedAngle);
-    const b1 = -1;
-    const c1 = originY - a1 * originX;
-
-    // line through cursor, perpendicular to locked angle line
-    const a2 = -1 / a1;
-    const b2 = -1;
-    const c2 = y - a2 * x;
-
-    // intersection of the two lines above
-    const intersectX = (b1 * c2 - b2 * c1) / (a1 * b2 - a2 * b1);
-    const intersectY = (c1 * a2 - c2 * a1) / (a1 * b2 - a2 * b1);
-
-    // delta
-    width = intersectX - originX;
-    height = intersectY - originY;
+    const projection = width * cos + height * sin;
+    width = projection * cos;
+    height = projection * sin;
   }
 
-  return { width, height };
+  return {
+    width: width === 0 ? 0 : width,
+    height: height === 0 ? 0 : height,
+  };
 };
 
 export const getNormalizedDimensions = (

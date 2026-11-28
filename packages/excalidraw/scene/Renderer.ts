@@ -6,7 +6,13 @@ import {
   isTextElement,
 } from "@excalidraw/element";
 
-import { arrayToMap, memoize, toBrandedType } from "@excalidraw/common";
+import {
+  arrayToMap,
+  memoize,
+  toBrandedType,
+  viewportCoordsToSceneCoords,
+  type Bounds,
+} from "@excalidraw/common";
 
 import type {
   ExcalidrawElement,
@@ -216,6 +222,34 @@ export class Renderer {
     height: AppState["height"];
     width: AppState["width"];
   }): readonly NonDeletedExcalidrawElement[] {
+    const viewTransformations = {
+      zoom,
+      offsetLeft,
+      offsetTop,
+      scrollX,
+      scrollY,
+    };
+    const topLeftSceneCoords = viewportCoordsToSceneCoords(
+      {
+        clientX: offsetLeft,
+        clientY: offsetTop,
+      },
+      viewTransformations,
+    );
+    const bottomRightSceneCoords = viewportCoordsToSceneCoords(
+      {
+        clientX: offsetLeft + width,
+        clientY: offsetTop + height,
+      },
+      viewTransformations,
+    );
+    const viewportSceneBounds: Bounds = [
+      topLeftSceneCoords.x,
+      topLeftSceneCoords.y,
+      bottomRightSceneCoords.x,
+      bottomRightSceneCoords.y,
+    ];
+
     const visibleElements: NonDeletedExcalidrawElement[] = [];
     for (const element of elementsMap.values()) {
       if (
@@ -223,14 +257,9 @@ export class Renderer {
           element,
           width,
           height,
-          {
-            zoom,
-            offsetLeft,
-            offsetTop,
-            scrollX,
-            scrollY,
-          },
+          viewTransformations,
           elementsMap,
+          viewportSceneBounds,
         )
       ) {
         visibleElements.push(element);
@@ -309,6 +338,26 @@ export class Renderer {
     ] as readonly T[];
   }
 
+  private _getRenderableElementsMap = memoize(
+    ({
+      canvasNonce,
+      editingTextElement,
+      newElement,
+    }: {
+      canvasNonce: string;
+      editingTextElement: AppState["editingTextElement"];
+      newElement: AppState["newElement"];
+    }) => {
+      const elements = this.scene.getNonDeletedElements();
+
+      return this.getRenderableElementsMap({
+        elements,
+        editingTextElement,
+        newElement,
+      });
+    },
+  );
+
   private _getRenderableElements = memoize(
     ({
       canvasNonce,
@@ -329,11 +378,9 @@ export class Renderer {
     > & {
       canvasNonce: string;
     }) => {
-      const elements = this.scene.getNonDeletedElements();
-
       const { elementsMap, newElementCanvasElement } =
-        this.getRenderableElementsMap({
-          elements,
+        this._getRenderableElementsMap({
+          canvasNonce,
           editingTextElement,
           newElement,
         });
@@ -418,6 +465,7 @@ export class Renderer {
   // safe to break TS contract here (for upstream cases)
   public destroy(staticCanvas: HTMLCanvasElement) {
     cancelStaticSceneThrottle(staticCanvas);
+    this._getRenderableElementsMap.clear();
     this._getRenderableElements.clear();
     this._getVisibleElementsWithRenderOffsets.clear();
   }

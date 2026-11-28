@@ -38,8 +38,13 @@ export const distributeElements = (
     appState,
   )
     .map(getNonDeletedElements) // Nothing to distribute on deleted elements
+    .filter((group) => group.length > 0)
     .map((group) => [group, getCommonBoundingBox(group)] as const)
     .sort((a, b) => a[1][mid] - b[1][mid]);
+
+  if (groups.length < 2) {
+    return selectedElements;
+  }
 
   let span = 0;
   for (const group of groups) {
@@ -53,8 +58,13 @@ export const distributeElements = (
     // rather than from gaps. Buckle up, this is a weird one.
 
     // Get indices of boxes that define start and end of our bounding box
-    const index0 = groups.findIndex((g) => g[1][start] === bounds[start]);
-    const index1 = groups.findIndex((g) => g[1][end] === bounds[end]);
+    let index0 = groups.findIndex((g) => g[1][start] === bounds[start]);
+    let index1 = groups.findIndex((g) => g[1][end] === bounds[end]);
+
+    if (index0 < 0 || index1 < 0 || index0 === index1) {
+      index0 = 0;
+      index1 = groups.length - 1;
+    }
 
     // Get our step, based on the distance between the center points of our
     // start and end boxes

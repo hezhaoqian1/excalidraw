@@ -75,7 +75,12 @@ export const distributeHorizontally = register({
   name: "distributeHorizontally",
   label: "labels.distributeHorizontally",
   trackEvent: { category: "element" },
+  predicate: (_elements, appState, _appProps, app) =>
+    enableActionGroup(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!enableActionGroup(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: distributeSelectedElements(elements, appState, app, {
@@ -85,8 +90,12 @@ export const distributeHorizontally = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    !event[KEYS.CTRL_OR_CMD] && event.altKey && event.code === CODES.H,
+  keyTest: (event, appState, _elements, app) =>
+    !event[KEYS.CTRL_OR_CMD] &&
+    !event.shiftKey &&
+    event.altKey &&
+    event.code === CODES.H &&
+    enableActionGroup(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!enableActionGroup(appState, app)}
@@ -106,7 +115,12 @@ export const distributeVertically = register({
   name: "distributeVertically",
   label: "labels.distributeVertically",
   trackEvent: { category: "element" },
+  predicate: (_elements, appState, _appProps, app) =>
+    enableActionGroup(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!enableActionGroup(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: distributeSelectedElements(elements, appState, app, {
@@ -116,8 +130,12 @@ export const distributeVertically = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    !event[KEYS.CTRL_OR_CMD] && event.altKey && event.code === CODES.V,
+  keyTest: (event, appState, _elements, app) =>
+    !event[KEYS.CTRL_OR_CMD] &&
+    !event.shiftKey &&
+    event.altKey &&
+    event.code === CODES.V &&
+    enableActionGroup(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!enableActionGroup(appState, app)}
