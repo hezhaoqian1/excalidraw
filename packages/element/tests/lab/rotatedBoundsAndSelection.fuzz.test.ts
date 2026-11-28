@@ -1,0 +1,1249 @@
+import { DEFAULT_FONT_FAMILY, ROUNDNESS, arrayToMap } from "@excalidraw/common";
+import { pointDistance, pointFrom, pointRotateRads } from "@excalidraw/math";
+import { getCurvePathOps } from "@excalidraw/utils/shape";
+
+import type { Bounds } from "@excalidraw/common";
+
+import type { Mutable } from "@excalidraw/common/utility-types";
+
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
+
+import { Scene } from "../../src/Scene";
+import {
+  elementCenterPoint,
+  elementsOverlappingBBox,
+  getArrowheadPoints,
+  getBoundsFromPoints,
+  getCommonBounds,
+  getElementBounds,
+  getMinMaxXYFromCurvePathOps,
+} from "../../src/bounds";
+import { syncInvalidIndices } from "../../src/fractionalIndex";
+import { getMaximumGroups } from "../../src/groups";
+import { LinearElementEditor } from "../../src/linearElementEditor";
+import { mutateElement } from "../../src/mutateElement";
+import {
+  newArrowElement,
+  newElement,
+  newLinearElement,
+  newTextElement,
+} from "../../src/newElement";
+import { transformElements } from "../../src/resizeElements";
+import { ShapeCache } from "../../src/shape";
+
+import type { Drawable, Op } from "roughjs/bin/core";
+
+import type {
+  Arrowhead,
+  ElementsMap,
+  ExcalidrawArrowElement,
+  ExcalidrawDiamondElement,
+  ExcalidrawEllipseElement,
+  ExcalidrawLinearElement,
+  ExcalidrawRectangleElement,
+  ExcalidrawTextElementWithContainer,
+  FontFamilyValues,
+  NonDeleted,
+  NonDeletedExcalidrawElement,
+} from "../../src/types";
+
+const TWO_PI = 2 * Math.PI;
+
+const ALL_ARROWHEADS: readonly Arrowhead[] = [
+  "arrow",
+  "bar",
+  "circle",
+  "circle_outline",
+  "triangle",
+  "triangle_outline",
+  "diamond",
+  "diamond_outline",
+  "cardinality_one",
+  "cardinality_many",
+  "cardinality_one_or_many",
+  "cardinality_exactly_one",
+  "cardinality_zero_or_one",
+  "cardinality_zero_or_many",
+];
+
+const createMulberry32 = (initialSeed: number) => {
+  let state = initialSeed | 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+const randRange = (rand: () => number, min: number, max: number): number =>
+  min + rand() * (max - min);
+
+const assertWithContext = (condition: boolean, message: string): void => {
+  if (!condition) {
+    throw new Error(message);
+  }
+};
+
+const assertFiniteBounds = (bounds: Bounds, context: string): void => {
+  for (let i = 0; i < 4; i++) {
+    assertWithContext(
+      Number.isFinite(bounds[i]),
+      `${context}: bounds[${i}]=${bounds[i]} is not finite`,
+    );
+  }
+  assertWithContext(
+    bounds[0] <= bounds[2] + 1e-9 && bounds[1] <= bounds[3] + 1e-9,
+    `${context}: inverted bounds [${bounds.join(", ")}]`,
+  );
+};
+
+const assertDrawableFinite = (
+  drawables: readonly Drawable[],
+  context: string,
+): void => {
+  for (let dIdx = 0; dIdx < drawables.length; dIdx++) {
+    const ops = getCurvePathOps(drawables[dIdx]);
+    for (let oIdx = 0; oIdx < ops.length; oIdx++) {
+      for (const value of ops[oIdx].data) {
+        assertWithContext(
+          Number.isFinite(value),
+          `${context}: drawable[${dIdx}].op[${oIdx}] contains non-finite value ${value}`,
+        );
+      }
+    }
+  }
+};
+
+const isPointStrictlyOutsideRotatedShape = (
+  shape:
+    | ExcalidrawRectangleElement
+    | ExcalidrawDiamondElement
+    | ExcalidrawEllipseElement,
+  point: GlobalPoint,
+  margin: number,
+): boolean => {
+  const cx = shape.x + shape.width / 2;
+  const cy = shape.y + shape.height / 2;
+  const center = pointFrom<GlobalPoint>(cx, cy);
+  const local = pointRotateRads(point, center, -shape.angle as Radians);
+  const dx = Math.abs(local[0] - cx);
+  const dy = Math.abs(local[1] - cy);
+  const halfW = shape.width / 2;
+  const halfH = shape.height / 2;
+
+  if (shape.type === "rectangle") {
+    return dx > halfW + margin || dy > halfH + margin;
+  }
+  if (shape.type === "ellipse") {
+    const a = halfW + margin;
+    const b = halfH + margin;
+    return (dx * dx) / (a * a) + (dy * dy) / (b * b) > 1;
+  }
+  // Diamond: exact perpendicular distance from |dx|/halfW + |dy|/halfH = 1
+  return (
+    (dx / halfW + dy / halfH - 1) / Math.hypot(1 / halfW, 1 / halfH) > margin
+  );
+};
+
+describe("PR-1B: Rotated Bounds, Selection, Arrowheads & mutateElement Fuzz Suite", () => {
+  afterEach(() => {
+    ShapeCache.destroy();
+  });
+
+  describe("rotated elementsOverlappingBBox (type: overlap)", () => {
+    it("does not falsely select a 200x100 rect rotated pi/4 at its 2*angle double-rotated ghost midpoint", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 100,
+        angle: (Math.PI / 4) as Radians,
+        strokeWidth: 2,
+        roundness: null,
+        seed: 101,
+        version: 1,
+        versionNonce: 101,
+        created: 1,
+      }) as NonDeleted<ExcalidrawRectangleElement>;
+
+      const elements = [rect];
+      const elementsMap = arrayToMap(elements) as ElementsMap;
+      const center = pointFrom<GlobalPoint>(200, 150);
+
+      // Right-edge unrotated midpoint (300, 150):
+      // - Rotated once by pi/4: (270.71, 220.71) -> on true rotated edge
+      // - Rotated twice by 2*pi/4 = pi/2: (200, 250) -> inside AABB [93.93, 43.93, 306.07, 256.07],
+      //   but ~20.71px strictly outside the true rotated rectangle!
+      const trueEdgeMid = pointRotateRads(
+        pointFrom<GlobalPoint>(300, 150),
+        center,
+        rect.angle,
+      );
+      const ghostDoubleRotatedMid = pointRotateRads(
+        trueEdgeMid,
+        center,
+        rect.angle,
+      );
+
+      expect(
+        isPointStrictlyOutsideRotatedShape(rect, ghostDoubleRotatedMid, 15),
+      ).toBe(true);
+
+      const ghostBox: Bounds = [
+        ghostDoubleRotatedMid[0] - 2,
+        ghostDoubleRotatedMid[1] - 2,
+        ghostDoubleRotatedMid[0] + 2,
+        ghostDoubleRotatedMid[1] + 2,
+      ];
+      const ghostResult = elementsOverlappingBBox({
+        elements,
+        elementsMap,
+        bounds: ghostBox,
+        type: "overlap",
+        includeStroke: true,
+      });
+      expect(ghostResult).toEqual([]);
+
+      const trueEdgeBox: Bounds = [
+        trueEdgeMid[0] - 2,
+        trueEdgeMid[1] - 2,
+        trueEdgeMid[0] + 2,
+        trueEdgeMid[1] + 2,
+      ];
+      const edgeResult = elementsOverlappingBBox({
+        elements,
+        elementsMap,
+        bounds: trueEdgeBox,
+        type: "overlap",
+        includeStroke: true,
+      });
+      expect(edgeResult).toHaveLength(1);
+      expect(edgeResult[0].id).toBe(rect.id);
+    });
+
+    it("fuzz: 200 seeded rotated rects, diamonds, and ellipses enforce true-edge hit, empty-AABB exclusion, and strict-interior contract", () => {
+      const seed = 7101;
+      const rand = createMulberry32(seed);
+      const shapeTypes = ["rectangle", "diamond", "ellipse"] as const;
+      const strokeWidths = [1, 2, 4] as const;
+
+      let checkedGhostOrEmptyPoints = 0;
+
+      for (let i = 0; i < 200; i++) {
+        const type = shapeTypes[i % shapeTypes.length];
+        const x = randRange(rand, -300, 300);
+        const y = randRange(rand, -300, 300);
+        const width = randRange(rand, 80, 260);
+        const height = randRange(rand, 60, 220);
+        const angle = randRange(rand, 0.08, TWO_PI - 0.08) as Radians;
+        const strokeWidth = strokeWidths[i % strokeWidths.length];
+        const roundness =
+          type === "rectangle" && i % 2 === 0
+            ? { type: ROUNDNESS.ADAPTIVE_RADIUS }
+            : null;
+
+        const shape = newElement({
+          type,
+          x,
+          y,
+          width,
+          height,
+          angle,
+          strokeWidth,
+          roundness,
+          seed: i + 1,
+          version: 1,
+          versionNonce: i + 1,
+          created: 1,
+        }) as NonDeleted<
+          | ExcalidrawRectangleElement
+          | ExcalidrawDiamondElement
+          | ExcalidrawEllipseElement
+        >;
+
+        const elements = [shape];
+        const elementsMap = arrayToMap(elements) as ElementsMap;
+        const aabb = getElementBounds(shape, elementsMap);
+        const ctx = `seed=${seed} i=${i} type=${type} w=${width.toFixed(
+          1,
+        )} h=${height.toFixed(1)} angle=${angle.toFixed(3)}`;
+        assertFiniteBounds(aabb, ctx);
+
+        const cx = x + width / 2;
+        const cy = y + height / 2;
+        const center = pointFrom<GlobalPoint>(cx, cy);
+
+        // 1. Box centered on an actual rotated outline midpoint MUST select the shape
+        const trueOutlinePoint = pointRotateRads(
+          pointFrom<GlobalPoint>(cx, y),
+          center,
+          angle,
+        );
+        const hitBox: Bounds = [
+          trueOutlinePoint[0] - 3,
+          trueOutlinePoint[1] - 3,
+          trueOutlinePoint[0] + 3,
+          trueOutlinePoint[1] + 3,
+        ];
+        const hitResult = elementsOverlappingBBox({
+          elements,
+          elementsMap,
+          bounds: hitBox,
+          type: "overlap",
+          includeStroke: true,
+        });
+        assertWithContext(
+          hitResult.length === 1 && hitResult[0].id === shape.id,
+          `${ctx}: expected box on rotated outline midpoint to select shape`,
+        );
+
+        // 2. Small box strictly outside the true rotated shape (even inside its AABB,
+        //    including 2*angle ghost midpoints) MUST NOT select the shape
+        const margin = strokeWidth / 2 + 8;
+        const candidateOutsidePoints: GlobalPoint[] = [
+          // 2*angle double-rotated midpoints
+          pointRotateRads(
+            pointFrom<GlobalPoint>(x + width, cy),
+            center,
+            (2 * angle) as Radians,
+          ),
+          pointRotateRads(
+            pointFrom<GlobalPoint>(cx, y),
+            center,
+            (2 * angle) as Radians,
+          ),
+          // AABB corners inset slightly so the 4x4 box overlaps the AABB
+          pointFrom<GlobalPoint>(aabb[0] + 3, aabb[1] + 3),
+          pointFrom<GlobalPoint>(aabb[2] - 3, aabb[1] + 3),
+          pointFrom<GlobalPoint>(aabb[2] - 3, aabb[3] - 3),
+          pointFrom<GlobalPoint>(aabb[0] + 3, aabb[3] - 3),
+        ];
+
+        for (const candidate of candidateOutsidePoints) {
+          if (isPointStrictlyOutsideRotatedShape(shape, candidate, margin)) {
+            checkedGhostOrEmptyPoints++;
+            const missBox: Bounds = [
+              candidate[0] - 2,
+              candidate[1] - 2,
+              candidate[0] + 2,
+              candidate[1] + 2,
+            ];
+            const missResult = elementsOverlappingBBox({
+              elements,
+              elementsMap,
+              bounds: missBox,
+              type: "overlap",
+              includeStroke: true,
+            });
+            assertWithContext(
+              missResult.length === 0,
+              `${ctx}: expected strictly-outside box at (${candidate[0].toFixed(
+                1,
+              )}, ${candidate[1].toFixed(1)}) not to select shape`,
+            );
+          }
+        }
+
+        // 3. Native contract: tiny box strictly inside interior does NOT match overlap
+        const innerBox: Bounds = [cx - 2, cy - 2, cx + 2, cy + 2];
+        const innerResult = elementsOverlappingBBox({
+          elements,
+          elementsMap,
+          bounds: innerBox,
+          type: "overlap",
+          includeStroke: true,
+        });
+        assertWithContext(
+          innerResult.length === 0,
+          `${ctx}: expected box strictly inside shape interior to preserve native overlap contract ([])`,
+        );
+      }
+
+      expect(checkedGhostOrEmptyPoints).toBeGreaterThan(200);
+    });
+
+    it("maintains bounds, rigid-body distances, and overlap selection consistency under nested group rotation", () => {
+      const rectA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 60,
+        groupIds: ["inner", "outer"],
+        strokeWidth: 2,
+        seed: 201,
+        version: 1,
+        versionNonce: 201,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectA.id = "nested-rect-a";
+
+      const ellipseB = newElement({
+        type: "ellipse",
+        x: 160,
+        y: 20,
+        width: 100,
+        height: 80,
+        groupIds: ["inner", "outer"],
+        strokeWidth: 2,
+        seed: 202,
+        version: 1,
+        versionNonce: 202,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+      ellipseB.id = "nested-ellipse-b";
+
+      const rectC = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 140,
+        width: 140,
+        height: 50,
+        groupIds: ["outer"],
+        strokeWidth: 2,
+        seed: 203,
+        version: 1,
+        versionNonce: 203,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectC.id = "outer-rect-c";
+
+      const rectOutside = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 900,
+        width: 80,
+        height: 80,
+        groupIds: [],
+        strokeWidth: 2,
+        seed: 204,
+        version: 1,
+        versionNonce: 204,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rectOutside.id = "outside-rect";
+
+      const scene = new Scene(
+        syncInvalidIndices([rectA, ellipseB, rectC, rectOutside]),
+      );
+      const initialMap = scene.getNonDeletedElementsMap();
+      const origCenterA = elementCenterPoint(rectA, initialMap);
+      const origCenterB = elementCenterPoint(ellipseB, initialMap);
+      const origCenterC = elementCenterPoint(rectC, initialMap);
+      const origDistAB = pointDistance(origCenterA, origCenterB);
+      const origDistAC = pointDistance(origCenterA, origCenterC);
+      const origDistBC = pointDistance(origCenterB, origCenterC);
+
+      const originalElements = new Map<string, NonDeletedExcalidrawElement>(
+        scene
+          .getNonDeletedElements()
+          .map((element) => [element.id, { ...element }]),
+      );
+      const [gMinX, gMinY, gMaxX, gMaxY] = getCommonBounds(
+        [rectA, ellipseB, rectC],
+        initialMap,
+      );
+      const groupCenterX = (gMinX + gMaxX) / 2;
+      const groupCenterY = (gMinY + gMaxY) / 2;
+
+      const rotationTargets: readonly number[] = [
+        Math.PI / 6,
+        Math.PI / 3,
+        Math.PI / 2,
+        (5 * Math.PI) / 4,
+      ];
+
+      for (const targetAngle of rotationTargets) {
+        const pointerX = groupCenterX + Math.sin(targetAngle) * 200;
+        const pointerY = groupCenterY - Math.cos(targetAngle) * 200;
+        const outerMembers = [rectA, ellipseB, rectC];
+
+        transformElements(
+          originalElements,
+          "rotation",
+          outerMembers,
+          scene,
+          false,
+          false,
+          false,
+          pointerX,
+          pointerY,
+          groupCenterX,
+          groupCenterY,
+        );
+
+        const currentMap = scene.getNonDeletedElementsMap();
+        const allElements = scene.getNonDeletedElements();
+
+        for (const member of outerMembers) {
+          expect(Number.isFinite(member.x)).toBe(true);
+          expect(Number.isFinite(member.y)).toBe(true);
+          expect(Number.isFinite(member.angle)).toBe(true);
+          assertFiniteBounds(
+            getElementBounds(member, currentMap),
+            `nested rotation angle=${targetAngle} id=${member.id}`,
+          );
+        }
+
+        // Rigid-body relative center distances must be preserved
+        const curA = elementCenterPoint(rectA, currentMap);
+        const curB = elementCenterPoint(ellipseB, currentMap);
+        const curC = elementCenterPoint(rectC, currentMap);
+        expect(Math.abs(pointDistance(curA, curB) - origDistAB)).toBeLessThan(
+          1e-3,
+        );
+        expect(Math.abs(pointDistance(curA, curC) - origDistAC)).toBeLessThan(
+          1e-3,
+        );
+        expect(Math.abs(pointDistance(curB, curC) - origDistBC)).toBeLessThan(
+          1e-3,
+        );
+
+        // Common bounds of outer group must enclose every member's rotated bounds
+        const common = getCommonBounds(outerMembers, currentMap);
+        for (const member of outerMembers) {
+          const mb = getElementBounds(member, currentMap);
+          expect(common[0]).toBeLessThanOrEqual(mb[0] + 1e-6);
+          expect(common[1]).toBeLessThanOrEqual(mb[1] + 1e-6);
+          expect(common[2]).toBeGreaterThanOrEqual(mb[2] - 1e-6);
+          expect(common[3]).toBeGreaterThanOrEqual(mb[3] - 1e-6);
+        }
+
+        // Touching rotated edge of inner-group member rectA selects the entire outer group
+        const edgeA = pointRotateRads(
+          pointFrom<GlobalPoint>(rectA.x + rectA.width / 2, rectA.y),
+          curA,
+          rectA.angle,
+        );
+        const hitSelection = elementsOverlappingBBox({
+          elements: allElements,
+          elementsMap: currentMap,
+          bounds: [edgeA[0] - 3, edgeA[1] - 3, edgeA[0] + 3, edgeA[1] + 3],
+          type: "overlap",
+          includeStroke: true,
+        });
+        const selectedIds = new Set(hitSelection.map((el) => el.id));
+        expect(selectedIds.has(rectA.id)).toBe(true);
+        expect(selectedIds.has(ellipseB.id)).toBe(true);
+        expect(selectedIds.has(rectC.id)).toBe(true);
+        expect(selectedIds.has(rectOutside.id)).toBe(false);
+
+        // Box strictly outside outer group's common bounds selects nothing
+        const emptySelection = elementsOverlappingBBox({
+          elements: allElements,
+          elementsMap: currentMap,
+          bounds: [
+            common[0] - 100,
+            common[1] - 100,
+            common[0] - 80,
+            common[1] - 80,
+          ],
+          type: "overlap",
+          includeStroke: true,
+        });
+        expect(emptySelection).toEqual([]);
+
+        // getMaximumGroups groups all 3 outer members together and keeps outside separate
+        const maxGroups = getMaximumGroups([...allElements], currentMap);
+        expect(maxGroups).toHaveLength(2);
+        const sizes = maxGroups.map((g) => g.length).sort((a, b) => a - b);
+        expect(sizes).toEqual([1, 3]);
+      }
+    });
+  });
+
+  describe("rotated arrow + wide bound text bounds", () => {
+    it("encloses both rotated arrow points and all 4 world-space corners of wide bound text across 8 angles and horizontal/vertical/diagonal orientations", () => {
+      const arrowGeometries: readonly {
+        name: string;
+        points: readonly LocalPoint[];
+        width: number;
+        height: number;
+      }[] = [
+        {
+          name: "horizontal",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+          width: 100,
+          height: 0,
+        },
+        {
+          name: "vertical (x1 === x2)",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 100)],
+          width: 0,
+          height: 100,
+        },
+        {
+          name: "diagonal",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 80)],
+          width: 100,
+          height: 80,
+        },
+      ];
+
+      const angles: readonly number[] = [
+        0,
+        Math.PI / 6,
+        Math.PI / 4,
+        Math.PI / 2,
+        (3 * Math.PI) / 4,
+        Math.PI,
+        (5 * Math.PI) / 4,
+        (3 * Math.PI) / 2,
+      ];
+
+      for (const geom of arrowGeometries) {
+        for (const angle of angles) {
+          const arrow = newArrowElement({
+            type: "arrow",
+            x: 200,
+            y: 200,
+            width: geom.width,
+            height: geom.height,
+            angle: angle as Radians,
+            points: geom.points,
+            endArrowhead: "arrow",
+            elbowed: false,
+            seed: 301,
+            version: 1,
+            versionNonce: 301,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow.id = `rot-arrow-${geom.name}-${angle}`;
+
+          const boundText = newTextElement({
+            x: 200,
+            y: 200,
+            text: "Very wide bound label text",
+            fontSize: 20,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            containerId: arrow.id,
+            seed: 302,
+            version: 1,
+            versionNonce: 302,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          boundText.id = `rot-label-${geom.name}-${angle}`;
+          boundText.width = 200;
+          boundText.height = 20;
+          arrow.boundElements = [{ id: boundText.id, type: "text" }];
+
+          const elementsMap = arrayToMap([arrow, boundText]) as ElementsMap;
+          const ctx = `${geom.name} angle=${angle.toFixed(3)}`;
+
+          // 1. World-space bounds from getElementBounds
+          const bounds = getElementBounds(arrow, elementsMap);
+          assertFiniteBounds(bounds, `${ctx} getElementBounds`);
+
+          // Original arrow center without bound text
+          const [, , , , origCx, origCy] =
+            LinearElementEditor.getElementAbsoluteCoords(
+              arrow,
+              elementsMap,
+              false,
+            );
+          const origCenter = pointFrom<GlobalPoint>(origCx, origCy);
+
+          // Must enclose arrow endpoints rotated around original center
+          for (const localPt of arrow.points) {
+            const worldPt = pointRotateRads(
+              pointFrom<GlobalPoint>(
+                arrow.x + localPt[0],
+                arrow.y + localPt[1],
+              ),
+              origCenter,
+              arrow.angle,
+            );
+            assertWithContext(
+              bounds[0] <= worldPt[0] + 1 &&
+                bounds[2] >= worldPt[0] - 1 &&
+                bounds[1] <= worldPt[1] + 1 &&
+                bounds[3] >= worldPt[1] - 1,
+              `${ctx}: getElementBounds [${bounds.join(
+                ", ",
+              )}] does not enclose arrow point (${worldPt[0]}, ${worldPt[1]})`,
+            );
+          }
+
+          // Must enclose all 4 world-space corners of the 200x20 bound text (no truncation!)
+          const { x: tx, y: ty } =
+            LinearElementEditor.getBoundTextElementPosition(
+              arrow,
+              boundText,
+              elementsMap,
+            );
+          const textCorners: readonly GlobalPoint[] = [
+            pointFrom<GlobalPoint>(tx, ty),
+            pointFrom<GlobalPoint>(tx + boundText.width, ty),
+            pointFrom<GlobalPoint>(tx + boundText.width, ty + boundText.height),
+            pointFrom<GlobalPoint>(tx, ty + boundText.height),
+          ];
+
+          for (const corner of textCorners) {
+            assertWithContext(
+              bounds[0] <= corner[0] + 1e-4 &&
+                bounds[2] >= corner[0] - 1e-4 &&
+                bounds[1] <= corner[1] + 1e-4 &&
+                bounds[3] >= corner[1] - 1e-4,
+              `${ctx}: getElementBounds [${bounds
+                .map((n) => n.toFixed(2))
+                .join(", ")}] truncates bound text corner (${corner[0].toFixed(
+                2,
+              )}, ${corner[1].toFixed(2)})`,
+            );
+          }
+
+          // 2. LinearElementEditor.getElementAbsoluteCoords(..., true) rotated around (cx, cy)
+          //    must enclose all 4 world-space corners of the bound text
+          const [ax1, ay1, ax2, ay2, acx, acy] =
+            LinearElementEditor.getElementAbsoluteCoords(
+              arrow,
+              elementsMap,
+              true,
+            );
+          const absCenter = pointFrom<GlobalPoint>(acx, acy);
+          for (const corner of textCorners) {
+            const unrotatedCorner = pointRotateRads(
+              corner,
+              absCenter,
+              -arrow.angle as Radians,
+            );
+            assertWithContext(
+              unrotatedCorner[0] >= ax1 - 1e-4 &&
+                unrotatedCorner[0] <= ax2 + 1e-4 &&
+                unrotatedCorner[1] >= ay1 - 1e-4 &&
+                unrotatedCorner[1] <= ay2 + 1e-4,
+              `${ctx}: getElementAbsoluteCoords(..., true) [${ax1.toFixed(
+                2,
+              )}, ${ay1.toFixed(2)}, ${ax2.toFixed(2)}, ${ay2.toFixed(
+                2,
+              )}] fails to enclose counter-rotated text corner (${unrotatedCorner[0].toFixed(
+                2,
+              )}, ${unrotatedCorner[1].toFixed(2)})`,
+            );
+          }
+        }
+      }
+    });
+
+    it("encloses wide bound text on 1-point rotated arrows (bounds.ts:1201-1225) and curved rotated arrows across angles", () => {
+      const angles: readonly number[] = [
+        0,
+        Math.PI / 4,
+        Math.PI / 2,
+        (5 * Math.PI) / 4,
+      ];
+
+      for (const mode of ["one-point", "curved"] as const) {
+        for (const angle of angles) {
+          const arrow = newArrowElement({
+            type: "arrow",
+            x: 200,
+            y: 200,
+            width: mode === "one-point" ? 0 : 120,
+            height: mode === "one-point" ? 0 : 60,
+            angle: angle as Radians,
+            roundness:
+              mode === "curved"
+                ? { type: ROUNDNESS.PROPORTIONAL_RADIUS }
+                : null,
+            points:
+              mode === "one-point"
+                ? [pointFrom<LocalPoint>(0, 0)]
+                : [
+                    pointFrom<LocalPoint>(0, 0),
+                    pointFrom<LocalPoint>(60, 40),
+                    pointFrom<LocalPoint>(120, 60),
+                  ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            seed: 315,
+            version: 1,
+            versionNonce: 315,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow.id = `rot-${mode}-arrow-${angle}`;
+
+          const boundText = newTextElement({
+            x: 200,
+            y: 200,
+            text: "Wide Label For Edge Arrow",
+            fontSize: 20,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            containerId: arrow.id,
+            seed: 316,
+            version: 1,
+            versionNonce: 316,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          boundText.id = `rot-${mode}-label-${angle}`;
+          boundText.width = 200;
+          boundText.height = 24;
+          arrow.boundElements = [{ id: boundText.id, type: "text" }];
+
+          const elementsMap = arrayToMap([arrow, boundText]) as ElementsMap;
+          const bounds = getElementBounds(arrow, elementsMap);
+          const ctx = `${mode} arrow angle=${angle.toFixed(3)}`;
+          assertFiniteBounds(bounds, ctx);
+
+          const { x: tx, y: ty } =
+            LinearElementEditor.getBoundTextElementPosition(
+              arrow,
+              boundText,
+              elementsMap,
+            );
+          const textCorners: readonly GlobalPoint[] = [
+            pointFrom<GlobalPoint>(tx, ty),
+            pointFrom<GlobalPoint>(tx + boundText.width, ty),
+            pointFrom<GlobalPoint>(tx + boundText.width, ty + boundText.height),
+            pointFrom<GlobalPoint>(tx, ty + boundText.height),
+          ];
+          for (const corner of textCorners) {
+            assertWithContext(
+              bounds[0] <= corner[0] + 1e-4 &&
+                bounds[2] >= corner[0] - 1e-4 &&
+                bounds[1] <= corner[1] + 1e-4 &&
+                bounds[3] >= corner[1] - 1e-4,
+              `${ctx}: bounds [${bounds.join(
+                ", ",
+              )}] failed to enclose bound text corner (${corner[0]}, ${
+                corner[1]
+              })`,
+            );
+          }
+        }
+      }
+    });
+  });
+
+  describe("degenerate getArrowheadPoints & getBoundsFromPoints", () => {
+    it("never throws or emits NaN/Infinity for 1-pt, coincident, and zero-length start/end segment arrows across all Arrowhead types", () => {
+      const degenerateGeometries: readonly {
+        name: string;
+        points: readonly LocalPoint[];
+      }[] = [
+        {
+          name: "1-point",
+          points: [pointFrom<LocalPoint>(0, 0)],
+        },
+        {
+          name: "2-point coincident",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 0)],
+        },
+        {
+          name: "3-point zero-length start segment",
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+          ],
+        },
+        {
+          name: "3-point zero-length end segment",
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(100, 0),
+          ],
+        },
+      ];
+
+      const roundnessModes = [
+        null,
+        { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+      ] as const;
+
+      for (const geom of degenerateGeometries) {
+        for (const roundness of roundnessModes) {
+          for (const arrowhead of ALL_ARROWHEADS) {
+            const arrow = newArrowElement({
+              type: "arrow",
+              x: 50,
+              y: 50,
+              width: 100,
+              height: 0,
+              points: geom.points,
+              roundness,
+              startArrowhead: arrowhead,
+              endArrowhead: arrowhead,
+              elbowed: false,
+              seed: 401,
+              version: 1,
+              versionNonce: 401,
+              created: 1,
+            }) as NonDeleted<ExcalidrawArrowElement>;
+
+            const ctx = `${geom.name} roundness=${
+              roundness ? "proportional" : "sharp"
+            } arrowhead=${arrowhead}`;
+            const shape = ShapeCache.generateElementShape(arrow, null);
+            assertDrawableFinite(shape, `${ctx} ShapeCache`);
+
+            for (const position of ["start", "end"] as const) {
+              const pts = getArrowheadPoints(arrow, shape, position, arrowhead);
+              if (pts !== null) {
+                for (let idx = 0; idx < pts.length; idx++) {
+                  assertWithContext(
+                    Number.isFinite(pts[idx]),
+                    `${ctx} pos=${position}: pts[${idx}]=${pts[idx]} is not finite`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    });
+
+    it("returns finite non-inverted bounds for empty and single-point getBoundsFromPoints inputs", () => {
+      const emptyBounds = getBoundsFromPoints<LocalPoint>([]);
+      assertFiniteBounds(emptyBounds, "getBoundsFromPoints([])");
+
+      const singleBounds = getBoundsFromPoints<LocalPoint>(
+        [pointFrom<LocalPoint>(12, -7)],
+        5,
+      );
+      expect(singleBounds).toEqual([7, -12, 17, -2]);
+    });
+
+    it("getMinMaxXYFromCurvePathOps computes exact bounds for lineTo, qcurveTo, mixed ops (with transformXY), and returns finite bounds for empty/move-only ops (bounds.ts:637-688)", () => {
+      // 1. Empty & move-only ops MUST return finite non-inverted bounds (never +-Infinity)
+      const emptyOpsBounds = getMinMaxXYFromCurvePathOps([]);
+      assertFiniteBounds(emptyOpsBounds, "getMinMaxXYFromCurvePathOps([])");
+
+      const moveOnlyBounds = getMinMaxXYFromCurvePathOps([
+        { op: "move", data: [10, 20] },
+      ]);
+      assertFiniteBounds(
+        moveOnlyBounds,
+        "getMinMaxXYFromCurvePathOps([move(10, 20)])",
+      );
+
+      // 2. move + lineTo (unrotated & 90-degree rotated via transformXY)
+      const lineOps: Op[] = [
+        { op: "move", data: [0, 0] },
+        { op: "lineTo", data: [100, 0] },
+        { op: "lineTo", data: [100, 50] },
+      ];
+      const lineBounds = getMinMaxXYFromCurvePathOps(lineOps);
+      assertFiniteBounds(lineBounds, "lineTo unrotated");
+      expect(lineBounds[0]).toBeCloseTo(0, 6);
+      expect(lineBounds[1]).toBeCloseTo(0, 6);
+      expect(lineBounds[2]).toBeCloseTo(100, 6);
+      expect(lineBounds[3]).toBeCloseTo(50, 6);
+
+      const rotate90 = (p: GlobalPoint): GlobalPoint =>
+        pointRotateRads(
+          p,
+          pointFrom<GlobalPoint>(0, 0),
+          (Math.PI / 2) as Radians,
+        );
+      const rotLineBounds = getMinMaxXYFromCurvePathOps(lineOps, rotate90);
+      assertFiniteBounds(rotLineBounds, "lineTo rotated 90deg");
+      expect(rotLineBounds[0]).toBeCloseTo(-50, 5);
+      expect(rotLineBounds[1]).toBeCloseTo(0, 5);
+      expect(rotLineBounds[2]).toBeCloseTo(0, 5);
+      expect(rotLineBounds[3]).toBeCloseTo(100, 5);
+
+      // 3. move + qcurveTo: (0, 0) -> ctrl (50, 100) -> (100, 0) has exact peak y = 50 at t = 0.5
+      const qcurveOps: Op[] = [
+        { op: "move", data: [0, 0] },
+        { op: "qcurveTo", data: [50, 100, 100, 0] } as unknown as Op,
+      ];
+      const qBounds = getMinMaxXYFromCurvePathOps(qcurveOps);
+      assertFiniteBounds(qBounds, "qcurveTo unrotated");
+      expect(qBounds[0]).toBeCloseTo(0, 5);
+      expect(qBounds[1]).toBeCloseTo(0, 5);
+      expect(qBounds[2]).toBeCloseTo(100, 5);
+      expect(qBounds[3]).toBeCloseTo(50, 5);
+
+      const rotQBounds = getMinMaxXYFromCurvePathOps(qcurveOps, rotate90);
+      assertFiniteBounds(rotQBounds, "qcurveTo rotated 90deg");
+      expect(rotQBounds[0]).toBeCloseTo(-50, 4);
+      expect(rotQBounds[1]).toBeCloseTo(0, 4);
+      expect(rotQBounds[2]).toBeCloseTo(0, 4);
+      expect(rotQBounds[3]).toBeCloseTo(100, 4);
+
+      // 4. Mixed move + lineTo + qcurveTo + bcurveTo sequence
+      const mixedOps: Op[] = [
+        { op: "move", data: [-20, 0] },
+        { op: "lineTo", data: [0, 0] },
+        { op: "qcurveTo", data: [50, 100, 100, 0] } as unknown as Op,
+        { op: "bcurveTo", data: [120, -40, 160, -40, 180, 0] },
+      ];
+      const mixedBounds = getMinMaxXYFromCurvePathOps(mixedOps);
+      assertFiniteBounds(mixedBounds, "mixed ops");
+      expect(mixedBounds[0]).toBeCloseTo(-20, 5);
+      expect(mixedBounds[1]).toBeLessThan(-20);
+      expect(mixedBounds[2]).toBeCloseTo(180, 5);
+      expect(mixedBounds[3]).toBeCloseTo(50, 5);
+    });
+
+    it("getArrowheadPoints guards synthetic ops.length < 2 and zero-distance cubic (p0=p1=p2=p3) directly without throwing or NaN (bounds.ts:1012, 1058)", () => {
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        startArrowhead: "arrow",
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 410,
+        version: 1,
+        versionNonce: 410,
+        created: 1,
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      const baseShape = ShapeCache.generateElementShape(arrow, null);
+      const singleOpShape: Drawable[] = [
+        {
+          ...baseShape[0],
+          sets: [
+            {
+              type: "path",
+              ops: [{ op: "move", data: [0, 0] }],
+            },
+          ],
+        },
+      ];
+
+      for (const position of ["start", "end"] as const) {
+        expect(
+          getArrowheadPoints(arrow, singleOpShape, position, "arrow"),
+        ).toBeNull();
+      }
+
+      // Zero-distance degenerate cubic: p0 === p1 === p2 === p3 === (10, 20) -> distance === 0
+      const zeroDistShape: Drawable[] = [
+        {
+          ...baseShape[0],
+          sets: [
+            {
+              type: "path",
+              ops: [
+                { op: "move", data: [10, 20] },
+                { op: "bcurveTo", data: [10, 20, 10, 20, 10, 20] },
+              ],
+            },
+          ],
+        },
+      ];
+
+      for (const head of [
+        "arrow",
+        "triangle",
+        "circle",
+        "diamond",
+        "cardinality_many",
+      ] as const) {
+        for (const position of ["start", "end"] as const) {
+          const pts = getArrowheadPoints(arrow, zeroDistShape, position, head);
+          if (pts !== null) {
+            for (let i = 0; i < pts.length; i++) {
+              assertWithContext(
+                Number.isFinite(pts[i]),
+                `zero-distance cubic head=${head} pos=${position}: pts[${i}]=${pts[i]}`,
+              );
+            }
+          }
+        }
+      }
+    });
+  });
+
+  describe("mutateElement integrity & ShapeCache invalidation contract", () => {
+    it("applies mutations that change ONLY points[0] on 1-pt and 2-pt linear elements and bumps version", () => {
+      const onePtLine = newLinearElement({
+        type: "line",
+        x: 10,
+        y: 20,
+        width: 0,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0)],
+        seed: 501,
+        version: 1,
+        versionNonce: 501,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLinearElement>>;
+
+      const twoPtLine = newLinearElement({
+        type: "line",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 50,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 50)],
+        seed: 502,
+        version: 1,
+        versionNonce: 502,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLinearElement>>;
+
+      const twoPtArrow = newArrowElement({
+        type: "arrow",
+        x: 30,
+        y: 40,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 503,
+        version: 1,
+        versionNonce: 503,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+
+      const elementsMap = arrayToMap([
+        onePtLine,
+        twoPtLine,
+        twoPtArrow,
+      ]) as ElementsMap;
+
+      const v1 = onePtLine.version;
+      mutateElement(onePtLine, elementsMap, {
+        points: [pointFrom<LocalPoint>(15, 25)],
+      });
+      expect(onePtLine.version).toBe(v1 + 1);
+      expect(onePtLine.points[0]).toEqual([15, 25]);
+
+      const v2 = twoPtLine.version;
+      mutateElement(twoPtLine, elementsMap, {
+        points: [pointFrom<LocalPoint>(12, -8), pointFrom<LocalPoint>(100, 50)],
+      });
+      expect(twoPtLine.version).toBe(v2 + 1);
+      expect(twoPtLine.points[0]).toEqual([12, -8]);
+
+      const v3 = twoPtArrow.version;
+      mutateElement(twoPtArrow, elementsMap, {
+        points: [pointFrom<LocalPoint>(-15, 5), pointFrom<LocalPoint>(100, 0)],
+      });
+      expect(twoPtArrow.version).toBe(v3 + 1);
+      expect(twoPtArrow.points[0]).toEqual([-15, 5]);
+    });
+
+    it("invalidates ShapeCache on visual property mutations and preserves ShapeCache on transform-only mutations", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        strokeColor: "#1e1e1e",
+        backgroundColor: "transparent",
+        fillStyle: "hachure",
+        roundness: null,
+        opacity: 100,
+        angle: 0 as Radians,
+        seed: 601,
+        version: 1,
+        versionNonce: 601,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 100,
+        width: 150,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 602,
+        version: 1,
+        versionNonce: 602,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+
+      const elementsMap = arrayToMap([rect, arrow]) as ElementsMap;
+
+      // Visual mutations MUST invalidate ShapeCache
+      ShapeCache.generateElementShape(rect, null);
+      expect(ShapeCache.get(rect, null)).toBeDefined();
+      mutateElement(rect, elementsMap, { strokeColor: "#e03131" });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      expect(ShapeCache.get(rect, null)).toBeDefined();
+      mutateElement(rect, elementsMap, { backgroundColor: "#a5d8ff" });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      expect(ShapeCache.get(rect, null)).toBeDefined();
+      mutateElement(rect, elementsMap, {
+        roundness: { type: ROUNDNESS.ADAPTIVE_RADIUS },
+      });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(arrow, null);
+      expect(ShapeCache.get(arrow, null)).toBeDefined();
+      mutateElement(arrow, elementsMap, { endArrowhead: "triangle" });
+      expect(ShapeCache.get(arrow, null)).toBeUndefined();
+
+      // Remaining visual & geometry properties MUST invalidate ShapeCache
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { strokeWidth: 4 });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { strokeStyle: "dashed" });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { fillStyle: "solid" });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { roughness: 2 });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { width: 150 });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { height: 110 });
+      expect(ShapeCache.get(rect, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(arrow, null);
+      mutateElement(arrow, elementsMap, { startArrowhead: "bar" });
+      expect(ShapeCache.get(arrow, null)).toBeUndefined();
+
+      ShapeCache.generateElementShape(arrow, null);
+      mutateElement(arrow, elementsMap, {
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 20)],
+      });
+      expect(ShapeCache.get(arrow, null)).toBeUndefined();
+
+      // Pure transform / opacity / non-visual metadata mutations MUST preserve cached shape identity
+      const cachedRectShape = ShapeCache.generateElementShape(rect, null);
+      mutateElement(rect, elementsMap, { x: 45 });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { y: 80 });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { angle: 0.75 as Radians });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { opacity: 50 });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { locked: true });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { groupIds: ["meta-grp-1"] });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { link: "https://excalidraw.com" });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+
+      mutateElement(rect, elementsMap, { frameId: "frame-meta-1" });
+      expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+    });
+  });
+});

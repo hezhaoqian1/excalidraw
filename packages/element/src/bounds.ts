@@ -31,7 +31,11 @@ import type {
 import type { AppState } from "@excalidraw/excalidraw/types";
 import type { Mutable } from "@excalidraw/common/utility-types";
 
-import { ELBOW_ARROW_CORNER_RADIUS, generateRoughOptions } from "./shape";
+import {
+  ELBOW_ARROW_CORNER_RADIUS,
+  generateElbowArrowShape,
+  generateRoughOptions,
+} from "./shape";
 import { ShapeCache } from "./shape";
 import { LinearElementEditor } from "./linearElementEditor";
 import { getBoundTextElement, getContainerElement } from "./textElement";
@@ -634,10 +638,48 @@ export const getCubicBezierCurveBound = (
   return [minX, minY, maxX, maxY];
 };
 
+const getQuadraticBezierCurveBound = (
+  p0: GlobalPoint,
+  p1: GlobalPoint,
+  p2: GlobalPoint,
+): Bounds => {
+  let minX = Math.min(p0[0], p2[0]);
+  let maxX = Math.max(p0[0], p2[0]);
+  const denomX = p0[0] - 2 * p1[0] + p2[0];
+  if (denomX !== 0) {
+    const t = (p0[0] - p1[0]) / denomX;
+    if (t > 0 && t < 1) {
+      const mt = 1 - t;
+      const x = mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0];
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    }
+  }
+
+  let minY = Math.min(p0[1], p2[1]);
+  let maxY = Math.max(p0[1], p2[1]);
+  const denomY = p0[1] - 2 * p1[1] + p2[1];
+  if (denomY !== 0) {
+    const t = (p0[1] - p1[1]) / denomY;
+    if (t > 0 && t < 1) {
+      const mt = 1 - t;
+      const y = mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1];
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+    }
+  }
+
+  return [minX, minY, maxX, maxY];
+};
+
 export const getMinMaxXYFromCurvePathOps = (
   ops: Op[],
   transformXY?: (p: GlobalPoint) => GlobalPoint,
 ): Bounds => {
+  if (!ops.length) {
+    return [0, 0, 0, 0];
+  }
+
   let currentP: GlobalPoint = pointFrom(0, 0);
 
   const { minX, minY, maxX, maxY } = ops.reduce(
@@ -676,14 +718,70 @@ export const getMinMaxXYFromCurvePathOps = (
         limits.maxX = Math.max(limits.maxX, maxX);
         limits.maxY = Math.max(limits.maxY, maxY);
       } else if (op === "lineTo") {
-        // TODO: Implement this
+        const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
+        const p0 = transformXY ? transformXY(currentP) : currentP;
+        const p1 = transformXY ? transformXY(_p1) : _p1;
+        currentP = _p1;
+
+        limits.minX = Math.min(limits.minX, p0[0], p1[0]);
+        limits.minY = Math.min(limits.minY, p0[1], p1[1]);
+
+        limits.maxX = Math.max(limits.maxX, p0[0], p1[0]);
+        limits.maxY = Math.max(limits.maxY, p0[1], p1[1]);
       } else if (op === "qcurveTo") {
-        // TODO: Implement this
+        const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
+        const _p2 = pointFrom<GlobalPoint>(data[2], data[3]);
+
+        const p0 = transformXY ? transformXY(currentP) : currentP;
+        const p1 = transformXY ? transformXY(_p1) : _p1;
+        const p2 = transformXY ? transformXY(_p2) : _p2;
+        currentP = _p2;
+
+        const [minX, minY, maxX, maxY] = getQuadraticBezierCurveBound(
+          p0,
+          p1,
+          p2,
+        );
+
+        limits.minX = Math.min(limits.minX, minX);
+        limits.minY = Math.min(limits.minY, minY);
+
+        limits.maxX = Math.max(limits.maxX, maxX);
+        limits.maxY = Math.max(limits.maxY, maxY);
       }
       return limits;
     },
     { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
   );
+
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    let moveMinX = Infinity;
+    let moveMinY = Infinity;
+    let moveMaxX = -Infinity;
+    let moveMaxY = -Infinity;
+    for (const { op, data } of ops) {
+      if (op === "move") {
+        const raw = pointFromArray<GlobalPoint>(data);
+        if (raw) {
+          const p = transformXY ? transformXY(raw) : raw;
+          moveMinX = Math.min(moveMinX, p[0]);
+          moveMinY = Math.min(moveMinY, p[1]);
+          moveMaxX = Math.max(moveMaxX, p[0]);
+          moveMaxY = Math.max(moveMaxY, p[1]);
+        }
+      }
+    }
+    if (Number.isFinite(moveMinX)) {
+      return [moveMinX, moveMinY, moveMaxX, moveMaxY];
+    }
+    return [0, 0, 0, 0];
+  }
+
   return [minX, minY, maxX, maxY];
 };
 
@@ -691,6 +789,10 @@ export const getBoundsFromPoints = <P extends GlobalPoint | LocalPoint>(
   points: readonly P[],
   padding: number = 0,
 ): Bounds => {
+  if (!points.length) {
+    return [0, 0, 0, 0];
+  }
+
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -1004,7 +1106,7 @@ export const getArrowheadPoints = (
     return null;
   }
 
-  if (shape.length < 1) {
+  if (shape.length < 1 || element.points.length < 1) {
     return null;
   }
 
@@ -1015,6 +1117,9 @@ export const getArrowheadPoints = (
 
   // The index of the bCurve operation to examine.
   const index = position === "start" ? 1 : ops.length - 1;
+  if (index < 1 || index >= ops.length) {
+    return null;
+  }
 
   const data = ops[index].data;
 
@@ -1056,6 +1161,9 @@ export const getArrowheadPoints = (
   // Find the normalized direction vector based on the
   // previously calculated points.
   const distance = Math.hypot(x2 - x1, y2 - y1);
+  if (distance === 0 || !Number.isFinite(distance)) {
+    return null;
+  }
   const nx = (x2 - x1) / distance;
   const ny = (y2 - y1) / distance;
 
@@ -1170,8 +1278,23 @@ export const getArrowheadPoints = (
 // TODO reuse shape.ts
 const generateLinearElementShape = (
   element: ExcalidrawLinearElement,
-): Drawable => {
+): Drawable | null => {
   const generator = rough.generator();
+  if (isElbowArrow(element)) {
+    if (
+      !element.points.length ||
+      !element.points.every(
+        (point) => Math.abs(point[0]) <= 1e6 && Math.abs(point[1]) <= 1e6,
+      )
+    ) {
+      return null;
+    }
+    return generator.path(
+      generateElbowArrowShape(element.points, ELBOW_ARROW_CORNER_RADIUS),
+      generateRoughOptions(element, true),
+    );
+  }
+
   const options = generateRoughOptions(element);
 
   const method = (() => {
@@ -1198,58 +1321,53 @@ const getLinearElementRotatedBounds = (
 ): Bounds => {
   const boundTextElement = getBoundTextElement(element, elementsMap);
 
+  let coords: Bounds;
   if (element.points.length < 2) {
-    const [pointX, pointY] = element.points[0];
+    const [pointX, pointY] = element.points[0] ?? [0, 0];
     const [x, y] = pointRotateRads(
       pointFrom(element.x + pointX, element.y + pointY),
       pointFrom(cx, cy),
       element.angle,
     );
 
-    let coords: Bounds = [x, y, x, y];
-    if (boundTextElement) {
-      const coordsWithBoundText = LinearElementEditor.getMinMaxXYWithBoundText(
-        element,
-        elementsMap,
-        [x, y, x, y],
-        boundTextElement,
+    coords = [x, y, x, y];
+  } else {
+    // first element is always the curve
+    const cachedShape = ShapeCache.get(element, null)?.[0];
+    const shape = cachedShape ?? generateLinearElementShape(element);
+    const ops = shape ? getCurvePathOps(shape) : [];
+    const transformXY = ([x, y]: GlobalPoint) =>
+      pointRotateRads<GlobalPoint>(
+        pointFrom(element.x + x, element.y + y),
+        pointFrom(cx, cy),
+        element.angle,
       );
-      coords = [
-        coordsWithBoundText[0],
-        coordsWithBoundText[1],
-        coordsWithBoundText[2],
-        coordsWithBoundText[3],
-      ];
-    }
-    return coords;
+    const res =
+      ops.length > 0
+        ? getMinMaxXYFromCurvePathOps(ops, transformXY)
+        : getBoundsFromPoints(
+            element.points.map(([x, y]) =>
+              transformXY(pointFrom<GlobalPoint>(x, y)),
+            ),
+          );
+    coords = [res[0], res[1], res[2], res[3]];
   }
 
-  // first element is always the curve
-  const cachedShape = ShapeCache.get(element, null)?.[0];
-  const shape = cachedShape ?? generateLinearElementShape(element);
-  const ops = getCurvePathOps(shape);
-  const transformXY = ([x, y]: GlobalPoint) =>
-    pointRotateRads<GlobalPoint>(
-      pointFrom(element.x + x, element.y + y),
-      pointFrom(cx, cy),
-      element.angle,
-    );
-  const res = getMinMaxXYFromCurvePathOps(ops, transformXY);
-  let coords: Bounds = [res[0], res[1], res[2], res[3]];
   if (boundTextElement) {
-    const coordsWithBoundText = LinearElementEditor.getMinMaxXYWithBoundText(
-      element,
-      elementsMap,
-      coords,
-      boundTextElement,
-    );
+    const { x: boundTextX1, y: boundTextY1 } =
+      LinearElementEditor.getBoundTextElementPosition(
+        element,
+        boundTextElement,
+        elementsMap,
+      );
     coords = [
-      coordsWithBoundText[0],
-      coordsWithBoundText[1],
-      coordsWithBoundText[2],
-      coordsWithBoundText[3],
+      Math.min(coords[0], boundTextX1),
+      Math.min(coords[1], boundTextY1),
+      Math.max(coords[2], boundTextX1 + boundTextElement.width),
+      Math.max(coords[3], boundTextY1 + boundTextElement.height),
     ];
   }
+
   return coords;
 };
 
@@ -1743,12 +1861,7 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
             center,
             element.angle,
           ),
-        ].some((point) => {
-          return pointInsideBounds(
-            pointRotateRads(point, center, element.angle),
-            selectionBounds,
-          );
-        });
+        ].some((point) => pointInsideBounds(point, selectionBounds));
       }
 
       if (!hasIntersection) {

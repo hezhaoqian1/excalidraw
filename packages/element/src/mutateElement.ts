@@ -29,6 +29,39 @@ export type ElementUpdate<TElement extends ExcalidrawElement> = Omit<
   "id" | "updated" | "created"
 >;
 
+const SHAPE_INVALIDATING_KEYS = new Set<string>([
+  "width",
+  "height",
+  "points",
+  "fileId",
+  "strokeColor",
+  "backgroundColor",
+  "fillStyle",
+  "strokeWidth",
+  "strokeStyle",
+  "roundness",
+  "roughness",
+  "seed",
+  "startArrowhead",
+  "endArrowhead",
+  "elbowed",
+  "polygon",
+  "pressures",
+  "simulatePressure",
+  "strokeOptions",
+  "scale",
+  "crop",
+  "status",
+  "text",
+  "fontSize",
+  "fontFamily",
+  "textAlign",
+  "verticalAlign",
+  "lineHeight",
+  "baseHeight",
+  "name",
+]);
+
 /**
  * This function tracks updates of text elements for the purposes for collaboration.
  * The version is used to compare updates when more than one user is working in
@@ -48,10 +81,11 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
   },
 ) => {
   let didChange = false;
+  let didChangeShape = false;
 
   // casting to any because can't use `in` operator
   // (see https://github.com/microsoft/TypeScript/issues/21732)
-  const { points, fixedSegments, fileId } = updates as any;
+  const { points, fixedSegments } = updates as any;
 
   if (
     isElbowArrow(element) &&
@@ -74,7 +108,10 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
       ),
     };
   } else if (typeof points !== "undefined") {
-    updates = { ...getSizeFromPoints(points), ...updates };
+    updates = {
+      ...(points.length ? getSizeFromPoints(points) : { width: 0, height: 0 }),
+      ...updates,
+    };
   }
 
   for (const key in updates) {
@@ -103,8 +140,7 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
         const nextPoints = value;
         if (prevPoints.length === nextPoints.length) {
           let didChangePoints = false;
-          let index = prevPoints.length;
-          while (--index) {
+          for (let index = 0; index < prevPoints.length; index++) {
             const prevPoint = prevPoints[index];
             const nextPoint = nextPoints[index];
             if (
@@ -123,6 +159,9 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
 
       (element as any)[key] = value;
       didChange = true;
+      if (SHAPE_INVALIDATING_KEYS.has(key)) {
+        didChangeShape = true;
+      }
     }
   }
 
@@ -130,12 +169,7 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
     return element;
   }
 
-  if (
-    typeof updates.height !== "undefined" ||
-    typeof updates.width !== "undefined" ||
-    typeof fileId != "undefined" ||
-    typeof points !== "undefined"
-  ) {
+  if (didChangeShape) {
     ShapeCache.delete(element);
   }
 

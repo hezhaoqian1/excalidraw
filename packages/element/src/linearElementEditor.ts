@@ -61,6 +61,7 @@ import {
   updateBoundPoint,
 } from "./binding";
 import {
+  getBoundsFromPoints,
   getElementAbsoluteCoords,
   getElementPointsCoords,
   getMinMaxXYFromCurvePathOps,
@@ -134,6 +135,9 @@ const BoundTextPositionCache = new WeakMap<
   ExcalidrawTextElementWithContainer,
   {
     containerVersion: ExcalidrawElement["version"];
+    containerAngle: ExcalidrawElement["angle"];
+    containerX: ExcalidrawElement["x"];
+    containerY: ExcalidrawElement["y"];
     textVersion: ExcalidrawElement["version"];
     position: { x: number; y: number };
   }
@@ -2101,6 +2105,9 @@ export class LinearElementEditor {
     if (
       cached &&
       cached.containerVersion === element.version &&
+      cached.containerAngle === element.angle &&
+      cached.containerX === element.x &&
+      cached.containerY === element.y &&
       cached.textVersion === boundTextElement.version
     ) {
       return cached.position;
@@ -2114,6 +2121,9 @@ export class LinearElementEditor {
 
     BoundTextPositionCache.set(boundTextElement, {
       containerVersion: element.version,
+      containerAngle: element.angle,
+      containerX: element.x,
+      containerY: element.y,
       textVersion: boundTextElement.version,
       position,
     });
@@ -2174,17 +2184,6 @@ export class LinearElementEditor {
     const boundTextY2 = boundTextY1 + boundTextElement.height;
     const centerPoint = pointFrom(cx, cy);
 
-    const topLeftRotatedPoint = pointRotateRads(
-      pointFrom(x1, y1),
-      centerPoint,
-      element.angle,
-    );
-    const topRightRotatedPoint = pointRotateRads(
-      pointFrom(x2, y1),
-      centerPoint,
-      element.angle,
-    );
-
     const counterRotateBoundTextTopLeft = pointRotateRads(
       pointFrom(boundTextX1, boundTextY1),
       centerPoint,
@@ -2206,55 +2205,34 @@ export class LinearElementEditor {
       -element.angle as Radians,
     );
 
-    if (
-      topLeftRotatedPoint[0] < topRightRotatedPoint[0] &&
-      topLeftRotatedPoint[1] >= topRightRotatedPoint[1]
-    ) {
-      x1 = Math.min(x1, counterRotateBoundTextBottomLeft[0]);
-      x2 = Math.max(
-        x2,
-        Math.max(
-          counterRotateBoundTextTopRight[0],
-          counterRotateBoundTextBottomRight[0],
-        ),
-      );
-      y1 = Math.min(y1, counterRotateBoundTextTopLeft[1]);
-
-      y2 = Math.max(y2, counterRotateBoundTextBottomRight[1]);
-    } else if (
-      topLeftRotatedPoint[0] >= topRightRotatedPoint[0] &&
-      topLeftRotatedPoint[1] > topRightRotatedPoint[1]
-    ) {
-      x1 = Math.min(x1, counterRotateBoundTextBottomRight[0]);
-      x2 = Math.max(
-        x2,
-        Math.max(
-          counterRotateBoundTextTopLeft[0],
-          counterRotateBoundTextTopRight[0],
-        ),
-      );
-      y1 = Math.min(y1, counterRotateBoundTextBottomLeft[1]);
-
-      y2 = Math.max(y2, counterRotateBoundTextTopRight[1]);
-    } else if (topLeftRotatedPoint[0] >= topRightRotatedPoint[0]) {
-      x1 = Math.min(x1, counterRotateBoundTextTopRight[0]);
-      x2 = Math.max(x2, counterRotateBoundTextBottomLeft[0]);
-      y1 = Math.min(y1, counterRotateBoundTextBottomRight[1]);
-
-      y2 = Math.max(y2, counterRotateBoundTextTopLeft[1]);
-    } else if (topLeftRotatedPoint[1] <= topRightRotatedPoint[1]) {
-      x1 = Math.min(
-        x1,
-        Math.min(
-          counterRotateBoundTextTopRight[0],
-          counterRotateBoundTextTopLeft[0],
-        ),
-      );
-
-      x2 = Math.max(x2, counterRotateBoundTextBottomRight[0]);
-      y1 = Math.min(y1, counterRotateBoundTextTopRight[1]);
-      y2 = Math.max(y2, counterRotateBoundTextBottomLeft[1]);
-    }
+    x1 = Math.min(
+      x1,
+      counterRotateBoundTextTopLeft[0],
+      counterRotateBoundTextTopRight[0],
+      counterRotateBoundTextBottomLeft[0],
+      counterRotateBoundTextBottomRight[0],
+    );
+    y1 = Math.min(
+      y1,
+      counterRotateBoundTextTopLeft[1],
+      counterRotateBoundTextTopRight[1],
+      counterRotateBoundTextBottomLeft[1],
+      counterRotateBoundTextBottomRight[1],
+    );
+    x2 = Math.max(
+      x2,
+      counterRotateBoundTextTopLeft[0],
+      counterRotateBoundTextTopRight[0],
+      counterRotateBoundTextBottomLeft[0],
+      counterRotateBoundTextBottomRight[0],
+    );
+    y2 = Math.max(
+      y2,
+      counterRotateBoundTextTopLeft[1],
+      counterRotateBoundTextTopRight[1],
+      counterRotateBoundTextBottomLeft[1],
+      counterRotateBoundTextBottomRight[1],
+    );
 
     return [x1, y1, x2, y2, cx, cy];
   };
@@ -2269,7 +2247,10 @@ export class LinearElementEditor {
     // first element is always the curve
     const ops = getCurvePathOps(shape[0]);
 
-    const [minX, minY, maxX, maxY] = getMinMaxXYFromCurvePathOps(ops);
+    const [minX, minY, maxX, maxY] =
+      ops.length > 0
+        ? getMinMaxXYFromCurvePathOps(ops)
+        : getBoundsFromPoints(element.points);
     const x1 = minX + element.x;
     const y1 = minY + element.y;
     const x2 = maxX + element.x;
