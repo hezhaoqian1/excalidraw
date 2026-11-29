@@ -309,9 +309,9 @@ export const isBoundToContainer = <T extends ExcalidrawElement>(
 ): element is T & ExcalidrawTextElementWithContainer => {
   return (
     element !== null &&
+    element.type === "text" &&
     "containerId" in element &&
-    element.containerId !== null &&
-    isTextElement(element)
+    element.containerId !== null
   );
 };
 

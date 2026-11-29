@@ -6584,4 +6584,192 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       }
     });
   });
+
+  describe("14. Drag Shot 6c — Scalar boundsContainBounds, Disjoint Pre-Reject in elementsOverlappingBBox & Type-First isBoundToContainer", () => {
+    it("scalar boundsContainBounds and doBoundsIntersect match exact edge semantics on touching, 0-width, inverted, and NaN bounds", async () => {
+      const { boundsContainBounds, doBoundsIntersect, isBoundToContainer } =
+        await import("@excalidraw/element");
+
+      expect(boundsContainBounds([0, 0, 100, 100], [0, 0, 100, 100])).toBe(
+        true,
+      );
+      expect(boundsContainBounds([0, 0, 100, 100], [0, 20, 0, 80])).toBe(true);
+      expect(boundsContainBounds([0, 0, 100, 100], [-1, 20, 50, 80])).toBe(
+        false,
+      );
+      expect(boundsContainBounds([100, 0, 0, 100], [20, 20, 40, 40])).toBe(
+        false,
+      );
+      expect(
+        boundsContainBounds([0, 0, 100, 100], [Number.NaN, 10, 50, 50]),
+      ).toBe(false);
+
+      expect(doBoundsIntersect([0, 0, 50, 50], [50, 0, 100, 50])).toBe(false);
+      expect(doBoundsIntersect([0, 0, 51, 50], [50, 0, 100, 50])).toBe(true);
+      expect(doBoundsIntersect(null, [0, 0, 10, 10])).toBe(false);
+      expect(
+        doBoundsIntersect([0, 0, 100, 100], [10, Number.NaN, 50, 50]),
+      ).toBe(false);
+
+      const rect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 50,
+      });
+      const freeText = newTextElement({
+        x: 0,
+        y: 0,
+        text: "free",
+        width: 40,
+        height: 20,
+      });
+      const boundText = newTextElement({
+        x: 5,
+        y: 5,
+        text: "bound",
+        width: 40,
+        height: 20,
+        containerId: rect.id,
+      });
+      expect(isBoundToContainer(null)).toBe(false);
+      expect(isBoundToContainer(rect)).toBe(false);
+      expect(isBoundToContainer(freeText)).toBe(false);
+      expect(isBoundToContainer(boundText)).toBe(true);
+    });
+
+    it("elementsOverlappingBBox preserves group expansion/pruning, frame-clipped containment, arrow labels, touching 0-width lines, and empty selection", async () => {
+      const { elementsOverlappingBBox } = await import("@excalidraw/element");
+
+      // Group spanning inside + far outside the selection box
+      const grpInside = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 120,
+        width: 40,
+        height: 40,
+        groupIds: ["grp-span"],
+      });
+      const grpFarOutside = newElement({
+        type: "rectangle",
+        x: 2000,
+        y: 2000,
+        width: 40,
+        height: 40,
+        groupIds: ["grp-span"],
+      });
+
+      // Frame + child extending outside frame whose clipped portion IS contained in selection
+      const frame = newFrameElement({
+        x: 110,
+        y: 110,
+        width: 120,
+        height: 120,
+      });
+      const clippedChild = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 150,
+        width: 300, // extends past frame right edge (230), clipped to [150, 150, 230, 230]
+        height: 40,
+        frameId: frame.id,
+      });
+
+      // Arrow outside selection on the left whose bound label overlaps the selection box
+      const labeledArrow = newArrowElement({
+        type: "arrow",
+        x: 20,
+        y: 150,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      const arrowLabel = newTextElement({
+        x: 80,
+        y: 140,
+        text: "wide-label-text",
+        width: 90,
+        height: 20,
+        containerId: labeledArrow.id,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      labeledArrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+
+      // 0-width vertical line sitting right on selectionX1 = 100 (roughness: 0 for exact x=100)
+      const edgeLine = newLinearElement({
+        type: "line",
+        x: 100,
+        y: 120,
+        width: 0,
+        height: 40,
+        roughness: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 40)],
+      });
+
+      const all: ExcalidrawElement[] = [
+        grpInside,
+        grpFarOutside,
+        clippedChild,
+        frame,
+        labeledArrow,
+        arrowLabel,
+        edgeLine,
+      ];
+      const map = arrayToMap(all);
+      const box = [100, 100, 260, 260] as const;
+
+      // Overlap mode: grpFarOutside MUST be pulled in because grpInside is hit!
+      // Frame + clippedChild, labeledArrow, edgeLine are all overlapped.
+      const overlapIds = elementsOverlappingBBox({
+        elements: all,
+        elementsMap: map,
+        bounds: [box[0], box[1], box[2], box[3]],
+        type: "overlap",
+        includeStroke: false,
+      }).map((el) => el.id);
+      expect(overlapIds).toEqual([
+        grpInside.id,
+        grpFarOutside.id,
+        clippedChild.id,
+        frame.id,
+        labeledArrow.id,
+        arrowLabel.id,
+        edgeLine.id,
+      ]);
+
+      // Overlap with excludeElementsInFrames: frame is contained so clippedChild is excluded.
+      const overlapExcludeFrameChildren = elementsOverlappingBBox({
+        elements: all,
+        elementsMap: map,
+        bounds: [box[0], box[1], box[2], box[3]],
+        type: "overlap",
+        excludeElementsInFrames: true,
+        includeStroke: false,
+      }).map((el) => el.id);
+      expect(overlapExcludeFrameChildren).not.toContain(clippedChild.id);
+      expect(overlapExcludeFrameChildren).toContain(frame.id);
+
+      // Contain mode: grpInside MUST be pruned because grpFarOutside is NOT contained!
+      // clippedChild (clipped to [150,150,230,190]) IS contained, as is frame & edgeLine.
+      const containIds = elementsOverlappingBBox({
+        elements: all,
+        elementsMap: map,
+        bounds: [box[0], box[1], box[2], box[3]],
+        type: "contain",
+        includeStroke: false,
+      }).map((el) => el.id);
+      expect(containIds).toEqual([clippedChild.id, frame.id, edgeLine.id]);
+
+      // Empty box far away returns [] cleanly.
+      expect(
+        elementsOverlappingBBox({
+          elements: all,
+          elementsMap: map,
+          bounds: [-9000, -9000, -8000, -8000],
+          type: "contain",
+          includeStroke: false,
+        }),
+      ).toEqual([]);
+    });
+  });
 });

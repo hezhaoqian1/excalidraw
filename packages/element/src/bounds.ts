@@ -1628,19 +1628,26 @@ export const doBoundsIntersect = (
     return false;
   }
 
-  const [minX1, minY1, maxX1, maxY1] = bounds1;
-  const [minX2, minY2, maxX2, maxY2] = bounds2;
-
-  return minX1 < maxX2 && maxX1 > minX2 && minY1 < maxY2 && maxY1 > minY2;
+  return (
+    bounds1[0] < bounds2[2] &&
+    bounds1[2] > bounds2[0] &&
+    bounds1[1] < bounds2[3] &&
+    bounds1[3] > bounds2[1]
+  );
 };
 
-export const boundsContainBounds = (outerBounds: Bounds, innerBounds: Bounds) =>
-  [
-    pointFrom<GlobalPoint>(innerBounds[0], innerBounds[1]),
-    pointFrom<GlobalPoint>(innerBounds[0], innerBounds[3]),
-    pointFrom<GlobalPoint>(innerBounds[2], innerBounds[1]),
-    pointFrom<GlobalPoint>(innerBounds[2], innerBounds[3]),
-  ].every((point) => pointInsideBoundsInclusive(point, outerBounds));
+export const boundsContainBounds = (
+  outerBounds: Bounds,
+  innerBounds: Bounds,
+): boolean =>
+  innerBounds[0] >= outerBounds[0] &&
+  innerBounds[0] <= outerBounds[2] &&
+  innerBounds[2] >= outerBounds[0] &&
+  innerBounds[2] <= outerBounds[2] &&
+  innerBounds[1] >= outerBounds[1] &&
+  innerBounds[1] <= outerBounds[3] &&
+  innerBounds[3] >= outerBounds[1] &&
+  innerBounds[3] <= outerBounds[3];
 
 /**
  * High level helper to get elements overlapping a bounding box.
@@ -1675,25 +1682,11 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   const selectionBounds = isExcalidrawElement(bounds)
     ? getElementBounds(bounds, elementsMap)
     : bounds;
-  const [selectionX1, selectionY1, selectionX2, selectionY2] = selectionBounds;
-  const selectionEdges = [
-    lineSegment<GlobalPoint>(
-      pointFrom(selectionX1, selectionY1),
-      pointFrom(selectionX2, selectionY1),
-    ),
-    lineSegment<GlobalPoint>(
-      pointFrom(selectionX2, selectionY1),
-      pointFrom(selectionX2, selectionY2),
-    ),
-    lineSegment<GlobalPoint>(
-      pointFrom(selectionX2, selectionY2),
-      pointFrom(selectionX1, selectionY2),
-    ),
-    lineSegment<GlobalPoint>(
-      pointFrom(selectionX1, selectionY2),
-      pointFrom(selectionX1, selectionY1),
-    ),
-  ];
+  const selectionX1 = selectionBounds[0];
+  const selectionY1 = selectionBounds[1];
+  const selectionX2 = selectionBounds[2];
+  const selectionY2 = selectionBounds[3];
+  let selectionEdges: LineSegment<GlobalPoint>[] | null = null;
 
   const framesInSelection = excludeElementsInFrames
     ? new Set<ExcalidrawElement["id"]>()
@@ -1701,83 +1694,103 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   const groups: Record<string, T[]> = {};
   const elementsInSelection: Set<T> = new Set();
 
-  for (const element of elements) {
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
     if (shouldIgnoreElementFromSelection?.(element)) {
       continue;
     }
 
     // Track only selectable top-level group members, so ignored elements such
     // as bound text and locked elements don't affect group selection.
-    const groupId = element.groupIds.at(-1);
-    if (groupId) {
-      if (!groups[groupId]) {
-        groups[groupId] = [];
+    const groupIds = element.groupIds;
+    if (groupIds.length > 0) {
+      const groupId = groupIds[groupIds.length - 1];
+      if (groupId) {
+        let group = groups[groupId];
+        if (!group) {
+          group = [];
+          groups[groupId] = group;
+        }
+        group.push(element);
       }
-      groups[groupId].push(element);
     }
 
     const strokeWidth = includeStroke ? element.strokeWidth : 0;
-    let labelAABB: Bounds | null = null;
-    let elementAABB = getElementBounds(element, elementsMap);
+    const halfStroke = strokeWidth / 2;
+    const rawBounds = getElementBounds(element, elementsMap);
+    let elMinX = rawBounds[0] - halfStroke;
+    let elMinY = rawBounds[1] - halfStroke;
+    let elMaxX = rawBounds[2] + halfStroke;
+    let elMaxY = rawBounds[3] + halfStroke;
 
-    elementAABB = [
-      elementAABB[0] - strokeWidth / 2,
-      elementAABB[1] - strokeWidth / 2,
-      elementAABB[2] + strokeWidth / 2,
-      elementAABB[3] + strokeWidth / 2,
-    ] as Bounds;
+    // Fast scalar AABB reject for elements without arrow bound labels:
+    // frame clipping can only shrink bounds, so a strictly disjoint AABB can
+    // never satisfy containment or intersection (NaN fails all < / > checks
+    // and falls through safely).
+    const mayHaveArrowLabel =
+      element.type === "arrow" &&
+      element.boundElements !== null &&
+      element.boundElements.length > 0;
+    if (
+      !mayHaveArrowLabel &&
+      (elMaxX < selectionX1 ||
+        elMinX > selectionX2 ||
+        elMaxY < selectionY1 ||
+        elMinY > selectionY2)
+    ) {
+      continue;
+    }
+
+    let hasLabel = false;
+    let labelMinX = 0;
+    let labelMinY = 0;
+    let labelMaxX = 0;
+    let labelMaxY = 0;
 
     // Whether the element bounds should include the bound text element bounds
     const boundTextElement =
-      isArrowElement(element) && getBoundTextElement(element, elementsMap);
+      mayHaveArrowLabel && getBoundTextElement(element, elementsMap);
     if (boundTextElement) {
       const { x, y } = LinearElementEditor.getBoundTextElementPosition(
         element,
         boundTextElement,
         elementsMap,
       );
-      labelAABB = [
-        x,
-        y,
-        x + boundTextElement.width,
-        y + boundTextElement.height,
-      ] as Bounds;
+      hasLabel = true;
+      labelMinX = x;
+      labelMinY = y;
+      labelMaxX = x + boundTextElement.width;
+      labelMaxY = y + boundTextElement.height;
     }
 
     // Clip element bounds by its containing frame (if any), since only the
     // visible (frame-clipped) portion of the element is relevant for selection.
-    const associatedFrame = getContainingFrame(element, elementsMap);
+    const associatedFrame = element.frameId
+      ? getContainingFrame(element, elementsMap)
+      : null;
     if (
       associatedFrame &&
       isFrameClippable(element, elementsMap) &&
       elementOverlapsWithFrame(element, associatedFrame, elementsMap)
     ) {
       const frameAABB = getElementBounds(associatedFrame, elementsMap);
-      elementAABB = [
-        Math.max(elementAABB[0], frameAABB[0]),
-        Math.max(elementAABB[1], frameAABB[1]),
-        Math.min(elementAABB[2], frameAABB[2]),
-        Math.min(elementAABB[3], frameAABB[3]),
-      ] as Bounds;
+      elMinX = Math.max(elMinX, frameAABB[0]);
+      elMinY = Math.max(elMinY, frameAABB[1]);
+      elMaxX = Math.min(elMaxX, frameAABB[2]);
+      elMaxY = Math.min(elMaxY, frameAABB[3]);
 
-      labelAABB = labelAABB
-        ? ([
-            Math.max(labelAABB[0], frameAABB[0]),
-            Math.max(labelAABB[1], frameAABB[1]),
-            Math.min(labelAABB[2], frameAABB[2]),
-            Math.min(labelAABB[3], frameAABB[3]),
-          ] as Bounds)
-        : null;
+      if (hasLabel) {
+        labelMinX = Math.max(labelMinX, frameAABB[0]);
+        labelMinY = Math.max(labelMinY, frameAABB[1]);
+        labelMaxX = Math.min(labelMaxX, frameAABB[2]);
+        labelMaxY = Math.min(labelMaxY, frameAABB[3]);
+      }
     }
 
-    const commonAABB = labelAABB
-      ? ([
-          Math.min(labelAABB[0], elementAABB[0]),
-          Math.min(labelAABB[1], elementAABB[1]),
-          Math.max(labelAABB[2], elementAABB[2]),
-          Math.max(labelAABB[3], elementAABB[3]),
-        ] as Bounds)
-      : elementAABB;
+    const commonMinX = hasLabel ? Math.min(labelMinX, elMinX) : elMinX;
+    const commonMinY = hasLabel ? Math.min(labelMinY, elMinY) : elMinY;
+    const commonMaxX = hasLabel ? Math.max(labelMaxX, elMaxX) : elMaxX;
+    const commonMaxY = hasLabel ? Math.max(labelMaxY, elMaxY) : elMaxY;
 
     // ============== Evaluation ==============
 
@@ -1786,7 +1799,16 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     //
     //    PERF: This trick only works with axis-aligned box selection and the
     //          current convex element shapes!
-    if (boundsContainBounds(selectionBounds, commonAABB)) {
+    if (
+      commonMinX >= selectionX1 &&
+      commonMinX <= selectionX2 &&
+      commonMaxX >= selectionX1 &&
+      commonMaxX <= selectionX2 &&
+      commonMinY >= selectionY1 &&
+      commonMinY <= selectionY2 &&
+      commonMaxY >= selectionY1 &&
+      commonMaxY <= selectionY2
+    ) {
       if (framesInSelection && isFrameLikeElement(element)) {
         framesInSelection.add(element.id);
       }
@@ -1797,8 +1819,11 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     // 2. Handle the case where the label is overlapped by the selection box
     if (
       type === "overlap" &&
-      labelAABB &&
-      doBoundsIntersect(selectionBounds, labelAABB)
+      hasLabel &&
+      selectionX1 < labelMaxX &&
+      selectionX2 > labelMinX &&
+      selectionY1 < labelMaxY &&
+      selectionY2 > labelMinY
     ) {
       elementsInSelection.add(element);
       continue;
@@ -1806,7 +1831,13 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
 
     // 3. Handle the case where the selection is not wrapping the element, but
     //    it does intersect the element's outline (non-AABB).
-    if (type === "overlap" && doBoundsIntersect(selectionBounds, elementAABB)) {
+    if (
+      type === "overlap" &&
+      selectionX1 < elMaxX &&
+      selectionX2 > elMinX &&
+      selectionY1 < elMaxY &&
+      selectionY2 > elMinY
+    ) {
       let hasIntersection = false;
 
       // Preliminary check potential intersection imprecision
@@ -1865,6 +1896,26 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
       }
 
       if (!hasIntersection) {
+        if (!selectionEdges) {
+          selectionEdges = [
+            lineSegment<GlobalPoint>(
+              pointFrom(selectionX1, selectionY1),
+              pointFrom(selectionX2, selectionY1),
+            ),
+            lineSegment<GlobalPoint>(
+              pointFrom(selectionX2, selectionY1),
+              pointFrom(selectionX2, selectionY2),
+            ),
+            lineSegment<GlobalPoint>(
+              pointFrom(selectionX2, selectionY2),
+              pointFrom(selectionX1, selectionY2),
+            ),
+            lineSegment<GlobalPoint>(
+              pointFrom(selectionX1, selectionY2),
+              pointFrom(selectionX1, selectionY1),
+            ),
+          ];
+        }
         hasIntersection = selectionEdges.some(
           (selectionEdge) =>
             intersectElementWithLineSegment(
@@ -1891,6 +1942,10 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     //    as it is separately handled in App.
   }
 
+  if (elementsInSelection.size === 0) {
+    return [];
+  }
+
   if (framesInSelection) {
     elementsInSelection.forEach((element) => {
       if (element.frameId && framesInSelection.has(element.frameId)) {
@@ -1901,17 +1956,25 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
 
   if (type === "overlap") {
     Array.from(elementsInSelection).forEach((element) => {
-      const groupId = element.groupIds.at(-1);
+      const groupIds = element.groupIds;
+      const groupId =
+        groupIds.length > 0 ? groupIds[groupIds.length - 1] : undefined;
       const group = groupId ? groups[groupId] : null;
 
-      group?.forEach((groupElement) => elementsInSelection.add(groupElement));
+      if (group) {
+        for (let i = 0, len = group.length; i < len; i++) {
+          elementsInSelection.add(group[i]);
+        }
+      }
     });
   } else if (type === "contain") {
     elementsInSelection.forEach((element) => {
       // note: currently we only support top-level group handling since
       // we don't support box selecting while editing the group/subgroup
       // see https://github.com/excalidraw/excalidraw/pull/11234#issuecomment-4387654451
-      const groupId = element.groupIds.at(-1);
+      const groupIds = element.groupIds;
+      const groupId =
+        groupIds.length > 0 ? groupIds[groupIds.length - 1] : undefined;
 
       const group = groupId ? groups[groupId] : null;
 
@@ -1924,8 +1987,19 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     });
   }
 
+  if (elementsInSelection.size === 0) {
+    return [];
+  }
+
   // to maintain original order elements (namely for group selection)
-  return elements.filter((element) => elementsInSelection.has(element));
+  const result: T[] = [];
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    if (elementsInSelection.has(element)) {
+      result.push(element);
+    }
+  }
+  return result;
 };
 
 export const elementCenterPoint = (
