@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 20:01 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
+> Updated: `2026-11-29 20:37 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Full Monorepo `163/163` Suites / `2,879/2,879` Tests PASS)**
 
 ---
 
@@ -53,33 +53,32 @@
 | `f6c29d9` | Recorded `#42` (`d5bf338`) bounds and label cache invalidation fix in `HOURLY_BRIEF.md` | Local |
 | `b1643b1` (`#43` **`[P1]` Mid-Gesture Undo/Redo Guards & Gesture Teardown Hardening**) | Exposed `lassoTrail`/`eraserTrail` on `AppClassProperties` (`types.ts`) and guarded `actionHistory.tsx:executeHistoryAction` (both undo & redo) with `!isResizing`, `!isRotating`, `!isCropping`, `!selectedLinearElement?.isDragging`, `!selectedLinearElement?.draggedFocusPointBinding`, `!app.lassoTrail?.hasCurrentTrail`, and `!app.eraserTrail?.hasCurrentTrail` (while preserving idle crop/linear/lasso/eraser undo/redo); closed 2 pre-existing lockup bugs surfaced by red-team: unconditional `eraserTrail.endPath()` (+ `lassoTrail.endPath()`) in `App.tsx` `onPointerUpFromPointerDownHandler` & `terminateActiveInteraction`, and `!pointerDownState.hit.element` guard in `App.selectionTool.ts:258` + defense-in-depth `isDragging: false` reset in `App.tsx:10902-10909` (0 `.snap` churn); added 3 regression tests (guard matrix + real `<Excalidraw />` Lasso/multi-resize/multi-rotate/Eraser/locked-bg handle drag + `pointercancel` before move) in `undoRedoStateMachine.fuzz.test.ts` (`14/14`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`118/118` PASS** incl. `undoRedoStateMachine.fuzz.test.ts` `14/14`, `history.test.tsx` `70/70`, `cropElement.test.tsx` `17/17`, `lasso.test.tsx` `17/17`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after catching & closing both teardown lockup blockers) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (42 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (43 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas Drag Measurements (`after_shot6f` `6b2e322` vs `after_shot6e` `9392727` vs `after_shot6d`)
+## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_p1_final` `b1643b1` vs `after_shot6f` `6b2e322` vs `after_shot6e`)
 
-**Scene**: Deterministic `2,000` elements + `4` Frames + `25`-pt freedraw strokes on `http://127.0.0.1:16573` (3 uninstrumented Playwright Chromium trials + V8 CPU Profile; `:16573` killed immediately after capture, `PORT_16573_OPEN=False`).
-
-### Export Byte-Exactness & Visual Check (`after_shot6f` `6b2e322`, all 3 trials)
-- **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6e`, and all 3 `after_shot6f` trials; `2,000` elements).
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`)**: **`163/163` test files PASS**, **`2,879/2,879` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**).
+- **Scene (`http://127.0.0.1:16573`)**: Deterministic `2,000` elements + `4` Frames + `25`-pt freedraw strokes (3 uninstrumented Playwright Chromium trials; `:16573` killed immediately after capture, `PORT_16573_OPEN=False`).
+- **`.excalidraw` Export SHA-256 (`after_p1_final`, all 3 trials)**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6f`, and all 3 `after_p1_final` trials; `2,000` elements).
 - **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 trials.
-- **Visual Check**: `verify_16573_large_canvas_after_shot6f_t1.png` inspected — pixel-clean, 0 visual regressions.
+- **Visual Check**: `verify_16573_large_canvas_after_p1_final_t1.png` inspected — pixel-clean, 0 visual regressions.
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
-| Phase | Metric | `after_shot6d` (`06b08b0`) | `after_shot6e` (`9392727`) | **`after_shot6f` (`6b2e322`)** |
+| Phase | Metric | `after_shot6e` (`9392727`) | `after_shot6f` (`6b2e322`) | **`after_p1_final` (`b1643b1`, post `#39`–`#43`)** |
 | --- | --- | :-: | :-: | :-: |
-| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `16.57 / 16.48 / 16.54 ms` | `32.53* / 16.66 / 16.73 ms` | `24.52* / 16.76 / 18.10 ms` |
-| | `p95` | `19.29 / 34.21* / 23.78 ms` | `89.69* / 20.72 / 25.05 ms` | `63.65* / 26.48 / 30.60 ms` |
-| | `max` | `56.19 / 56.75* / 43.62 ms` | `108.76* / 32.31 / 25.58 ms` | `102.05* / 46.92 / 44.27 ms` |
-| | `rAF max` / `>33ms` | `31.2 / 50.0* / 30.8 ms` / `0/1*/0` | `33.3* / 16.8 / 16.9 ms` / `1*/0/0` | `40.0* / 30.8 / 33.3 ms` / `2*/0/1` |
-| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `15.81 / 17.14 / 16.62 ms` | `18.14 / 16.67 / 16.66 ms` | `20.55 / 16.57 / 48.36* ms` |
-| | `p95` = `max` | `20.09 / 58.60* / 19.94 ms` | `47.83* / 21.47 / 32.40 ms` | `41.87 / 21.15 / 99.56* ms` |
-| | `rAF max` / `>33ms` | `16.8 / 50.0* / 16.7 ms` / `0/2*/0` | **`16.8 / 16.8 / 16.8 ms` / `0/0/0`** | **`16.9 / 16.8 / 21.6 ms` / `0/0/0`** |
-| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.54 / 17.71 / 17.16 ms` | `16.48 / 16.92 / 16.51 ms` | `29.69* / 16.83 / 20.24 ms` |
-| | `p95` | `29.51 / 35.15* / 32.58 ms` | `26.11 / 30.52 / 25.96 ms` | `48.95* / 30.50 / 35.98 ms` |
-| | `max` | `40.69 / 61.57* / 37.84 ms` | `35.21 / 105.86* / 27.10 ms` | `50.91* / 39.68 / 36.23 ms` |
-| | `rAF max` / `>33ms` | `16.8 / 50.1* / 16.8 ms` / `0/2*/0` | `33.4 / 16.8 / 16.8 ms` / `1/0/0` | **`28.1 / 16.8 / 16.8 ms` / `0/0/0`** (**FIRST EVER `0/0/0` in BOTH P2 & P3!**) |
+| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `32.53* / 16.66 / 16.73 ms` | `24.52* / 16.76 / 18.10 ms` | **`16.15 / 16.63 / 16.65 ms`** |
+| | `p95` | `89.69* / 20.72 / 25.05 ms` | `63.65* / 26.48 / 30.60 ms` | **`30.50 / 25.12 / 20.73 ms`** |
+| | `max` | `108.76* / 32.31 / 25.58 ms` | `102.05* / 46.92 / 44.27 ms` | **`39.79 / 28.60 / 30.57 ms`** |
+| | `rAF max` / `>33ms` | `33.3* / 16.8 / 16.9 ms` / `1*/0/0` | `40.0* / 30.8 / 33.3 ms` / `2*/0/1` | **`33.4 / 16.8 / 16.9 ms` / `1/0/0`** (`0/0/0` >50ms) |
+| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `18.14 / 16.67 / 16.66 ms` | `20.55 / 16.57 / 48.36* ms` | **`16.97 / 16.60 / 16.65 ms`** |
+| | `p95` = `max` | `47.83* / 21.47 / 32.40 ms` | `41.87 / 21.15 / 99.56* ms` | **`26.83 / 22.69 / 20.97 ms`** |
+| | `rAF max` / `>33ms` | `16.8 / 16.8 / 16.8 ms` / `0/0/0` | `16.9 / 16.8 / 21.6 ms` / `0/0/0` | **`16.8 / 16.8 / 16.8 ms` / `0/0/0`** |
+| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.48 / 16.92 / 16.51 ms` | `29.69* / 16.83 / 20.24 ms` | **`16.59 / 16.73 / 16.25 ms`** |
+| | `p95` | `26.11 / 30.52 / 25.96 ms` | `48.95* / 30.50 / 35.98 ms` | **`27.76 / 25.61 / 25.64 ms`** |
+| | `max` | `35.21 / 105.86* / 27.10 ms` | `50.91* / 39.68 / 36.23 ms` | **`40.72 / 26.17 / 26.34 ms`** (**ALL-TIME BEST T2/T3!**) |
+| | `rAF max` / `>33ms` | `33.4 / 16.8 / 16.8 ms` / `1/0/0` | `28.1 / 16.8 / 16.8 ms` / `0/0/0` | **`16.8 / 16.9 / 16.8 ms` / `0/0/0`** (**60fps LOCKED!**) |
 
 ### V8 CPU Profile — Shot 6f Breakdown (`after_shot6f` `6b2e322` vs `after_shot6e` `9392727` vs `after_shot6d`)
 | Phase | Metric / Bucket | `after_shot6d` (`06b08b0`) | `after_shot6e` (`9392727`) | **`after_shot6f` (`6b2e322`)** | Delta & Milestone Status |
@@ -91,7 +90,11 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (All 5 `[P1]` Correctness Fixes `#39`–`#43` Complete!)
+## 3. Next Single-Shot Priorities (Multiplayer `reconcile.ts` Track `C1–C6`, 1 Atomic Commit Each)
 
-1. **Final Regression Sweep**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) + `:16573` large-canvas regression check (asserting byte-exact `.excalidraw` SHA-256 `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc`, `0` errors, `0` LongTasks, visual parity, `PORT_16573_OPEN=False`).
-2. **Multiplayer Track (`reconcile.ts` `C1–C6`)**: Begin single-shot collaborative reconciliation hardening (1 atomic commit each).
+1. **`#44` `[P0]` (`C1` + `C2`) — Active-Gesture Protection & `NaN` Version/Nonce Hardening** (`packages/excalidraw/data/reconcile.ts` + `reconcile.test.ts`): protect `multiElement`, multi-select `isResizing`/`isRotating`/`selectedElementsAreBeingDragged` (+ bound labels & frame children), `isCropping && croppingElementId`, and `selectedLinearElement.isDragging` (+ `draggedFocusPointBinding`), while rejecting `NaN`/`undefined` remote `version`/`versionNonce` that otherwise overwrite valid local elements and kill `Collab.broadcastElements` via `getSceneVersion() === NaN`.
+2. **`#45` `[P0]` (`C3` + `C6`) — Post-Merge Bound-Text Z-Order & Relational Integrity Repair** (`reconcile.ts` / `restore.ts`): prevent buried bound text + `InvalidFractionalIndexError`, unselectable orphaned bound text on deleted containers, dropped `boundElements` on concurrent arrow binds, orphaned `frameId`, and detached bound arrows.
+3. **`#46` `[P0]` (`C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
+4. **`#47` `[P1]` (`C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
+5. **`#48` `[P1]` (`C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness & Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks**.
+6. **`#49` `[P1]` (`C2`) — Deterministic Commutative Tie-Breaking on Identical `version` + `versionNonce` Collisions**.
