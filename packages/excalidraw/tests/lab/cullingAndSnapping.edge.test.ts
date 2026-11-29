@@ -5790,4 +5790,490 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       }
     });
   });
+
+  describe("12. Drag Shot 6a — Incremental Viewport Visibility Cache (Renderer.ts) & Scalar isElementInViewport", () => {
+    it("incrementally re-checks only mutated elements on unchanged viewport and preserves exact scene z-order on edge crossings", async () => {
+      const ElementModule = await import("@excalidraw/element");
+      const inViewportSpy = vi.spyOn(ElementModule, "isElementInViewport");
+
+      try {
+        const scene = new Scene();
+        const rects: Mutable<ExcalidrawRectangleElement>[] = [];
+        for (let i = 0; i < 60; i++) {
+          rects.push(
+            newElement({
+              type: "rectangle",
+              x: i < 30 ? 40 + (i % 6) * 80 : 2000 + i * 20,
+              y: 40 + Math.floor(i / 6) * 50,
+              width: 50,
+              height: 30,
+              version: 1,
+              versionNonce: 1000 + i,
+            }) as Mutable<ExcalidrawRectangleElement>,
+          );
+        }
+        scene.replaceAllElements(rects);
+
+        const renderer = new Renderer(scene);
+        const appState = createAppState({
+          width: 800,
+          height: 600,
+          scrollX: 0,
+          scrollY: 0,
+          offsetLeft: 0,
+          offsetTop: 0,
+          zoom: { value: 1 as NormalizedZoomValue },
+        });
+        const baseOpts = {
+          zoom: appState.zoom,
+          offsetLeft: appState.offsetLeft,
+          offsetTop: appState.offsetTop,
+          scrollX: appState.scrollX,
+          scrollY: appState.scrollY,
+          height: appState.height,
+          width: appState.width,
+          editingTextElement: null,
+          newElement: null,
+          selectedElements: [] as NonDeletedExcalidrawElement[],
+          selectedElementsAreBeingDragged: false,
+          frameToHighlight: null,
+        };
+
+        // Cold build checks all 60 elements once.
+        const initial = renderer.getRenderableElements(baseOpts);
+        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+        expect(initial.visibleElements.map((el) => el.id)).toEqual(
+          rects.slice(0, 30).map((el) => el.id),
+        );
+
+        // Mutating 1 visible element while staying in view: checks ONLY that 1
+        // element and reuses the exact visibleElements array reference.
+        inViewportSpy.mockClear();
+        scene.mutateElement(rects[5], { x: rects[5].x + 15 });
+        const afterInViewMove = renderer.getRenderableElements(baseOpts);
+        expect(inViewportSpy).toHaveBeenCalledTimes(1);
+        expect(inViewportSpy.mock.calls[0][0]).toBe(rects[5]);
+        expect(afterInViewMove.visibleElements).toBe(initial.visibleElements);
+
+        // Moving element #5 out of the viewport: checks ONLY that 1 element
+        // and removes it while preserving exact scene z-order.
+        inViewportSpy.mockClear();
+        scene.mutateElement(rects[5], { x: 5000 });
+        const afterExit = renderer.getRenderableElements(baseOpts);
+        expect(inViewportSpy).toHaveBeenCalledTimes(1);
+        expect(afterExit.visibleElements).not.toBe(initial.visibleElements);
+        expect(afterExit.visibleElements.map((el) => el.id)).toEqual(
+          rects
+            .slice(0, 30)
+            .filter((el) => el.id !== rects[5].id)
+            .map((el) => el.id),
+        );
+
+        // Moving element #5 back in and element #45 into view: preserves exact z-order.
+        inViewportSpy.mockClear();
+        scene.mutateElement(
+          rects[5],
+          { x: 100 },
+          { informMutation: false, isDragging: true },
+        );
+        scene.mutateElement(rects[45], { x: 200, y: 120 });
+        const afterReenter = renderer.getRenderableElements(baseOpts);
+        expect(inViewportSpy).toHaveBeenCalledTimes(2);
+        expect(afterReenter.visibleElements.map((el) => el.id)).toEqual([
+          ...rects.slice(0, 30).map((el) => el.id),
+          rects[45].id,
+        ]);
+
+        // Viewport change invalidates cache and re-evaluates all 60 elements.
+        inViewportSpy.mockClear();
+        renderer.getRenderableElements({
+          ...baseOpts,
+          scrollX: -50,
+        });
+        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+
+        // destroy() clears viewport visibility cache cleanly.
+        renderer.destroy({} as HTMLCanvasElement);
+        inViewportSpy.mockClear();
+        renderer.getRenderableElements({
+          ...baseOpts,
+          scrollX: -50,
+        });
+        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+      } finally {
+        inViewportSpy.mockRestore();
+      }
+    });
+
+    it("always re-evaluates version: 0 elements, arrow-bound labels, and labeled linear containers", () => {
+      const scene = new Scene();
+
+      // 1. version === 0 element mutated without bumping version
+      const v0Rect = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 50,
+        width: 40,
+        height: 40,
+        versionNonce: 1,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      v0Rect.version = 0;
+
+      // 2. Arrow starting off-screen with a bound text label whose own version
+      //    does NOT change when the arrow is dragged into the viewport
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 1500,
+        y: 200,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        version: 1,
+        versionNonce: 200,
+      }) as Mutable<ExcalidrawArrowElement>;
+      const arrowLabel = newTextElement({
+        x: 1580,
+        y: 190,
+        text: "edge",
+        width: 40,
+        height: 20,
+        containerId: arrow.id,
+        version: 1,
+        versionNonce: 201,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      arrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+
+      // 3. Rectangle with bound text (non-arrow container: rect-bound text
+      //    moves with its own coords and has no arrow external dep)
+      const labeledRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 80,
+        height: 50,
+        version: 1,
+        versionNonce: 300,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const rectLabel = newTextElement({
+        x: 110,
+        y: 115,
+        text: "box",
+        width: 60,
+        height: 20,
+        containerId: labeledRect.id,
+        version: 1,
+        versionNonce: 301,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      labeledRect.boundElements = [{ id: rectLabel.id, type: "text" }];
+
+      scene.replaceAllElements([
+        v0Rect,
+        arrow,
+        arrowLabel,
+        labeledRect,
+        rectLabel,
+      ]);
+      // Reset after replaceAllElements (syncInvalidIndices assigns index & bumps version).
+      v0Rect.version = 0;
+
+      const renderer = new Renderer(scene);
+      const baseOpts = {
+        zoom: { value: 1 as NormalizedZoomValue },
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: 0,
+        scrollY: 0,
+        height: 600,
+        width: 800,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: [] as NonDeletedExcalidrawElement[],
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      };
+
+      const initialIds = renderer
+        .getRenderableElements(baseOpts)
+        .visibleElements.map((el) => el.id);
+      expect(initialIds).toEqual([v0Rect.id, labeledRect.id, rectLabel.id]);
+
+      // In-place mutation of version: 0 element (keeping version === 0) + scene update
+      v0Rect.x = 5000;
+      scene.triggerUpdate();
+      const afterV0Exit = renderer
+        .getRenderableElements(baseOpts)
+        .visibleElements.map((el) => el.id);
+      expect(afterV0Exit).toEqual([labeledRect.id, rectLabel.id]);
+
+      // Dragging the arrow into the viewport without mutating arrowLabel's version
+      // MUST make both arrow and arrowLabel visible.
+      const prevLabelVersion = arrowLabel.version;
+      const prevLabelNonce = arrowLabel.versionNonce;
+      scene.mutateElement(arrow, { x: 200 });
+      expect(arrowLabel.version).toBe(prevLabelVersion);
+      expect(arrowLabel.versionNonce).toBe(prevLabelNonce);
+      const afterArrowEnter = renderer
+        .getRenderableElements(baseOpts)
+        .visibleElements.map((el) => el.id);
+      expect(afterArrowEnter).toEqual([
+        arrow.id,
+        arrowLabel.id,
+        labeledRect.id,
+        rectLabel.id,
+      ]);
+
+      // Moving the arrow back off-screen hides both arrow and arrowLabel again.
+      scene.mutateElement(arrow, { x: 2500 });
+      const afterArrowExit = renderer
+        .getRenderableElements(baseOpts)
+        .visibleElements.map((el) => el.id);
+      expect(afterArrowExit).toEqual([labeledRect.id, rectLabel.id]);
+    });
+
+    it("scalar isElementInViewport matches exact bleed rules for strokeWidth edge cases, freedraw, arrowheads, and frame titles", () => {
+      const view = {
+        zoom: { value: 0.5 as NormalizedZoomValue },
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: 0,
+        scrollY: 0,
+      };
+      // Viewport in scene coords: [0, 0, 1600, 1200] (width=800, height=600 at zoom=0.5)
+      const nanStrokeRect = newElement({
+        type: "rectangle",
+        x: -25,
+        y: 100,
+        width: 20,
+        height: 20,
+        strokeWidth: Number.NaN,
+      });
+      const infStrokeRect = newElement({
+        type: "rectangle",
+        x: -25,
+        y: 100,
+        width: 20,
+        height: 20,
+        strokeWidth: Number.POSITIVE_INFINITY,
+      });
+      const negStrokeRect = newElement({
+        type: "rectangle",
+        x: -25,
+        y: 100,
+        width: 20,
+        height: 20,
+        strokeWidth: -10,
+      });
+      // Arrowhead bleed (40px): right edge at x = -30 stays visible because -30 + 40 >= 0
+      const arrowheadEdge = newArrowElement({
+        type: "arrow",
+        x: -130,
+        y: 100,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        endArrowhead: "arrow",
+      });
+      const bareArrowEdge = newArrowElement({
+        type: "arrow",
+        x: -130,
+        y: 100,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        startArrowhead: null,
+        endArrowhead: null,
+        strokeWidth: 2,
+      });
+      // Frame title bleed at zoom=0.5: (nameOffsetY=5 + 14*1.25=17.5)/0.5 = 45px above y1
+      const titleJustBelowBottom = newFrameElement({
+        x: 100,
+        y: 1230, // 30px below viewport bottom (1200), within 45px frame title bleed
+        width: 200,
+        height: 150,
+      });
+      const titleTooFarBelow = newFrameElement({
+        x: 100,
+        y: 1260, // 60px below viewport bottom, outside 45px frame title bleed
+        width: 200,
+        height: 150,
+      });
+      // Freedraw bleed: strokeWidth * 4.25 = 42.5px for strokeWidth=10
+      const freedrawEdge = newFreeDrawElement({
+        type: "freedraw",
+        x: -35,
+        y: 100,
+        width: 10,
+        height: 10,
+        strokeWidth: 10,
+        simulatePressure: true,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(10, 10)],
+      });
+
+      const all = [
+        nanStrokeRect,
+        infStrokeRect,
+        negStrokeRect,
+        arrowheadEdge,
+        bareArrowEdge,
+        titleJustBelowBottom,
+        titleTooFarBelow,
+        freedrawEdge,
+      ];
+      const map = arrayToMap(all);
+
+      expect(isElementInViewport(nanStrokeRect, 800, 600, view, map)).toBe(
+        false,
+      );
+      expect(isElementInViewport(infStrokeRect, 800, 600, view, map)).toBe(
+        false,
+      );
+      expect(isElementInViewport(negStrokeRect, 800, 600, view, map)).toBe(
+        false,
+      );
+      expect(isElementInViewport(arrowheadEdge, 800, 600, view, map)).toBe(
+        true,
+      );
+      expect(isElementInViewport(bareArrowEdge, 800, 600, view, map)).toBe(
+        false,
+      );
+      expect(
+        isElementInViewport(titleJustBelowBottom, 800, 600, view, map),
+      ).toBe(true);
+      expect(isElementInViewport(titleTooFarBelow, 800, 600, view, map)).toBe(
+        false,
+      );
+      expect(isElementInViewport(freedrawEdge, 800, 600, view, map)).toBe(true);
+    });
+
+    it("invalidates getVisibleElementsWithRenderOffsets on in-place element mutations even when document visibility is unchanged", async () => {
+      const ElementModule = await import("@excalidraw/element");
+      const inViewportSpy = vi.spyOn(ElementModule, "isElementInViewport");
+
+      try {
+        const scene = new Scene();
+        // Repro 1: rectA is document-visible [50..100], visually offscreen [-150..-100] with offset -200
+        const rectA = newElement({
+          type: "rectangle",
+          x: 50,
+          y: 100,
+          width: 50,
+          height: 50,
+          version: 1,
+          versionNonce: 11,
+        }) as Mutable<ExcalidrawRectangleElement>;
+        // Repro 2: rectB is document-offscreen [1500..1550], visually offscreen [1300..1350] with offset -200
+        const rectB = newElement({
+          type: "rectangle",
+          x: 1500,
+          y: 100,
+          width: 50,
+          height: 50,
+          version: 1,
+          versionNonce: 12,
+        }) as Mutable<ExcalidrawRectangleElement>;
+        scene.replaceAllElements([rectA, rectB]);
+
+        const renderer = new Renderer(scene);
+        const appState = createAppState({
+          width: 800,
+          height: 600,
+          scrollX: 0,
+          scrollY: 0,
+          offsetLeft: 0,
+          offsetTop: 0,
+          zoom: { value: 1 as NormalizedZoomValue },
+        });
+        const baseOpts = {
+          zoom: appState.zoom,
+          offsetLeft: appState.offsetLeft,
+          offsetTop: appState.offsetTop,
+          scrollX: appState.scrollX,
+          scrollY: appState.scrollY,
+          height: appState.height,
+          width: appState.width,
+          editingTextElement: null,
+          newElement: null,
+          selectedElements: [] as NonDeletedExcalidrawElement[],
+          selectedElementsAreBeingDragged: false,
+          frameToHighlight: null,
+        };
+        const offsets: ElementRenderOffsets = new Map([
+          [rectA.id, { x: -200, y: 0 }],
+          [rectB.id, { x: -200, y: 0 }],
+        ]);
+
+        const r0 = renderer.getRenderableElements(baseOpts);
+        expect(r0.visibleElements.map((el) => el.id)).toEqual([rectA.id]);
+        const v0 = renderer.getVisibleElementsWithRenderOffsets(
+          r0.visibleElements,
+          r0.elementsMap,
+          appState,
+          offsets,
+        );
+        expect(v0).toEqual([]);
+
+        // Unchanged scene + same offsets reference: memo-hits with 0 isElementInViewport calls
+        inViewportSpy.mockClear();
+        const v0Repeat = renderer.getVisibleElementsWithRenderOffsets(
+          r0.visibleElements,
+          r0.elementsMap,
+          appState,
+          offsets,
+        );
+        expect(v0Repeat).toBe(v0);
+        expect(inViewportSpy).not.toHaveBeenCalled();
+
+        // Repro 1: mutate rectA in place to x=400 (still document-visible so
+        // r1.visibleElements === r0.visibleElements, but visually now [200..250]!)
+        scene.mutateElement(rectA, { x: 400 });
+        const r1 = renderer.getRenderableElements(baseOpts);
+        expect(r1.visibleElements).toBe(r0.visibleElements);
+        const v1 = renderer.getVisibleElementsWithRenderOffsets(
+          r1.visibleElements,
+          r1.elementsMap,
+          appState,
+          offsets,
+        );
+        expect(v1.map((el) => el.id)).toEqual([rectA.id]);
+
+        // Repro 2: mutate rectB in place to x=900 (still document-offscreen so
+        // r2.visibleElements === r1.visibleElements, but visually now [700..750]!)
+        scene.mutateElement(rectB, { x: 900 });
+        const r2 = renderer.getRenderableElements(baseOpts);
+        expect(r2.visibleElements).toBe(r1.visibleElements);
+        const v2 = renderer.getVisibleElementsWithRenderOffsets(
+          r2.visibleElements,
+          r2.elementsMap,
+          appState,
+          offsets,
+        );
+        expect(v2.map((el) => el.id)).toEqual([rectA.id, rectB.id]);
+
+        // Also verify informMutation: false (framed newElement drag-sizing) invalidation
+        scene.mutateElement(
+          rectA,
+          { x: 50 },
+          { informMutation: false, isDragging: true },
+        );
+        const r3 = renderer.getRenderableElements({
+          ...baseOpts,
+          newElement: {
+            ...rectA,
+            isDeleted: false,
+            frameId: "f1",
+          },
+        });
+        expect(r3.visibleElements).toBe(r2.visibleElements);
+        const v3 = renderer.getVisibleElementsWithRenderOffsets(
+          r3.visibleElements,
+          r3.elementsMap,
+          appState,
+          offsets,
+        );
+        expect(v3.map((el) => el.id)).toEqual([rectB.id]);
+      } finally {
+        inViewportSpy.mockRestore();
+      }
+    });
+  });
 });

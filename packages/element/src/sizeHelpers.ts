@@ -18,7 +18,6 @@ import type { AppState, Offsets, Zoom } from "@excalidraw/excalidraw/types";
 import { getCommonBounds, getElementBounds } from "./bounds";
 import {
   isArrowElement,
-  isFrameLikeElement,
   isFreeDrawElement,
   isLinearElement,
 } from "./typeChecks";
@@ -97,7 +96,11 @@ export const isElementInViewport = (
   elementsMap: ElementsMap,
   viewportSceneBounds?: Bounds,
 ) => {
-  const [x1, y1, x2, y2] = getElementBounds(element, elementsMap); // scene coordinates
+  const bounds = getElementBounds(element, elementsMap); // scene coordinates
+  const x1 = bounds[0];
+  const y1 = bounds[1];
+  const x2 = bounds[2];
+  const y2 = bounds[3];
 
   let viewMinX: number;
   let viewMinY: number;
@@ -105,7 +108,10 @@ export const isElementInViewport = (
   let viewMaxY: number;
 
   if (viewportSceneBounds) {
-    [viewMinX, viewMinY, viewMaxX, viewMaxY] = viewportSceneBounds;
+    viewMinX = viewportSceneBounds[0];
+    viewMinY = viewportSceneBounds[1];
+    viewMaxX = viewportSceneBounds[2];
+    viewMaxY = viewportSceneBounds[3];
   } else {
     const topLeftSceneCoords = viewportCoordsToSceneCoords(
       {
@@ -127,31 +133,31 @@ export const isElementInViewport = (
     viewMaxY = bottomRightSceneCoords.y;
   }
 
-  const safeStrokeWidth = Number.isFinite(element.strokeWidth)
-    ? Math.max(0, element.strokeWidth)
-    : 0;
+  const sw = element.strokeWidth;
+  const safeStrokeWidth = sw > 0 && sw !== Infinity ? sw : 0;
   let bleed = safeStrokeWidth / 2;
 
-  if (isFreeDrawElement(element)) {
+  const type = element.type;
+  if (type === "freedraw") {
     bleed = safeStrokeWidth * 4.25;
   } else if (
-    isArrowElement(element) &&
+    type === "arrow" &&
     (element.startArrowhead || element.endArrowhead)
   ) {
-    bleed = Math.max(bleed, ARROWHEAD_VIEWPORT_BLEED);
+    bleed = bleed > ARROWHEAD_VIEWPORT_BLEED ? bleed : ARROWHEAD_VIEWPORT_BLEED;
   }
 
   let topBleed = bleed;
-  if (isFrameLikeElement(element)) {
+  if (type === "frame" || type === "magicframe") {
     const zoomValue = viewTransformations.zoom.value;
     const frameTitleHeight =
       FRAME_STYLE.nameOffsetY +
       FRAME_STYLE.nameFontSize * FRAME_STYLE.nameLineHeight;
     const frameTitleBleed =
-      Number.isFinite(zoomValue) && zoomValue > 0
+      zoomValue > 0 && zoomValue !== Infinity
         ? frameTitleHeight / zoomValue
         : frameTitleHeight;
-    topBleed = Math.max(topBleed, frameTitleBleed);
+    topBleed = topBleed > frameTitleBleed ? topBleed : frameTitleBleed;
   }
 
   return (

@@ -2,7 +2,10 @@ import {
   getCommonFrameId,
   getFrameChildrenInsertionIndex,
   getContainerElement,
+  isArrowElement,
+  isBoundToContainer,
   isElementInViewport,
+  isLinearElement,
   isTextElement,
 } from "@excalidraw/element";
 
@@ -45,8 +48,43 @@ type GetRenderableElementsOpts = {
   frameToHighlight: AppState["frameToHighlight"];
 };
 
+type ViewportVisibilityCache = {
+  elementsMap: NonDeletedElementsMap;
+  zoomValue: number;
+  offsetLeft: number;
+  offsetTop: number;
+  scrollX: number;
+  scrollY: number;
+  width: number;
+  height: number;
+  viewportSceneBounds: Bounds;
+  elements: NonDeletedExcalidrawElement[];
+  versions: Float64Array;
+  versionNonces: Float64Array;
+  visibleFlags: Uint8Array;
+  hasExternalDeps: Uint8Array;
+  visibleElements: NonDeletedExcalidrawElement[];
+};
+
+const hasExternalVisibilityDeps = (
+  element: NonDeletedExcalidrawElement,
+  elementsMap: NonDeletedElementsMap,
+): boolean => {
+  if (isBoundToContainer(element)) {
+    const container = getContainerElement(element, elementsMap);
+    return container !== null && isArrowElement(container);
+  }
+  return (
+    isLinearElement(element) &&
+    element.boundElements !== null &&
+    element.boundElements.length > 0
+  );
+};
+
 export class Renderer {
   private scene: Scene;
+  private viewportVisibilityCache: ViewportVisibilityCache | null = null;
+  private viewportVisibilityRevision = 0;
 
   constructor(scene: Scene) {
     this.scene = scene;
@@ -70,6 +108,8 @@ export class Renderer {
       visibleElements,
       elementsMap,
       offsets,
+      sceneNonce: this.scene.getSceneNonce(),
+      visibilityRevision: this.viewportVisibilityRevision,
       zoom: appState.zoom,
       scrollX: appState.scrollX,
       scrollY: appState.scrollY,
@@ -85,29 +125,40 @@ export class Renderer {
   }
 
   private _getVisibleElementsWithRenderOffsets = memoize(
-    ({
-      visibleElements,
-      elementsMap,
-      offsets,
-      selectedElements,
-      frameToHighlight,
-      ...viewport
-    }: Pick<
-      GetRenderableElementsOpts,
-      | "zoom"
-      | "scrollX"
-      | "scrollY"
-      | "offsetLeft"
-      | "offsetTop"
-      | "width"
-      | "height"
-      | "selectedElements"
-      | "frameToHighlight"
-    > & {
-      visibleElements: readonly NonDeletedExcalidrawElement[];
-      elementsMap: RenderableElementsMap;
-      offsets: ElementRenderOffsets;
-    }) => {
+    (
+      opts: Pick<
+        GetRenderableElementsOpts,
+        | "zoom"
+        | "scrollX"
+        | "scrollY"
+        | "offsetLeft"
+        | "offsetTop"
+        | "width"
+        | "height"
+        | "selectedElements"
+        | "frameToHighlight"
+      > & {
+        visibleElements: readonly NonDeletedExcalidrawElement[];
+        elementsMap: RenderableElementsMap;
+        offsets: ElementRenderOffsets;
+        sceneNonce: number | undefined;
+        visibilityRevision: number;
+      },
+    ) => {
+      const {
+        visibleElements,
+        elementsMap,
+        offsets,
+        selectedElements,
+        frameToHighlight,
+        zoom,
+        scrollX,
+        scrollY,
+        offsetLeft,
+        offsetTop,
+        width,
+        height,
+      } = opts;
       // Shifting the viewport instead of the element also works for arrow
       // labels, whose coordinates derive from their container.
       const isVisible = (
@@ -118,12 +169,14 @@ export class Renderer {
       ) =>
         isElementInViewport(
           element,
-          viewport.width,
-          viewport.height,
+          width,
+          height,
           {
-            ...viewport,
-            scrollX: viewport.scrollX + offset.x,
-            scrollY: viewport.scrollY + offset.y,
+            zoom,
+            offsetLeft,
+            offsetTop,
+            scrollX: scrollX + offset.x,
+            scrollY: scrollY + offset.y,
           },
           elementsMap,
         );
@@ -222,6 +275,102 @@ export class Renderer {
     height: AppState["height"];
     width: AppState["width"];
   }): readonly NonDeletedExcalidrawElement[] {
+    const zoomValue = zoom.value;
+    const cache = this.viewportVisibilityCache;
+    if (
+      cache &&
+      cache.elementsMap === elementsMap &&
+      cache.elements.length === elementsMap.size &&
+      cache.zoomValue === zoomValue &&
+      cache.offsetLeft === offsetLeft &&
+      cache.offsetTop === offsetTop &&
+      cache.scrollX === scrollX &&
+      cache.scrollY === scrollY &&
+      cache.width === width &&
+      cache.height === height
+    ) {
+      const {
+        elements,
+        versions,
+        versionNonces,
+        visibleFlags,
+        hasExternalDeps,
+        viewportSceneBounds,
+      } = cache;
+      const count = elements.length;
+      let viewTransformations: {
+        zoom: AppState["zoom"];
+        offsetLeft: AppState["offsetLeft"];
+        offsetTop: AppState["offsetTop"];
+        scrollX: AppState["scrollX"];
+        scrollY: AppState["scrollY"];
+      } | null = null;
+      let visibilityChanged = false;
+
+      for (let i = 0; i < count; i++) {
+        const element = elements[i];
+        const version = element.version;
+        const versionNonce = element.versionNonce;
+        if (
+          hasExternalDeps[i] === 0 &&
+          version !== 0 &&
+          version === versions[i] &&
+          versionNonce === versionNonces[i]
+        ) {
+          continue;
+        }
+
+        if (!viewTransformations) {
+          viewTransformations = {
+            zoom,
+            offsetLeft,
+            offsetTop,
+            scrollX,
+            scrollY,
+          };
+        }
+
+        versions[i] = version;
+        versionNonces[i] = versionNonce;
+        hasExternalDeps[i] = hasExternalVisibilityDeps(element, elementsMap)
+          ? 1
+          : 0;
+
+        const nextVisible = isElementInViewport(
+          element,
+          width,
+          height,
+          viewTransformations,
+          elementsMap,
+          viewportSceneBounds,
+        )
+          ? 1
+          : 0;
+
+        if (nextVisible !== visibleFlags[i]) {
+          visibleFlags[i] = nextVisible;
+          visibilityChanged = true;
+        }
+      }
+
+      if (viewTransformations !== null) {
+        this.viewportVisibilityRevision++;
+      }
+
+      if (!visibilityChanged) {
+        return cache.visibleElements;
+      }
+
+      const nextVisibleElements: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < count; i++) {
+        if (visibleFlags[i] === 1) {
+          nextVisibleElements.push(elements[i]);
+        }
+      }
+      cache.visibleElements = nextVisibleElements;
+      return nextVisibleElements;
+    }
+
     const viewTransformations = {
       zoom,
       offsetLeft,
@@ -250,8 +399,23 @@ export class Renderer {
       bottomRightSceneCoords.y,
     ];
 
+    const count = elementsMap.size;
+    const elements = new Array<NonDeletedExcalidrawElement>(count);
+    const versions = new Float64Array(count);
+    const versionNonces = new Float64Array(count);
+    const visibleFlags = new Uint8Array(count);
+    const hasExternalDeps = new Uint8Array(count);
     const visibleElements: NonDeletedExcalidrawElement[] = [];
+
+    let idx = 0;
     for (const element of elementsMap.values()) {
+      elements[idx] = element;
+      versions[idx] = element.version;
+      versionNonces[idx] = element.versionNonce;
+      hasExternalDeps[idx] = hasExternalVisibilityDeps(element, elementsMap)
+        ? 1
+        : 0;
+
       if (
         isElementInViewport(
           element,
@@ -262,9 +426,31 @@ export class Renderer {
           viewportSceneBounds,
         )
       ) {
+        visibleFlags[idx] = 1;
         visibleElements.push(element);
       }
+      idx++;
     }
+
+    this.viewportVisibilityCache = {
+      elementsMap,
+      zoomValue,
+      offsetLeft,
+      offsetTop,
+      scrollX,
+      scrollY,
+      width,
+      height,
+      viewportSceneBounds,
+      elements,
+      versions,
+      versionNonces,
+      visibleFlags,
+      hasExternalDeps,
+      visibleElements,
+    };
+    this.viewportVisibilityRevision++;
+
     return visibleElements;
   }
 
@@ -491,5 +677,7 @@ export class Renderer {
     this._getRenderableElementsMap.clear();
     this._getRenderableElements.clear();
     this._getVisibleElementsWithRenderOffsets.clear();
+    this.viewportVisibilityCache = null;
+    this.viewportVisibilityRevision = 0;
   }
 }
