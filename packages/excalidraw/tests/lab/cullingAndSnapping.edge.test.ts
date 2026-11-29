@@ -38,7 +38,7 @@ import {
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
-import { pointFrom } from "@excalidraw/math";
+import { pointFrom, rangeInclusive } from "@excalidraw/math";
 
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
@@ -78,7 +78,9 @@ import * as StaticScene from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
 import {
   SnapCache,
+  getElementsCorners,
   getReferenceSnapPoints,
+  getReferenceSnapPointsAndVisibleGaps,
   getVisibleGaps,
   snapDraggedElements,
 } from "../../snapping";
@@ -97,6 +99,7 @@ import type {
   RenderableElementsMap,
   StaticCanvasRenderConfig,
 } from "../../scene/types";
+import type { Gap, SnapLine } from "../../snapping";
 import type { Action } from "../../actions/types";
 import type {
   AppClassProperties,
@@ -4601,6 +4604,503 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         ctx.getTransform = origGetTransform;
         drawSpy.mockRestore();
       }
+    });
+  });
+
+  describe("Drag Shot 4: snapping max-segment tree & SoA exact parity", () => {
+    it("matches brute-force linear oracle under wide spanning frames, exact-order fallbacks, rotated shapes, and non-power-of-two gap counts", () => {
+      const round6 = (x: number) => {
+        const r = Math.round(x * 1e6) / 1e6;
+        return r === 0 ? 0 : r;
+      };
+
+      const bruteForceHorizontal = (
+        gaps: readonly Gap[],
+        minX: number,
+        minY: number,
+        maxX: number,
+        maxY: number,
+        centerX: number,
+        minOffset: { x: number; y: number },
+        bestSnaps: Array<{
+          type: "gap";
+          direction: string;
+          gap: Gap;
+          offset: number;
+        }>,
+      ) => {
+        for (const gap of gaps) {
+          if (
+            !Number.isFinite(gap.overlap[0]) ||
+            !Number.isFinite(gap.overlap[1]) ||
+            gap.overlap[0] > maxY ||
+            gap.overlap[1] < minY
+          ) {
+            continue;
+          }
+          const gapMidX = gap.startSide[0][0] + gap.length / 2;
+          const centerOffset = round6(gapMidX - centerX);
+          if (
+            gap.length > maxX - minX &&
+            Math.abs(centerOffset) <= minOffset.x
+          ) {
+            if (Math.abs(centerOffset) < minOffset.x) {
+              bestSnaps.length = 0;
+            }
+            minOffset.x = Math.abs(centerOffset);
+            bestSnaps.push({
+              type: "gap",
+              direction: "center_horizontal",
+              gap,
+              offset: centerOffset,
+            });
+            continue;
+          }
+          const sideOffsetRight = round6(
+            gap.length - (minX - gap.endBounds[2]),
+          );
+          if (Math.abs(sideOffsetRight) <= minOffset.x) {
+            if (Math.abs(sideOffsetRight) < minOffset.x) {
+              bestSnaps.length = 0;
+            }
+            minOffset.x = Math.abs(sideOffsetRight);
+            bestSnaps.push({
+              type: "gap",
+              direction: "side_right",
+              gap,
+              offset: sideOffsetRight,
+            });
+            continue;
+          }
+          const sideOffsetLeft = round6(gap.startBounds[0] - maxX - gap.length);
+          if (Math.abs(sideOffsetLeft) <= minOffset.x) {
+            if (Math.abs(sideOffsetLeft) < minOffset.x) {
+              bestSnaps.length = 0;
+            }
+            minOffset.x = Math.abs(sideOffsetLeft);
+            bestSnaps.push({
+              type: "gap",
+              direction: "side_left",
+              gap,
+              offset: sideOffsetLeft,
+            });
+          }
+        }
+      };
+
+      const bruteForceVertical = (
+        gaps: readonly Gap[],
+        minX: number,
+        minY: number,
+        maxX: number,
+        maxY: number,
+        centerY: number,
+        minOffset: { x: number; y: number },
+        bestSnaps: Array<{
+          type: "gap";
+          direction: string;
+          gap: Gap;
+          offset: number;
+        }>,
+      ) => {
+        for (const gap of gaps) {
+          if (
+            !Number.isFinite(gap.overlap[0]) ||
+            !Number.isFinite(gap.overlap[1]) ||
+            gap.overlap[0] > maxX ||
+            gap.overlap[1] < minX
+          ) {
+            continue;
+          }
+          const gapMidY = gap.startSide[0][1] + gap.length / 2;
+          const centerOffset = round6(gapMidY - centerY);
+          if (
+            gap.length > maxY - minY &&
+            Math.abs(centerOffset) <= minOffset.y
+          ) {
+            if (Math.abs(centerOffset) < minOffset.y) {
+              bestSnaps.length = 0;
+            }
+            minOffset.y = Math.abs(centerOffset);
+            bestSnaps.push({
+              type: "gap",
+              direction: "center_vertical",
+              gap,
+              offset: centerOffset,
+            });
+            continue;
+          }
+          const sideOffsetTop = round6(gap.startBounds[1] - maxY - gap.length);
+          if (Math.abs(sideOffsetTop) <= minOffset.y) {
+            if (Math.abs(sideOffsetTop) < minOffset.y) {
+              bestSnaps.length = 0;
+            }
+            minOffset.y = Math.abs(sideOffsetTop);
+            bestSnaps.push({
+              type: "gap",
+              direction: "side_top",
+              gap,
+              offset: sideOffsetTop,
+            });
+            continue;
+          }
+          const sideOffsetBottom = round6(
+            gap.length - (minY - gap.endBounds[3]),
+          );
+          if (Math.abs(sideOffsetBottom) <= minOffset.y) {
+            if (Math.abs(sideOffsetBottom) < minOffset.y) {
+              bestSnaps.length = 0;
+            }
+            minOffset.y = Math.abs(sideOffsetBottom);
+            bestSnaps.push({
+              type: "gap",
+              direction: "side_bottom",
+              gap,
+              offset: sideOffsetBottom,
+            });
+          }
+        }
+      };
+
+      // Wide frames/banners spanning x=[-400..2600] and y=[-400..2200] that
+      // defeated `prefixMaxOverlapEnd`, plus rotated diamonds/ellipses & dense grid.
+      const wideTop = newElement({
+        type: "rectangle",
+        x: -400,
+        y: -350,
+        width: 3000,
+        height: 40,
+      });
+      const wideBot = newElement({
+        type: "rectangle",
+        x: -400,
+        y: 1900,
+        width: 3000,
+        height: 40,
+      });
+      const tallLeft = newElement({
+        type: "rectangle",
+        x: -350,
+        y: -400,
+        width: 40,
+        height: 2400,
+      });
+      const tallRight = newElement({
+        type: "rectangle",
+        x: 2400,
+        y: -400,
+        width: 40,
+        height: 2400,
+      });
+
+      const gridShapes: NonDeletedExcalidrawElement[] = [];
+      for (let r = 0; r < 10; r++) {
+        for (let c = 0; c < 12; c++) {
+          const idx = r * 12 + c;
+          const type =
+            idx % 3 === 0 ? "rectangle" : idx % 3 === 1 ? "diamond" : "ellipse";
+          gridShapes.push(
+            newElement({
+              type,
+              x: c * 140 + 40,
+              y: r * 120 + 40,
+              width: 50 + (idx % 4) * 5,
+              height: 40 + (idx % 3) * 6,
+              angle: (idx % 4 === 0 ? Math.PI / 6 : 0) as Radians,
+            }),
+          );
+        }
+      }
+
+      const dragged = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 40,
+        height: 30,
+      });
+
+      const allElements: NonDeletedExcalidrawElement[] = [
+        wideTop,
+        wideBot,
+        tallLeft,
+        tallRight,
+        ...gridShapes,
+        dragged,
+      ];
+      const scene = new Scene(allElements);
+      const elementsMap = scene.getNonDeletedElementsMap();
+      const appState = createAppState({
+        width: 4000,
+        height: 3000,
+        scrollX: 500,
+        scrollY: 500,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+      const mockApp = createMockApp(appState, scene);
+      const event = {
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      } as KeyboardModifiersObject;
+
+      const { referenceSnapPoints, visibleGaps } =
+        getReferenceSnapPointsAndVisibleGaps(
+          allElements,
+          [dragged],
+          appState,
+          elementsMap,
+        );
+      expect(visibleGaps.horizontalGaps.length).toBeGreaterThan(200);
+      expect(visibleGaps.verticalGaps.length).toBeGreaterThan(200);
+
+      SnapCache.destroy();
+      SnapCache.setVisibleGaps(visibleGaps);
+      SnapCache.setReferenceSnapPoints(referenceSnapPoints);
+
+      const probeOffsets = [
+        { x: 0, y: 0 },
+        { x: 30, y: 30 },
+        { x: 96, y: 40 },
+        { x: 162, y: 80 },
+        { x: 248, y: 155 },
+        { x: 382, y: 277 },
+        { x: 525, y: 410 },
+        { x: 710, y: 540 },
+        { x: 990, y: 780 },
+        { x: 1210, y: 920 },
+        { x: 1500, y: 1120 },
+        { x: 1850, y: 1350 },
+        { x: -120, y: -80 },
+        { x: 2200, y: 1700 },
+        // Near-tie probes across wide gap center & adjacent grid gaps
+        { x: 1005, y: 760 },
+        { x: 1007, y: 762 },
+        { x: 110, y: 102 },
+        { x: 250, y: 222 },
+      ];
+
+      for (const offset of probeOffsets) {
+        const dragOffsetCopy = { x: offset.x, y: offset.y };
+        const actual = snapDraggedElements(
+          allElements,
+          dragOffsetCopy,
+          mockApp,
+          event,
+          elementsMap,
+        );
+
+        // Compute brute-force expected snapOffset (point + gap passes)
+        const minOffset = { x: 8, y: 8 };
+        const snapsX: Array<{ offset: number }> = [];
+        const snapsY: Array<{ offset: number }> = [];
+        const roundedOff = { x: round6(offset.x), y: round6(offset.y) };
+        const selPts = getElementsCorners([dragged], elementsMap, {
+          dragOffset: roundedOff,
+        });
+        for (const sp of selPts) {
+          for (const rp of referenceSnapPoints) {
+            const ox = round6(rp[0] - sp[0]);
+            if (Math.abs(ox) <= minOffset.x) {
+              if (Math.abs(ox) < minOffset.x) {
+                snapsX.length = 0;
+              }
+              minOffset.x = Math.abs(ox);
+              snapsX.push({ offset: ox });
+            }
+            const oy = round6(rp[1] - sp[1]);
+            if (Math.abs(oy) <= minOffset.y) {
+              if (Math.abs(oy) < minOffset.y) {
+                snapsY.length = 0;
+              }
+              minOffset.y = Math.abs(oy);
+              snapsY.push({ offset: oy });
+            }
+          }
+        }
+        const bMinX = round6(dragged.x + roundedOff.x);
+        const bMinY = round6(dragged.y + roundedOff.y);
+        const bMaxX = round6(dragged.x + dragged.width + roundedOff.x);
+        const bMaxY = round6(dragged.y + dragged.height + roundedOff.y);
+        const hSnaps: Array<{
+          type: "gap";
+          direction: string;
+          gap: Gap;
+          offset: number;
+        }> = [];
+        const vSnaps: Array<{
+          type: "gap";
+          direction: string;
+          gap: Gap;
+          offset: number;
+        }> = [];
+        const prevMinX = minOffset.x;
+        const prevMinY = minOffset.y;
+        bruteForceHorizontal(
+          visibleGaps.horizontalGaps,
+          bMinX,
+          bMinY,
+          bMaxX,
+          bMaxY,
+          (bMinX + bMaxX) / 2,
+          minOffset,
+          hSnaps,
+        );
+        if (minOffset.x < prevMinX) {
+          snapsX.length = 0;
+        }
+        snapsX.push(...hSnaps);
+
+        bruteForceVertical(
+          visibleGaps.verticalGaps,
+          bMinX,
+          bMinY,
+          bMaxX,
+          bMaxY,
+          (bMinY + bMaxY) / 2,
+          minOffset,
+          vSnaps,
+        );
+        if (minOffset.y < prevMinY) {
+          snapsY.length = 0;
+        }
+        snapsY.push(...vSnaps);
+
+        const expectedOffset = {
+          x: snapsX[0]?.offset ?? 0,
+          y: snapsY[0]?.offset ?? 0,
+        };
+        expect(actual.snapOffset).toEqual(expectedOffset);
+        if (snapsX.length === 0 && snapsY.length === 0) {
+          expect(actual.snapLines).toEqual([]);
+        }
+      }
+
+      // Exercise exact-order fallback (needsExactOrder) + non-power-of-2 gap counts (1 & 3)
+      // + non-finite overlap/point resilience without crashing or poisoning maxOverlapEndTree
+      const syntheticGaps: Gap[] = [
+        {
+          startBounds: [0, 0, 50, 100],
+          endBounds: [200, 0, 250, 100],
+          startSide: [pointFrom(50, 0), pointFrom(50, 100)],
+          endSide: [pointFrom(200, 0), pointFrom(200, 100)],
+          overlap: rangeInclusive(0, 100),
+          length: 150,
+        },
+        // Non-finite overlap entry must be safely skipped by buildGapIntervalIndex
+        {
+          startBounds: [0, 0, 10, 10],
+          endBounds: [20, 0, 30, 10],
+          startSide: [pointFrom(10, 0), pointFrom(10, 10)],
+          endSide: [pointFrom(20, 0), pointFrom(20, 10)],
+          overlap: rangeInclusive(Number.NaN, 10),
+          length: 10,
+        },
+        {
+          startBounds: [100, 10, 120, 90],
+          endBounds: [170, 10, 190, 90],
+          startSide: [pointFrom(120, 10), pointFrom(120, 90)],
+          endSide: [pointFrom(170, 10), pointFrom(170, 90)],
+          overlap: rangeInclusive(10, 90),
+          length: 50,
+        },
+        {
+          startBounds: [300, 20, 320, 80],
+          endBounds: [370, 20, 390, 80],
+          startSide: [pointFrom(320, 20), pointFrom(320, 80)],
+          endSide: [pointFrom(370, 20), pointFrom(370, 80)],
+          overlap: rangeInclusive(20, 80),
+          length: 50,
+        },
+      ];
+
+      SnapCache.destroy();
+      SnapCache.setVisibleGaps({
+        horizontalGaps: syntheticGaps,
+        verticalGaps: [syntheticGaps[0]],
+      });
+      SnapCache.setReferenceSnapPoints([
+        pointFrom<GlobalPoint>(Number.NaN, 50),
+        pointFrom<GlobalPoint>(125, Number.POSITIVE_INFINITY),
+      ]);
+
+      // Dragged rect [10,10,50,40] + offset (96, 20) -> [106,30,146,60], centerX=126 (1px from gap0 mid=125),
+      // centerY=45 (5px from refPoint0 y=50, verifying per-axis finite filtering of (NaN, 50)).
+      const synRes = snapDraggedElements(
+        [dragged],
+        { x: 96, y: 20 },
+        mockApp,
+        event,
+        elementsMap,
+      );
+      expect(synRes.snapOffset.x).toBe(-1);
+      expect(synRes.snapOffset.y).toBe(5);
+      expect(
+        synRes.snapLines.some(
+          (l: SnapLine) => l.type === "gap" && l.direction === "horizontal",
+        ),
+      ).toBe(true);
+
+      // Explicitly trigger `needsExactOrder` fallback on multi-gap horizontal & vertical
+      // indices (exercising internal-node DFS + origIndices sort in collectOverlappingGapPositions):
+      // Dragged rect [10,10,50,40] + offset (74, 79) -> minX=84, maxX=124, centerX=104,
+      // minY=89, maxY=119, centerY=104.
+      // Horizontal conflictGap: gapMidX=100 (centerOffset=-4, abs=4 <= 8),
+      // sideOffsetRight = 100 - (84 - (-17)) = -1 (abs=1 < 4) -> triggers needsExactOrder,
+      // linear order picks center_horizontal (-4) before side_right!
+      const hConflictGap: Gap = {
+        startBounds: [0, 0, 50, 150],
+        endBounds: [150, 0, -17, 150],
+        startSide: [pointFrom(50, 0), pointFrom(50, 150)],
+        endSide: [pointFrom(150, 0), pointFrom(150, 150)],
+        overlap: rangeInclusive(0, 150),
+        length: 100,
+      };
+      // Vertical conflictGap: gapMidY=100 (centerOffset=-4, abs=4 <= 8),
+      // sideOffsetBottom = 100 - (89 - (-12)) = -1 (abs=1 < 4) -> triggers needsExactOrder,
+      // linear order picks center_vertical (-4) before side_bottom!
+      const vConflictGap: Gap = {
+        startBounds: [0, 0, 150, 50],
+        endBounds: [0, 150, 150, -12],
+        startSide: [pointFrom(0, 50), pointFrom(150, 50)],
+        endSide: [pointFrom(0, 150), pointFrom(150, 150)],
+        overlap: rangeInclusive(0, 150),
+        length: 100,
+      };
+      SnapCache.destroy();
+      SnapCache.setVisibleGaps({
+        horizontalGaps: [hConflictGap, syntheticGaps[2], syntheticGaps[3]],
+        verticalGaps: [vConflictGap, syntheticGaps[2], syntheticGaps[3]],
+      });
+      SnapCache.setReferenceSnapPoints([]);
+      const exactOrderRes = snapDraggedElements(
+        [dragged],
+        { x: 74, y: 79 },
+        mockApp,
+        event,
+        elementsMap,
+      );
+      expect(exactOrderRes.snapOffset).toEqual({ x: -4, y: -4 });
+
+      // Empty gap index must cleanly produce no snaps
+      SnapCache.destroy();
+      SnapCache.setVisibleGaps({ horizontalGaps: [], verticalGaps: [] });
+      SnapCache.setReferenceSnapPoints([]);
+      const emptyRes = snapDraggedElements(
+        [dragged],
+        { x: 50, y: 50 },
+        mockApp,
+        event,
+        elementsMap,
+      );
+      expect(emptyRes).toEqual({
+        snapOffset: { x: 0, y: 0 },
+        snapLines: [],
+      });
+      SnapCache.destroy();
     });
   });
 });
