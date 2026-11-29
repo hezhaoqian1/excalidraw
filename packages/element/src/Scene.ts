@@ -49,7 +49,7 @@ import type { AppState } from "../../excalidraw/types";
 type SceneStateCallback = () => void;
 type SceneStateCallbackRemover = () => void;
 
-type SelectionHash = string & { __brand: "selectionHash" };
+type SelectionCacheIndex = 0 | 1 | 2 | 3;
 
 const getNonDeletedElements = <T extends ExcalidrawElement>(
   allElements: readonly T[],
@@ -82,9 +82,9 @@ const validateIndicesThrottled = throttle(
   { leading: true, trailing: false },
 );
 
-const hashSelectionOpts = (
+const getSelectionCacheIndex = (
   opts: Parameters<InstanceType<typeof Scene>["getSelectedElements"]>[0],
-) => {
+): SelectionCacheIndex => {
   const keys = ["includeBoundTextElement", "includeElementsInFrames"] as const;
 
   type HashableKeys = Omit<typeof opts, "selectedElementIds" | "elements">;
@@ -98,11 +98,8 @@ const hashSelectionOpts = (
     >
   >;
 
-  let hash = "";
-  for (const key of keys) {
-    hash += `${key}:${opts[key] ? "1" : "0"}`;
-  }
-  return hash as SelectionHash;
+  return ((opts.includeBoundTextElement ? 1 : 0) |
+    (opts.includeElementsInFrames ? 2 : 0)) as SelectionCacheIndex;
 };
 
 // ideally this would be a branded type but it'd be insanely hard to work with
@@ -133,11 +130,16 @@ export class Scene {
   private selectedElementsCache: {
     selectedElementIds: AppState["selectedElementIds"] | null;
     elements: readonly NonDeletedExcalidrawElement[] | null;
-    cache: Map<SelectionHash, NonDeletedExcalidrawElement[]>;
+    cache: [
+      NonDeletedExcalidrawElement[] | null,
+      NonDeletedExcalidrawElement[] | null,
+      NonDeletedExcalidrawElement[] | null,
+      NonDeletedExcalidrawElement[] | null,
+    ];
   } = {
     selectedElementIds: null,
     elements: null,
-    cache: new Map(),
+    cache: [null, null, null, null],
   };
   /**
    * Random integer regenerated each scene update.
@@ -195,25 +197,29 @@ export class Scene {
     includeBoundTextElement?: boolean;
     includeElementsInFrames?: boolean;
   }): NonDeletedExcalidrawElement[] {
-    const hash = hashSelectionOpts(opts);
+    const cacheIdx = getSelectionCacheIndex(opts);
 
     const elements = opts?.elements || this.nonDeletedElements;
     if (
       this.selectedElementsCache.elements === elements &&
       this.selectedElementsCache.selectedElementIds === opts.selectedElementIds
     ) {
-      const cached = this.selectedElementsCache.cache.get(hash);
+      const cached = this.selectedElementsCache.cache[cacheIdx];
       if (cached) {
         return cached;
       }
     } else if (opts?.elements == null) {
       // if we're operating on latest scene elements and the cache is not
-      //  storing the latest elements, clear the cache
-      this.selectedElementsCache.cache.clear();
+      // storing the latest elements, clear the cache
+      this.selectedElementsCache.cache[0] = null;
+      this.selectedElementsCache.cache[1] = null;
+      this.selectedElementsCache.cache[2] = null;
+      this.selectedElementsCache.cache[3] = null;
     }
 
     const selectedElements = getSelectedElements(
-      elements,
+      opts?.elements ??
+        (cacheIdx === 0 ? this.nonDeletedElementsMap : this.nonDeletedElements),
       { selectedElementIds: opts.selectedElementIds },
       opts,
     );
@@ -222,7 +228,7 @@ export class Scene {
     if (opts?.elements == null) {
       this.selectedElementsCache.selectedElementIds = opts.selectedElementIds;
       this.selectedElementsCache.elements = this.nonDeletedElements;
-      this.selectedElementsCache.cache.set(hash, selectedElements);
+      this.selectedElementsCache.cache[cacheIdx] = selectedElements;
     }
 
     return selectedElements;
@@ -346,13 +352,19 @@ export class Scene {
   destroy() {
     this.elements = [];
     this.nonDeletedElements = [];
+    this.nonDeletedElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+      new Map(),
+    );
     this.nonDeletedFramesLikes = [];
     this.nonDeletedIframeLikes = [];
     this.frames = [];
     this.elementsMap.clear();
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
-    this.selectedElementsCache.cache.clear();
+    this.selectedElementsCache.cache[0] = null;
+    this.selectedElementsCache.cache[1] = null;
+    this.selectedElementsCache.cache[2] = null;
+    this.selectedElementsCache.cache[3] = null;
 
     // done not for memory leaks, but to guard against possible late fires
     // (I guess?)

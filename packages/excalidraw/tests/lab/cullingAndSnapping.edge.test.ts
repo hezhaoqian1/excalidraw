@@ -48,6 +48,7 @@ import type { Mutable } from "@excalidraw/common/utility-types";
 import type {
   ElementsMap,
   ExcalidrawArrowElement,
+  ExcalidrawElement,
   ExcalidrawEllipseElement,
   ExcalidrawFrameElement,
   ExcalidrawFreeDrawElement,
@@ -6273,6 +6274,313 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(v3.map((el) => el.id)).toEqual([rectB.id]);
       } finally {
         inViewportSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("13. Drag Shot 6b — Fast getSelectedElements, Bitmask Scene Cache & Hot UI Panel Routing", () => {
+    it("getSelectedElements uses O(1) Map.get for single selection and matches full semantics across empty, deleted, bound-text, frame-children, and multi-select cases", async () => {
+      const ElementModule = await import("@excalidraw/element");
+      const { getSelectedElements, showSelectedShapeActions } = ElementModule;
+
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+      });
+      const childA = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 60,
+        frameId: frame.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const childAText = newTextElement({
+        x: 30,
+        y: 35,
+        text: "childA",
+        width: 50,
+        height: 20,
+        containerId: childA.id,
+        frameId: frame.id,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      childA.boundElements = [{ id: childAText.id, type: "text" }];
+
+      const childB = newElement({
+        type: "rectangle",
+        x: 140,
+        y: 20,
+        width: 80,
+        height: 60,
+        frameId: frame.id,
+      });
+      const deletedRect = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 40,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      deletedRect.isDeleted = true;
+      const solo = newElement({
+        type: "rectangle",
+        x: 600,
+        y: 100,
+        width: 60,
+        height: 60,
+      });
+
+      const arr: ExcalidrawElement[] = [
+        childA,
+        childAText,
+        childB,
+        frame,
+        deletedRect,
+        solo,
+      ];
+      const map = arrayToMap(arr);
+
+      // 1. Empty / falsy selectedElementIds -> O(1) [] without iterating Map
+      const valuesSpy = vi.spyOn(map, "values");
+      expect(getSelectedElements(map, { selectedElementIds: {} })).toEqual([]);
+      expect(
+        getSelectedElements(map, {
+          selectedElementIds: { [solo.id]: false as unknown as true },
+        }),
+      ).toEqual([]);
+      expect(valuesSpy).not.toHaveBeenCalled();
+
+      // 2. Single-selected on Map (default opts) -> O(1) Map.get, 0 map.values() calls
+      expect(
+        getSelectedElements(map, { selectedElementIds: { [solo.id]: true } }),
+      ).toEqual([solo]);
+      expect(valuesSpy).not.toHaveBeenCalled();
+
+      // 3. Single-selected deleted element on Map & Array logs invariant error and skips it
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(
+          getSelectedElements(map, {
+            selectedElementIds: { [deletedRect.id]: true },
+          }),
+        ).toEqual([]);
+        expect(errSpy).toHaveBeenCalledTimes(1);
+        expect(valuesSpy).not.toHaveBeenCalled();
+
+        expect(
+          getSelectedElements(arr, {
+            selectedElementIds: { [deletedRect.id]: true },
+          }),
+        ).toEqual([]);
+        expect(errSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        errSpy.mockRestore();
+      }
+      valuesSpy.mockRestore();
+
+      // 4. includeBoundTextElement on single & multi selection across Map & Array
+      expect(
+        getSelectedElements(
+          map,
+          { selectedElementIds: { [childA.id]: true } },
+          { includeBoundTextElement: true },
+        ).map((el) => el.id),
+      ).toEqual([childA.id, childAText.id]);
+      expect(
+        getSelectedElements(
+          arr,
+          { selectedElementIds: { [childA.id]: true } },
+          { includeBoundTextElement: true },
+        ).map((el) => el.id),
+      ).toEqual([childA.id, childAText.id]);
+
+      // 5. includeElementsInFrames preserves frame children before frame & deduplicates
+      const withFrameMap = getSelectedElements(
+        map,
+        { selectedElementIds: { [frame.id]: true, [childA.id]: true } },
+        { includeElementsInFrames: true },
+      ).map((el) => el.id);
+      const withFrameArr = getSelectedElements(
+        arr,
+        { selectedElementIds: { [frame.id]: true, [childA.id]: true } },
+        { includeElementsInFrames: true },
+      ).map((el) => el.id);
+      expect(withFrameMap).toEqual([
+        childA.id,
+        childAText.id,
+        childB.id,
+        frame.id,
+      ]);
+      expect(withFrameArr).toEqual(withFrameMap);
+
+      // 6. showSelectedShapeActions parity
+      const nonDeleted = arr.filter(
+        (el): el is NonDeletedExcalidrawElement => !el.isDeleted,
+      );
+      expect(
+        showSelectedShapeActions(
+          createAppState({ selectedElementIds: {} }),
+          nonDeleted,
+        ),
+      ).toBe(false);
+      expect(
+        showSelectedShapeActions(
+          createAppState({ selectedElementIds: { [deletedRect.id]: true } }),
+          nonDeleted,
+        ),
+      ).toBe(false);
+      expect(
+        showSelectedShapeActions(
+          createAppState({ selectedElementIds: { [solo.id]: true } }),
+          nonDeleted,
+        ),
+      ).toBe(true);
+    });
+
+    it("Scene.getSelectedElements caches all 4 bitmask option combinations independently and preserves custom-elements isolation", () => {
+      const scene = new Scene();
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+      });
+      const box = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: frame.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const boxLabel = newTextElement({
+        x: 30,
+        y: 30,
+        text: "lbl",
+        width: 40,
+        height: 20,
+        containerId: box.id,
+        frameId: frame.id,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      box.boundElements = [{ id: boxLabel.id, type: "text" }];
+      const outside = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 50,
+        width: 60,
+        height: 40,
+      });
+
+      scene.replaceAllElements([box, boxLabel, frame, outside]);
+
+      const selectedIds = {
+        [frame.id]: true as const,
+        [box.id]: true as const,
+      };
+
+      const m0 = scene.getSelectedElements({ selectedElementIds: selectedIds });
+      const m1 = scene.getSelectedElements({
+        selectedElementIds: selectedIds,
+        includeBoundTextElement: true,
+      });
+      const m2 = scene.getSelectedElements({
+        selectedElementIds: selectedIds,
+        includeElementsInFrames: true,
+      });
+      const m3 = scene.getSelectedElements({
+        selectedElementIds: selectedIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      });
+
+      expect(m0.map((el) => el.id)).toEqual([box.id, frame.id]);
+      expect(m1.map((el) => el.id)).toEqual([box.id, boxLabel.id, frame.id]);
+      expect(m2.map((el) => el.id)).toEqual([box.id, boxLabel.id, frame.id]);
+      expect(m3.map((el) => el.id)).toEqual([box.id, boxLabel.id, frame.id]);
+
+      // All 4 bitmask slots stay cached independently (exact reference hits)
+      expect(
+        scene.getSelectedElements({ selectedElementIds: selectedIds }),
+      ).toBe(m0);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selectedIds,
+          includeBoundTextElement: true,
+        }),
+      ).toBe(m1);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selectedIds,
+          includeElementsInFrames: true,
+        }),
+      ).toBe(m2);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selectedIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        }),
+      ).toBe(m3);
+
+      // Custom elements argument neither hits nor pollutes scene cache
+      const customRes = scene.getSelectedElements({
+        selectedElementIds: selectedIds,
+        elements: [outside],
+      });
+      expect(customRes).toEqual([]);
+      expect(
+        scene.getSelectedElements({ selectedElementIds: selectedIds }),
+      ).toBe(m0);
+
+      // New selectedElementIds reference invalidates all 4 slots
+      const nextSelectedIds = { [outside.id]: true as const };
+      expect(
+        scene.getSelectedElements({ selectedElementIds: nextSelectedIds }),
+      ).toEqual([outside]);
+
+      // destroy() clears all cached slots cleanly
+      scene.destroy();
+      expect(
+        scene.getSelectedElements({ selectedElementIds: nextSelectedIds }),
+      ).toEqual([]);
+    });
+
+    it("resolveColorTarget produces identical targets with and without precomputed elementsMap and selectedElements", async () => {
+      const { resolveColorTarget } = await import("../../actions/colorTargets");
+      const scene = new Scene();
+      const rect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 80,
+        height: 60,
+      });
+      const label = newTextElement({
+        x: 20,
+        y: 25,
+        text: "hello",
+        width: 40,
+        height: 20,
+        containerId: rect.id,
+      });
+      scene.replaceAllElements([rect, label]);
+      const allEls = scene.getElementsIncludingDeleted();
+      const appState = createAppState({
+        selectedElementIds: { [rect.id]: true },
+      });
+
+      for (const prop of ["strokeColor", "backgroundColor"] as const) {
+        const baseline = resolveColorTarget(appState, allEls, prop);
+        const fast = resolveColorTarget(appState, allEls, prop, {
+          elementsMap: scene.getElementsMapIncludingDeleted(),
+          selectedElements: scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+            includeBoundTextElement: prop === "strokeColor",
+          }),
+        });
+        expect(fast).toEqual(baseline);
       }
     });
   });

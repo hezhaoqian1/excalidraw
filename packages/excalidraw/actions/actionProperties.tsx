@@ -244,7 +244,10 @@ export const getFormValue = function <T extends Primitive>(
   defaultValue: T | ((isSomeElementSelected: boolean) => T),
 ): T {
   const editingTextElement = app.state.editingTextElement;
-  const nonDeletedElements = getNonDeletedElements(elements);
+  const nonDeletedElements =
+    elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements);
 
   let ret: T | null = null;
 
@@ -415,7 +418,22 @@ export const actionChangeStrokeColor = register<
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const { stylesPanelMode } = getStylesPanelInfo(app);
-    const target = resolveColorTarget(appState, elements, "strokeColor");
+    const isSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const target = resolveColorTarget(
+      appState,
+      elements,
+      "strokeColor",
+      isSceneElements
+        ? {
+            elementsMap: app.scene.getElementsMapIncludingDeleted(),
+            selectedElements: app.scene.getSelectedElements({
+              selectedElementIds: appState.selectedElementIds,
+              includeBoundTextElement: true,
+            }),
+          }
+        : undefined,
+    );
     // a note has no stroke: its "stroke" is the ink of its text and footer
     const label =
       target.kind === "sticky" ? t("labels.textColor") : t("labels.stroke");
@@ -528,7 +546,22 @@ export const actionChangeBackgroundColor = register<
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const { stylesPanelMode } = getStylesPanelInfo(app);
-    const target = resolveColorTarget(appState, elements, "backgroundColor");
+    const isSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const target = resolveColorTarget(
+      appState,
+      elements,
+      "backgroundColor",
+      isSceneElements
+        ? {
+            elementsMap: app.scene.getElementsMapIncludingDeleted(),
+            selectedElements: app.scene.getSelectedElements({
+              selectedElementIds: appState.selectedElementIds,
+              includeBoundTextElement: false,
+            }),
+          }
+        : undefined,
+    );
     // while editing a note's label the picker shows and sets the note's fill
     const elementsMap = app.scene.getNonDeletedElementsMap();
 
@@ -637,7 +670,10 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
     };
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
-    const selectedElements = getSelectedElements(elements, appState);
+    const selectedElements =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elements, appState);
     const selectedFillStyleElements = selectedElements.filter((element) =>
       hasFillStyle(element.type),
     );
@@ -1798,10 +1834,15 @@ export const actionChangeRoundness = register<"sharp" | "round">({
     };
   },
   PanelComponent: ({ elements, appState, updateData, app, renderAction }) => {
-    const targetElements = getTargetElements(
-      getNonDeletedElements(elements),
-      appState,
-    );
+    const targetElements =
+      !appState.editingTextElement &&
+      !(appState.newElement && appState.activeTool.type !== "autoshape") &&
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+            includeBoundTextElement: true,
+          })
+        : getTargetElements(getNonDeletedElements(elements), appState);
 
     const hasLegacyRoundness = targetElements.some(
       (el) => el.roundness?.type === ROUNDNESS.LEGACY,

@@ -137,11 +137,19 @@ export const isSomeElementSelected = (function () {
       return isSelected;
     }
 
-    isSelected = elements.some(
-      (element) => appState.selectedElementIds[element.id],
-    );
+    const selectedIds = appState.selectedElementIds;
+    let hasAnySelectedId = false;
+    for (const id in selectedIds) {
+      if (selectedIds[id]) {
+        hasAnySelectedId = true;
+        break;
+      }
+    }
+
+    isSelected =
+      hasAnySelectedId && elements.some((element) => selectedIds[element.id]);
     lastElements = elements;
-    lastSelectedElementIds = appState.selectedElementIds;
+    lastSelectedElementIds = selectedIds;
 
     return isSelected;
   };
@@ -163,45 +171,136 @@ export const getSelectedElements = (
     includeElementsInFrames?: boolean;
   },
 ) => {
-  const addedElements = new Set<ExcalidrawElement["id"]>();
+  const selectedIds = appState.selectedElementIds;
+  let singleSelectedId: ExcalidrawElement["id"] | null = null;
+  let selectedCount = 0;
+  for (const id in selectedIds) {
+    if (selectedIds[id]) {
+      selectedCount++;
+      if (selectedCount === 1) {
+        singleSelectedId = id;
+      } else {
+        singleSelectedId = null;
+        break;
+      }
+    }
+  }
+  if (selectedCount === 0) {
+    return [];
+  }
+
+  const includeBoundTextElement = Boolean(opts?.includeBoundTextElement);
+  const includeElementsInFrames = Boolean(opts?.includeElementsInFrames);
+
+  if (
+    singleSelectedId !== null &&
+    !includeBoundTextElement &&
+    !includeElementsInFrames &&
+    elements instanceof Map
+  ) {
+    const element = elements.get(singleSelectedId);
+    if (!element) {
+      return [];
+    }
+    if (isNonDeletedElement(element)) {
+      return [element as NonDeletedExcalidrawElement];
+    }
+    console.error(
+      "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
+    );
+    return [];
+  }
+
+  const addedElements = includeElementsInFrames
+    ? new Set<ExcalidrawElement["id"]>()
+    : null;
   // selection can only contain non-deleted elements
   const selectedElements: NonDeletedExcalidrawElement[] = [];
-  for (const element of elements.values()) {
-    if (appState.selectedElementIds[element.id]) {
-      if (isNonDeletedElement(element)) {
-        selectedElements.push(element as NonDeletedExcalidrawElement);
-        addedElements.add(element.id);
-      } else {
-        console.error(
-          "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
-        );
+
+  if (Array.isArray(elements)) {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      if (
+        singleSelectedId !== null
+          ? element.id === singleSelectedId
+          : selectedIds[element.id]
+      ) {
+        if (isNonDeletedElement(element)) {
+          selectedElements.push(element as NonDeletedExcalidrawElement);
+          if (addedElements) {
+            addedElements.add(element.id);
+          }
+        } else {
+          console.error(
+            "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
+          );
+        }
+        continue;
       }
-      continue;
+      if (
+        includeBoundTextElement &&
+        isBoundToContainer(element) &&
+        isNonDeletedElement(element) &&
+        (singleSelectedId !== null
+          ? element.containerId === singleSelectedId
+          : selectedIds[element.containerId])
+      ) {
+        selectedElements.push(element as NonDeletedExcalidrawElement);
+        if (addedElements) {
+          addedElements.add(element.id);
+        }
+      }
     }
-    if (
-      opts?.includeBoundTextElement &&
-      isBoundToContainer(element) &&
-      isNonDeletedElement(element) &&
-      appState.selectedElementIds[element?.containerId]
-    ) {
-      selectedElements.push(element as NonDeletedExcalidrawElement);
-      addedElements.add(element.id);
-      continue;
+  } else {
+    for (const element of elements.values()) {
+      if (
+        singleSelectedId !== null
+          ? element.id === singleSelectedId
+          : selectedIds[element.id]
+      ) {
+        if (isNonDeletedElement(element)) {
+          selectedElements.push(element as NonDeletedExcalidrawElement);
+          if (addedElements) {
+            addedElements.add(element.id);
+          }
+        } else {
+          console.error(
+            "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
+          );
+        }
+        continue;
+      }
+      if (
+        includeBoundTextElement &&
+        isBoundToContainer(element) &&
+        isNonDeletedElement(element) &&
+        (singleSelectedId !== null
+          ? element.containerId === singleSelectedId
+          : selectedIds[element.containerId])
+      ) {
+        selectedElements.push(element as NonDeletedExcalidrawElement);
+        if (addedElements) {
+          addedElements.add(element.id);
+        }
+      }
     }
   }
 
-  if (opts?.includeElementsInFrames) {
+  if (includeElementsInFrames && selectedElements.length > 0 && addedElements) {
     const elementsToInclude: NonDeletedExcalidrawElement[] = [];
-    selectedElements.forEach((element) => {
+    for (let i = 0, len = selectedElements.length; i < len; i++) {
+      const element = selectedElements[i];
       if (isFrameLikeElement(element)) {
-        getFrameChildren(elements, element.id).forEach(
-          (e) =>
-            !addedElements.has(e.id) &&
-            elementsToInclude.push(e as NonDeletedExcalidrawElement),
-        );
+        const frameChildren = getFrameChildren(elements, element.id);
+        for (let j = 0, childLen = frameChildren.length; j < childLen; j++) {
+          const child = frameChildren[j];
+          if (!addedElements.has(child.id)) {
+            elementsToInclude.push(child as NonDeletedExcalidrawElement);
+          }
+        }
       }
       elementsToInclude.push(element);
-    });
+    }
 
     return elementsToInclude;
   }

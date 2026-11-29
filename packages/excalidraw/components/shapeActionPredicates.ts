@@ -163,9 +163,10 @@ export const getShapeActionPredicates = (
       (activeToolType !== "freedraw" &&
         activeToolType !== "autoshape" &&
         !targetElements.some((element) => element.type === "freedraw")) ||
-      getSelectedElements(elementsMap, appState).some(
-        (element) => element.type === "freedraw",
-      ),
+      (elementsMap === app.scene.getNonDeletedElementsMap()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elementsMap, appState)
+      ).some((element) => element.type === "freedraw"),
     align:
       !isSingleElementBoundContainer && alignActionsPredicate(appState, app),
     distribute: targetElements.length > 2,

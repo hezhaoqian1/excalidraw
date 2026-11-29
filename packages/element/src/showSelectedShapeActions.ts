@@ -1,8 +1,29 @@
 import type { UIAppState } from "@excalidraw/excalidraw/types";
 
-import { getSelectedElements } from "./selection";
-
 import type { NonDeletedExcalidrawElement } from "./types";
+
+const hasSelectedNonDeletedElement = (
+  elements: readonly NonDeletedExcalidrawElement[],
+  selectedElementIds: UIAppState["selectedElementIds"],
+): boolean => {
+  let hasAnySelectedId = false;
+  for (const id in selectedElementIds) {
+    if (selectedElementIds[id]) {
+      hasAnySelectedId = true;
+      break;
+    }
+  }
+  if (!hasAnySelectedId) {
+    return false;
+  }
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    if (selectedElementIds[element.id] && !element.isDeleted) {
+      return true;
+    }
+  }
+  return false;
+};
 
 export const showSelectedShapeActions = (
   appState: UIAppState,
@@ -18,5 +39,5 @@ export const showSelectedShapeActions = (
             appState.activeTool.type !== "eraser" &&
             appState.activeTool.type !== "hand" &&
             appState.activeTool.type !== "laser"))) ||
-        getSelectedElements(elements, appState).length),
+        hasSelectedNonDeletedElement(elements, appState.selectedElementIds)),
   );

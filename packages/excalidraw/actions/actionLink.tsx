@@ -38,20 +38,28 @@ export const actionLink = register({
   },
   trackEvent: { category: "hyperlink", action: "click" },
   keyTest: (event) => event[KEYS.CTRL_OR_CMD] && event.key === KEYS.K,
-  predicate: (elements, appState) => {
-    const selectedElements = getSelectedElements(elements, appState);
+  predicate: (elements, appState, _, app) => {
+    const selectedElements =
+      app && elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elements, appState);
     return selectedElements.length === 1;
   },
-  PanelComponent: ({ elements, appState, updateData }) => {
-    const selectedElements = getSelectedElements(elements, appState);
+  PanelComponent: ({ elements, appState, updateData, app }) => {
+    const isSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+    const nonDeletedElements = isSceneElements
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements);
 
     return (
       <IconButton
         type="toggle"
         icon={LinkIcon}
-        aria-label={t(
-          getContextMenuLabel(getNonDeletedElements(elements), appState),
-        )}
+        aria-label={t(getContextMenuLabel(nonDeletedElements, appState))}
         title={`${
           isEmbeddableElement(elements[0])
             ? t("labels.link.labelEmbed")

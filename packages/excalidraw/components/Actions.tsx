@@ -136,6 +136,24 @@ const AlignFieldset = ({
  * Full styles panel: the wide, always-expanded layout used on desktop when the
  * UI is in "full" mode.
  */
+const getTargetElementsForPanel = (
+  elementsMap: NonDeletedElementsMap | NonDeletedSceneElementsMap,
+  appState: UIAppState,
+  app: AppClassProperties,
+) => {
+  if (
+    !appState.editingTextElement &&
+    !(appState.newElement && appState.activeTool.type !== "autoshape") &&
+    elementsMap === app.scene.getNonDeletedElementsMap()
+  ) {
+    return app.scene.getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+      includeBoundTextElement: true,
+    });
+  }
+  return getTargetElements(elementsMap, appState);
+};
+
 export const SelectedShapeActions = ({
   appState,
   elementsMap,
@@ -147,7 +165,7 @@ export const SelectedShapeActions = ({
   renderAction: ActionManager["renderAction"];
   app: AppClassProperties;
 }) => {
-  const targetElements = getTargetElements(elementsMap, appState);
+  const targetElements = getTargetElementsForPanel(elementsMap, appState, app);
   const predicates = getShapeActionPredicates(
     appState,
     targetElements,
@@ -625,7 +643,7 @@ export const CompactShapeActions = ({
   app: AppClassProperties;
   setAppState: React.Component<any, AppState>["setState"];
 }) => {
-  const targetElements = getTargetElements(elementsMap, appState);
+  const targetElements = getTargetElementsForPanel(elementsMap, appState, app);
   const predicates = getShapeActionPredicates(
     appState,
     targetElements,
@@ -744,7 +762,7 @@ export const MobileShapeActions = ({
   app: AppClassProperties;
   setAppState: React.Component<any, AppState>["setState"];
 }) => {
-  const targetElements = getTargetElements(elementsMap, appState);
+  const targetElements = getTargetElementsForPanel(elementsMap, appState, app);
   const predicates = getShapeActionPredicates(
     appState,
     targetElements,
