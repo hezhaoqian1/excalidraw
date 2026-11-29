@@ -1,11 +1,17 @@
-import { syncInvalidIndices } from "@excalidraw/element";
+import {
+  syncInvalidIndices,
+  validateFractionalIndices,
+} from "@excalidraw/element";
 
 import { randomInteger, cloneJSON } from "@excalidraw/common";
 
 import type {
+  ExcalidrawArrowElement,
   ExcalidrawElement,
+  ExcalidrawTextElement,
   OrderedExcalidrawElement,
 } from "@excalidraw/element/types";
+import type { Radians } from "@excalidraw/math";
 
 import {
   reconcileElements,
@@ -589,13 +595,12 @@ describe("elements reconciliation", () => {
       const remoteChild = makeOrderedElement("C1", 4, 21, "a1", {
         frameId: "F1",
       }) as RemoteExcalidrawElement;
-      const localBox = makeOrderedElement("B1", 1, 12, "a2");
-      const remoteBox = makeOrderedElement(
-        "B1",
-        4,
-        22,
-        "a2",
-      ) as RemoteExcalidrawElement;
+      const localBox = makeOrderedElement("B1", 1, 12, "a2", {
+        boundElements: [{ id: "T1", type: "text" }],
+      });
+      const remoteBox = makeOrderedElement("B1", 4, 22, "a2", {
+        boundElements: [{ id: "T1", type: "text" }],
+      }) as RemoteExcalidrawElement;
       const localBoxLabel = makeOrderedElement("T1", 1, 13, "a3", {
         containerId: "B1",
       });
@@ -797,6 +802,821 @@ describe("elements reconciliation", () => {
           bothBadRemote,
         ),
       ).toBe(true);
+    });
+  });
+
+  describe("post-merge bound-text z-order and relational integrity repair", () => {
+    const emptyState = {} as AppState;
+
+    const makeElement = (
+      id: string,
+      version: number,
+      versionNonce: number,
+      index: string,
+      extra?: Partial<OrderedExcalidrawElement> & {
+        containerId?: string | null;
+        baseFontSize?: number | null;
+        startBinding?: ExcalidrawArrowElement["startBinding"];
+        endBinding?: ExcalidrawArrowElement["endBinding"];
+      },
+    ): OrderedExcalidrawElement =>
+      ({
+        id,
+        type: extra?.containerId ? "text" : "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        angle: 0 as Radians,
+        strokeColor: "#1e1e1e",
+        backgroundColor: "transparent",
+        fillStyle: "solid",
+        strokeWidth: 2,
+        strokeStyle: "solid",
+        roughness: 1,
+        opacity: 100,
+        groupIds: [],
+        frameId: null,
+        index,
+        roundness: null,
+        seed: 1,
+        version,
+        versionNonce,
+        isDeleted: false,
+        boundElements: null,
+        updated: 1,
+        link: null,
+        locked: false,
+        ...extra,
+      } as unknown as OrderedExcalidrawElement);
+
+    const makeArrowBinding = (elementId: string) => ({
+      elementId,
+      focus: 0,
+      gap: 4,
+      fixedPoint: [0.5, 0.5] as [number, number],
+      mode: "orbit" as const,
+    });
+
+    it("repairs buried and separated live bound texts without cascading unrelated indices or mutating inputs", () => {
+      // Case 1: buried text (Peer A moved container R to front at "a3", Peer B edited T at old "a1")
+      const rectLocal = makeElement("R", 3, 10, "a3", {
+        boundElements: [{ id: "T", type: "text" }],
+      });
+      const textLocal = makeElement("T", 2, 11, "a4", { containerId: "R" });
+      const sibling = makeElement("S", 1, 12, "a2");
+
+      const rectRemote = makeElement("R", 1, 20, "a0", {
+        boundElements: [{ id: "T", type: "text" }],
+      }) as RemoteExcalidrawElement;
+      const textRemote = makeElement("T", 4, 21, "a1", {
+        containerId: "R",
+      }) as RemoteExcalidrawElement;
+
+      const buriedReconciled = reconcileElements(
+        [sibling, rectLocal, textLocal],
+        [rectRemote, textRemote, sibling as RemoteExcalidrawElement],
+        emptyState,
+      );
+
+      expect(buriedReconciled.map((e) => e.id)).toEqual(["S", "R", "T"]);
+      expect(buriedReconciled.find((e) => e.id === "S")?.index).toBe("a2");
+      expect(buriedReconciled.find((e) => e.id === "R")?.index).toBe("a3");
+      expect(buriedReconciled.find((e) => e.id === "R")).toBe(rectLocal);
+      expect(buriedReconciled.find((e) => e.id === "S")).toBe(sibling);
+      // Caller input textRemote was NOT mutated in place
+      expect(textRemote.index).toBe("a1");
+      expect(() =>
+        validateFractionalIndices(buriedReconciled, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+
+      // Case 2: separated text AFTER container ([R("a0"), S("a2"), T("a4")]) plus unrelated duplicate indices [A("a5"), B("a5")]
+      // Must NOT cascade S("a2") even while resolving duplicate A/B in the same pass
+      const rSep = makeElement("R", 2, 10, "a0", {
+        boundElements: [{ id: "T", type: "text" }],
+      });
+      const sSep = makeElement("S", 1, 11, "a2");
+      const tSep = makeElement("T", 3, 12, "a4", { containerId: "R" });
+      const dupA = makeElement("A", 1, 13, "a5");
+      const dupB = makeElement("B", 1, 14, "a5");
+
+      const sepReconciled = reconcileElements(
+        [rSep, sSep, dupA],
+        [tSep, dupB] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+
+      expect(sepReconciled.map((e) => e.id)).toEqual(["R", "T", "S", "A", "B"]);
+      expect(sepReconciled.find((e) => e.id === "R")?.index).toBe("a0");
+      expect(sepReconciled.find((e) => e.id === "S")?.index).toBe("a2");
+      expect(sepReconciled.find((e) => e.id === "S")).toBe(sSep);
+      expect(tSep.index).toBe("a4");
+      expect(() =>
+        validateFractionalIndices(sepReconciled, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+
+      // Case 3: arrow bound label before arrow gets relocated after arrow with angle reset to 0
+      const arrowLabel = makeElement("AT", 2, 10, "a0", {
+        containerId: "AR",
+        angle: 0.7 as Radians,
+      });
+      const arrow = makeElement("AR", 2, 11, "a2", {
+        type: "arrow",
+        angle: 0.7 as Radians,
+        boundElements: [{ id: "AT", type: "text" }],
+      });
+      const arrowReconciled = reconcileElements(
+        [arrow],
+        [arrowLabel as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(arrowReconciled.map((e) => e.id)).toEqual(["AR", "AT"]);
+      expect(arrowReconciled[1].angle).toBe(0);
+      expect(arrowLabel.angle).toBe(0.7);
+      expect(() =>
+        validateFractionalIndices(arrowReconciled, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+
+      // Case 4: deleted tombstone container listing live text must NOT hijack live text from its new live container
+      const deletedContainer = makeElement("C_DEL", 2, 10, "a0", {
+        isDeleted: true,
+        boundElements: [{ id: "T_LIVE", type: "text" }],
+      });
+      const liveContainer = makeElement("C_NEW", 2, 11, "a3", {
+        boundElements: [{ id: "T_LIVE", type: "text" }],
+      });
+      const liveText = makeElement("T_LIVE", 3, 12, "a1", {
+        containerId: "C_NEW",
+      });
+
+      const tombstoneOrderReconciled = reconcileElements(
+        [deletedContainer, liveText],
+        [liveContainer as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(tombstoneOrderReconciled.map((e) => e.id)).toEqual([
+        "C_DEL",
+        "C_NEW",
+        "T_LIVE",
+      ]);
+      // Deleted tombstone container keeps its original reference & boundElements untouched for undo
+      expect(tombstoneOrderReconciled[0]).toBe(deletedContainer);
+      expect(tombstoneOrderReconciled[0].boundElements).toEqual([
+        { id: "T_LIVE", type: "text" },
+      ]);
+      expect(() =>
+        validateFractionalIndices(tombstoneOrderReconciled, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    });
+
+    it("detaches orphaned live bound text on deleted containers while preserving tombstones for undo", () => {
+      // Peer A deletes sticky note + label (v2); Peer B edits label (v3)
+      const deletedNote = makeElement("N1", 2, 10, "a0", {
+        type: "stickynote",
+        isDeleted: true,
+        boundElements: [{ id: "L1", type: "text" }],
+      });
+      const deletedLabel = makeElement("L1", 2, 11, "a1", {
+        containerId: "N1",
+        baseFontSize: 20,
+        isDeleted: true,
+      });
+      const liveEditedLabel = makeElement("L1", 3, 21, "a1", {
+        containerId: "N1",
+        baseFontSize: 20,
+        isDeleted: false,
+      });
+
+      const peerA = reconcileElements(
+        [deletedNote, deletedLabel],
+        [liveEditedLabel as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const peerB = reconcileElements(
+        [liveEditedLabel],
+        [deletedNote, deletedLabel] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+
+      for (const reconciled of [peerA, peerB]) {
+        const note = reconciled.find((e) => e.id === "N1")!;
+        const label = reconciled.find(
+          (e) => e.id === "L1",
+        ) as ExcalidrawTextElement;
+        expect(note.isDeleted).toBe(true);
+        // Tombstone container stays intact for undo
+        expect(note.boundElements).toEqual([{ id: "L1", type: "text" }]);
+        // Live orphaned text is unbound & sticky baseFontSize cleared
+        expect(label.isDeleted).toBe(false);
+        expect(label.containerId).toBeNull();
+        expect(label.baseFontSize).toBeNull();
+        expect(label.version).toBe(3);
+        expect(label.versionNonce).toBe(21);
+      }
+      expect(peerA).toEqual(peerB);
+      // Input not mutated
+      expect(
+        (liveEditedLabel as unknown as ExcalidrawTextElement).containerId,
+      ).toBe("N1");
+
+      // Both deleted tombstones remain completely untouched (zero clones)
+      const bothDeleted = reconcileElements(
+        [deletedNote, deletedLabel],
+        [],
+        emptyState,
+      );
+      expect(bothDeleted[0]).toBe(deletedNote);
+      expect(bothDeleted[1]).toBe(deletedLabel);
+      expect(
+        (bothDeleted[1] as unknown as ExcalidrawTextElement).containerId,
+      ).toBe("N1");
+    });
+
+    it("repairs half-bound text and deterministically resolves concurrent 2-text conflicts symmetrically", () => {
+      // 1. Unbound text (containerId: null) + restyled container carrying stale boundElements: [T] -> drop T from container
+      const staleContainer = makeElement("C1", 3, 10, "a0", {
+        boundElements: [{ id: "T1", type: "text" }],
+      });
+      const unboundText = makeElement("T1", 2, 11, "a1", {
+        type: "text",
+        containerId: null,
+      });
+      const unboundArrow = makeElement("A1", 2, 12, "a2", {
+        type: "arrow",
+        endBinding: makeArrowBinding("T1"),
+      });
+
+      const dropStaleA = reconcileElements(
+        [staleContainer],
+        [unboundText, unboundArrow] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const dropStaleB = reconcileElements(
+        [unboundText, unboundArrow],
+        [staleContainer as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(dropStaleA).toEqual(dropStaleB);
+      expect(dropStaleA.find((e) => e.id === "C1")?.boundElements).toEqual([]);
+      expect(
+        (
+          dropStaleA.find(
+            (e) => e.id === "T1",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBeNull();
+      // Arrow bound to the unbound text remains valid and synced
+      expect(dropStaleA.find((e) => e.id === "T1")?.boundElements).toEqual([
+        { id: "A1", type: "arrow" },
+      ]);
+      expect(
+        (
+          dropStaleA.find(
+            (e) => e.id === "A1",
+          ) as unknown as ExcalidrawArrowElement
+        ).endBinding?.elementId,
+      ).toBe("T1");
+
+      // 2. Live text claiming containerId + restyled container missing T -> adds T to container.boundElements
+      const restyledContainer = makeElement("C2", 3, 10, "a0", {
+        angle: 0.5 as Radians,
+        boundElements: [],
+      });
+      const claimingText = makeElement("T2", 2, 11, "a1", {
+        containerId: "C2",
+        angle: 0 as Radians,
+      });
+      const addMissingA = reconcileElements(
+        [restyledContainer],
+        [claimingText as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const addMissingB = reconcileElements(
+        [claimingText],
+        [restyledContainer as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(addMissingA).toEqual(addMissingB);
+      expect(addMissingA.find((e) => e.id === "C2")?.boundElements).toEqual([
+        { id: "T2", type: "text" },
+      ]);
+      expect(addMissingA.find((e) => e.id === "T2")?.angle).toBe(0.5);
+
+      // 3. Concurrent 2-text bind to same container: pure associative priority
+      //    (valid > version > lower versionNonce > id) independent of container.boundElements
+      const cPeerA = makeElement("C3", 2, 10, "a0", {
+        boundElements: [{ id: "T_A", type: "text" }],
+      });
+      const tPeerA = makeElement("T_A", 1, 11, "a1", { containerId: "C3" });
+      const cPeerB = makeElement("C3", 2, 20, "a0", {
+        boundElements: [{ id: "T_B", type: "text" }],
+      });
+      const tPeerB = makeElement("T_B", 1, 21, "a2", { containerId: "C3" });
+
+      // Same version (1), T_A has lower nonce (11 < 21) -> T_A wins identically on both peers
+      const twoTextA = reconcileElements(
+        [cPeerA, tPeerA],
+        [cPeerB, tPeerB] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const twoTextB = reconcileElements(
+        [cPeerB, tPeerB],
+        [cPeerA, tPeerA] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(twoTextA).toEqual(twoTextB);
+      expect(twoTextA.find((e) => e.id === "C3")?.boundElements).toEqual([
+        { id: "T_A", type: "text" },
+      ]);
+      expect(
+        (
+          twoTextA.find(
+            (e) => e.id === "T_A",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBe("C3");
+      expect(
+        (
+          twoTextA.find(
+            (e) => e.id === "T_B",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBeNull();
+
+      // 4. 3-peer associativity for 2-text conflict (reconcile(reconcile(A, C), B) === reconcile(reconcile(B, C), A))
+      //    Even though Peer A's container initially lists T_A and Peer C restyles C to v3,
+      //    T_B (v5) MUST win identically regardless of 3-peer arrival order (no permanent split-brain).
+      const c3PeerA = makeElement("C4", 2, 10, "a0", {
+        boundElements: [{ id: "T_A4", type: "text" }],
+      });
+      const t3PeerA = makeElement("T_A4", 1, 11, "a1", { containerId: "C4" });
+      const c3PeerB = makeElement("C4", 2, 20, "a0", {
+        boundElements: [{ id: "T_B4", type: "text" }],
+      });
+      const t3PeerB = makeElement("T_B4", 5, 21, "a2", { containerId: "C4" });
+      const c3PeerC = makeElement("C4", 3, 30, "a0", { boundElements: [] });
+
+      const peerAState = [c3PeerA, t3PeerA];
+      const peerBState = [c3PeerB, t3PeerB];
+      const peerCState = [c3PeerC];
+
+      const acThenB = reconcileElements(
+        reconcileElements(
+          cloneJSON(peerAState),
+          cloneJSON(peerCState) as RemoteExcalidrawElement[],
+          emptyState,
+        ),
+        cloneJSON(peerBState) as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const bcThenA = reconcileElements(
+        reconcileElements(
+          cloneJSON(peerBState),
+          cloneJSON(peerCState) as RemoteExcalidrawElement[],
+          emptyState,
+        ),
+        cloneJSON(peerAState) as RemoteExcalidrawElement[],
+        emptyState,
+      );
+
+      expect(acThenB.map((e) => e.id)).toEqual(["C4", "T_B4", "T_A4"]);
+      expect(bcThenA.map((e) => e.id)).toEqual(["C4", "T_B4", "T_A4"]);
+      expect(acThenB.find((e) => e.id === "C4")?.boundElements).toEqual([
+        { id: "T_B4", type: "text" },
+      ]);
+      expect(bcThenA.find((e) => e.id === "C4")?.boundElements).toEqual([
+        { id: "T_B4", type: "text" },
+      ]);
+      expect(
+        (
+          acThenB.find(
+            (e) => e.id === "T_B4",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBe("C4");
+      expect(
+        (
+          bcThenA.find(
+            (e) => e.id === "T_B4",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBe("C4");
+      expect(
+        (
+          acThenB.find(
+            (e) => e.id === "T_A4",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBeNull();
+      expect(
+        (
+          bcThenA.find(
+            (e) => e.id === "T_A4",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBeNull();
+      expect(() =>
+        validateFractionalIndices(acThenB, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        validateFractionalIndices(bcThenA, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    });
+
+    it("preserves both arrows on concurrent 2-arrow bind and cleans stale, deleted, self-loop, and bound-text arrow bindings", () => {
+      // 1. Concurrent 2-arrow bind to same container without bumping version
+      const rectPeerA = makeElement("R1", 2, 10, "a0", {
+        boundElements: [{ id: "A1", type: "arrow" }],
+      });
+      const arrow1 = makeElement("A1", 1, 11, "a1", {
+        type: "arrow",
+        endBinding: makeArrowBinding("R1"),
+      });
+
+      const rectPeerB = makeElement("R1", 2, 20, "a0", {
+        boundElements: [{ id: "A2", type: "arrow" }],
+      });
+      const arrow2 = makeElement("A2", 1, 21, "a2", {
+        type: "arrow",
+        startBinding: makeArrowBinding("R1"),
+      });
+
+      const mergedA = reconcileElements(
+        [rectPeerA, arrow1],
+        [rectPeerB, arrow2] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const mergedB = reconcileElements(
+        [rectPeerB, arrow2],
+        [rectPeerA, arrow1] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(mergedA).toEqual(mergedB);
+      const mergedRect = mergedA.find((e) => e.id === "R1")!;
+      expect(mergedRect.boundElements).toEqual([
+        { id: "A1", type: "arrow" },
+        { id: "A2", type: "arrow" },
+      ]);
+      expect(mergedRect.version).toBe(2);
+      expect(mergedRect.versionNonce).toBe(10);
+      // Idempotence: re-reconciling yields zero further clones
+      const reMerged = reconcileElements(
+        mergedA,
+        [rectPeerB, arrow2] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(reMerged[0]).toBe(mergedA[0]);
+      expect(reMerged[1]).toBe(mergedA[1]);
+      expect(reMerged[2]).toBe(mergedA[2]);
+
+      // 1b. 3-peer associativity for 3-arrow concurrent bind (identical canonical boundElements order)
+      const r3A = makeElement("R3", 2, 100, "a0", {
+        boundElements: [{ id: "A1", type: "arrow" }],
+      });
+      const r3B = makeElement("R3", 2, 200, "a0", {
+        boundElements: [{ id: "A2", type: "arrow" }],
+      });
+      const r3C = makeElement("R3", 2, 300, "a0", {
+        boundElements: [{ id: "A3", type: "arrow" }],
+      });
+      const a3_1 = makeElement("A1", 1, 11, "a1", {
+        type: "arrow",
+        endBinding: makeArrowBinding("R3"),
+      });
+      const a3_2 = makeElement("A2", 1, 21, "a2", {
+        type: "arrow",
+        endBinding: makeArrowBinding("R3"),
+      });
+      const a3_3 = makeElement("A3", 1, 31, "a3", {
+        type: "arrow",
+        endBinding: makeArrowBinding("R3"),
+      });
+
+      const abThenC = reconcileElements(
+        reconcileElements(
+          [r3A, a3_1],
+          [r3B, a3_2] as RemoteExcalidrawElement[],
+          emptyState,
+        ),
+        [r3C, a3_3] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const acThenBArrows = reconcileElements(
+        reconcileElements(
+          [r3A, a3_1],
+          [r3C, a3_3] as RemoteExcalidrawElement[],
+          emptyState,
+        ),
+        [r3B, a3_2] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const bcThenAArrows = reconcileElements(
+        reconcileElements(
+          [r3B, a3_2],
+          [r3C, a3_3] as RemoteExcalidrawElement[],
+          emptyState,
+        ),
+        [r3A, a3_1] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(abThenC).toEqual(acThenBArrows);
+      expect(abThenC).toEqual(bcThenAArrows);
+      expect(abThenC.find((e) => e.id === "R3")?.boundElements).toEqual([
+        { id: "A1", type: "arrow" },
+        { id: "A2", type: "arrow" },
+        { id: "A3", type: "arrow" },
+      ]);
+
+      // 2. Self-loop arrow (startBinding + endBinding both on R2) appears once in R2.boundElements
+      const rLoop = makeElement("R2", 1, 10, "a0", { boundElements: [] });
+      const loopArrow = makeElement("A_LOOP", 1, 11, "a1", {
+        type: "arrow",
+        startBinding: makeArrowBinding("R2"),
+        endBinding: makeArrowBinding("R2"),
+      });
+      const loopReconciled = reconcileElements(
+        [rLoop],
+        [loopArrow as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(loopReconciled.find((e) => e.id === "R2")?.boundElements).toEqual([
+        { id: "A_LOOP", type: "arrow" },
+      ]);
+
+      // 3. Deleted target clears live arrow bindings while keeping deleted target tombstone intact;
+      //    detached arrow drops stale entry from container; arrow targeting bound text is cleared
+      const deletedTarget = makeElement("R_DEL", 2, 10, "a0", {
+        isDeleted: true,
+        boundElements: [{ id: "A_LIVE", type: "arrow" }],
+      });
+      const liveContainer = makeElement("R_LIVE", 3, 11, "a1", {
+        boundElements: [
+          { id: "T_BOUND", type: "text" },
+          { id: "A_DETACHED", type: "arrow" },
+        ],
+      });
+      const boundText = makeElement("T_BOUND", 1, 12, "a2", {
+        containerId: "R_LIVE",
+      });
+      const arrowToDeletedAndBoundText = makeElement("A_LIVE", 3, 13, "a3", {
+        type: "arrow",
+        startBinding: makeArrowBinding("R_DEL"),
+        endBinding: makeArrowBinding("T_BOUND"),
+      });
+      const detachedArrow = makeElement("A_DETACHED", 3, 14, "a4", {
+        type: "arrow",
+        startBinding: null,
+        endBinding: null,
+      });
+
+      const cleaned = reconcileElements(
+        [deletedTarget, liveContainer, boundText],
+        [
+          arrowToDeletedAndBoundText,
+          detachedArrow,
+        ] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+
+      expect(cleaned.find((e) => e.id === "R_DEL")).toBe(deletedTarget);
+      expect(cleaned.find((e) => e.id === "R_DEL")?.boundElements).toEqual([
+        { id: "A_LIVE", type: "arrow" },
+      ]);
+      expect(cleaned.find((e) => e.id === "R_LIVE")?.boundElements).toEqual([
+        { id: "T_BOUND", type: "text" },
+      ]);
+      const cleanedArrow = cleaned.find(
+        (e) => e.id === "A_LIVE",
+      ) as unknown as ExcalidrawArrowElement;
+      expect(cleanedArrow.startBinding).toBeNull();
+      expect(cleanedArrow.endBinding).toBeNull();
+      // Input not mutated
+      expect(
+        (arrowToDeletedAndBoundText as unknown as ExcalidrawArrowElement)
+          .startBinding?.elementId,
+      ).toBe("R_DEL");
+    });
+
+    it("clears orphaned live frameId, preserves deleted child tombstones, and syncs bound-text frameId with container", () => {
+      const deletedFrame = makeElement("F_DEL", 2, 10, "a0", {
+        type: "frame",
+        isDeleted: true,
+      });
+      const liveOrphanChild = makeElement("E_LIVE", 3, 11, "a1", {
+        frameId: "F_DEL",
+      });
+      const deletedChild = makeElement("E_DEL", 2, 12, "a2", {
+        isDeleted: true,
+        frameId: "F_DEL",
+      });
+
+      const liveFrame = makeElement("F_LIVE", 1, 13, "a3", {
+        type: "frame",
+      });
+      const movedContainer = makeElement("C_IN_FRAME", 3, 14, "a4", {
+        frameId: "F_LIVE",
+        boundElements: [{ id: "T_LAG", type: "text" }],
+      });
+      const laggingBoundText = makeElement("T_LAG", 3, 15, "a5", {
+        containerId: "C_IN_FRAME",
+        frameId: null,
+      });
+
+      const peerA = reconcileElements(
+        [deletedFrame, deletedChild, liveFrame, movedContainer],
+        [liveOrphanChild, laggingBoundText] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const peerB = reconcileElements(
+        [liveOrphanChild, laggingBoundText],
+        [
+          deletedFrame,
+          deletedChild,
+          liveFrame,
+          movedContainer,
+        ] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+
+      expect(peerA).toEqual(peerB);
+      expect(peerA.find((e) => e.id === "E_LIVE")?.frameId).toBeNull();
+      // Deleted child tombstone keeps its frameId untouched
+      expect(peerA.find((e) => e.id === "E_DEL")).toBe(deletedChild);
+      expect(peerA.find((e) => e.id === "E_DEL")?.frameId).toBe("F_DEL");
+      // Bound text frameId synced to live container's frameId
+      expect(peerA.find((e) => e.id === "T_LAG")?.frameId).toBe("F_LIVE");
+      // Inputs not mutated
+      expect(liveOrphanChild.frameId).toBe("F_DEL");
+      expect(laggingBoundText.frameId).toBeNull();
+    });
+
+    it("preserves exact object references for active newElement, multiElement, and resizingElement during relational repair", () => {
+      // 1. newElement arrow whose bound target & frame are deleted remotely stays === appState.newElement
+      const localTarget = makeElement("B_DEL", 1, 10, "a0");
+      const remoteDeletedTarget = makeElement("B_DEL", 2, 20, "a0", {
+        isDeleted: true,
+      }) as RemoteExcalidrawElement;
+      const localFrame = makeElement("F_DEL", 1, 11, "a1", { type: "frame" });
+      const remoteDeletedFrame = makeElement("F_DEL", 2, 21, "a1", {
+        type: "frame",
+        isDeleted: true,
+      }) as RemoteExcalidrawElement;
+      const newArrow = makeElement("AR_NEW", 1, 12, "a2", {
+        type: "arrow",
+        frameId: "F_DEL",
+        startBinding: makeArrowBinding("B_DEL"),
+      });
+
+      const reconciledNew = reconcileElements(
+        [localTarget, localFrame, newArrow],
+        [remoteDeletedTarget, remoteDeletedFrame],
+        { newElement: newArrow } as unknown as AppState,
+      );
+      expect(reconciledNew.find((e) => e.id === "AR_NEW")).toBe(newArrow);
+
+      // Once gesture finishes (newElement: null), reconciliation repairs the arrow cleanly
+      const repairedAfterNew = reconcileElements(reconciledNew, [], emptyState);
+      const repairedArrow = repairedAfterNew.find(
+        (e) => e.id === "AR_NEW",
+      ) as unknown as ExcalidrawArrowElement;
+      expect(repairedArrow).not.toBe(newArrow);
+      expect(repairedArrow.startBinding).toBeNull();
+      expect(repairedArrow.frameId).toBeNull();
+
+      // 2. multiElement line in remotely deleted frame stays === appState.multiElement
+      const multiLine = makeElement("ML_1", 1, 13, "a3", {
+        type: "line",
+        frameId: "F_DEL",
+      });
+      const reconciledMulti = reconcileElements(
+        [localFrame, multiLine],
+        [remoteDeletedFrame],
+        { multiElement: multiLine } as unknown as AppState,
+      );
+      expect(reconciledMulti.find((e) => e.id === "ML_1")).toBe(multiLine);
+
+      // 3. resizingElement container when remote peer binds a new arrow stays === appState.resizingElement
+      const resizingRect = makeElement("R_RESIZE", 1, 14, "a4", {
+        boundElements: null,
+      });
+      const remoteArrow = makeElement("AR_REMOTE", 1, 24, "a5", {
+        type: "arrow",
+        endBinding: makeArrowBinding("R_RESIZE"),
+      }) as RemoteExcalidrawElement;
+
+      const reconciledResize = reconcileElements(
+        [resizingRect],
+        [remoteArrow],
+        { resizingElement: resizingRect } as unknown as AppState,
+      );
+      expect(reconciledResize.find((e) => e.id === "R_RESIZE")).toBe(
+        resizingRect,
+      );
+
+      // Once resize finishes, next reconciliation adds AR_REMOTE to R_RESIZE.boundElements
+      const repairedAfterResize = reconcileElements(
+        reconciledResize,
+        [],
+        emptyState,
+      );
+      expect(
+        repairedAfterResize.find((e) => e.id === "R_RESIZE")?.boundElements,
+      ).toEqual([{ id: "AR_REMOTE", type: "arrow" }]);
+    });
+
+    it("clears stale baseFontSize when a sticky note is concurrently converted to a non-sticky shape or text is unbound", () => {
+      // Peer A converts sticky note N1 -> rectangle (v3); Peer B edits its bound label L1 (v3, baseFontSize: 20)
+      const convertedRect = makeElement("N1", 3, 10, "a0", {
+        type: "rectangle",
+        boundElements: [{ id: "L1", type: "text" }],
+      });
+      const stickyNoteOld = makeElement("N1", 2, 9, "a0", {
+        type: "stickynote",
+        boundElements: [{ id: "L1", type: "text" }],
+      });
+      const labelOld = makeElement("L1", 2, 11, "a1", {
+        containerId: "N1",
+        baseFontSize: null,
+      });
+      const labelWithStickyFont = makeElement("L1", 3, 21, "a1", {
+        containerId: "N1",
+        baseFontSize: 20,
+      });
+
+      const peerA = reconcileElements(
+        [convertedRect, labelOld],
+        [stickyNoteOld, labelWithStickyFont] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const peerB = reconcileElements(
+        [stickyNoteOld, labelWithStickyFont],
+        [convertedRect, labelOld] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(peerA).toEqual(peerB);
+      const repairedLabel = peerA.find(
+        (e) => e.id === "L1",
+      ) as unknown as ExcalidrawTextElement;
+      expect(repairedLabel.containerId).toBe("N1");
+      expect(repairedLabel.baseFontSize).toBeNull();
+      // Input not mutated
+      expect(
+        (labelWithStickyFont as unknown as ExcalidrawTextElement).baseFontSize,
+      ).toBe(20);
+
+      // Live unbound text carrying stale baseFontSize also clears it, while valid sticky label keeps it untouched
+      const validSticky = makeElement("S_OK", 1, 30, "a2", {
+        type: "stickynote",
+        boundElements: [{ id: "SL_OK", type: "text" }],
+      });
+      const validStickyLabel = makeElement("SL_OK", 1, 31, "a3", {
+        containerId: "S_OK",
+        baseFontSize: 20,
+      });
+      const staleUnboundText = makeElement("T_STALE", 1, 32, "a4", {
+        type: "text",
+        containerId: null,
+        baseFontSize: 20,
+      });
+
+      const checked = reconcileElements(
+        [validSticky, validStickyLabel, staleUnboundText],
+        [],
+        emptyState,
+      );
+      expect(checked.find((e) => e.id === "SL_OK")).toBe(validStickyLabel);
+      expect(
+        (
+          checked.find(
+            (e) => e.id === "SL_OK",
+          ) as unknown as ExcalidrawTextElement
+        ).baseFontSize,
+      ).toBe(20);
+      expect(
+        (
+          checked.find(
+            (e) => e.id === "T_STALE",
+          ) as unknown as ExcalidrawTextElement
+        ).baseFontSize,
+      ).toBeNull();
     });
   });
 });
