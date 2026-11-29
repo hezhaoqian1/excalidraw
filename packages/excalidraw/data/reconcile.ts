@@ -109,6 +109,182 @@ const isElementLocallyEdited = (
   return false;
 };
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
+/**
+ * Zero-allocation structural equality matching `canonicalSerialize` semantics
+ * (key-order invariant, ignores `undefined` own properties, equates `-0`/`+0`
+ * and `NaN`/`NaN`). Bails past depth 16 so cyclic or deeply nested payloads
+ * fall through to `canonicalSerialize`.
+ */
+const areCanonicalEqual = (a: unknown, b: unknown, depth = 0): boolean => {
+  if (Object.is(a, b) || (a === 0 && b === 0)) {
+    return true;
+  }
+  if (
+    depth > 16 ||
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return false;
+  }
+
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) {
+    return false;
+  }
+
+  if (aIsArray) {
+    const arrA = a as readonly unknown[];
+    const arrB = b as readonly unknown[];
+    if (arrA.length !== arrB.length) {
+      return false;
+    }
+    for (let i = 0; i < arrA.length; i++) {
+      if (!areCanonicalEqual(arrA[i], arrB[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  let aCount = 0;
+  for (const key in recA) {
+    if (!hasOwn.call(recA, key)) {
+      continue;
+    }
+    const valA = recA[key];
+    if (valA === undefined) {
+      continue;
+    }
+    aCount++;
+    if (!hasOwn.call(recB, key)) {
+      return false;
+    }
+    if (!areCanonicalEqual(valA, recB[key], depth + 1)) {
+      return false;
+    }
+  }
+
+  let bCount = 0;
+  for (const key in recB) {
+    if (hasOwn.call(recB, key) && recB[key] !== undefined) {
+      bCount++;
+    }
+  }
+  return aCount === bCount;
+};
+
+const canonicalSerialize = (
+  value: unknown,
+  seen: Set<object> = new Set(),
+): string => {
+  if (value === null) {
+    return "null";
+  }
+  const valueType = typeof value;
+  if (valueType === "undefined") {
+    return "undefined";
+  }
+  if (valueType === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (valueType === "string") {
+    return JSON.stringify(value);
+  }
+  if (valueType === "number") {
+    if (Number.isNaN(value)) {
+      return "NaN";
+    }
+    if (!Number.isFinite(value)) {
+      return (value as number) > 0 ? "Infinity" : "-Infinity";
+    }
+    return Object.is(value, -0) ? "0" : String(value);
+  }
+  if (valueType === "bigint") {
+    return `${String(value)}n`;
+  }
+  if (valueType !== "object") {
+    return `${valueType}:${JSON.stringify(String(value))}`;
+  }
+
+  const obj = value as object;
+  if (seen.has(obj)) {
+    return "[Circular]";
+  }
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const parts: string[] = [];
+      for (let i = 0; i < obj.length; i++) {
+        parts.push(canonicalSerialize(obj[i], seen));
+      }
+      return `[${parts.join(",")}]`;
+    }
+    const record = obj as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const prop = record[key];
+      if (prop !== undefined) {
+        parts.push(`${JSON.stringify(key)}:${canonicalSerialize(prop, seen)}`);
+      }
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+};
+
+/**
+ * Pure, commutative, associative total preorder for resolving identical
+ * `(version, versionNonce)` (or both-non-finite) ties across peers:
+ *  - negative => `a` wins, positive => `b` wins, `0` => content-equivalent
+ */
+const compareElementTieBreak = (
+  a: OrderedExcalidrawElement,
+  b: OrderedExcalidrawElement,
+): -1 | 0 | 1 => {
+  if (a === b) {
+    return 0;
+  }
+
+  const aUpdatedValid = Number.isFinite(a.updated);
+  const bUpdatedValid = Number.isFinite(b.updated);
+  if (aUpdatedValid !== bUpdatedValid) {
+    return aUpdatedValid ? -1 : 1;
+  }
+  if (aUpdatedValid && bUpdatedValid && a.updated !== b.updated) {
+    return a.updated > b.updated ? -1 : 1;
+  }
+
+  const aDeleted = Boolean(a.isDeleted);
+  const bDeleted = Boolean(b.isDeleted);
+  if (aDeleted !== bDeleted) {
+    return aDeleted ? -1 : 1;
+  }
+
+  // Zero-allocation fast path for unchanged elements on full-scene collab syncs
+  if (areCanonicalEqual(a, b)) {
+    return 0;
+  }
+
+  const serializedA = canonicalSerialize(a);
+  const serializedB = canonicalSerialize(b);
+  if (serializedA < serializedB) {
+    return -1;
+  }
+  if (serializedA > serializedB) {
+    return 1;
+  }
+  return 0;
+};
+
 export const shouldDiscardRemoteElement = (
   localAppState: AppState,
   local: OrderedExcalidrawElement | undefined,
@@ -150,15 +326,22 @@ export const shouldDiscardRemoteElement = (
   }
 
   // resolve conflicting edits deterministically by taking the one with
-  // the lowest finite versionNonce
+  // the lowest finite versionNonce, falling back to a pure commutative tie-break
   if (localNonceValid !== remoteNonceValid) {
     return localNonceValid;
   }
   if (!localNonceValid && !remoteNonceValid) {
-    return true;
+    return compareElementTieBreak(local, remote) <= 0;
   }
 
-  return local.versionNonce <= remote.versionNonce;
+  if (local.versionNonce < remote.versionNonce) {
+    return true;
+  }
+  if (local.versionNonce > remote.versionNonce) {
+    return false;
+  }
+
+  return compareElementTieBreak(local, remote) <= 0;
 };
 
 const isBetterBoundTextCandidate = (

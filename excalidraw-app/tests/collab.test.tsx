@@ -11,6 +11,11 @@ import { vi } from "vitest";
 import { StoreIncrement } from "@excalidraw/element";
 
 import type { DurableIncrement, EphemeralIncrement } from "@excalidraw/element";
+import type { FractionalIndex } from "@excalidraw/element/types";
+import type {
+  ReconciledExcalidrawElement,
+  RemoteExcalidrawElement,
+} from "@excalidraw/excalidraw/data/reconcile";
 
 import ExcalidrawApp from "../App";
 
@@ -247,6 +252,93 @@ describe("collaboration", () => {
         expect.objectContaining(rect1Props),
         expect.objectContaining({ ...rect2Props, isDeleted: true }),
       ]);
+    });
+  });
+
+  it("does not forge version++ on same-version LWW tie-break in Collab._reconcileElements so subsequent real v+1 edits never roll back", async () => {
+    const { container } = await render(<ExcalidrawApp />);
+    const ownerWindow = container.ownerDocument.defaultView! as unknown as {
+      collab: {
+        _reconcileElements: (
+          remoteElements: readonly RemoteExcalidrawElement[],
+        ) => ReconciledExcalidrawElement[];
+        handleRemoteSceneUpdate: (
+          elements: ReconciledExcalidrawElement[],
+        ) => void;
+      };
+    };
+
+    const localR1 = {
+      ...API.createElement({
+        id: "R1",
+        type: "rectangle",
+        x: 100,
+        y: 50,
+        width: 120,
+        height: 80,
+        index: "a0" as FractionalIndex,
+      }),
+      version: 2,
+      versionNonce: 500,
+    };
+
+    API.updateScene({
+      elements: [localR1],
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+
+    // Remote peer wins same-version tie-break with lower versionNonce (100 < 500)
+    const remoteTieWinner = {
+      ...localR1,
+      x: 999,
+      version: 2,
+      versionNonce: 100,
+    } as unknown as RemoteExcalidrawElement;
+
+    const reconciled = ownerWindow.collab._reconcileElements([remoteTieWinner]);
+
+    // Must preserve remote winner's exact version (2) and versionNonce (100) — NO forged v3!
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]).toMatchObject({
+      id: "R1",
+      x: 999,
+      version: 2,
+      versionNonce: 100,
+    });
+
+    act(() => {
+      ownerWindow.collab.handleRemoteSceneUpdate(reconciled);
+    });
+
+    await waitFor(() => {
+      expect(h.elements[0]).toMatchObject({
+        id: "R1",
+        x: 999,
+        version: 2,
+        versionNonce: 100,
+      });
+      expect(h.store.snapshot.elements.get("R1")).toMatchObject({
+        id: "R1",
+        x: 999,
+        version: 2,
+        versionNonce: 100,
+      });
+    });
+
+    // Real concurrent v3 edit from the remote peer (even with max versionNonce) must ALWAYS win
+    const realV3Edit = {
+      ...remoteTieWinner,
+      x: 1200,
+      version: 3,
+      versionNonce: 2_000_000_000,
+    } as unknown as RemoteExcalidrawElement;
+
+    const afterRealV3 = ownerWindow.collab._reconcileElements([realV3Edit]);
+    expect(afterRealV3[0]).toMatchObject({
+      id: "R1",
+      x: 1200,
+      version: 3,
+      versionNonce: 2_000_000_000,
     });
   });
 });

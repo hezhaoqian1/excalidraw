@@ -2033,5 +2033,171 @@ describe("elements reconciliation", () => {
         }),
       ).not.toThrow();
     });
+
+    it("breaks identical (version, versionNonce) and both-NaN ties commutatively and associatively without churning identical clones", () => {
+      // 1. Identical (version, versionNonce), differing updated -> newer finite updated wins on both peers
+      const olderEdit = deepFreeze(
+        makeElement("E1", 2, 42, "a0", { x: 10, updated: 1000 }),
+      );
+      const newerEdit = deepFreeze(
+        makeElement("E1", 2, 42, "a0", { x: 200, updated: 2000 }),
+      );
+      const u12 = reconcileElements(
+        [olderEdit],
+        [newerEdit as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const u21 = reconcileElements(
+        [newerEdit],
+        [olderEdit as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(u12).toEqual(u21);
+      expect(u12[0]).toBe(newerEdit);
+
+      // 2. Identical (version, versionNonce, updated), differing isDeleted -> tombstone wins on both peers
+      const liveCopy = deepFreeze(
+        makeElement("E2", 2, 42, "a0", {
+          x: 10,
+          updated: 1000,
+          isDeleted: false,
+        }),
+      );
+      const deletedCopy = deepFreeze(
+        makeElement("E2", 2, 42, "a0", {
+          x: 10,
+          updated: 1000,
+          isDeleted: true,
+        }),
+      );
+      const d12 = reconcileElements(
+        [liveCopy],
+        [deletedCopy as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const d21 = reconcileElements(
+        [deletedCopy],
+        [liveCopy as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(d12).toEqual(d21);
+      expect(d12[0]).toBe(deletedCopy);
+
+      // 3. Identical (version, versionNonce, updated, isDeleted), differing payload -> 3-peer associative convergence
+      const pA = deepFreeze(
+        makeElement("E3", 2, 42, "a0", { x: 10, updated: 1000 }),
+      );
+      const pB = deepFreeze(
+        makeElement("E3", 2, 42, "a0", { x: 200, updated: 1000 }),
+      );
+      const pC = deepFreeze(
+        makeElement("E3", 2, 42, "a0", { x: 55, updated: 1000 }),
+      );
+      const abThenC = reconcileElements(
+        reconcileElements([pA], [pB as RemoteExcalidrawElement], emptyState),
+        [pC as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const acThenB = reconcileElements(
+        reconcileElements([pA], [pC as RemoteExcalidrawElement], emptyState),
+        [pB as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const bcThenA = reconcileElements(
+        reconcileElements([pB], [pC as RemoteExcalidrawElement], emptyState),
+        [pA as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(abThenC).toEqual(acThenB);
+      expect(acThenB).toEqual(bcThenA);
+
+      // 4. Both non-finite versionNonce (NaN) with differing payloads also converge commutatively
+      const nanA = deepFreeze(
+        makeElement("E4", 2, Number.NaN, "a0", { x: 10, updated: 1000 }),
+      );
+      const nanB = deepFreeze(
+        makeElement("E4", 2, Number.NaN, "a0", { x: 300, updated: 1000 }),
+      );
+      const nan12 = reconcileElements(
+        [nanA],
+        [nanB as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const nan21 = reconcileElements(
+        [nanB],
+        [nanA as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(nan12).toEqual(nan21);
+
+      // 5. Content-identical clone with different property insertion order, -0/+0, and omitted vs undefined prop keeps local === identity (zero churn)
+      const localObj = deepFreeze(
+        makeElement("E5", 2, 42, "a0", {
+          x: -0,
+          y: 88,
+          updated: 1000,
+          customData: { b: 2, a: 1, opt: undefined },
+        }),
+      );
+      const reorderedEntries = Object.entries(localObj).reverse();
+      const reorderedRemote = Object.fromEntries(reorderedEntries) as Record<
+        string,
+        unknown
+      >;
+      reorderedRemote.x = 0;
+      reorderedRemote.customData = { a: 1, b: 2 };
+      const identicalMerged = reconcileElements(
+        [localObj],
+        [reorderedRemote as unknown as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(identicalMerged[0]).toBe(localObj);
+
+      // Symbol vs matching string customData must NOT falsely collide as equal
+      const symEl = makeElement("E5S", 2, 42, "a0", {
+        updated: 1000,
+        customData: { v: Symbol("foo") },
+      });
+      const strEl = makeElement("E5S", 2, 42, "a0", {
+        updated: 1000,
+        customData: { v: "Symbol(foo)" },
+      });
+      const sym12 = reconcileElements(
+        [symEl],
+        [strEl as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const sym21 = reconcileElements(
+        [strEl],
+        [symEl as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(sym12[0]).toBe(sym21[0]);
+
+      // 6. Circular customData in colliding elements does not stack-overflow
+      const cycA: Record<string, unknown> = { tag: "a" };
+      cycA.self = cycA;
+      const cycB: Record<string, unknown> = { tag: "b" };
+      cycB.self = cycB;
+      const elCycA = makeElement("E6", 2, 42, "a0", {
+        updated: 1000,
+        customData: cycA,
+      });
+      const elCycB = makeElement("E6", 2, 42, "a0", {
+        updated: 1000,
+        customData: cycB,
+      });
+      const cyc12 = reconcileElements(
+        [elCycA],
+        [elCycB as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const cyc21 = reconcileElements(
+        [elCycB],
+        [elCycA as RemoteExcalidrawElement],
+        emptyState,
+      );
+      expect(cyc12[0].customData?.tag).toBe(cyc21[0].customData?.tag);
+    });
   });
 });

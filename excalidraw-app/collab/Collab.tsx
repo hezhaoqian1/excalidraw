@@ -30,8 +30,6 @@ import { withBatchedUpdates } from "@excalidraw/excalidraw/reactUtils";
 import throttle from "lodash.throttle";
 import { PureComponent } from "react";
 
-import { bumpElementVersions } from "@excalidraw/excalidraw/data/restore";
-
 import type {
   ReconciledExcalidrawElement,
   RemoteExcalidrawElement,
@@ -781,15 +779,13 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     // break the state
     remoteElements = restoreElements(remoteElements, existingElements);
 
-    let reconciledElements = reconcileElements(
+    // Do NOT bump versions after reconciliation: forging version++ on a
+    // same-version LWW tie-break breaks peer convergence and can roll back real
+    // concurrent v+1 edits; StoreSnapshot tracks same-version NEVER updates directly.
+    const reconciledElements = reconcileElements(
       existingElements,
       remoteElements,
       appState,
-    );
-
-    reconciledElements = bumpElementVersions(
-      reconciledElements,
-      existingElements,
     );
 
     // Avoid broadcasting to the rest of the collaborators the scene
