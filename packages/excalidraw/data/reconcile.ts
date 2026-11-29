@@ -55,7 +55,8 @@ const isElementLocallyEdited = (
   if (
     local.id === localAppState.resizingElement?.id ||
     local.id === localAppState.newElement?.id ||
-    local.id === localAppState.multiElement?.id
+    local.id === localAppState.multiElement?.id ||
+    local.id === localAppState.editingFrame
   ) {
     return true;
   }
@@ -218,9 +219,11 @@ const pickWinningBoundText = (
  * reconciliation, without mutating input elements or tombstones (`isDeleted`).
  *
  * - Untouched elements preserve object identity (`===`).
- * - Active-gesture object references held in `localAppState` (`newElement`,
- *   `multiElement`, `resizingElement`) are never shallow-cloned so in-progress
- *   mutations stay attached to `Scene`.
+ * - Active-gesture draft references held in `localAppState` (`newElement`,
+ *   `multiElement`) are never shallow-cloned so in-progress draft mutations
+ *   stay attached to `Scene`. (`resizingElement` is looked up live from `Scene`
+ *   so concurrent remote bound arrows/texts can sync onto `boundElements`
+ *   immediately while preserving local resize geometry.)
  * - Repaired elements are shallow-cloned with identical `version`/`versionNonce`
  *   so every peer deterministically converges to the exact same state.
  * - Relocated live bound texts are placed immediately after their live
@@ -241,9 +244,6 @@ const repairReconciledElements = (
   }
   if (localAppState.multiElement?.id) {
     protectedRefIds.add(localAppState.multiElement.id);
-  }
-  if (localAppState.resizingElement?.id) {
-    protectedRefIds.add(localAppState.resizingElement.id);
   }
 
   let result = orderedElements;
@@ -341,7 +341,12 @@ const repairReconciledElements = (
   const winningBoundTextIdByContainer = new Map<string, string>();
   for (const [containerId, claimed] of claimedTextsByContainer) {
     const container = elementsMap.get(containerId)!;
-    const winner = pickWinningBoundText(claimed);
+    // If an active draft (`newElement`) claims this container, keep it as the
+    // sole live claimant while the draft gesture is active so we neither clone
+    // the pinned draft reference nor leave two texts sharing `containerId`.
+    const winner =
+      claimed.find((el) => protectedRefIds.has(el.id)) ??
+      pickWinningBoundText(claimed);
 
     for (const candidate of claimed) {
       if (candidate.id !== winner.id) {

@@ -11362,12 +11362,19 @@ class App extends React.Component<AppProps, AppState> {
         this.store.scheduleCapture();
       }
 
-      if (resizingElement && isInvisiblySmallElement(resizingElement)) {
+      const latestResizingElement = resizingElement
+        ? this.scene.getElement(resizingElement.id) ?? resizingElement
+        : null;
+      if (
+        latestResizingElement &&
+        !latestResizingElement.isDeleted &&
+        isInvisiblySmallElement(latestResizingElement)
+      ) {
         // update the store snapshot, so that invisible elements are not captured by the store
         this.updateScene({
           elements: this.scene
             .getElementsIncludingDeleted()
-            .filter((el) => el.id !== resizingElement.id),
+            .filter((el) => el.id !== latestResizingElement.id),
           captureUpdate: CaptureUpdateAction.NEVER,
         });
       }

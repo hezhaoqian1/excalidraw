@@ -1468,7 +1468,7 @@ describe("elements reconciliation", () => {
       expect(laggingBoundText.frameId).toBeNull();
     });
 
-    it("preserves exact object references for active newElement, multiElement, and resizingElement during relational repair", () => {
+    it("preserves exact object references for active newElement and multiElement during relational repair", () => {
       // 1. newElement arrow whose bound target & frame are deleted remotely stays === appState.newElement
       const localTarget = makeElement("B_DEL", 1, 10, "a0");
       const remoteDeletedTarget = makeElement("B_DEL", 2, 20, "a0", {
@@ -1512,34 +1512,166 @@ describe("elements reconciliation", () => {
         { multiElement: multiLine } as unknown as AppState,
       );
       expect(reconciledMulti.find((e) => e.id === "ML_1")).toBe(multiLine);
+    });
 
-      // 3. resizingElement container when remote peer binds a new arrow stays === appState.resizingElement
-      const resizingRect = makeElement("R_RESIZE", 1, 14, "a4", {
+    it("protects localAppState.editingFrame from concurrent remote overwrites until rename finishes", () => {
+      const localFrame = makeElement("F_EDIT", 6, 10, "a0", {
+        type: "frame",
+        name: "Draft Title",
+      });
+      const localOther = makeElement("R_OTHER", 1, 11, "a1");
+      const remoteFrameRename = makeElement("F_EDIT", 12, 20, "a0", {
+        type: "frame",
+        name: "Remote Old Name",
+      }) as RemoteExcalidrawElement;
+      const remoteFrameDelete = makeElement("F_EDIT", 15, 21, "a0", {
+        type: "frame",
+        isDeleted: true,
+      }) as RemoteExcalidrawElement;
+      const remoteOther = makeElement("R_OTHER", 4, 22, "a1", {
+        x: 320,
+      }) as RemoteExcalidrawElement;
+
+      // While editingFrame === F_EDIT, higher-version remote rename is discarded while unrelated elements merge
+      const duringRename = reconcileElements(
+        [localFrame, localOther],
+        [remoteFrameRename, remoteOther],
+        { editingFrame: "F_EDIT" } as unknown as AppState,
+      );
+      expect(
+        (
+          duringRename.find((e) => e.id === "F_EDIT") as unknown as {
+            name: string;
+          }
+        ).name,
+      ).toBe("Draft Title");
+      expect(duringRename.find((e) => e.id === "R_OTHER")?.x).toBe(320);
+
+      // Remote deletion of the frame being actively renamed is also discarded while editingFrame is active
+      const duringDelete = reconcileElements(
+        [localFrame],
+        [remoteFrameDelete],
+        { editingFrame: "F_EDIT" } as unknown as AppState,
+      );
+      expect(duringDelete.find((e) => e.id === "F_EDIT")?.isDeleted).toBe(
+        false,
+      );
+
+      // Once editingFrame clears to null, higher-version remote updates apply normally
+      const afterEdit = reconcileElements([localFrame], [remoteFrameRename], {
+        editingFrame: null,
+      } as unknown as AppState);
+      expect(
+        (
+          afterEdit.find((e) => e.id === "F_EDIT") as unknown as {
+            name: string;
+          }
+        ).name,
+      ).toBe("Remote Old Name");
+    });
+
+    it("syncs concurrent remote bound arrows and bound texts onto an active resizingElement immediately while preserving local resize geometry", () => {
+      const resizingRect = makeElement("R_RESIZE", 2, 14, "a0", {
+        width: 240,
+        height: 160,
         boundElements: null,
       });
-      const remoteArrow = makeElement("AR_REMOTE", 1, 24, "a5", {
+      const remoteHigherRect = makeElement("R_RESIZE", 5, 24, "a0", {
+        width: 100,
+        height: 80,
+        boundElements: [
+          { id: "AR_REMOTE", type: "arrow" },
+          { id: "T_REMOTE", type: "text" },
+        ],
+      }) as RemoteExcalidrawElement;
+      const remoteArrow = makeElement("AR_REMOTE", 1, 25, "a2", {
         type: "arrow",
         endBinding: makeArrowBinding("R_RESIZE"),
+      }) as RemoteExcalidrawElement;
+      const remoteText = makeElement("T_REMOTE", 1, 26, "a3", {
+        type: "text",
+        containerId: "R_RESIZE",
       }) as RemoteExcalidrawElement;
 
       const reconciledResize = reconcileElements(
         [resizingRect],
-        [remoteArrow],
+        [remoteHigherRect, remoteArrow, remoteText],
         { resizingElement: resizingRect } as unknown as AppState,
       );
-      expect(reconciledResize.find((e) => e.id === "R_RESIZE")).toBe(
-        resizingRect,
+
+      const mergedRect = reconciledResize.find((e) => e.id === "R_RESIZE")!;
+      // Local in-progress resize geometry is preserved (remote width/height discarded)
+      expect(mergedRect.width).toBe(240);
+      expect(mergedRect.height).toBe(160);
+      expect(mergedRect.version).toBe(2);
+      // Concurrent remote bound arrow and bound text are synced immediately so subsequent resize moves keep arrows attached
+      expect(mergedRect.boundElements).toEqual([
+        { id: "AR_REMOTE", type: "arrow" },
+        { id: "T_REMOTE", type: "text" },
+      ]);
+      // Bound text immediately follows the container in z-order
+      const rectIdx = reconciledResize.findIndex((e) => e.id === "R_RESIZE");
+      const textIdx = reconciledResize.findIndex((e) => e.id === "T_REMOTE");
+      expect(textIdx).toBe(rectIdx + 1);
+      // Original input element was not mutated in place
+      expect(resizingRect.boundElements).toBeNull();
+    });
+
+    it("preserves the 1:1 container-to-bound-text invariant when an active newElement bound text competes with a higher-version remote text", () => {
+      const container = makeElement("C_RACE", 2, 10, "a0", {
+        boundElements: [{ id: "T_LOCAL", type: "text" }],
+      });
+      const spacer = makeElement("R_MID", 1, 11, "a1");
+      const localNewText = makeElement("T_LOCAL", 1, 12, "a2", {
+        type: "text",
+        containerId: "C_RACE",
+      });
+      const remoteWinningText = makeElement("T_REMOTE", 5, 20, "a0V", {
+        type: "text",
+        containerId: "C_RACE",
+      }) as RemoteExcalidrawElement;
+
+      const duringDraft = reconcileElements(
+        [container, spacer, localNewText],
+        [remoteWinningText],
+        { newElement: localNewText } as unknown as AppState,
       );
 
-      // Once resize finishes, next reconciliation adds AR_REMOTE to R_RESIZE.boundElements
-      const repairedAfterResize = reconcileElements(
-        reconciledResize,
-        [],
-        emptyState,
-      );
+      // Active newElement keeps its exact object reference and binding
+      expect(duringDraft.find((e) => e.id === "T_LOCAL")).toBe(localNewText);
       expect(
-        repairedAfterResize.find((e) => e.id === "R_RESIZE")?.boundElements,
-      ).toEqual([{ id: "AR_REMOTE", type: "arrow" }]);
+        (
+          duringDraft.find(
+            (e) => e.id === "T_LOCAL",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBe("C_RACE");
+
+      // Competing remote text MUST be detached so strictly one live text claims C_RACE
+      const competingTexts = duringDraft.filter(
+        (e) =>
+          !e.isDeleted &&
+          e.type === "text" &&
+          (e as unknown as ExcalidrawTextElement).containerId === "C_RACE",
+      );
+      expect(competingTexts.map((e) => e.id)).toEqual(["T_LOCAL"]);
+      expect(
+        (
+          duringDraft.find(
+            (e) => e.id === "T_REMOTE",
+          ) as unknown as ExcalidrawTextElement
+        ).containerId,
+      ).toBeNull();
+      expect(duringDraft.find((e) => e.id === "C_RACE")?.boundElements).toEqual(
+        [{ id: "T_LOCAL", type: "text" }],
+      );
+      const cIdx = duringDraft.findIndex((e) => e.id === "C_RACE");
+      const tIdx = duringDraft.findIndex((e) => e.id === "T_LOCAL");
+      expect(tIdx).toBe(cIdx + 1);
+      // Input not mutated
+      expect(
+        (remoteWinningText as unknown as ExcalidrawTextElement).containerId,
+      ).toBe("C_RACE");
     });
 
     it("clears stale baseFontSize when a sticky note is concurrently converted to a non-sticky shape or text is unbound", () => {
