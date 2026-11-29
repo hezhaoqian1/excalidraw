@@ -97,20 +97,35 @@ export type SceneBounds = readonly [
   sceneY2: number,
 ];
 
+type ElementBoundsCacheEntry = {
+  bounds: Bounds;
+  version: ExcalidrawElement["version"];
+  versionNonce: ExcalidrawElement["versionNonce"];
+  x: ExcalidrawElement["x"];
+  y: ExcalidrawElement["y"];
+  width: ExcalidrawElement["width"];
+  height: ExcalidrawElement["height"];
+  angle: ExcalidrawElement["angle"];
+  roundness: ExcalidrawElement["roundness"];
+  points: readonly LocalPoint[] | null;
+  boundTextId: ExcalidrawElement["id"] | null;
+  boundTextVersion: ExcalidrawElement["version"] | null;
+  boundTextVersionNonce: ExcalidrawElement["versionNonce"] | null;
+  boundTextWidth: number;
+  boundTextHeight: number;
+  boundTextLabelPosition: number | null | undefined;
+  boundTextX: number;
+  boundTextY: number;
+};
+
 export class ElementBounds {
   private static boundsCache = new WeakMap<
     ExcalidrawElement,
-    {
-      bounds: Bounds;
-      version: ExcalidrawElement["version"];
-    }
+    ElementBoundsCacheEntry
   >();
   private static nonRotatedBoundsCache = new WeakMap<
     ExcalidrawElement,
-    {
-      bounds: Bounds;
-      version: ExcalidrawElement["version"];
-    }
+    ElementBoundsCacheEntry
   >();
 
   static getBounds(
@@ -118,41 +133,90 @@ export class ElementBounds {
     elementsMap: ElementsMap,
     nonRotated: boolean = false,
   ) {
-    const cachedBounds =
-      nonRotated && element.angle !== 0
-        ? ElementBounds.nonRotatedBoundsCache.get(element)
-        : ElementBounds.boundsCache.get(element);
+    const isNonRotated = nonRotated && element.angle !== 0;
+
+    // Bound text position can depend on its container (e.g. arrows) without
+    // bumping the label's own version; skip both cache read and write.
+    if (isBoundToContainer(element)) {
+      return isNonRotated
+        ? ElementBounds.calculateBounds(
+            {
+              ...element,
+              angle: 0 as Radians,
+            },
+            elementsMap,
+          )
+        : ElementBounds.calculateBounds(element, elementsMap);
+    }
+
+    const cache = isNonRotated
+      ? ElementBounds.nonRotatedBoundsCache
+      : ElementBounds.boundsCache;
+    const isLinear = isLinearElement(element);
+    const points =
+      isLinear || isFreeDrawElement(element) ? element.points : null;
+    const boundTextElement = isLinear
+      ? getBoundTextElement(element, elementsMap)
+      : null;
+    const cachedBounds = cache.get(element);
 
     if (
-      cachedBounds?.version &&
+      cachedBounds &&
       cachedBounds.version === element.version &&
-      // we don't invalidate cache when we update containers and not labels,
-      // which is causing problems down the line. Fix TBA.
-      !isBoundToContainer(element)
+      cachedBounds.versionNonce === element.versionNonce &&
+      cachedBounds.x === element.x &&
+      cachedBounds.y === element.y &&
+      cachedBounds.width === element.width &&
+      cachedBounds.height === element.height &&
+      cachedBounds.angle === element.angle &&
+      cachedBounds.roundness === element.roundness &&
+      cachedBounds.points === points &&
+      (boundTextElement === null
+        ? cachedBounds.boundTextId === null
+        : cachedBounds.boundTextId === boundTextElement.id &&
+          cachedBounds.boundTextVersion === boundTextElement.version &&
+          cachedBounds.boundTextVersionNonce ===
+            boundTextElement.versionNonce &&
+          cachedBounds.boundTextWidth === boundTextElement.width &&
+          cachedBounds.boundTextHeight === boundTextElement.height &&
+          cachedBounds.boundTextLabelPosition ===
+            boundTextElement.labelPosition &&
+          cachedBounds.boundTextX === boundTextElement.x &&
+          cachedBounds.boundTextY === boundTextElement.y)
     ) {
       return cachedBounds.bounds;
     }
 
-    if (nonRotated && element.angle !== 0) {
-      const nonRotatedBounds = ElementBounds.calculateBounds(
-        {
-          ...element,
-          angle: 0 as Radians,
-        },
-        elementsMap,
-      );
-      ElementBounds.nonRotatedBoundsCache.set(element, {
-        version: element.version,
-        bounds: nonRotatedBounds,
-      });
+    const bounds = isNonRotated
+      ? ElementBounds.calculateBounds(
+          {
+            ...element,
+            angle: 0 as Radians,
+          },
+          elementsMap,
+        )
+      : ElementBounds.calculateBounds(element, elementsMap);
 
-      return nonRotatedBounds;
-    }
-
-    const bounds = ElementBounds.calculateBounds(element, elementsMap);
-
-    ElementBounds.boundsCache.set(element, {
+    cache.set(element, {
       version: element.version,
+      versionNonce: element.versionNonce,
+      x: element.x,
+      y: element.y,
+      width: element.width,
+      height: element.height,
+      angle: element.angle,
+      roundness: element.roundness,
+      points,
+      boundTextId: boundTextElement ? boundTextElement.id : null,
+      boundTextVersion: boundTextElement ? boundTextElement.version : null,
+      boundTextVersionNonce: boundTextElement
+        ? boundTextElement.versionNonce
+        : null,
+      boundTextWidth: boundTextElement ? boundTextElement.width : 0,
+      boundTextHeight: boundTextElement ? boundTextElement.height : 0,
+      boundTextLabelPosition: boundTextElement?.labelPosition,
+      boundTextX: boundTextElement ? boundTextElement.x : 0,
+      boundTextY: boundTextElement ? boundTextElement.y : 0,
       bounds,
     });
 

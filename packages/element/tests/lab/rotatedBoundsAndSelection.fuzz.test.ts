@@ -22,7 +22,7 @@ import {
 import { syncInvalidIndices } from "../../src/fractionalIndex";
 import { getMaximumGroups } from "../../src/groups";
 import { LinearElementEditor } from "../../src/linearElementEditor";
-import { mutateElement } from "../../src/mutateElement";
+import { mutateElement, newElementWith } from "../../src/mutateElement";
 import {
   newArrowElement,
   newElement,
@@ -34,6 +34,7 @@ import { getRenderEnvironment } from "../../src/renderEnvironment";
 import { transformElements } from "../../src/resizeElements";
 import { ShapeCache } from "../../src/shape";
 import { isArrowElement } from "../../src/typeChecks";
+import { deconstructRectanguloidElement } from "../../src/utils";
 
 import type { Drawable, Op } from "roughjs/bin/core";
 
@@ -1847,6 +1848,352 @@ describe("PR-1B: Rotated Bounds, Selection, Arrowheads & mutateElement Fuzz Suit
 
       expect(triggerSpy).toHaveBeenCalledTimes(0);
       expect(scene.getSceneNonce()).toBe(prevNonce);
+    });
+  });
+
+  describe("ElementBounds, BoundTextPositionCache, LinearElementPathMetricsCache & ElementShapesCache invalidation contract", () => {
+    it("caches version === 0 elements and invalidates ElementBounds & ElementShapesCache on same-version/new-versionNonce mutations", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 30,
+        width: 100,
+        height: 60,
+        angle: (Math.PI / 4) as Radians,
+        seed: 6101,
+        version: 0,
+        versionNonce: 1001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = "cache-v0-rect";
+
+      const map = arrayToMap([rect]) as ElementsMap;
+
+      // 1. version === 0 must actually hit cache (returning exact cached array reference)
+      const rotBefore1 = getElementBounds(rect, map, false);
+      const rotBefore2 = getElementBounds(rect, map, false);
+      const nonRotBefore1 = getElementBounds(rect, map, true);
+      const nonRotBefore2 = getElementBounds(rect, map, true);
+      expect(rotBefore2).toBe(rotBefore1);
+      expect(nonRotBefore2).toBe(nonRotBefore1);
+
+      const [sidesBefore] = deconstructRectanguloidElement(rect);
+      expect(sidesBefore[0][0][0]).toBeGreaterThanOrEqual(20);
+      expect(sidesBefore[0][0][0]).toBeLessThan(21);
+
+      // 2. Same version (0), new versionNonce + geometry -> MUST invalidate all caches!
+      mutateElement(rect, map, {
+        x: 250,
+        y: 180,
+        width: 140,
+        version: 0,
+      });
+      expect(rect.version).toBe(0);
+      expect(rect.versionNonce).not.toBe(1001);
+
+      const rotAfter = getElementBounds(rect, map, false);
+      const nonRotAfter = getElementBounds(rect, map, true);
+      const rotOracle = getElementBounds({ ...rect }, map, false);
+      const nonRotOracle = getElementBounds({ ...rect }, map, true);
+
+      expect(rotAfter).toEqual(rotOracle);
+      expect(nonRotAfter).toEqual(nonRotOracle);
+      expect(rotAfter).not.toEqual(rotBefore1);
+      expect(nonRotAfter).not.toEqual(nonRotBefore1);
+
+      const [sidesAfter] = deconstructRectanguloidElement(rect);
+      const [sidesOracle] = deconstructRectanguloidElement({ ...rect });
+      expect(sidesAfter).toEqual(sidesOracle);
+      expect(sidesAfter[0][0][0]).toBeGreaterThanOrEqual(250);
+      expect(sidesAfter[0][0][0]).toBeLessThan(251);
+    });
+
+    it("invalidates arrow ElementBounds when bound text mutates, drags labelPosition, toggles presence in elementsMap, or is replaced during live edit/undo while arrow stays untouched", () => {
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 100,
+        width: 220,
+        height: 40,
+        angle: (Math.PI / 6) as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 40)],
+        boundElements: [{ id: "cache-arrow-label", type: "text" }],
+        elbowed: false,
+        seed: 6201,
+        version: 3,
+        versionNonce: 6201,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = "cache-arrow-container";
+
+      const label = newTextElement({
+        x: 190,
+        y: 110,
+        text: "Hi",
+        originalText: "Hi",
+        width: 40,
+        height: 20,
+        containerId: arrow.id,
+        seed: 6202,
+        version: 2,
+        versionNonce: 6202,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = "cache-arrow-label";
+      label.labelPosition = 0.5;
+
+      const origArrowVersion = arrow.version;
+      const origArrowNonce = arrow.versionNonce;
+      const fullMap = arrayToMap([arrow, label]) as ElementsMap;
+
+      // (a) Warm arrow cache via getCommonBounds([arrow]) (which omits label from its map),
+      //     then query with fullMap -> MUST include label and match fresh clone oracle!
+      const noLabelBounds = getCommonBounds([arrow]);
+      const withLabelBounds = getElementBounds(arrow, fullMap, false);
+      const withLabelOracle = getElementBounds({ ...arrow }, fullMap, false);
+      expect(withLabelBounds).toEqual(withLabelOracle);
+      expect(getCommonBounds([arrow])).toEqual(noLabelBounds);
+
+      // (b) Mutate label dimensions while arrow stays untouched
+      mutateElement(label, fullMap, { width: 260, height: 90 });
+      expect(arrow.version).toBe(origArrowVersion);
+      expect(arrow.versionNonce).toBe(origArrowNonce);
+
+      const resizedRot = getElementBounds(arrow, fullMap, false);
+      const resizedNonRot = getElementBounds(arrow, fullMap, true);
+      expect(resizedRot).toEqual(
+        getElementBounds({ ...arrow }, fullMap, false),
+      );
+      expect(resizedNonRot).toEqual(
+        getElementBounds({ ...arrow }, fullMap, true),
+      );
+      expect(resizedRot[2] - resizedRot[0]).toBeGreaterThan(
+        withLabelBounds[2] - withLabelBounds[0],
+      );
+
+      // (c) Drag labelPosition along the arrow (arrow still untouched)
+      const preDragLabel = { ...label };
+      mutateElement(label, fullMap, { labelPosition: 0.95 });
+      const draggedRot = getElementBounds(arrow, fullMap, false);
+      expect(draggedRot).toEqual(
+        getElementBounds({ ...arrow }, fullMap, false),
+      );
+      expect(draggedRot[2]).toBeGreaterThan(resizedRot[2]);
+
+      // (d) Live editingTextElement replacement via newElementWith (new object in map2),
+      //     followed by undo restoring preDragLabel in map3 while arrow object is identical!
+      const liveEditedLabel = newElementWith(label, {
+        width: 340,
+        height: 120,
+      });
+      const map2 = arrayToMap([arrow, liveEditedLabel]) as ElementsMap;
+      const editedBounds = getElementBounds(arrow, map2, false);
+      expect(editedBounds).toEqual(getElementBounds({ ...arrow }, map2, false));
+      expect(editedBounds[3] - editedBounds[1]).toBeGreaterThan(
+        draggedRot[3] - draggedRot[1],
+      );
+
+      const map3 = arrayToMap([arrow, preDragLabel]) as ElementsMap;
+      const undoneBounds = getElementBounds(arrow, map3, false);
+      expect(undoneBounds).toEqual(getElementBounds({ ...arrow }, map3, false));
+      expect(undoneBounds).toEqual(resizedRot);
+    });
+
+    it("prevents label drift in BoundTextPositionCache, LinearElementPathMetricsCache & ElementShapesCache across same-version mutations, synthetic clones, and nonRotated interleaving", () => {
+      // (a) 3-point curved arrow with labelPosition=0.5: move middle point keeping x/y/width/height/angle/version identical!
+      const curvedArrow = newArrowElement({
+        type: "arrow",
+        x: 50,
+        y: 50,
+        width: 200,
+        height: 100,
+        angle: (Math.PI / 8) as Radians,
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 10),
+          pointFrom<LocalPoint>(200, 100),
+        ],
+        boundElements: [{ id: "cache-curved-label", type: "text" }],
+        elbowed: false,
+        seed: 6301,
+        version: 4,
+        versionNonce: 6301,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      curvedArrow.id = "cache-curved-arrow";
+
+      const curvedLabel = newTextElement({
+        x: 120,
+        y: 80,
+        text: "Curve",
+        originalText: "Curve",
+        width: 80,
+        height: 25,
+        containerId: curvedArrow.id,
+        seed: 6302,
+        version: 2,
+        versionNonce: 6302,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      curvedLabel.id = "cache-curved-label";
+      curvedLabel.labelPosition = 0.5;
+
+      const map = arrayToMap([curvedArrow, curvedLabel]) as ElementsMap;
+
+      const posBefore = LinearElementEditor.getBoundTextElementPosition(
+        curvedArrow,
+        curvedLabel,
+        map,
+      );
+      expect(posBefore).toEqual(
+        LinearElementEditor.getBoundTextElementPosition(
+          { ...curvedArrow },
+          { ...curvedLabel },
+          map,
+        ),
+      );
+
+      mutateElement(curvedArrow, map, {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 90),
+          pointFrom<LocalPoint>(200, 100),
+        ],
+        version: curvedArrow.version,
+      });
+      expect(curvedArrow.version).toBe(4);
+      expect(curvedArrow.versionNonce).not.toBe(6301);
+
+      const posAfterMidpoint = LinearElementEditor.getBoundTextElementPosition(
+        curvedArrow,
+        curvedLabel,
+        map,
+      );
+      const posAfterMidpointOracle =
+        LinearElementEditor.getBoundTextElementPosition(
+          { ...curvedArrow },
+          { ...curvedLabel },
+          map,
+        );
+      expect(posAfterMidpoint).toEqual(posAfterMidpointOracle);
+      expect(posAfterMidpoint.y).not.toBeCloseTo(posBefore.y, 1);
+
+      // (b) 2-point straight arrow without labelPosition (exercises getSegmentMidPoint -> ElementShapesCache)
+      const straightArrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 20,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        boundElements: [{ id: "cache-straight-label", type: "text" }],
+        elbowed: false,
+        seed: 6303,
+        version: 5,
+        versionNonce: 6303,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      straightArrow.id = "cache-straight-arrow";
+
+      const straightLabel = newTextElement({
+        x: 50,
+        y: 10,
+        text: "Mid",
+        originalText: "Mid",
+        width: 40,
+        height: 20,
+        containerId: straightArrow.id,
+        seed: 6304,
+        version: 1,
+        versionNonce: 6304,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      straightLabel.id = "cache-straight-label";
+
+      const straightMap = arrayToMap([
+        straightArrow,
+        straightLabel,
+      ]) as ElementsMap;
+      const straightBefore = LinearElementEditor.getBoundTextElementPosition(
+        straightArrow,
+        straightLabel,
+        straightMap,
+      );
+      mutateElement(straightArrow, straightMap, {
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(300, 80)],
+        version: straightArrow.version,
+      });
+      expect(straightArrow.version).toBe(5);
+      const straightAfter = LinearElementEditor.getBoundTextElementPosition(
+        straightArrow,
+        straightLabel,
+        straightMap,
+      );
+      expect(straightAfter).toEqual(
+        LinearElementEditor.getBoundTextElementPosition(
+          { ...straightArrow },
+          { ...straightLabel },
+          straightMap,
+        ),
+      );
+      expect(straightAfter.x).toBeGreaterThan(straightBefore.x + 50);
+
+      // (c) Mutate curvedLabel width/height/labelPosition with same text version
+      mutateElement(curvedLabel, map, {
+        width: 180,
+        height: 60,
+        labelPosition: 0.25,
+        version: curvedLabel.version,
+      });
+      expect(curvedLabel.version).toBe(2);
+      const posAfterLabel = LinearElementEditor.getBoundTextElementPosition(
+        curvedArrow,
+        curvedLabel,
+        map,
+      );
+      expect(posAfterLabel).toEqual(
+        LinearElementEditor.getBoundTextElementPosition(
+          { ...curvedArrow },
+          { ...curvedLabel },
+          map,
+        ),
+      );
+
+      // (d) Synthetic clone with identical version/versionNonce/x/y/angle must NOT collide or pollute real arrow cache
+      const altArrow: ExcalidrawArrowElement = {
+        ...curvedArrow,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, -80),
+          pointFrom<LocalPoint>(200, 100),
+        ],
+      };
+      const altPos = LinearElementEditor.getBoundTextElementPosition(
+        altArrow,
+        curvedLabel,
+        map,
+      );
+      expect(altPos).not.toEqual(posAfterLabel);
+      expect(
+        LinearElementEditor.getBoundTextElementPosition(
+          curvedArrow,
+          curvedLabel,
+          map,
+        ),
+      ).toBe(posAfterLabel);
+
+      // (e) Interleave rotated & nonRotated getElementBounds with getBoundTextElementPosition -> zero thrash or drift
+      const bRot = getElementBounds(curvedArrow, map, false);
+      const bNonRot = getElementBounds(curvedArrow, map, true);
+      const posInterleaved = LinearElementEditor.getBoundTextElementPosition(
+        curvedArrow,
+        curvedLabel,
+        map,
+      );
+      expect(bRot).toEqual(getElementBounds({ ...curvedArrow }, map, false));
+      expect(bNonRot).toEqual(getElementBounds({ ...curvedArrow }, map, true));
+      expect(posInterleaved).toBe(posAfterLabel);
     });
   });
 });

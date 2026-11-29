@@ -41,7 +41,12 @@ import { generateLinearCollisionShape } from "./shape";
 
 import { hitElementItself, isPointInElement } from "./collision";
 import { LinearElementEditor } from "./linearElementEditor";
-import { isElbowArrow, isRectangularElement } from "./typeChecks";
+import {
+  isElbowArrow,
+  isFreeDrawElement,
+  isLinearElement,
+  isRectangularElement,
+} from "./typeChecks";
 import { getBindingGap, maxBindingDistance_simple } from "./binding";
 
 import {
@@ -65,10 +70,45 @@ export type LinearPathSegment = LineSegment<GlobalPoint> | Curve<GlobalPoint>;
 
 type ElementShape = [LineSegment<GlobalPoint>[], Curve<GlobalPoint>[]];
 
+type ElementShapesCacheEntry = {
+  version: ExcalidrawElement["version"];
+  versionNonce: ExcalidrawElement["versionNonce"];
+  x: ExcalidrawElement["x"];
+  y: ExcalidrawElement["y"];
+  width: ExcalidrawElement["width"];
+  height: ExcalidrawElement["height"];
+  angle: ExcalidrawElement["angle"];
+  roundness: ExcalidrawElement["roundness"];
+  points: readonly LocalPoint[] | null;
+  shapes: Map<number, ElementShape>;
+};
+
 const ElementShapesCache = new WeakMap<
   ExcalidrawElement,
-  { version: ExcalidrawElement["version"]; shapes: Map<number, ElementShape> }
+  ElementShapesCacheEntry
 >();
+
+const getElementPointsRef = (
+  element: ExcalidrawElement,
+): readonly LocalPoint[] | null =>
+  isLinearElement(element) || isFreeDrawElement(element)
+    ? element.points
+    : null;
+
+const isElementShapesCacheEntryValid = (
+  record: ElementShapesCacheEntry,
+  element: ExcalidrawElement,
+  points: readonly LocalPoint[] | null,
+): boolean =>
+  record.version === element.version &&
+  record.versionNonce === element.versionNonce &&
+  record.x === element.x &&
+  record.y === element.y &&
+  record.width === element.width &&
+  record.height === element.height &&
+  record.angle === element.angle &&
+  record.roundness === element.roundness &&
+  record.points === points;
 
 const getElementShapesCacheEntry = <T extends ExcalidrawElement>(
   element: T,
@@ -80,14 +120,13 @@ const getElementShapesCacheEntry = <T extends ExcalidrawElement>(
     return undefined;
   }
 
-  const { version, shapes } = record;
-
-  if (version !== element.version) {
+  const points = getElementPointsRef(element);
+  if (!isElementShapesCacheEntryValid(record, element, points)) {
     ElementShapesCache.delete(element);
     return undefined;
   }
 
-  return shapes.get(offset);
+  return record.shapes.get(offset);
 };
 
 const setElementShapesCacheEntry = <T extends ExcalidrawElement>(
@@ -95,29 +134,27 @@ const setElementShapesCacheEntry = <T extends ExcalidrawElement>(
   shape: ElementShape,
   offset: number,
 ) => {
+  const points = getElementPointsRef(element);
   const record = ElementShapesCache.get(element);
 
-  if (!record) {
+  if (!record || !isElementShapesCacheEntryValid(record, element, points)) {
     ElementShapesCache.set(element, {
       version: element.version,
+      versionNonce: element.versionNonce,
+      x: element.x,
+      y: element.y,
+      width: element.width,
+      height: element.height,
+      angle: element.angle,
+      roundness: element.roundness,
+      points,
       shapes: new Map([[offset, shape]]),
     });
 
     return;
   }
 
-  const { version, shapes } = record;
-
-  if (version !== element.version) {
-    ElementShapesCache.set(element, {
-      version: element.version,
-      shapes: new Map([[offset, shape]]),
-    });
-
-    return;
-  }
-
-  shapes.set(offset, shape);
+  record.shapes.set(offset, shape);
 };
 
 /**

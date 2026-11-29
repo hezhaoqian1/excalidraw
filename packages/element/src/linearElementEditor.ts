@@ -131,16 +131,31 @@ type PointMoveOtherUpdates = {
   suggestedBinding?: AppState["suggestedBinding"] | null;
 };
 
+type BoundTextPositionCacheEntry = {
+  containerType: ExcalidrawLinearElement["type"];
+  containerElbowed: boolean;
+  containerVersion: ExcalidrawElement["version"];
+  containerVersionNonce: ExcalidrawElement["versionNonce"];
+  containerAngle: ExcalidrawElement["angle"];
+  containerX: ExcalidrawElement["x"];
+  containerY: ExcalidrawElement["y"];
+  containerWidth: ExcalidrawElement["width"];
+  containerHeight: ExcalidrawElement["height"];
+  containerPoints: ExcalidrawLinearElement["points"];
+  containerRoundness: ExcalidrawElement["roundness"];
+  textVersion: ExcalidrawElement["version"];
+  textVersionNonce: ExcalidrawElement["versionNonce"];
+  textWidth: ExcalidrawTextElementWithContainer["width"];
+  textHeight: ExcalidrawTextElementWithContainer["height"];
+  textLabelPosition: ExcalidrawTextElementWithContainer["labelPosition"];
+  textX: ExcalidrawTextElementWithContainer["x"];
+  textY: ExcalidrawTextElementWithContainer["y"];
+  position: { x: number; y: number };
+};
+
 const BoundTextPositionCache = new WeakMap<
-  ExcalidrawTextElementWithContainer,
-  {
-    containerVersion: ExcalidrawElement["version"];
-    containerAngle: ExcalidrawElement["angle"];
-    containerX: ExcalidrawElement["x"];
-    containerY: ExcalidrawElement["y"];
-    textVersion: ExcalidrawElement["version"];
-    position: { x: number; y: number };
-  }
+  ExcalidrawLinearElement,
+  WeakMap<ExcalidrawTextElementWithContainer, BoundTextPositionCacheEntry>
 >();
 
 export class LinearElementEditor {
@@ -2111,15 +2126,30 @@ export class LinearElementEditor {
     elementsMap: ElementsMap,
   ): { x: number; y: number } => {
     // derived on every hit test, bounds query and render of the label, so
-    // memoize on the pair of versions the result depends on
-    const cached = BoundTextPositionCache.get(boundTextElement);
+    // memoize on the full container + text geometry/version keys
+    const elbowed = isElbowArrow(element);
+    let containerCache = BoundTextPositionCache.get(element);
+    const cached = containerCache?.get(boundTextElement);
     if (
       cached &&
+      cached.containerType === element.type &&
+      cached.containerElbowed === elbowed &&
       cached.containerVersion === element.version &&
+      cached.containerVersionNonce === element.versionNonce &&
       cached.containerAngle === element.angle &&
       cached.containerX === element.x &&
       cached.containerY === element.y &&
-      cached.textVersion === boundTextElement.version
+      cached.containerWidth === element.width &&
+      cached.containerHeight === element.height &&
+      cached.containerPoints === element.points &&
+      cached.containerRoundness === element.roundness &&
+      cached.textVersion === boundTextElement.version &&
+      cached.textVersionNonce === boundTextElement.versionNonce &&
+      cached.textWidth === boundTextElement.width &&
+      cached.textHeight === boundTextElement.height &&
+      cached.textLabelPosition === boundTextElement.labelPosition &&
+      cached.textX === boundTextElement.x &&
+      cached.textY === boundTextElement.y
     ) {
       return cached.position;
     }
@@ -2130,12 +2160,29 @@ export class LinearElementEditor {
       elementsMap,
     );
 
-    BoundTextPositionCache.set(boundTextElement, {
+    if (!containerCache) {
+      containerCache = new WeakMap();
+      BoundTextPositionCache.set(element, containerCache);
+    }
+    containerCache.set(boundTextElement, {
+      containerType: element.type,
+      containerElbowed: elbowed,
       containerVersion: element.version,
+      containerVersionNonce: element.versionNonce,
       containerAngle: element.angle,
       containerX: element.x,
       containerY: element.y,
+      containerWidth: element.width,
+      containerHeight: element.height,
+      containerPoints: element.points,
+      containerRoundness: element.roundness,
       textVersion: boundTextElement.version,
+      textVersionNonce: boundTextElement.versionNonce,
+      textWidth: boundTextElement.width,
+      textHeight: boundTextElement.height,
+      textLabelPosition: boundTextElement.labelPosition,
+      textX: boundTextElement.x,
+      textY: boundTextElement.y,
       position,
     });
 
@@ -2791,17 +2838,37 @@ type LinearElementPathMetrics = {
 
 const LinearElementPathMetricsCache = new WeakMap<
   ExcalidrawElement,
-  { version: ExcalidrawElement["version"]; metrics: LinearElementPathMetrics }
+  {
+    version: ExcalidrawElement["version"];
+    versionNonce: ExcalidrawElement["versionNonce"];
+    x: ExcalidrawElement["x"];
+    y: ExcalidrawElement["y"];
+    angle: ExcalidrawElement["angle"];
+    points: ExcalidrawLinearElement["points"];
+    roundness: ExcalidrawElement["roundness"];
+    elbowed: boolean;
+    metrics: LinearElementPathMetrics;
+  }
 >();
 
 function getLinearElementPathMetrics(
   element: ExcalidrawLinearElement,
   elementsMap: ElementsMap,
 ): LinearElementPathMetrics {
+  const elbowed = isElbowArrow(element);
   const cached = LinearElementPathMetricsCache.get(element);
 
   if (cached) {
-    if (cached.version === element.version) {
+    if (
+      cached.version === element.version &&
+      cached.versionNonce === element.versionNonce &&
+      cached.x === element.x &&
+      cached.y === element.y &&
+      cached.angle === element.angle &&
+      cached.points === element.points &&
+      cached.roundness === element.roundness &&
+      cached.elbowed === elbowed
+    ) {
       return cached.metrics;
     }
 
@@ -2826,6 +2893,13 @@ function getLinearElementPathMetrics(
 
   LinearElementPathMetricsCache.set(element, {
     version: element.version,
+    versionNonce: element.versionNonce,
+    x: element.x,
+    y: element.y,
+    angle: element.angle,
+    points: element.points,
+    roundness: element.roundness,
+    elbowed,
     metrics,
   });
 
