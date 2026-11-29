@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 01:18 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#49` `26d523a` Landed)**
+> Updated: `2026-11-30 02:10 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#50` `7cd48cd` Landed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#49`)
+## 1. Latest Landed Commits (`#20` -> `#50`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -64,8 +64,10 @@
 | `b2839b6` (`#48` **Retrospective Audit Fix 1 `[P1]` — `selectedLinearElement` / `multiElement` / `newElement` Teardown & Undo/Redo Lockout**) | Fixed `[P1]` regression surfaced by read-only retrospective audit (`d1c64878` @ `5612efd`) in `b1643b1`: cleared `selectedLinearElement: null`, `multiElement: null`, and `newElement: null` in `App.tsx:terminateActiveInteraction` (prevents both Undo/Redo lockout on View Mode toggle and `App.tsx:9731` `invariant` crash on multi-point line resume), added deleted/missing/non-linear `selectedLinearElement` failsafe (syncing `multiElement`/`newElement`) in `App.tsx:componentDidUpdate`, and cleared `isDragging: false` alongside `draggedFocusPointBinding: null` in `App.tsx:onPointerUp`; added 6-case TDD red-then-green regression test in `undoRedoStateMachine.fuzz.test.ts` (`16/16`, 0 new files) | Local (TDD RED confirmed before fix -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`151/151` PASS** incl. `undoRedoStateMachine.fuzz.test.ts` `16/16`, `history.test.tsx` `70/70`, `linearElementEditor.test.tsx` `59/59`, `viewMode.test.tsx` `6/6`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`** after catching & closing `multiElement`/`newElement` invariant crash) |
 | `b0c76ee` | Recorded `#48` (`b2839b6`) teardown fix & retrospective audit scorecard in `HOURLY_BRIEF.md` | Local |
 | `26d523a` (`#49` **Retrospective Audit Fixes 2 & 3 `[P1]` — `reconcile.ts` `editingFrame`, `resizingElement` Live `boundElements`, & `newElement` 1:1 Bound-Text Invariant**) | Closed remaining 2 `[P1]` regressions/gaps from read-only retrospective audit (`d1c64878` @ `5612efd`) in `aaf10af`/`09fd78e`/`23d63ce`: added `localAppState.editingFrame` to `isElementLocallyEdited` so concurrent remote updates cannot wipe active frame-rename keystrokes; resolved live `latestResizingElement` (with `!isDeleted` guard) at `App.tsx:11365-11378` and removed `resizingElement` from `protectedRefIds` so remote newly bound arrows/texts sync immediately onto `boundElements` during resize instead of freezing detached or broadcasting empty `boundElements`; kept 1:1 `container <-> boundText` invariant in Pass 1c when an active `newElement` bound text competes with a higher-version remote text; added 3 TDD red-then-green regression tests in `reconcile.test.ts` (`16/16`, 0 new files) | Local (3/3 TDD RED confirmed before fix -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`234/234` PASS** incl. `reconcile.test.ts` `16/16`, `history.test.tsx` `70/70`, `restore.test.ts` `70/70`, `binding.test.tsx` `33/33`, `frame.test.tsx` `45/45`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
+| `704e093` | Recorded `#49` (`26d523a`) `reconcile.ts` audit fixes & closed retrospective audit queue in `HOURLY_BRIEF.md` | Local |
+| `7cd48cd` (`#50` **`[P1]` Bound Arrows — 2-Pass `alignElements` & `distributeElements`**) | Added 2-pass `partitionBucketsForBoundArrows` & batched translation (`informMutation: false` + Pass 2 `updateBoundElements` with shared `updatedArrowIds` dedupe & `simultaneouslyUpdated: rigidlyMovedElements` + single `scene.triggerUpdate()`) in `align.ts` and `distribute.ts`: excludes dependent selected bound arrows & their bound labels from Pass 1 rigid translation & `layoutGroups.flat()` bbox/spacing math so arrows stay cleanly attached instead of launching into mid-air or distorting shape spacing (both gap & `step < 0` center distribution), routes unselected elbow/simple arrows once against final coordinates, keeps self-contained groups rigid, and cleanly unbinds arrows moved away from unselected stationary targets; added 5 regression tests in `align.test.tsx` (`53/53`) & `distribute.test.tsx` (`6/6`) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`139/139` PASS** incl. `align.test.tsx` `53/53`, `distribute.test.tsx` `6/6`, `cullingAndSnapping.edge.test.ts` `47/47`, `binding.test.tsx` `33/33`, 0 `act()` warnings in new tests, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (55 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (57 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -120,9 +122,8 @@
 
 *(Read-only retrospective commit audit by `d1c64878` @ `5612efd` across `#39`–`#47` + Drag Shots 5–6f: **Export (`#39`–`#47`): CLEAN**, **Drag/Snap/Render (`53f108a` + Shots 5–6f): CLEAN**, **2-pass Drag/Rotate (`a3fa949`/`61dfcce`/`d5bf338`): CLEAN**; **ALL 3/3 `[P1]` regressions/gaps surfaced are now CLOSED with TDD red->green tests + `c1bb5ec7` `APPROVE`** in `#48` `b2839b6` & `#49` `26d523a`.)*
 
-1. **`#50` `[P1]` (Bound Arrows — WIP in `stash@{0}`) — 2-Pass `alignElements` & `distributeElements`** (`align.ts` / `distribute.ts`): prevent selected bound arrows from launching detached into mid-air and prevent unselected elbow/simple bound arrows from routing single-pass against half-moved targets.
-2. **`#51` `[P1]` (Bound Arrows) — 2-Pass Keyboard Nudge (`App.tsx:6438`), Post-Flip Re-Center (`actionFlip.ts:186`) & Stats Inspector (`MultiAngle` / `MultiDimension` / cropped `Dimension`) Bound-Arrow Updates**.
-3. **`#52` `[P1]` (Undo/Redo) — Stats `DragInput` Label Scrubbing Mid-Gesture Undo/Redo Guard** (`DragInput.tsx:240-346` / `actionHistory.tsx`).
-4. **`#53` `[P0]` (Multiplayer `C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
-5. **`#54` `[P1]` (Multiplayer `C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
-6. **`#55` `[P1]` (Multiplayer `C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness, Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks & Deterministic Same-`(version, versionNonce)` Tie-Breaking**.
+1. **`#51` `[P1]` (Bound Arrows) — 2-Pass Keyboard Nudge (`App.tsx:6438`), Post-Flip Re-Center (`actionFlip.ts:186`) & Stats Inspector (`MultiAngle` / `MultiDimension` / cropped `Dimension`) Bound-Arrow Updates**.
+2. **`#52` `[P1]` (Undo/Redo) — Stats `DragInput` Label Scrubbing Mid-Gesture Undo/Redo Guard** (`DragInput.tsx:240-346` / `actionHistory.tsx`).
+3. **`#53` `[P0]` (Multiplayer `C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
+4. **`#54` `[P1]` (Multiplayer `C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
+5. **`#55` `[P1]` (Multiplayer `C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness, Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks & Deterministic Same-`(version, versionNonce)` Tie-Breaking**.
