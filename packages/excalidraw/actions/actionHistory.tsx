@@ -35,6 +35,7 @@ const executeHistoryAction = (
     !appState.isRotating &&
     !appState.isCropping &&
     !appState.editingTextElement &&
+    !appState.editingFrame &&
     !appState.newElement &&
     !appState.selectedElementsAreBeingDragged &&
     !appState.selectionElement &&

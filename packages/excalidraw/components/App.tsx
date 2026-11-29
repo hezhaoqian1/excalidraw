@@ -2451,8 +2451,20 @@ class App extends React.Component<AppProps, AppState> {
   };
 
   private resetEditingFrame = (frame: ExcalidrawFrameLikeElement | null) => {
-    if (frame) {
-      this.scene.mutateElement(frame, { name: frame.name?.trim() || null });
+    if (!this.state.editingFrame) {
+      return;
+    }
+    const targetFrame =
+      frame ?? this.scene.getNonDeletedElement(this.state.editingFrame);
+    if (targetFrame && isFrameLikeElement(targetFrame)) {
+      const latestFrame = this.scene.getNonDeletedElement(targetFrame.id);
+      if (latestFrame && isFrameLikeElement(latestFrame)) {
+        const trimmedName = latestFrame.name?.trim() || null;
+        if (latestFrame.name !== trimmedName) {
+          this.scene.mutateElement(latestFrame, { name: trimmedName });
+        }
+        this.store.scheduleCapture();
+      }
     }
     this.setState({ editingFrame: null });
   };
@@ -5001,6 +5013,17 @@ class App extends React.Component<AppProps, AppState> {
         );
         if (!sceneElement || sceneElement.isDeleted) {
           this.setState({ editingTextElement: null });
+        }
+      }
+
+      if (this.state.editingFrame) {
+        const sceneElement = this.scene.getElement(this.state.editingFrame);
+        if (
+          !sceneElement ||
+          sceneElement.isDeleted ||
+          !isFrameLikeElement(sceneElement)
+        ) {
+          this.setState({ editingFrame: null });
         }
       }
 

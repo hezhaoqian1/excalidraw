@@ -86,6 +86,7 @@ import { Keyboard, Pointer, UI } from "../helpers/ui";
 import {
   GlobalTestState,
   act,
+  fireEvent,
   mockBoundingClientRect,
   render,
   restoreOriginalGetBoundingClientRect,
@@ -4877,6 +4878,255 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
         Keyboard.redo();
         expect(
           h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(1);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
+
+    it("guards Undo/Redo while editingFrame is active and captures frame renames as discrete undo entries", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const canvas = GlobalTestState.interactiveCanvas;
+        const ownerDocument = canvas.ownerDocument;
+        const ownerWindow = ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(800);
+          expect(h.state.height).toBe(600);
+        });
+
+        const mouse = new Pointer("mouse");
+        act(() => {
+          h.app.setActiveTool({ type: "frame" });
+        });
+        act(() => {
+          mouse.downAt(60, 60);
+          mouse.moveTo(300, 220);
+          mouse.upAt(300, 220);
+        });
+        const frame = h.elements.find(
+          (el) => !el.isDeleted && el.type === "frame",
+        );
+        expect(frame).toBeDefined();
+        const frameId = frame!.id;
+        const getLiveFrame = () =>
+          h.elements.find((el) => !el.isDeleted && el.id === frameId) as
+            | (ExcalidrawElement & { name?: string | null })
+            | undefined;
+
+        expect(getLiveFrame()?.name).toBeNull();
+        const undoDepthAfterCreate = API.getUndoStack().length;
+
+        // Enter frame-name editing
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        const input = await waitFor(() => {
+          const el = ownerDocument.querySelector(".frame-name input");
+          expect(el).not.toBeNull();
+          return el as HTMLInputElement;
+        });
+
+        fireEvent.change(input, { target: { value: "  Architecture  " } });
+        expect(getLiveFrame()?.name).toBe("  Architecture  ");
+
+        // Mid-edit programmatic Undo MUST be blocked while editingFrame is active
+        const undoAction = createUndoAction(h.history);
+        const redoAction = createRedoAction(h.history);
+        act(() => {
+          h.app.actionManager.executeAction(undoAction);
+        });
+        expect(getLiveFrame()?.name).toBe("  Architecture  ");
+        expect(h.state.editingFrame).toBe(frameId);
+
+        // Commit rename via Enter
+        fireEvent.keyDown(input, { key: "Enter" });
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+        expect(getLiveFrame()?.name).toBe("Architecture");
+        const undoDepthAfterRename = API.getUndoStack().length;
+        expect(undoDepthAfterRename).toBe(undoDepthAfterCreate + 1);
+
+        // No-op open + blur must NOT emit a spurious undo entry
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        const noopInput = await waitFor(() => {
+          const el = ownerDocument.querySelector(".frame-name input");
+          expect(el).not.toBeNull();
+          return el as HTMLInputElement;
+        });
+        fireEvent.blur(noopInput);
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+        expect(API.getUndoStack().length).toBe(undoDepthAfterRename);
+
+        // Draw an unrelated rectangle after renaming; undoing it MUST NOT revert the frame name
+        const rect = UI.createElement("rectangle", {
+          x: 420,
+          y: 120,
+          width: 80,
+          height: 60,
+        });
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(1);
+
+        Keyboard.undo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(0);
+        expect(getLiveFrame()?.name).toBe("Architecture");
+
+        // While redo stack is non-empty, editingFrame MUST also block programmatic Redo
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        const redoGuardInput = await waitFor(() => {
+          const el = ownerDocument.querySelector(".frame-name input");
+          expect(el).not.toBeNull();
+          return el as HTMLInputElement;
+        });
+        act(() => {
+          h.app.actionManager.executeAction(redoAction);
+        });
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(0);
+        fireEvent.blur(redoGuardInput);
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+
+        // Next Undo reverts ONLY the frame rename (does NOT delete the frame!)
+        Keyboard.undo();
+        expect(getLiveFrame()).toBeDefined();
+        expect(getLiveFrame()?.name).toBeNull();
+
+        // Redo restores the rename, then the rectangle
+        Keyboard.redo();
+        expect(getLiveFrame()?.name).toBe("Architecture");
+        Keyboard.redo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(1);
+
+        // Hiding frame names mid-edit also trims & captures a discrete undo entry
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        const hiddenInput = await waitFor(() => {
+          const el = ownerDocument.querySelector(".frame-name input");
+          expect(el).not.toBeNull();
+          return el as HTMLInputElement;
+        });
+        fireEvent.change(hiddenInput, { target: { value: "  Hidden Trim  " } });
+        act(() => {
+          h.setState({
+            frameRendering: { ...h.state.frameRendering, name: false },
+          });
+        });
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+        expect(getLiveFrame()?.name).toBe("Hidden Trim");
+
+        Keyboard.undo();
+        expect(getLiveFrame()?.name).toBe("Architecture");
+
+        // Re-enable frame names, test non-whitespace rename (no trim mutation) and whitespace-only no-op
+        act(() => {
+          h.setState({
+            frameRendering: { ...h.state.frameRendering, name: true },
+          });
+        });
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        const cleanInput = await waitFor(() => {
+          const el = ownerDocument.querySelector(".frame-name input");
+          expect(el).not.toBeNull();
+          return el as HTMLInputElement;
+        });
+        const undoBeforeClean = API.getUndoStack().length;
+        fireEvent.change(cleanInput, { target: { value: "Sprint 1" } });
+        fireEvent.keyDown(cleanInput, { key: "Enter" });
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+        expect(getLiveFrame()?.name).toBe("Sprint 1");
+        expect(API.getUndoStack().length).toBe(undoBeforeClean + 1);
+        Keyboard.undo();
+        expect(getLiveFrame()?.name).toBe("Architecture");
+
+        // Deleting the edited frame via updateScene (e.g. remote collaborator deletion)
+        // MUST clear editingFrame so Undo/Redo never permanently locks up
+        act(() => {
+          h.setState({ editingFrame: frameId });
+        });
+        await waitFor(() => {
+          expect(
+            ownerDocument.querySelector(".frame-name input"),
+          ).not.toBeNull();
+        });
+
+        const nextElements = h.elements.map((el) =>
+          el.id === frameId ? newElementWith(el, { isDeleted: true }) : el,
+        );
+        act(() => {
+          API.updateScene({
+            elements: nextElements,
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+        });
+
+        await waitFor(() => {
+          expect(h.state.editingFrame).toBeNull();
+        });
+
+        // Subsequent edits & Undo/Redo work normally after remote frame deletion
+        const afterDeleteRect = UI.createElement("rectangle", {
+          x: 200,
+          y: 260,
+          width: 70,
+          height: 50,
+        });
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
+        ).toHaveLength(1);
+        Keyboard.undo();
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
+        ).toHaveLength(0);
+        Keyboard.redo();
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
         ).toHaveLength(1);
       } finally {
         restoreOriginalGetBoundingClientRect();
