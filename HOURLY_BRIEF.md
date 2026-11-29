@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 05:34 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#56` `0c38ae0` Landed)**
+> Updated: `2026-11-30 05:56 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Post-`#56` Full Monorepo `163/163` + `:16573` Verified)**
 
 ---
 
@@ -83,13 +83,15 @@
 
 ---
 
-## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_p1_final` `b1643b1` vs `after_shot6f` `6b2e322` vs `after_shot6e`)
+## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_56` `76a0416` vs `after_p1_final` `b1643b1`)
 
-- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`)**: **`163/163` test files PASS**, **`2,879/2,879` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**).
-- **Scene (`http://127.0.0.1:16573`)**: Deterministic `2,000` elements + `4` Frames + `25`-pt freedraw strokes (3 uninstrumented Playwright Chromium trials; `:16573` killed immediately after capture, `PORT_16573_OPEN=False`).
-- **`.excalidraw` Export SHA-256 (`after_p1_final`, all 3 trials)**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6f`, and all 3 `after_p1_final` trials; `2,000` elements).
-- **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 trials.
-- **Visual Check**: `verify_16573_large_canvas_after_p1_final_t1.png` inspected — pixel-clean, 0 visual regressions.
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#56`)**: **`163/163` test files PASS**, **`2,917/2,917` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+38` new regression tests since `#43`).
+- **Live `:16573` Verification (`after_56_t1` @ `76a0416`)**:
+  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#56`; `2,000` elements).
+  - **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 phases; `PORT_16573_OPEN=False`.
+  - **Frame Timing (`after_56_t1`)**: Phase 1 `p50 16.63 ms` (`rAF p95 16.8 ms`), Phase 2 `p50 17.19 ms` (`rAF max 16.8 ms`, `0` frames > 33ms), Phase 3 `p50 17.37 ms` (`rAF p50 16.7 ms`, `0` frames > 50ms).
+  - **Visual Check**: `verify_16573_large_canvas_after_56_t1.png` inspected — pixel-clean, 0 visual regressions.
+- *(Previous baseline comparison table retained below from `after_p1_final` `b1643b1` vs `after_shot6f` `6b2e322` vs `after_shot6e`.)*
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
 | Phase | Metric | `after_shot6e` (`9392727`) | `after_shot6f` (`6b2e322`) | **`after_p1_final` (`b1643b1`, post `#39`–`#43`)** |
@@ -130,9 +132,13 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Retrospective Audit Regressions + 4-Domain `[P1]` + Multiplayer `reconcile.ts`, 1 Atomic Commit Each)
+## 3. Next Single-Shot Priorities (Wave 2 Adversarial Hunt post-`#56` by `d1c64878`, 1 Atomic Commit Each)
 
-*(Read-only retrospective commit audit by `d1c64878` @ `5612efd` across `#39`–`#47` + Drag Shots 5–6f: **Export (`#39`–`#47`): CLEAN**, **Drag/Snap/Render (`53f108a` + Shots 5–6f): CLEAN**, **2-pass Drag/Rotate (`a3fa949`/`61dfcce`/`d5bf338`): CLEAN**; **ALL 3/3 `[P1]` regressions/gaps surfaced are now CLOSED with TDD red->green tests + `c1bb5ec7` `APPROVE`** in `#48` `b2839b6` & `#49` `26d523a`.)*
+*(Read-only retrospective commit audit (`#39`–`#47`) + Multiplayer `C1–C6` (`#44`, `#45`, `#49`, `#54`–`#56`) + Bound Arrows (`#50`–`#52`) + Undo/Redo (`#46`, `#48`, `#53`): **ALL CLOSED** and verified by `163/163` (`2,917/2,917`) + `:16573` byte-exact SHA-256 `6c1d7f13...`. Export / `restore.ts` verified CLEAN of `[P0]/[P1]` drift.)*
 
-1. **Final Monorepo Vitest Sweep + Live `:16573` Large-Canvas Verification** (all `163+` suites PASS, `0` `.snap` diffs, byte-exact `.excalidraw` SHA-256 `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc`, `0` errors, `0` LongTasks, visual screenshot check, `PORT_16573_OPEN=False`).
-2. **Next Discovery Wave (4-Domain Adversarial Scan post-`#56`)**: Once final regression & `:16573` verification pass, dispatch long-lived read-only hunter `d1c64878` to surface the next highest-impact user-visible `[P0]/[P1]` bottlenecks across Undo/Redo, Bound Arrows, Export/Serialization, Drag/Render/Snap, and Multiplayer Collab.
+1. **`#57` `[P0]` Multiplayer / Collab (`firebase.ts`, `Portal.tsx`, `Collab.tsx`)**: Fix silent data loss & sync freeze via `getSceneVersion` sum collisions and version-only broadcast tracking (`FirebaseSceneVersionCache`, `Collab.broadcastElements`, `Portal.broadcastedElementVersions`).
+2. **`#58` `[P0]` Undo/Redo + Collab + `0px` Font (`ConvertElementTypePopup.tsx`)**: Add missing `scheduleCapture()` on popup click, stop mutating live `Scene.elementsMap`, bump cached linear element version monotonically, and wrap & clamp `adjustBoundTextSize` at `MIN_FONT_SIZE`.
+3. **`#59` `[P1]` Bound Arrows & Z-Index (`zindex.ts:moveArrowAboveBindable`)**: Move arrow + its bound text atomically past target's bound text / frame range with `syncMovedIndices`.
+4. **`#60` `[P1]` Bound Elbow Arrows (`resizeElements.ts:resizeMultipleElements`)**: 2-pass selected elbow-arrow routing after target & text/sticky reflow + deduplicated `updateBoundElements` + single `triggerUpdate()`.
+5. **`#61` `[P1]` Linear Editor & Bound Arrows (`linearElementEditor.ts:deletePoints`, `actionDeleteSelected.tsx`)**: Unbind endpoints on endpoint deletion and delete whole element when remaining points `< 2`.
+6. **`#62` `[P1]` Groups & Frames Z-Order (`actionGroup.tsx`)**: Keep populated frames contiguous with children and avoid wedging newly unframed groups inside frames.
