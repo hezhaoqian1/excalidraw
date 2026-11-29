@@ -69,6 +69,7 @@ import type {
   CardinalityArrowhead,
   ElementsMap,
   ElementsMapOrArray,
+  ExcalidrawDiamondElement,
   ExcalidrawElement,
   ExcalidrawEllipseElement,
   ExcalidrawFreeDrawElement,
@@ -300,6 +301,105 @@ export const getElementAbsoluteCoords = (
   ];
 };
 
+type ElementLineSegmentsCacheEntry = {
+  type: ExcalidrawElement["type"];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  angle: Radians;
+  roundnessType: number | null;
+  roundnessValue: number | null;
+  version: number;
+  versionNonce: number;
+  segments: readonly LineSegment<GlobalPoint>[];
+};
+
+const elementLineSegmentsCache = new WeakMap<
+  ExcalidrawElement,
+  ElementLineSegmentsCacheEntry
+>();
+
+const computeSelfContainedLineSegments = (
+  element: ExcalidrawElement,
+): readonly LineSegment<GlobalPoint>[] | null => {
+  const isRectanguloid = _isRectanguloidElement(element);
+  const isDiamond = !isRectanguloid && element.type === "diamond";
+  const isEllipse = !isRectanguloid && !isDiamond && element.type === "ellipse";
+
+  if (!isRectanguloid && !isDiamond && !isEllipse) {
+    return null;
+  }
+
+  const roundnessType = element.roundness?.type ?? null;
+  const roundnessValue = element.roundness?.value ?? null;
+  const cached = elementLineSegmentsCache.get(element);
+  if (
+    cached &&
+    cached.type === element.type &&
+    cached.x === element.x &&
+    cached.y === element.y &&
+    cached.width === element.width &&
+    cached.height === element.height &&
+    cached.angle === element.angle &&
+    cached.roundnessType === roundnessType &&
+    cached.roundnessValue === roundnessValue &&
+    cached.version === element.version &&
+    cached.versionNonce === element.versionNonce
+  ) {
+    return cached.segments;
+  }
+
+  let segments: LineSegment<GlobalPoint>[];
+  if (isEllipse) {
+    segments = getSegmentsOnEllipse(element as ExcalidrawEllipseElement);
+  } else {
+    const [sides, corners] = isRectanguloid
+      ? deconstructRectanguloidElement(element)
+      : deconstructDiamondElement(element as ExcalidrawDiamondElement);
+    const cx = element.x + element.width / 2;
+    const cy = element.y + element.height / 2;
+    const angle = element.angle;
+    segments = [];
+    appendRotatedSides(segments, sides, cx, cy, angle);
+    for (let i = 0; i < corners.length; i++) {
+      appendSegmentsOnCurve(segments, corners[i], cx, cy, angle);
+    }
+  }
+
+  elementLineSegmentsCache.set(element, {
+    type: element.type,
+    x: element.x,
+    y: element.y,
+    width: element.width,
+    height: element.height,
+    angle: element.angle,
+    roundnessType,
+    roundnessValue,
+    version: element.version,
+    versionNonce: element.versionNonce,
+    segments,
+  });
+
+  return segments;
+};
+
+/**
+ * Readonly internal variant of `getElementLineSegments` that avoids defensive
+ * array cloning for cached self-contained shapes. Callers MUST NOT mutate the
+ * returned array.
+ */
+export const getElementLineSegmentsReadonly = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): readonly LineSegment<GlobalPoint>[] => {
+  const cached = computeSelfContainedLineSegments(element);
+  if (cached !== null) {
+    return cached;
+  }
+  return getElementLineSegments(element, elementsMap);
+};
+
 /*
  * for a given element, `getElementLineSegments` returns line segments
  * that can be used for visual collision detection (useful for frames)
@@ -314,6 +414,11 @@ export const getElementLineSegments = (
   element: ExcalidrawElement,
   elementsMap: ElementsMap,
 ): LineSegment<GlobalPoint>[] => {
+  const cached = computeSelfContainedLineSegments(element);
+  if (cached !== null) {
+    return cached.slice();
+  }
+
   const shape = getElementShape(element, elementsMap);
   const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
     element,
@@ -364,21 +469,6 @@ export const getElementLineSegments = (
     return segments;
   } else if (shape.type === "polyline") {
     return shape.data as LineSegment<GlobalPoint>[];
-  } else if (_isRectanguloidElement(element)) {
-    const [sides, corners] = deconstructRectanguloidElement(element);
-    const cornerSegments: LineSegment<GlobalPoint>[] = corners
-      .map((corner) => getSegmentsOnCurve(corner, center, element.angle))
-      .flat();
-    const rotatedSides = getRotatedSides(sides, center, element.angle);
-    return [...rotatedSides, ...cornerSegments];
-  } else if (element.type === "diamond") {
-    const [sides, corners] = deconstructDiamondElement(element);
-    const cornerSegments = corners
-      .map((corner) => getSegmentsOnCurve(corner, center, element.angle))
-      .flat();
-    const rotatedSides = getRotatedSides(sides, center, element.angle);
-
-    return [...rotatedSides, ...cornerSegments];
   } else if (shape.type === "polygon") {
     if (isTextElement(element)) {
       const container = getContainerElement(element, elementsMap);
@@ -399,8 +489,6 @@ export const getElementLineSegments = (
       segments.push(lineSegment(points[i], points[i + 1]));
     }
     return segments;
-  } else if (shape.type === "ellipse") {
-    return getSegmentsOnEllipse(element as ExcalidrawEllipseElement);
   }
 
   const [nw, ne, sw, se, , , w, e] = (
@@ -444,76 +532,125 @@ const _isRectanguloidElement = (
   );
 };
 
-const getRotatedSides = (
-  sides: LineSegment<GlobalPoint>[],
-  center: GlobalPoint,
+const appendRotatedSides = (
+  target: LineSegment<GlobalPoint>[],
+  sides: readonly LineSegment<GlobalPoint>[],
+  cx: number,
+  cy: number,
   angle: Radians,
 ) => {
-  return sides.map((side) => {
-    return lineSegment(
-      pointRotateRads<GlobalPoint>(side[0], center, angle),
-      pointRotateRads<GlobalPoint>(side[1], center, angle),
-    );
-  });
-};
-
-const getSegmentsOnCurve = (
-  curve: Curve<GlobalPoint>,
-  center: GlobalPoint,
-  angle: Radians,
-): LineSegment<GlobalPoint>[] => {
-  const points = pointsOnBezierCurves(curve, 10);
-  let i = 0;
-  const segments: LineSegment<GlobalPoint>[] = [];
-  while (i < points.length - 1) {
-    segments.push(
+  if (!angle) {
+    for (let i = 0; i < sides.length; i++) {
+      const side = sides[i];
+      target.push(lineSegment(side[0], side[1]));
+    }
+    return;
+  }
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  for (let i = 0; i < sides.length; i++) {
+    const side = sides[i];
+    const x0 = side[0][0];
+    const y0 = side[0][1];
+    const x1 = side[1][0];
+    const y1 = side[1][1];
+    target.push(
       lineSegment(
-        pointRotateRads<GlobalPoint>(
-          pointFrom(points[i][0], points[i][1]),
-          center,
-          angle,
+        pointFrom<GlobalPoint>(
+          (x0 - cx) * cos - (y0 - cy) * sin + cx,
+          (x0 - cx) * sin + (y0 - cy) * cos + cy,
         ),
-        pointRotateRads<GlobalPoint>(
-          pointFrom(points[i + 1][0], points[i + 1][1]),
-          center,
-          angle,
+        pointFrom<GlobalPoint>(
+          (x1 - cx) * cos - (y1 - cy) * sin + cx,
+          (x1 - cx) * sin + (y1 - cy) * cos + cy,
         ),
       ),
     );
-    i++;
   }
+};
 
-  return segments;
+const appendSegmentsOnCurve = (
+  target: LineSegment<GlobalPoint>[],
+  curve: Curve<GlobalPoint>,
+  cx: number,
+  cy: number,
+  angle: Radians,
+) => {
+  const points = pointsOnBezierCurves(curve, 10);
+  const len = points.length;
+  if (len < 2) {
+    return;
+  }
+  if (!angle) {
+    let prev = pointFrom<GlobalPoint>(points[0][0], points[0][1]);
+    for (let i = 1; i < len; i++) {
+      const next = pointFrom<GlobalPoint>(points[i][0], points[i][1]);
+      target.push(lineSegment(prev, next));
+      prev = next;
+    }
+    return;
+  }
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const p0x = points[0][0];
+  const p0y = points[0][1];
+  let prev = pointFrom<GlobalPoint>(
+    (p0x - cx) * cos - (p0y - cy) * sin + cx,
+    (p0x - cx) * sin + (p0y - cy) * cos + cy,
+  );
+  for (let i = 1; i < len; i++) {
+    const px = points[i][0];
+    const py = points[i][1];
+    const next = pointFrom<GlobalPoint>(
+      (px - cx) * cos - (py - cy) * sin + cx,
+      (px - cx) * sin + (py - cy) * cos + cy,
+    );
+    target.push(lineSegment(prev, next));
+    prev = next;
+  }
 };
 
 const getSegmentsOnEllipse = (
   ellipse: ExcalidrawEllipseElement,
 ): LineSegment<GlobalPoint>[] => {
-  const center = pointFrom<GlobalPoint>(
-    ellipse.x + ellipse.width / 2,
-    ellipse.y + ellipse.height / 2,
-  );
+  const cx = ellipse.x + ellipse.width / 2;
+  const cy = ellipse.y + ellipse.height / 2;
 
   const a = ellipse.width / 2;
   const b = ellipse.height / 2;
+  const angle = ellipse.angle;
 
-  const segments: LineSegment<GlobalPoint>[] = [];
-  const points: GlobalPoint[] = [];
   const n = 90;
   const deltaT = (Math.PI * 2) / n;
+  const points = new Array<GlobalPoint>(n);
 
-  for (let i = 0; i < n; i++) {
-    const t = i * deltaT;
-    const x = center[0] + a * Math.cos(t);
-    const y = center[1] + b * Math.sin(t);
-    points.push(pointRotateRads(pointFrom(x, y), center, ellipse.angle));
+  if (!angle) {
+    for (let i = 0; i < n; i++) {
+      const t = i * deltaT;
+      points[i] = pointFrom<GlobalPoint>(
+        cx + a * Math.cos(t),
+        cy + b * Math.sin(t),
+      );
+    }
+  } else {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    for (let i = 0; i < n; i++) {
+      const t = i * deltaT;
+      const x = cx + a * Math.cos(t);
+      const y = cy + b * Math.sin(t);
+      points[i] = pointFrom<GlobalPoint>(
+        (x - cx) * cos - (y - cy) * sin + cx,
+        (x - cx) * sin + (y - cy) * cos + cy,
+      );
+    }
   }
 
-  for (let i = 0; i < points.length - 1; i++) {
-    segments.push(lineSegment(points[i], points[i + 1]));
+  const segments = new Array<LineSegment<GlobalPoint>>(n);
+  for (let i = 0; i < n - 1; i++) {
+    segments[i] = lineSegment(points[i], points[i + 1]);
   }
-
-  segments.push(lineSegment(points[points.length - 1], points[0]));
+  segments[n - 1] = lineSegment(points[n - 1], points[0]);
   return segments;
 };
 

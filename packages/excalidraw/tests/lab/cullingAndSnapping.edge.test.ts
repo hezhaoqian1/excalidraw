@@ -60,7 +60,12 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
-import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
+import type {
+  GlobalPoint,
+  LineSegment,
+  LocalPoint,
+  Radians,
+} from "@excalidraw/math";
 
 import {
   SAVE_TO_LOCAL_STORAGE_TIMEOUT,
@@ -7319,6 +7324,405 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(getElementsInGroup(map, "g2").map((el) => el.id)).toEqual([
         visibleB.id,
       ]);
+    });
+  });
+
+  describe("16. Drag Shot 6e — Zero-Alloc segmentsIntersectAt, Cached getElementLineSegments & Frame-Clip Fast Paths", () => {
+    it("scalar segmentsIntersectAt matches vector-based oracle across crossings, endpoints (t=0/1, u=0/1), parallel, collinear, and non-finite inputs", async () => {
+      const {
+        lineSegment,
+        pointFromVector,
+        segmentsIntersectAt,
+        vectorAdd,
+        vectorCross,
+        vectorFromPoint,
+        vectorScale,
+        vectorSubtract,
+      } = await import("@excalidraw/math");
+
+      const oracleSegmentsIntersectAt = (
+        a: readonly [GlobalPoint, GlobalPoint],
+        b: readonly [GlobalPoint, GlobalPoint],
+      ): GlobalPoint | null => {
+        const a0 = vectorFromPoint(a[0]);
+        const a1 = vectorFromPoint(a[1]);
+        const b0 = vectorFromPoint(b[0]);
+        const b1 = vectorFromPoint(b[1]);
+        const r = vectorSubtract(a1, a0);
+        const s = vectorSubtract(b1, b0);
+        const denominator = vectorCross(r, s);
+        if (!Number.isFinite(denominator) || denominator === 0) {
+          return null;
+        }
+        const i = vectorSubtract(vectorFromPoint(b[0]), vectorFromPoint(a[0]));
+        const u = vectorCross(i, r) / denominator;
+        const t = vectorCross(i, s) / denominator;
+        if (u === 0) {
+          return null;
+        }
+        const p = vectorAdd(a0, vectorScale(r, t));
+        if (
+          t >= 0 &&
+          t < 1 &&
+          u >= 0 &&
+          u < 1 &&
+          Number.isFinite(p[0]) &&
+          Number.isFinite(p[1])
+        ) {
+          return pointFromVector<GlobalPoint>(p);
+        }
+        return null;
+      };
+
+      const edgeCases: [LineSegment<GlobalPoint>, LineSegment<GlobalPoint>][] =
+        [
+          // Classic crossing
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 0),
+              pointFrom<GlobalPoint>(10, 10),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 10),
+              pointFrom<GlobalPoint>(10, 0),
+            ),
+          ],
+          // t === 0, u === 0.5 -> hit at a[0]
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 5),
+              pointFrom<GlobalPoint>(15, 5),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 0),
+              pointFrom<GlobalPoint>(5, 10),
+            ),
+          ],
+          // u === 0 -> null
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 5),
+              pointFrom<GlobalPoint>(10, 5),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 5),
+              pointFrom<GlobalPoint>(5, 15),
+            ),
+          ],
+          // t === 1 -> null
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 5),
+              pointFrom<GlobalPoint>(5, 5),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 0),
+              pointFrom<GlobalPoint>(5, 10),
+            ),
+          ],
+          // u === 1 -> null
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 5),
+              pointFrom<GlobalPoint>(10, 5),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 0),
+              pointFrom<GlobalPoint>(5, 5),
+            ),
+          ],
+          // Parallel & collinear
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 0),
+              pointFrom<GlobalPoint>(10, 0),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 1),
+              pointFrom<GlobalPoint>(10, 1),
+            ),
+          ],
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 0),
+              pointFrom<GlobalPoint>(10, 0),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(5, 0),
+              pointFrom<GlobalPoint>(15, 0),
+            ),
+          ],
+          // Negative zero & non-finite
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(-0, -0),
+              pointFrom<GlobalPoint>(4, 4),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 4),
+              pointFrom<GlobalPoint>(4, -0),
+            ),
+          ],
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(Number.NaN, 0),
+              pointFrom<GlobalPoint>(10, 10),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 10),
+              pointFrom<GlobalPoint>(10, 0),
+            ),
+          ],
+          [
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 0),
+              pointFrom<GlobalPoint>(Number.POSITIVE_INFINITY, 10),
+            ),
+            lineSegment(
+              pointFrom<GlobalPoint>(0, 10),
+              pointFrom<GlobalPoint>(10, 0),
+            ),
+          ],
+        ];
+
+      for (const [segA, segB] of edgeCases) {
+        expect(segmentsIntersectAt(segA, segB)).toEqual(
+          oracleSegmentsIntersectAt(segA, segB),
+        );
+      }
+
+      // Deterministic 200-pair random parity check
+      let seed = 0x12345678;
+      const nextRand = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed / 0xffffffff) * 200 - 100;
+      };
+      for (let i = 0; i < 200; i++) {
+        const segA = lineSegment(
+          pointFrom<GlobalPoint>(nextRand(), nextRand()),
+          pointFrom<GlobalPoint>(nextRand(), nextRand()),
+        );
+        const segB = lineSegment(
+          pointFrom<GlobalPoint>(nextRand(), nextRand()),
+          pointFrom<GlobalPoint>(nextRand(), nextRand()),
+        );
+        expect(segmentsIntersectAt(segA, segB)).toEqual(
+          oracleSegmentsIntersectAt(segA, segB),
+        );
+      }
+    });
+
+    it("caches getElementLineSegments safely with mutation isolation, in-place invalidation, and exact strictly-inside/shouldApplyFrameClip parity", async () => {
+      const { getElementLineSegments, shouldApplyFrameClip } = await import(
+        "@excalidraw/element"
+      );
+      const { ROUNDNESS } = await import("@excalidraw/common");
+
+      const frame = newFrameElement({
+        x: 100,
+        y: 100,
+        width: 300,
+        height: 200,
+      });
+      const rect = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 150,
+        width: 60,
+        height: 40,
+        version: 1,
+        versionNonce: 10,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const rotEllipse = newElement({
+        type: "ellipse",
+        x: 170,
+        y: 140,
+        width: 50,
+        height: 30,
+        angle: 0.6 as Radians,
+      }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+      const crossingEllipse = newElement({
+        type: "ellipse",
+        x: 375,
+        y: 150,
+        width: 60,
+        height: 40,
+        angle: 0.35 as Radians,
+        groupIds: ["drag-grp"],
+      });
+      const insideGrpRect = newElement({
+        type: "rectangle",
+        x: 140,
+        y: 140,
+        width: 40,
+        height: 30,
+        groupIds: ["drag-grp"],
+      });
+      const outsideGrpRect = newElement({
+        type: "rectangle",
+        x: 520,
+        y: 140,
+        width: 40,
+        height: 30,
+        groupIds: ["drag-grp"],
+      });
+      // Multi-group element with mixed checkedGroups state (g-false=false, g-true=true)
+      const mixedGrpOutside = newElement({
+        type: "rectangle",
+        x: 560,
+        y: 220,
+        width: 40,
+        height: 30,
+        groupIds: ["g-false", "g-true"],
+      });
+      const edgeTouchingDiamond = newElement({
+        type: "diamond",
+        x: 99.5,
+        y: 160,
+        width: 40,
+        height: 40,
+      });
+      const freeText = newTextElement({
+        x: 160,
+        y: 160,
+        text: "hello",
+        width: 40,
+        height: 20,
+      }) as Mutable<NonDeleted<ExcalidrawElement>>;
+      const hostArrow = newArrowElement({
+        type: "arrow",
+        x: 600,
+        y: 600,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      });
+
+      const all = [
+        frame,
+        rect,
+        rotEllipse,
+        crossingEllipse,
+        insideGrpRect,
+        outsideGrpRect,
+        mixedGrpOutside,
+        edgeTouchingDiamond,
+        freeText,
+        hostArrow,
+      ];
+      const map = arrayToMap(all);
+
+      // 1. Defensive isolation: mutating returned array must not poison cache
+      const segs1 = getElementLineSegments(rotEllipse, map);
+      expect(segs1.length).toBe(90);
+      segs1.pop();
+      expect(segs1.length).toBe(89);
+      const segs2 = getElementLineSegments(rotEllipse, map);
+      expect(segs2.length).toBe(90);
+
+      // 2. Cache invalidation: in-place scalar mutation on ellipse (without version bump)
+      //    and version-bumped geometry/roundness mutation on rect
+      const ellipseBeforeX = getElementLineSegments(rotEllipse, map)[0][0][0];
+      rotEllipse.x = 240;
+      const ellipseAfterX = getElementLineSegments(rotEllipse, map)[0][0][0];
+      expect(ellipseAfterX - ellipseBeforeX).toBeCloseTo(70, 5);
+      rotEllipse.x = 170;
+
+      const beforeX = getElementLineSegments(rect, map)[0][0][0];
+      rect.x = 220;
+      rect.version += 1;
+      const afterX = getElementLineSegments(rect, map)[0][0][0];
+      expect(afterX - beforeX).toBeCloseTo(70, 5);
+      rect.roundness = { type: ROUNDNESS.ADAPTIVE_RADIUS, value: 12 };
+      rect.version += 1;
+      const roundedSegs = getElementLineSegments(rect, map);
+      expect(roundedSegs.length).toBeGreaterThanOrEqual(8);
+
+      // Standalone text mutated to arrow-bound text bypasses cache
+      const unboundSegs = getElementLineSegments(freeText, map);
+      (freeText as Mutable<ExcalidrawTextElementWithContainer>).containerId =
+        hostArrow.id;
+      const boundSegs = getElementLineSegments(freeText, map);
+      expect(boundSegs[0][0][0]).not.toBeCloseTo(unboundSegs[0][0][0], 1);
+
+      // 3. Strictly-inside fast reject vs edge-touching & crossing
+      expect(isElementIntersectingFrame(insideGrpRect, frame, map)).toBe(false);
+      expect(isElementIntersectingFrame(rotEllipse, frame, map)).toBe(false);
+      expect(isElementIntersectingFrame(crossingEllipse, frame, map)).toBe(
+        true,
+      );
+      expect(isElementIntersectingFrame(edgeTouchingDiamond, frame, map)).toBe(
+        true,
+      );
+
+      // Negative-dimension frame falls through safely without misclassifying
+      const negFrame = newFrameElement({
+        x: 200,
+        y: 200,
+        width: -100,
+        height: -100,
+      });
+      const negMap = arrayToMap([negFrame, insideGrpRect]);
+      expect(() =>
+        isElementIntersectingFrame(insideGrpRect, negFrame, negMap),
+      ).not.toThrow();
+
+      // 4. shouldApplyFrameClip with checkedGroups during group drag
+      const dragState = createAppState({
+        selectedElementsAreBeingDragged: true,
+        selectedElementIds: {
+          [crossingEllipse.id]: true,
+          [insideGrpRect.id]: true,
+          [outsideGrpRect.id]: true,
+          [mixedGrpOutside.id]: true,
+        },
+        frameToHighlight: frame,
+      });
+      const checkedGroups = new Map<string, boolean>();
+      // Crossing element sets drag-grp -> true and clips
+      expect(
+        shouldApplyFrameClip(
+          crossingEllipse,
+          frame,
+          dragState,
+          map,
+          checkedGroups,
+        ),
+      ).toBe(true);
+      expect(checkedGroups.get("drag-grp")).toBe(true);
+      // Strictly inside element of same group returns false (no clip needed)
+      expect(
+        shouldApplyFrameClip(
+          insideGrpRect,
+          frame,
+          dragState,
+          map,
+          checkedGroups,
+        ),
+      ).toBe(false);
+      // Outside element of same group hits checkedGroups fast path and clips
+      expect(
+        shouldApplyFrameClip(
+          outsideGrpRect,
+          frame,
+          dragState,
+          map,
+          checkedGroups,
+        ),
+      ).toBe(true);
+      // Mixed multi-group element (g-false=false, g-true=true) MUST NOT wrongly
+      // short-circuit to true — preserves exact isElementInFrame order (false)
+      checkedGroups.set("g-false", false);
+      checkedGroups.set("g-true", true);
+      expect(
+        shouldApplyFrameClip(
+          mixedGrpOutside,
+          frame,
+          dragState,
+          map,
+          checkedGroups,
+        ),
+      ).toBe(false);
     });
   });
 });

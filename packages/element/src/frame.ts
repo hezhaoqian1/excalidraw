@@ -21,7 +21,7 @@ import {
 import { getElementsInGroup, selectGroupsFromGivenElements } from "./groups";
 
 import {
-  getElementLineSegments,
+  getElementLineSegmentsReadonly,
   getCommonBounds,
   getElementAbsoluteCoords,
   doBoundsIntersect,
@@ -29,6 +29,7 @@ import {
   boundsContainBounds,
   elementsOverlappingBBox,
 } from "./bounds";
+import { getCornerRadius } from "./utils";
 import { mutateElement } from "./mutateElement";
 import { getBoundTextElement, getContainerElement } from "./textElement";
 import { syncMovedIndices } from "./fractionalIndex";
@@ -111,20 +112,47 @@ const boundsOverlapWithTolerance = (
   );
 };
 
+const getFramePerimeterInset = (frame: ExcalidrawFrameLikeElement): number => {
+  const radius = getCornerRadius(Math.min(frame.width, frame.height), frame);
+  if (!Number.isFinite(radius) || radius < 0) {
+    return Infinity;
+  }
+  return radius === 0 ? 0.01 : radius;
+};
+
+const isBoundsInFrameInnerBounds = (
+  elementBounds: Bounds,
+  frameBounds: Bounds,
+): boolean => {
+  return (
+    frameBounds[0] - PRECISION <= elementBounds[0] &&
+    frameBounds[1] - PRECISION <= elementBounds[1] &&
+    frameBounds[2] + PRECISION >= elementBounds[2] &&
+    frameBounds[3] + PRECISION >= elementBounds[3]
+  );
+};
+
 const isElementSegmentsIntersectingFrame = (
   element: ExcalidrawElement,
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
 ) => {
-  const frameLineSegments = getElementLineSegments(frame, elementsMap);
-
-  const elementLineSegments = getElementLineSegments(element, elementsMap);
-
-  return frameLineSegments.some((frameLineSegment) =>
-    elementLineSegments.some((elementLineSegment) =>
-      segmentsIntersectAt(frameLineSegment, elementLineSegment),
-    ),
+  const frameLineSegments = getElementLineSegmentsReadonly(frame, elementsMap);
+  const elementLineSegments = getElementLineSegmentsReadonly(
+    element,
+    elementsMap,
   );
+
+  for (let i = 0; i < frameLineSegments.length; i++) {
+    const frameLineSegment = frameLineSegments[i];
+    for (let j = 0; j < elementLineSegments.length; j++) {
+      if (segmentsIntersectAt(frameLineSegment, elementLineSegments[j])) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 };
 
 export function isElementIntersectingFrame(
@@ -134,15 +162,35 @@ export function isElementIntersectingFrame(
 ) {
   const elementBounds = getElementBounds(element, elementsMap);
   const frameBounds = getElementBounds(frame, elementsMap);
+  const tolerance = getFrameOverlapTolerance(element);
 
-  if (
-    !boundsOverlapWithTolerance(
-      elementBounds,
-      frameBounds,
-      getFrameOverlapTolerance(element),
-    )
-  ) {
+  if (!boundsOverlapWithTolerance(elementBounds, frameBounds, tolerance)) {
     return false;
+  }
+
+  // An element whose tolerance-expanded AABB lies strictly inside the frame's
+  // inner perimeter (away from all 4 straight edges and 4 corner curves) cannot
+  // intersect any frame boundary segment.
+  if (
+    Number.isFinite(tolerance) &&
+    frame.angle === 0 &&
+    frame.width > 0 &&
+    frame.height > 0 &&
+    element.width >= 0 &&
+    element.height >= 0 &&
+    !(element.type === "text" && element.containerId !== null)
+  ) {
+    const margin = getFramePerimeterInset(frame) + tolerance;
+    if (
+      frameBounds[0] + margin < frameBounds[2] - margin &&
+      frameBounds[1] + margin < frameBounds[3] - margin &&
+      elementBounds[0] > frameBounds[0] + margin &&
+      elementBounds[2] < frameBounds[2] - margin &&
+      elementBounds[1] > frameBounds[1] + margin &&
+      elementBounds[3] < frameBounds[3] - margin
+    ) {
+      return false;
+    }
   }
 
   return isElementSegmentsIntersectingFrame(element, frame, elementsMap);
@@ -1141,13 +1189,31 @@ export const shouldApplyFrameClip = (
     return shouldClip;
   }
 
+  const elementBounds = getElementBounds(element, elementsMap);
+  const frameBounds = getElementBounds(frame, elementsMap);
+  const inFrameBounds = isBoundsInFrameInnerBounds(elementBounds, frameBounds);
+
+  // If this non-text single-group element is being dragged outside the frame
+  // bounds and its group is already confirmed to clip to `frame`, both the
+  // direct-intersection branch and the dragged-group branch return `true` and
+  // keep `checkedGroups.get(gid) === true`.
+  if (
+    appState.selectedElementsAreBeingDragged &&
+    !inFrameBounds &&
+    element.groupIds.length === 1 &&
+    !isTextElement(element) &&
+    checkedGroups?.get(element.groupIds[0]) === true
+  ) {
+    return true;
+  }
+
   // for individual elements, only clip when the element is
   // a. overlapping with the frame, or
   // b. containing the frame, for example when an element is used as a background
   //    and is therefore bigger than the frame and completely contains the frame
   const shouldClipElementItself =
     isElementIntersectingFrame(element, frame, elementsMap) ||
-    isElementContainingFrame(element, frame, elementsMap);
+    boundsContainBounds(elementBounds, frameBounds);
 
   if (shouldClipElementItself) {
     for (const groupId of element.groupIds) {
@@ -1162,7 +1228,7 @@ export const shouldApplyFrameClip = (
   if (
     appState.selectedElementsAreBeingDragged &&
     element.groupIds.length > 0 &&
-    !elementsAreInFrameBounds([element], frame, elementsMap)
+    !inFrameBounds
   ) {
     const shouldClip = isElementInFrame(element, elementsMap, appState, {
       targetFrame: frame,
