@@ -20,29 +20,119 @@ export type ReconciledExcalidrawElement = OrderedExcalidrawElement &
 export type RemoteExcalidrawElement = OrderedExcalidrawElement &
   MakeBrand<"RemoteExcalidrawElement">;
 
+const isElementLocallyEdited = (
+  localAppState: AppState,
+  local: OrderedExcalidrawElement,
+): boolean => {
+  // Not a text in its editor: the editor holds the draft and writes it on top
+  // of whatever the scene has by then, so the newest write wins on every
+  // client. Discarded, a remote copy isn't sent again and clients diverge.
+  if (
+    local.id === localAppState.resizingElement?.id ||
+    local.id === localAppState.newElement?.id ||
+    local.id === localAppState.multiElement?.id
+  ) {
+    return true;
+  }
+
+  const containerId = "containerId" in local ? local.containerId : null;
+
+  if (
+    localAppState.resizingElement &&
+    containerId &&
+    containerId === localAppState.resizingElement.id
+  ) {
+    return true;
+  }
+
+  if (
+    localAppState.isCropping &&
+    local.id === localAppState.croppingElementId
+  ) {
+    return true;
+  }
+
+  const linearEditor = localAppState.selectedLinearElement;
+  if (
+    linearEditor &&
+    (linearEditor.isDragging || linearEditor.draggedFocusPointBinding) &&
+    (local.id === linearEditor.elementId ||
+      (containerId && containerId === linearEditor.elementId))
+  ) {
+    return true;
+  }
+
+  const selectedElementIds = localAppState.selectedElementIds;
+  if (
+    selectedElementIds &&
+    (localAppState.selectedElementsAreBeingDragged ||
+      localAppState.isResizing ||
+      localAppState.isRotating)
+  ) {
+    if (
+      selectedElementIds[local.id] ||
+      (containerId && selectedElementIds[containerId]) ||
+      (localAppState.selectedElementsAreBeingDragged &&
+        local.frameId &&
+        selectedElementIds[local.frameId])
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 export const shouldDiscardRemoteElement = (
   localAppState: AppState,
   local: OrderedExcalidrawElement | undefined,
   remote: RemoteExcalidrawElement,
 ): boolean => {
-  if (
-    local &&
-    // local element is being edited. (Not a text in its editor: the editor
-    // holds the draft, and writes it on top of whatever the scene has by
-    // then, so the newest write wins on every client. Discarded, a remote
-    // copy isn't sent again, and the clients end up on different texts.)
-    (local.id === localAppState.resizingElement?.id ||
-      local.id === localAppState.newElement?.id ||
-      // local element is newer
-      local.version > remote.version ||
-      // resolve conflicting edits deterministically by taking the one with
-      // the lowest versionNonce
-      (local.version === remote.version &&
-        local.versionNonce <= remote.versionNonce))
-  ) {
+  if (!local) {
+    return false;
+  }
+
+  if (isElementLocallyEdited(localAppState, local)) {
     return true;
   }
-  return false;
+
+  const localVersionValid = Number.isFinite(local.version);
+  const remoteVersionValid = Number.isFinite(remote.version);
+  const localNonceValid = Number.isFinite(local.versionNonce);
+  const remoteNonceValid = Number.isFinite(remote.versionNonce);
+
+  const localValid = localVersionValid && localNonceValid;
+  const remoteValid = remoteVersionValid && remoteNonceValid;
+
+  if (localValid && !remoteValid) {
+    return true;
+  }
+  if (!localValid && remoteValid) {
+    return false;
+  }
+
+  if (localVersionValid !== remoteVersionValid) {
+    return localVersionValid;
+  }
+  if (localVersionValid && remoteVersionValid) {
+    if (local.version > remote.version) {
+      return true;
+    }
+    if (local.version < remote.version) {
+      return false;
+    }
+  }
+
+  // resolve conflicting edits deterministically by taking the one with
+  // the lowest finite versionNonce
+  if (localNonceValid !== remoteNonceValid) {
+    return localNonceValid;
+  }
+  if (!localNonceValid && !remoteNonceValid) {
+    return true;
+  }
+
+  return local.versionNonce <= remote.versionNonce;
 };
 
 const validateIndicesThrottled = throttle(
