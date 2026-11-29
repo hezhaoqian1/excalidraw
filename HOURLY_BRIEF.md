@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 16:59 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
+> Updated: `2026-11-29 17:18 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#38`)
+## 1. Latest Landed Commits (`#20` -> `#39`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -42,8 +42,10 @@
 | `9392727` (`#37` **Drag Shot 6e — Zero-Alloc `segmentsIntersectAt`, Cached `getElementLineSegments` & Strictly-Inside / `checkedGroups` Frame-Clip Fast Paths**) | Replaced 22-array-alloc vector helpers in `packages/math/src/segment.ts:segmentsIntersectAt` with bit-exact scalar arithmetic; added geometric-key-validated WeakMap cache (`getElementLineSegmentsReadonly` + defensive `.slice()` in `getElementLineSegments`) and hoisted `cos`/`sin` for rectanguloid/diamond/ellipse in `bounds.ts`; added indexed loops, strictly-inside frame perimeter fast reject in `isElementIntersectingFrame`, and zero-alloc `isBoundsInFrameInnerBounds` + single-group `checkedGroups` short-circuit in `frame.ts:shouldApplyFrameClip`; added 2 oracle/cache-isolation/frame-clip suites in `cullingAndSnapping.edge.test.ts` (`45/45`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`187/187` PASS** incl. `largeCanvas.perf.test.ts` **Bench #4 `1.38 ms -> 0.50 ms` (`-63.8%`, `880×` vs baseline)**, `frame.test.tsx`, `geometry.test.ts`, `lasso.test.tsx`, `selection.test.tsx`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 | `35bb551` | Recorded `after_shot6e` (`9392727`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
 | `6b2e322` (`#38` **Drag Shot 6f — Single-Pass Scalar Deduplication in `createGapSnapLines` & `createPointSnapLines`**) | Replaced `rangeIntersection(rangeInclusive(...))` + double `.map(round)` + `.flat().map((p) => [round(p)]).join(",")` in `snapping.ts:createGapSnapLines` with scalar `Math.max`/`Math.min`, single-pass rounding, and `Set<string>` dedupe before allocating `GapSnapLine`/`GlobalPoint` tuples; eliminated double `GlobalPoint` allocs & `point.join(",")` Map dedupe in `createPointSnapLines` via flat free-axis sort + adjacent dedupe (`Set<number>` `NaN` fallback) preserving `Object.entries` key order; added 6-direction uniform-grid & negative/fractional dedupe parity test in `cullingAndSnapping.edge.test.ts` (`46/46`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`77/77` PASS** incl. `largeCanvas.perf.test.ts`, `dragCreate.test.tsx`, `move.test.tsx`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
+| `8831b70` | Recorded `after_shot6f` (`6b2e322`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
+| `cc88166` (`#39` **`[P1]` Outline Arrowhead `canvasBackgroundColor` Cache Drift**) | Added `doesElementShapeDependOnCanvasBackgroundColor` (exact 5 background-filled arrowheads: `circle_outline`, `triangle_outline`, `diamond_outline`, `cardinality_zero_or_one`, `cardinality_zero_or_many`) & keyed `ShapeCache` (`shape.ts`) + `elementWithCanvasCache` (`renderElement.ts`) on `canvasBackgroundColor` with zero invalidation cost for non-outline elements; preserved 2-arg `ShapeCache.get` compatibility & wildcard `null` geometry lookups; guarded `elementWithCanvasCache.delete(element)` with `if (!renderConfig?.isExporting)` so PNG/SVG export never evicts live editor bitmap caches; added full light/dark/undo/export/pre-warm regression test in `renderCacheAndBindingUndo.fuzz.test.ts` (`13/13`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`112/112` PASS** incl. `renderCacheAndBindingUndo.fuzz.test.ts` `13/13`, `renderCaches.test.ts` `4/4`, `renderOverrides.test.tsx` `54/54`, `export.test.ts` `32/32`, `export.test.tsx` `9/9`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after catching & closing `isExporting: true` cache-eviction bug) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (32 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (34 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -81,11 +83,10 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Drag 60fps Milestone Reached -> Pivoting to User-Visible `[P1]` Correctness Queue, 1 Atomic Commit Each)
+## 3. Next Single-Shot Priorities (`[P1]` Correctness Queue, 1 Atomic Commit Each)
 
-1. **`#39` `[P1]` Outline Arrowhead `canvasBackgroundColor` Cache Drift** (`packages/element/src/shape.ts` + `packages/element/src/renderElement.ts` + regression test in `renderCacheAndBindingUndo.fuzz.test.ts`): key `ShapeCache` & `elementWithCanvasCache` on `canvasBackgroundColor` so outline arrowheads (`circle_outline`, `diamond_outline`, `triangle_outline`, crowfoot/cardinality) stay visually identical between live canvas and PNG/SVG export after changing/undoing canvas background color.
-2. **`#40` `[P1]` Finding 8 — 2-Pass `dragSelectedElements` + Batched Single `scene.triggerUpdate()`** (`dragElements.ts`/`binding.ts`/`linearElementEditor.ts`/`textElement.ts`): fixes elbow `fixedSegments` corruption & N+1 updates on multi-select drag.
-3. **`#41` `[P1]` `rotateMultipleElements` 2-Pass Bound-Arrow Fix** (`resizeElements.ts:474-535`): fixes detached/misrouted bound arrows on multi-select rotate.
-4. **`#42` `[P1]` Finding 4 — `versionNonce` / `version === 0` / Bound-Text Cache Invalidation** (`bounds.ts`, `linearElementEditor.ts`, `utils.ts`).
-5. **`#43` `[P1]` Mid-Gesture Undo/Redo Guards** (`actionHistory.tsx:31-43`): block `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
-6. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) -> Multiplayer `reconcile.ts` (`C1–C6`).
+1. **`#40` `[P1]` Finding 8 — 2-Pass `dragSelectedElements` + Batched Single `scene.triggerUpdate()`** (`dragElements.ts`/`binding.ts`/`linearElementEditor.ts`/`textElement.ts`): fixes elbow `fixedSegments` corruption & N+1 updates on multi-select drag.
+2. **`#41` `[P1]` `rotateMultipleElements` 2-Pass Bound-Arrow Fix** (`resizeElements.ts:474-535`): fixes detached/misrouted bound arrows on multi-select rotate.
+3. **`#42` `[P1]` Finding 4 — `versionNonce` / `version === 0` / Bound-Text Cache Invalidation** (`bounds.ts`, `linearElementEditor.ts`, `utils.ts`).
+4. **`#43` `[P1]` Mid-Gesture Undo/Redo Guards** (`actionHistory.tsx:31-43`): block `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
+5. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) + `:16573` regression check -> Multiplayer `reconcile.ts` (`C1–C6`).
