@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 21:15 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#44` `aaf10af` Landed)**
+> Updated: `2026-11-29 21:56 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#45` `09fd78e` Landed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#44`)
+## 1. Latest Landed Commits (`#20` -> `#45`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -54,8 +54,10 @@
 | `b1643b1` (`#43` **`[P1]` Mid-Gesture Undo/Redo Guards & Gesture Teardown Hardening**) | Exposed `lassoTrail`/`eraserTrail` on `AppClassProperties` (`types.ts`) and guarded `actionHistory.tsx:executeHistoryAction` (both undo & redo) with `!isResizing`, `!isRotating`, `!isCropping`, `!selectedLinearElement?.isDragging`, `!selectedLinearElement?.draggedFocusPointBinding`, `!app.lassoTrail?.hasCurrentTrail`, and `!app.eraserTrail?.hasCurrentTrail` (while preserving idle crop/linear/lasso/eraser undo/redo); closed 2 pre-existing lockup bugs surfaced by red-team: unconditional `eraserTrail.endPath()` (+ `lassoTrail.endPath()`) in `App.tsx` `onPointerUpFromPointerDownHandler` & `terminateActiveInteraction`, and `!pointerDownState.hit.element` guard in `App.selectionTool.ts:258` + defense-in-depth `isDragging: false` reset in `App.tsx:10902-10909` (0 `.snap` churn); added 3 regression tests (guard matrix + real `<Excalidraw />` Lasso/multi-resize/multi-rotate/Eraser/locked-bg handle drag + `pointercancel` before move) in `undoRedoStateMachine.fuzz.test.ts` (`14/14`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`118/118` PASS** incl. `undoRedoStateMachine.fuzz.test.ts` `14/14`, `history.test.tsx` `70/70`, `cropElement.test.tsx` `17/17`, `lasso.test.tsx` `17/17`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after catching & closing both teardown lockup blockers) |
 | `04f998c` + `1f80475` | Recorded `#43` (`b1643b1`), full monorepo `163/163` (`2,879/2,879`) + `:16573` `after_p1_final` sweep, and Multiplayer `reconcile.ts` (`C1–C6`) roadmap in `HOURLY_BRIEF.md` | Local |
 | `aaf10af` (`#44` **`[P0]` Multiplayer `reconcile.ts` Active-Gesture Protection & Non-Finite `version`/`versionNonce` Hardening**) | Extracted `isElementLocallyEdited(localAppState, local)` in `reconcile.ts` protecting `resizingElement` (+ bound label via `containerId`), `newElement`, `multiElement`, `isCropping && croppingElementId`, `selectedLinearElement` with `isDragging \|\| draggedFocusPointBinding` (+ bound label), and `selectedElementIds` during `selectedElementsAreBeingDragged \|\| isResizing \|\| isRotating` (+ bound labels, and frame children via `frameId` only during drag), while preserving `editingTextElement` and idle edit states; hardened `shouldDiscardRemoteElement` with full-validity total preorder (`Number.isFinite(version) && Number.isFinite(versionNonce)`) checked before finite version & nonce comparisons (convergent bidirectional healing across all 16 validity pairs); added 3 targeted regression blocks in `reconcile.test.ts` (`6/6`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 3 suites **`238/238` PASS** incl. `reconcile.test.ts` `6/6`, `history.test.tsx` `70/70`, `textWysiwyg.test.tsx` `162/162`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after catching & closing higher-version `NaN` nonce overwrite) |
+| `44f8169` | Recorded `#44` (`aaf10af`) multiplayer active-gesture & version/nonce hardening in `HOURLY_BRIEF.md` | Local |
+| `09fd78e` (`#45` **`[P0]` Post-Merge Bound-Text Z-Order & Relational Integrity Repair**) | Added 4-pass tombstone-safe `repairReconciledElements(orderedElements, localAppState)` in `reconcile.ts` (lazy shallow-clone only on repaired live elements, preserving `version`/`versionNonce`, untouched object identity `===`, and active-gesture `newElement`/`multiElement`/`resizingElement` refs): Pass 1 clears orphaned `frameId`, detaches orphaned bound text & stale `baseFontSize` (incl. sticky-note-to-shape conversions & unbound text), resolves concurrent 2-text conflicts via pure associative/commutative total order `isBetterBoundTextCandidate`, and syncs bound-text `angle` (`Number.isFinite` guarded, `0` for arrows) & `frameId`; Pass 2 clears invalid live linear `startBinding`/`endBinding`; Pass 3 symmetrically reconciles live `boundElements` (preserving concurrent N-arrow binds & canonical `(type, id)` sort when changed); Pass 4 relocates buried/separated live bound text immediately after its container with `index: null` (zero unrelated index cascades, passes `validateFractionalIndices`); fixed `#44` half-bound test fixture & added 7 comprehensive regression tests (incl. 3-peer associativity for 2-text & 3-arrow binds, active-gesture `.toBe` refs, and sticky-note conversion) in `reconcile.test.ts` (`13/13`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`171/171` PASS** incl. `reconcile.test.ts` `13/13`, `restore.test.ts` `70/70`, `history.test.tsx` `70/70`, `textWysiwyg.outside.test.tsx` `12/12`, `created.test.tsx` `6/6`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** in Round 2 after closing 3 Round 1 blockers: 3-peer associativity, active-gesture ref detachment, and sticky-note `baseFontSize` leak) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (45 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (47 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -92,10 +94,9 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Multiplayer `reconcile.ts` Track `C3–C6`, 1 Atomic Commit Each)
+## 3. Next Single-Shot Priorities (Multiplayer `reconcile.ts` Track `C4–C5`, 1 Atomic Commit Each)
 
-1. **`#45` `[P0]` (`C3` + `C6`) — Post-Merge Bound-Text Z-Order & Relational Integrity Repair** (`reconcile.ts` / `restore.ts`): prevent buried bound text + `InvalidFractionalIndexError`, unselectable orphaned bound text on deleted containers, dropped `boundElements` on concurrent arrow binds, orphaned `frameId`, and detached bound arrows.
-2. **`#46` `[P0]` (`C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
-3. **`#47` `[P1]` (`C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
-4. **`#48` `[P1]` (`C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness & Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks**.
-5. **`#49` `[P1]` (`C2`) — Deterministic Commutative Tie-Breaking on Identical `version` + `versionNonce` Collisions**.
+1. **`#46` `[P0]` (`C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
+2. **`#47` `[P1]` (`C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
+3. **`#48` `[P1]` (`C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness & Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks**.
+4. **`#49` `[P1]` (`C2`) — Deterministic Commutative Tie-Breaking on Identical `version` + `versionNonce` Collisions**.
