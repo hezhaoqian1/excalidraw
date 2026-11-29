@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 16:01 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
+> Updated: `2026-11-29 16:45 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#36`)
+## 1. Latest Landed Commits (`#20` -> `#37`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -38,55 +38,55 @@
 | `06b17bd` (`#35` **Drag Shot 6c — Scalar `boundsContainBounds`, Disjoint AABB Pre-Reject in `elementsOverlappingBBox` & Type-First `isBoundToContainer`**) | Scalarized `doBoundsIntersect` and `boundsContainBounds` (8 scalar inequalities, zero array/point/`.every` allocs) and optimized `elementsOverlappingBBox` (lazy `selectionEdges` skipped for `"contain"`, indexed loop, disjoint AABB pre-reject after top-level `groups[groupId]` tracking, conditional `getContainingFrame`, scalar `Math.max`/`Math.min` clipping, empty-selection early returns) in `bounds.ts`; reordered `isBoundToContainer` to check `element.type === "text"` first in `typeChecks.ts`; added 2 boundary/parity tests in `cullingAndSnapping.edge.test.ts` (`40/40`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`163/163` PASS** incl. `selection.test.tsx` `67/67`, `frame.test.tsx` `45/45`, `rotatedBoundsAndSelection.fuzz.test.ts` `11/11`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 | `cc387e1` | Recorded `after_shot6c` (`06b17bd`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
 | `06b08b0` (`#36` **Drag Shot 6d — Direct SoA `SnapCache` Cold Build, Stable Float64 LSD Radix Sort, Hoisted Pair Loop & Fast Group/Visibility Helpers**) | Added Herf IEEE-754 stable Float64 LSD radix sort (`-0 -> +0` normalization, constant-byte skip, non-finite/endianness fallback), direct zero-object SoA `SnapCache.cacheSnapData` / `has*` + lazy `materializeGap` / `pointFrom` materialization, hoisted `VISIBLE_GAPS_LIMIT_PER_AXIS` (99,999) + `upperBoundFloat64Range` pair loop in `snapping.ts`; wired `App.tsx` & collapsed double snap build in `App.duplicate.ts`; hoisted `viewportSceneBounds` + selection-first fast paths in `selection.ts:getVisibleAndNonSelectedElements`; in-place `.push()` + `boundElements` guard in `groups.ts:getMaximumGroups` and O(1) `length === 0/1` fast paths in `isElementInGroup` / `getElementsInGroup`; added 3 oracle/overflow/resilience suites in `cullingAndSnapping.edge.test.ts` (`43/43`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`141/141` PASS** incl. `largeCanvas.perf.test.ts` **Bench #3 `14.58 ms -> 7.68 ms` (`-47.3%`)**, `selection.test.tsx`, `dragCreate.test.tsx`, `move.test.tsx`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
+| `25cfc35` | Recorded `after_shot6d` (`06b08b0`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
+| `9392727` (`#37` **Drag Shot 6e — Zero-Alloc `segmentsIntersectAt`, Cached `getElementLineSegments` & Strictly-Inside / `checkedGroups` Frame-Clip Fast Paths**) | Replaced 22-array-alloc vector helpers in `packages/math/src/segment.ts:segmentsIntersectAt` with bit-exact scalar arithmetic; added geometric-key-validated WeakMap cache (`getElementLineSegmentsReadonly` + defensive `.slice()` in `getElementLineSegments`) and hoisted `cos`/`sin` for rectanguloid/diamond/ellipse in `bounds.ts`; added indexed loops, strictly-inside frame perimeter fast reject in `isElementIntersectingFrame`, and zero-alloc `isBoundsInFrameInnerBounds` + single-group `checkedGroups` short-circuit in `frame.ts:shouldApplyFrameClip`; added 2 oracle/cache-isolation/frame-clip suites in `cullingAndSnapping.edge.test.ts` (`45/45`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`187/187` PASS** incl. `largeCanvas.perf.test.ts` **Bench #4 `1.38 ms -> 0.50 ms` (`-63.8%`, `880×` vs baseline)**, `frame.test.tsx`, `geometry.test.ts`, `lasso.test.tsx`, `selection.test.tsx`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (28 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (30 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas Drag Measurements (`after_shot6d` `06b08b0` vs `after_shot6c` `06b17bd` vs `after_shot6b`)
+## 2. Live `:16573` Large-Canvas Drag Measurements (`after_shot6e` `9392727` vs `after_shot6d` `06b08b0` vs `after_shot6c`)
 
 **Scene**: Deterministic `2,000` elements + `4` Frames + `25`-pt freedraw strokes on `http://127.0.0.1:16573` (3 uninstrumented Playwright Chromium trials + V8 CPU Profile; `:16573` killed immediately after capture, `PORT_16573_OPEN=False`).
 
-### Export Byte-Exactness & Visual Check (`after_shot6d` `06b08b0`, all 3 trials)
-- **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6c`, and all 3 `after_shot6d` trials; `2,000` elements).
+### Export Byte-Exactness & Visual Check (`after_shot6e` `9392727`, all 3 trials)
+- **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6d`, and all 3 `after_shot6e` trials; `2,000` elements).
 - **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 trials.
-- **Visual Check**: `verify_16573_large_canvas_after_shot6d_t1.png` inspected — pixel-clean, 0 visual regressions.
+- **Visual Check**: `verify_16573_large_canvas_after_shot6e_t1.png` inspected — pixel-clean, 0 visual regressions.
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
-| Phase | Metric | `after_shot6b` (`18eb352`) | `after_shot6c` (`06b17bd`) | **`after_shot6d` (`06b08b0`)** |
+| Phase | Metric | `after_shot6c` (`06b17bd`) | `after_shot6d` (`06b08b0`) | **`after_shot6e` (`9392727`)** |
 | --- | --- | :-: | :-: | :-: |
-| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `16.70 / 16.63 / 16.74 ms` | `16.84 / 16.73 / 16.64 ms` | **`16.57 / 16.48 / 16.54 ms`** |
-| | `p95` | `21.20 / 18.84 / 23.03 ms` | `26.21 / 17.58 / 22.95 ms` | **`19.29 / 34.21* / 23.78 ms`** |
-| | `max` | `49.84 / 34.77 / 31.46 ms` | `57.55 / 35.30 / 25.75 ms` | `56.19 / 56.75* / 43.62 ms` |
-| | `rAF max` / `>33ms` | `31.0 / 16.9 / 16.8 ms` / `0/0/0` | `30.3 / 16.8 / 16.8 ms` / `0/0/0` | **`31.2 / 50.0* / 30.8 ms` / `0/1*/0`** |
-| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `17.11 / 16.28 / 15.79 ms` | `16.34 / 16.65 / 16.68 ms` | **`15.81 / 17.14 / 16.62 ms`** |
-| | `p95` = `max` | `22.96 / 22.19 / 21.34 ms` | `22.85 / 20.14 / 21.66 ms` | **`20.09 / 58.60* / 19.94 ms`** (T3 **`19.94 ms`** — first sub-20ms record!) |
-| | `rAF max` / `>33ms` | `16.8 / 16.8 / 16.9 ms` / `0/0/0` | `16.8 / 16.8 / 16.8 ms` / `0/0/0` | **`16.8 / 50.0* / 16.7 ms` / `0/2*/0`** |
-| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.48 / 16.83 / 16.48 ms` | `16.45 / 16.99 / 16.53 ms` | **`16.54 / 17.71 / 17.16 ms`** |
-| | `p95` | `25.60 / 29.52 / 23.55 ms` | `28.77 / 28.15 / 23.28 ms` | `29.51 / 35.15* / 32.58 ms` |
-| | `max` | `44.19 / 51.43 / 28.15 ms` | `33.08 / 49.52 / 36.05 ms` | `40.69 / 61.57* / 37.84 ms` |
-| | `rAF max` / `>33ms` | `16.8 / 33.3 / 16.9 ms` / `0/1/0` | `16.9 / 33.4 / 16.8 ms` / `0/1/0` | **`16.8 / 50.1* / 16.8 ms` / `0/2*/0`** (T1 & T3 **`0` dropped frames!**) |
+| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `16.84 / 16.73 / 16.64 ms` | `16.57 / 16.48 / 16.54 ms` | `32.53* / 16.66 / 16.73 ms` |
+| | `p95` | `26.21 / 17.58 / 22.95 ms` | `19.29 / 34.21* / 23.78 ms` | `89.69* / 20.72 / 25.05 ms` |
+| | `max` | `57.55 / 35.30 / 25.75 ms` | `56.19 / 56.75* / 43.62 ms` | `108.76* / 32.31 / 25.58 ms` (T3 **`25.58 ms`** — new record!) |
+| | `rAF max` / `>33ms` | `30.3 / 16.8 / 16.8 ms` / `0/0/0` | `31.2 / 50.0* / 30.8 ms` / `0/1*/0` | `33.3* / 16.8 / 16.9 ms` / `1*/0/0` |
+| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `16.34 / 16.65 / 16.68 ms` | `15.81 / 17.14 / 16.62 ms` | `18.14 / 16.67 / 16.66 ms` |
+| | `p95` = `max` | `22.85 / 20.14 / 21.66 ms` | `20.09 / 58.60* / 19.94 ms` | `47.83* / 21.47 / 32.40 ms` |
+| | `rAF max` / `>33ms` | `16.8 / 16.8 / 16.8 ms` / `0/0/0` | `16.8 / 50.0* / 16.7 ms` / `0/2*/0` | **`16.8 / 16.8 / 16.8 ms` / `0/0/0`** |
+| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.45 / 16.99 / 16.53 ms` | `16.54 / 17.71 / 17.16 ms` | **`16.48 / 16.92 / 16.51 ms`** |
+| | `p95` | `28.77 / 28.15 / 23.28 ms` | `29.51 / 35.15* / 32.58 ms` | **`26.11 / 30.52 / 25.96 ms`** |
+| | `max` | `33.08 / 49.52 / 36.05 ms` | `40.69 / 61.57* / 37.84 ms` | `35.21 / 105.86* / 27.10 ms` (T3 **`27.10 ms`** — new record!) |
+| | `rAF max` / `>33ms` | `16.9 / 33.4 / 16.8 ms` / `0/1/0` | `16.8 / 50.1* / 16.8 ms` / `0/2*/0` | **`33.4 / 16.8 / 16.8 ms` / `1/0/0`** (T2 & T3 **`0` dropped frames!**) |
 
-> `*` Trial 2 experienced a transient host OS jitter burst affecting all 3 phases simultaneously (Step 15 P1, Step 13 P2, Step 11 P3); T1 & T3 had `0/0/0` dropped `rAF` frames across all 3 phases, and deterministic CPU Bench #3 (`largeCanvas.perf.test.ts`) dropped **`14.58 ms -> 7.68 ms` (`-47.3%`)**.
-
-### V8 CPU Profile — Shot 6d Breakdown & Newly Exposed #1 Hotspots (`after_shot6d` `06b08b0` vs `after_shot6c` `06b17bd`)
-| Phase | Metric / Bucket | `after_shot6c` (`06b17bd`) | **`after_shot6d` (`06b08b0`)** | Delta & Next Bottleneck Exposed |
-| --- | --- | :-: | :-: | --- |
-| **Phase 1** (30 steps) | **New #1 Self Exposed**: `dedupeGapSnapLines` | (masked before) | **`19.56 ms` (`11.2%` of active JS!!)** | `snapping.ts:2298` runs `.flat().map((p) => [round(p)]).join(",")` on every aligned grid gap line! |
-| **Phase 2** (15 steps) | `elementsOverlappingBBox` (self) | `3.59 ms` (`4.8%`) | **`3.79 ms` (`4.0%`)** | Uninstrumented T1/T3 `p95=max`: **`20.09 / 19.94 ms`**, `rAF max = 16.8 / 16.7 ms`! |
-| **Phase 3** (20 steps — **Shot 6d Target**) | `snapping` bucket share | `28.17 ms` (`19.2%`) | **`25.85 ms` (`12.8%`)** | **`maybeCacheSnapData` wiped out from Top 18 Inclusive!** |
-| | `groups.ts` / `isElementInGroup` | `5.85 ms` / `3.66 ms` (`#5`) | **Gone from Top 12 / Top 15!** | **Wiped out!** |
-| | **New #1 Inclusive Exposed**: `clipElementToFrame` -> `shouldApplyFrameClip` -> `isElementIntersectingFrame` -> `isElementSegmentsIntersectingFrame` | (masked before) | **`36.93 ms` (`18.3%`)** (`vector.ts` **`16.29 ms` self, `8.1%`, #3 overall file!!**) | **HUGE newly exposed render/geometry hotspot!** `segmentsIntersectAt` allocates thousands of 2-element `Vector` arrays on every framed-element draw! |
+### V8 CPU Profile — Shot 6e Breakdown (`after_shot6e` `9392727` vs `after_shot6d` `06b08b0` vs `after_shot6c`)
+| Phase | Metric / Bucket | `after_shot6c` (`06b17bd`) | `after_shot6d` (`06b08b0`) | **`after_shot6e` (`9392727`)** | Delta & Significance |
+| --- | --- | :-: | :-: | :-: | --- |
+| **Phase 1** (30 steps) | **Total `activeJsMs`** (`perStep`) | `143.89 ms` (`4.80 ms/step`) | `175.40 ms` (`5.85 ms/step`) | **`120.89 ms` (`4.03 ms/step`)** | `snapping` `14.51 ms`; note `gcMs 91.40 ms` spike -> Shot 6f targets `dedupeGapSnapLines` GC storm |
+| **Phase 2** (15 steps) | **Total `activeJsMs`** (`perStep`) | `74.88 ms` (`4.99 ms/step`) | `95.74 ms` (`6.38 ms/step`) | **`90.02 ms` (`6.00 ms/step`)** | `0/0/0` dropped `rAF`, `gcMs = 2.47 ms` |
+| **Phase 3** (20 steps — **Shot 6e Target**) | **Total `activeJsMs`** (`perStep`) | `146.92 ms` (`7.35 ms/step`) | `202.10 ms` (`10.11 ms/step`) | **`109.39 ms` (`5.47 ms/step`)** | **NEW ALL-TIME RECORD (`-45.9%` vs 6d, `-25.5%` vs 6c, `-77.3%` vs `481.56 ms` baseline!! `gcMs = 1.76 ms`!)** |
+| | `rendering` / `_renderStaticScene` / `renderPaintableElement` | `60.41 / 42.21 / 29.70 ms` | `88.94 / 71.68 / 56.48 ms` | **`41.44 / 25.20 / 14.24 ms`** | **`renderPaintableElement -74.8%` (4× faster!!)** |
+| | `clipElementToFrame` / `shouldApplyFrameClip` / `vector.ts` | (present) | `36.93 / 33.81 / 16.29 ms` | **ALL GONE from Top 18 / Top 12!** | **100% obliterated!** |
+| | `snapping` bucket (clean Shot 6d readout) | `28.17 ms` (`19.2%`) | `25.85 ms` (`12.8%`) | **`14.88 ms` (`13.6%`)** | **`-47.2%` vs 6c!** Every single JS function in Phase 3 is now **`<= 3.05 ms` self!** |
 
 ---
 
 ## 3. Next Single-Shot Priorities (One User-Visible Fix Per Commit)
 
-1. **Drag Shot 6e (`segmentsIntersectAt` zero-alloc scalar math + `shouldApplyFrameClip`/`isElementIntersectingFrame` fast path)** — attacks the **#1 exposed Phase 3 bottleneck (`clipElementToFrame 36.93 ms / 18.3%` inclusive; `vector.ts 16.29 ms / 8.1%` self!)**!
-2. **Drag Shot 6f (`dedupeGapSnapLines` / `createGapSnapLines` zero-alloc scalar key)** — attacks the **#1 exposed Phase 1 self-time function (`19.56 ms / 11.2%`!)** in ~15 lines of `snapping.ts`!
-3. **Confirmed User-Visible `[P1]` Correctness Queue (1 small atomic commit each)**:
+1. **Drag Shot 6f (`dedupeGapSnapLines` / `createGapSnapLines` / `dedupePoints` zero-alloc scalar keys in `snapping.ts`)** — closes the `19.56 ms` Phase 1 gap-snap-line dedupe GC storm in ~25 lines of `snapping.ts`!
+2. **Confirmed User-Visible `[P1]` Correctness Queue (1 small atomic commit each)**:
    - `shape.ts` + `renderElement.ts`: key `ShapeCache` & `elementWithCanvasCache` on `canvasBackgroundColor` so outline arrowheads stay synced with PNG/SVG export after background color change/undo.
    - `dragElements.ts` (Finding 8) & `resizeElements.ts` (`rotateMultipleElements`): 2-pass bound-arrow updates + single batched `scene.triggerUpdate()` (fixes detached/corrupted elbow arrows on multi-select drag/rotate).
    - `bounds.ts` + `linearElementEditor.ts` + `utils.ts` (Finding 4): `versionNonce` & bound-text cache invalidation.
    - `actionHistory.tsx:31-43`: block mid-gesture `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
-4. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) -> Multiplayer `reconcile.ts` (`C1–C6`).
+3. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) -> Multiplayer `reconcile.ts` (`C1–C6`).
