@@ -5,6 +5,7 @@ import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import {
   getElementsInResizingFrame,
   getNonDeletedElements,
+  isElbowArrow,
   isFrameLikeElement,
   replaceAllElementsInFrame,
   updateBoundElements,
@@ -27,6 +28,7 @@ import { getCommonBounds } from "@excalidraw/utils";
 
 import type {
   ElementsMap,
+  ExcalidrawElement,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
@@ -104,11 +106,14 @@ const resizeElementInGroup = (
 
   const updates = getResizedUpdates(anchorX, anchorY, scale, origElement);
 
-  scene.mutateElement(latestElement, updates);
+  scene.mutateElement(latestElement, updates, {
+    informMutation: false,
+    isDragging: false,
+  });
 
   if (isStickyNoteElement(latestElement)) {
     // group scaling is uniform: base height and font ceiling scale with the
-    // note (empty notes included); the layout runs the arrow pass itself
+    // note (empty notes included); Pass 2 in resizeGroup handles bound arrows
     updateStickyNoteLayout(latestElement, scene, {
       ...getStickyNoteResizeIntent(
         latestElement,
@@ -118,6 +123,8 @@ const resizeElementInGroup = (
       ),
       anchor: "top",
       renderEnvironment,
+      bindings: false,
+      informMutation: false,
     });
     return;
   }
@@ -128,12 +135,15 @@ const resizeElementInGroup = (
   );
   if (boundTextElement) {
     const newFontSize = boundTextElement.fontSize * scale;
-    updateBoundElements(latestElement, scene, { renderEnvironment });
     const latestBoundTextElement = elementsMap.get(boundTextElement.id);
     if (latestBoundTextElement && isTextElement(latestBoundTextElement)) {
-      scene.mutateElement(latestBoundTextElement, {
-        fontSize: newFontSize,
-      });
+      scene.mutateElement(
+        latestBoundTextElement,
+        {
+          fontSize: newFontSize,
+        },
+        { informMutation: false, isDragging: false },
+      );
       handleBindTextResize(
         latestElement,
         scene,
@@ -142,6 +152,7 @@ const resizeElementInGroup = (
         false,
         false,
         renderEnvironment,
+        false,
       );
     }
   }
@@ -169,8 +180,13 @@ const resizeGroup = (
 
   const scale = nextHeight / initialHeight;
 
+  // Pass 1a: scale all non-elbow elements first so bindable targets settle
+  // before any grouped elbow arrow routes against them inside mutateElement.
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
+    if (isElbowArrow(origElement)) {
+      continue;
+    }
     const latestElement = latestElements[i];
 
     resizeElementInGroup(
@@ -184,6 +200,39 @@ const resizeGroup = (
       scene,
       renderEnvironment,
     );
+  }
+
+  // Pass 1b: scale grouped elbow arrows against final target coordinates.
+  for (let i = 0; i < originalElements.length; i++) {
+    const origElement = originalElements[i];
+    if (!isElbowArrow(origElement)) {
+      continue;
+    }
+    const latestElement = latestElements[i];
+
+    resizeElementInGroup(
+      anchor[0],
+      anchor[1],
+      property,
+      scale,
+      latestElement,
+      origElement,
+      originalElementsMap,
+      scene,
+      renderEnvironment,
+    );
+  }
+
+  // Pass 2: re-route bound arrows attached to any element in the group once
+  // against final group coordinates, skipping arrows scaled inside the group.
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < latestElements.length; i++) {
+    updateBoundElements(latestElements[i], scene, {
+      simultaneouslyUpdated: latestElements,
+      renderEnvironment,
+      informMutation: false,
+      updatedArrowIds,
+    });
   }
 };
 
@@ -366,6 +415,7 @@ const handleDimensionChange: DragInputCallbackType<
         originalElements,
         originalElementsMap,
         scene,
+        app.renderEnvironment,
       );
     } else {
       const [el] = elementsInUnit;
@@ -408,6 +458,7 @@ const handleDimensionChange: DragInputCallbackType<
           property === "width" ? "e" : "s",
           {
             shouldInformMutation: false,
+            renderEnvironment: app.renderEnvironment,
           },
         );
 

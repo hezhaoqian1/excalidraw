@@ -3,18 +3,28 @@ import { act, fireEvent, queryByTestId } from "@testing-library/react";
 import React from "react";
 import { vi } from "vitest";
 
-import { setDateTimeForTests, reseed } from "@excalidraw/common";
+import { DEFAULT_ZOOM, setDateTimeForTests, reseed } from "@excalidraw/common";
 
-import { isInGroup } from "@excalidraw/element";
+import {
+  LinearElementEditor,
+  bindBindingElement,
+  isInGroup,
+  isTextElement,
+  newElementWith,
+  updateBoundArrow,
+} from "@excalidraw/element";
 
-import { isTextElement } from "@excalidraw/element";
-
-import type { Degrees } from "@excalidraw/math";
+import type { Degrees, LocalPoint, Radians } from "@excalidraw/math";
 
 import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
+  FileId,
+  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -923,5 +933,666 @@ describe("frame resizing behavior", () => {
     expect(h.elements.find((el) => el.id === outsideRect.id)?.frameId).toBe(
       null,
     );
+  });
+});
+
+describe("bound arrows during Stats Inspector edits", () => {
+  const openStatsPanel = () => {
+    fireEvent.contextMenu(GlobalTestState.interactiveCanvas, {
+      button: 2,
+      clientX: 1,
+      clientY: 1,
+    });
+    const contextMenu = UI.queryContextMenu();
+    fireEvent.click(queryByTestId(contextMenu!, "stats")!);
+  };
+
+  const distToRotatedRect = (
+    pt: readonly [number, number],
+    rect: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      angle: number;
+    },
+  ) => {
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+    const [lx, ly] = pointRotateRads(
+      pointFrom(pt[0], pt[1]),
+      pointFrom(cx, cy),
+      -rect.angle as Radians,
+    );
+    const dx = Math.max(rect.x - lx, 0, lx - (rect.x + rect.width));
+    const dy = Math.max(rect.y - ly, 0, ly - (rect.y + rect.height));
+    return Math.hypot(dx, dy);
+  };
+
+  beforeEach(async () => {
+    localStorage.clear();
+    reseed(19);
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+    API.setElements([]);
+    openStatsPanel();
+  });
+
+  it("updates bound arrows when rotating multiple elements via MultiAngle (input & scrub) and skips elbow arrow rotation", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "ma-r1",
+      x: 0,
+      y: 100,
+      width: 200,
+      height: 60,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "ma-r2",
+      x: 340,
+      y: 100,
+      width: 200,
+      height: 60,
+    });
+    const stationary = API.createElement({
+      type: "rectangle",
+      id: "ma-stationary",
+      x: 0,
+      y: 340,
+      width: 100,
+      height: 60,
+    });
+    const betweenArrow = API.createElement({
+      type: "arrow",
+      id: "ma-between",
+      x: 205,
+      y: 130,
+      width: 130,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(130, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const extArrow = API.createElement({
+      type: "arrow",
+      id: "ma-ext",
+      x: 100,
+      y: 165,
+      width: 0,
+      height: 170,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 170)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const elbow = API.createElement({
+      type: "arrow",
+      id: "ma-elbow",
+      elbowed: true,
+      x: 205,
+      y: 130,
+      width: 130,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(130, 0)],
+    }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+    API.setElements([r1, r2, stationary, betweenArrow, extArrow, elbow]);
+    act(() => {
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          stationary.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+    });
+
+    // Select r1, r2, and elbow -> rotating to 90 deg must update all bound arrows and keep elbow.angle === 0
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+      h.scene.getNonDeletedElement(elbow.id)!,
+    ]);
+
+    const angleProperty = UI.queryStatsProperty("A");
+    const angleInput = angleProperty?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(angleInput).toBeDefined();
+    const betweenBeforeVersion = h.scene.getNonDeletedElement(
+      betweenArrow.id,
+    )!.version;
+    const elbowBeforeVersion = h.scene.getNonDeletedElement(elbow.id)!.version;
+    UI.updateInput(angleInput, "90");
+
+    const map = h.scene.getNonDeletedElementsMap();
+    const r1After = map.get(r1.id)!;
+    const r2After = map.get(r2.id)!;
+    const elbowAfter = map.get(
+      elbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const betweenAfter = map.get(
+      betweenArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const extAfter = map.get(extArrow.id) as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(r1After.angle).toBeCloseTo(degreesToRadians(90 as Degrees), 5);
+    expect(r2After.angle).toBeCloseTo(degreesToRadians(90 as Degrees), 5);
+    expect(elbowAfter.angle).toBe(0);
+    // Shared bound arrows were routed strictly ONCE in Pass 2 (not twice against half-rotated shapes)
+    expect(betweenAfter.version).toBe(betweenBeforeVersion + 1);
+    expect(elbowAfter.version).toBe(elbowBeforeVersion + 1);
+
+    const bStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      betweenAfter,
+      0,
+      map,
+    );
+    const bEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      betweenAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(bStart, r1After)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(bEnd, r2After)).toBeLessThanOrEqual(15);
+
+    const extStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      extAfter,
+      0,
+      map,
+    );
+    expect(distToRotatedRect(extStart, r1After)).toBeLessThanOrEqual(15);
+
+    const elbowStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      elbowAfter,
+      0,
+      map,
+    );
+    const elbowEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      elbowAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(elbowStart, r1After)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(elbowEnd, r2After)).toBeLessThanOrEqual(15);
+
+    // Also verify label-scrub branch updates bound arrows with 1 triggerUpdate per move
+    const angleLabel = angleProperty?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(angleLabel).toBeDefined();
+    const ownerWindow =
+      GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+    act(() => {
+      fireEvent.pointerDown(angleLabel, { clientX: 100, clientY: 100 });
+      // First pointermove initializes lastPointer in DragInput
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+    });
+    const scrubTriggerSpy = vi.spyOn(h.scene, "triggerUpdate");
+    act(() => {
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 145,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(scrubTriggerSpy).toHaveBeenCalledTimes(1);
+    scrubTriggerSpy.mockRestore();
+    act(() => {
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 145,
+          clientY: 100,
+        }),
+      );
+    });
+    const mapScrub = h.scene.getNonDeletedElementsMap();
+    const r1Scrub = mapScrub.get(r1.id)!;
+    const r2Scrub = mapScrub.get(r2.id)!;
+    const betweenScrub = mapScrub.get(
+      betweenArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    expect(r1Scrub.angle).toBeCloseTo(degreesToRadians(135 as Degrees), 5);
+    expect(
+      distToRotatedRect(
+        LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          betweenScrub,
+          0,
+          mapScrub,
+        ),
+        r1Scrub,
+      ),
+    ).toBeLessThanOrEqual(15);
+    expect(
+      distToRotatedRect(
+        LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          betweenScrub,
+          -1,
+          mapScrub,
+        ),
+        r2Scrub,
+      ),
+    ).toBeLessThanOrEqual(15);
+  });
+
+  it("updates bound arrows on grouped shapes without bound text when scaling a group via MultiDimension", () => {
+    const grp = "md-group";
+    // Place grouped bound elbow arrow BEFORE its targets in z-order ([gElbow, r1, r2])
+    const gElbow = API.createElement({
+      type: "arrow",
+      id: "md-group-elbow",
+      elbowed: true,
+      x: 105,
+      y: 40,
+      width: 90,
+      height: 0,
+      groupIds: [grp],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(90, 0)],
+    }) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "md-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      groupIds: [grp],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "md-r2",
+      x: 200,
+      y: 0,
+      width: 100,
+      height: 80,
+      groupIds: [grp],
+    });
+    const stationary = API.createElement({
+      type: "rectangle",
+      id: "md-stationary",
+      x: 0,
+      y: 360,
+      width: 100,
+      height: 80,
+    });
+    const betweenArrow = API.createElement({
+      type: "arrow",
+      id: "md-between",
+      x: 105,
+      y: 40,
+      width: 90,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(90, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const extArrow = API.createElement({
+      type: "arrow",
+      id: "md-ext",
+      x: 250,
+      y: 85,
+      width: -200,
+      height: 270,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(-200, 270)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([gElbow, r1, r2, stationary, betweenArrow, extArrow]);
+    act(() => {
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          gElbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          gElbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          gElbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          betweenArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          stationary.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          extArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+    });
+
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(gElbow.id)!,
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+    ]);
+    API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+    const widthInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInput).toBeDefined();
+    // Double group width from 300 -> 600
+    UI.updateInput(widthInput, "600");
+
+    const map = h.scene.getNonDeletedElementsMap();
+    const gElbowAfter = map.get(
+      gElbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const r1After = map.get(r1.id)!;
+    const r2After = map.get(r2.id)!;
+    const statAfter = map.get(stationary.id)!;
+    const betweenAfter = map.get(
+      betweenArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const extAfter = map.get(extArrow.id) as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(r1After.width).toBeCloseTo(200, 1);
+    expect(r2After.x).toBeCloseTo(400, 1);
+
+    const gElbowStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      gElbowAfter,
+      0,
+      map,
+    );
+    const gElbowEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      gElbowAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(gElbowStart, r1After)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(gElbowEnd, r2After)).toBeLessThanOrEqual(15);
+
+    const bStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      betweenAfter,
+      0,
+      map,
+    );
+    const bEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      betweenAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(bStart, r1After)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(bEnd, r2After)).toBeLessThanOrEqual(15);
+
+    const extStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      extAfter,
+      0,
+      map,
+    );
+    const extEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      extAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(extStart, r2After)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(extEnd, statAfter)).toBeLessThanOrEqual(15);
+  });
+
+  it("updates bound arrows when editing cropped image dimensions via Stats Dimension", () => {
+    const image = newElementWith(
+      API.createElement({
+        type: "image",
+        id: "crop-dim-img",
+        fileId: "crop-file" as FileId,
+        status: "saved",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 100,
+      }),
+      {
+        crop: {
+          x: 0,
+          y: 0,
+          width: 200,
+          height: 100,
+          naturalWidth: 400,
+          naturalHeight: 200,
+        },
+      },
+    );
+    const target = API.createElement({
+      type: "rectangle",
+      id: "crop-dim-target",
+      x: 340,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const arrow = API.createElement({
+      type: "arrow",
+      id: "crop-dim-arrow",
+      x: 205,
+      y: 50,
+      width: 130,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(130, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([image, target, arrow]);
+    act(() => {
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          image.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          target.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+    });
+
+    API.setSelectedElements([h.scene.getNonDeletedElement(image.id)!]);
+    API.setAppState({ croppingElementId: image.id });
+
+    const widthInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInput).toBeDefined();
+    // Shrink cropped width from 200 -> 100
+    UI.updateInput(widthInput, "100");
+
+    const map = h.scene.getNonDeletedElementsMap();
+    const imgAfter = map.get(image.id)!;
+    const targetAfter = map.get(target.id)!;
+    const arrowAfter = map.get(arrow.id) as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(imgAfter.width).toBeCloseTo(100, 1);
+    const aStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      arrowAfter,
+      0,
+      map,
+    );
+    const aEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      arrowAfter,
+      -1,
+      map,
+    );
+    expect(distToRotatedRect(aStart, imgAfter)).toBeLessThanOrEqual(15);
+    expect(distToRotatedRect(aEnd, targetAfter)).toBeLessThanOrEqual(15);
   });
 });

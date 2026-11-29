@@ -1,13 +1,20 @@
 import { degreesToRadians, radiansToDegrees } from "@excalidraw/math";
 
-import { getBoundTextElement } from "@excalidraw/element";
-import { isArrowElement } from "@excalidraw/element";
-
-import { isInGroup } from "@excalidraw/element";
+import {
+  getBoundTextElement,
+  isArrowElement,
+  isElbowArrow,
+  isInGroup,
+  updateBindings,
+  updateBoundElements,
+} from "@excalidraw/element";
 
 import type { Degrees } from "@excalidraw/math";
 
-import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+} from "@excalidraw/element/types";
 
 import type { Scene } from "@excalidraw/element";
 
@@ -37,65 +44,98 @@ const handleDegreeChange: DragInputCallbackType<
   nextValue,
   property,
   scene,
+  app,
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
-  const editableLatestIndividualElements = originalElements
-    .map((el) => elementsMap.get(el.id))
-    .filter((el) => el && !isInGroup(el) && isPropertyEditable(el, property));
-  const editableOriginalIndividualElements = originalElements.filter(
-    (el) => !isInGroup(el) && isPropertyEditable(el, property),
-  );
+  const editablePairs: {
+    original: NonDeletedExcalidrawElement;
+    latest: NonDeletedExcalidrawElement;
+  }[] = [];
 
-  if (nextValue !== undefined) {
-    const nextAngle = degreesToRadians(nextValue as Degrees);
-
-    for (const element of editableLatestIndividualElements) {
-      if (!element) {
-        continue;
-      }
-      scene.mutateElement(element, {
-        angle: nextAngle,
-      });
-
-      const boundTextElement = getBoundTextElement(element, elementsMap);
-      if (boundTextElement && !isArrowElement(element)) {
-        scene.mutateElement(boundTextElement, { angle: nextAngle });
-      }
+  for (const original of originalElements) {
+    if (
+      isInGroup(original) ||
+      isElbowArrow(original) ||
+      !isPropertyEditable(original, property)
+    ) {
+      continue;
     }
+    const latest = elementsMap.get(original.id);
+    if (
+      latest &&
+      !isInGroup(latest) &&
+      !isElbowArrow(latest) &&
+      isPropertyEditable(latest, property)
+    ) {
+      editablePairs.push({ original, latest });
+    }
+  }
 
-    scene.triggerUpdate();
-
+  if (editablePairs.length === 0) {
     return;
   }
 
-  for (let i = 0; i < editableLatestIndividualElements.length; i++) {
-    const latestElement = editableLatestIndividualElements[i];
-    if (!latestElement) {
-      continue;
+  // Pass 1: rotate all editable elements and their non-arrow bound labels
+  // without triggering intermediate bound-arrow re-routes or observer updates.
+  for (const { original, latest } of editablePairs) {
+    let nextAngle;
+    if (nextValue !== undefined) {
+      nextAngle = degreesToRadians(nextValue as Degrees);
+    } else {
+      const originalAngleInDegrees =
+        Math.round(radiansToDegrees(original.angle) * 100) / 100;
+      const changeInDegrees = Math.round(accumulatedChange);
+      let nextAngleInDegrees = (originalAngleInDegrees + changeInDegrees) % 360;
+      if (shouldChangeByStepSize) {
+        nextAngleInDegrees = getStepSizedValue(nextAngleInDegrees, STEP_SIZE);
+      }
+
+      nextAngleInDegrees =
+        nextAngleInDegrees < 0 ? nextAngleInDegrees + 360 : nextAngleInDegrees;
+
+      nextAngle = degreesToRadians(nextAngleInDegrees as Degrees);
     }
-    const originalElement = editableOriginalIndividualElements[i];
-    const originalAngleInDegrees =
-      Math.round(radiansToDegrees(originalElement.angle) * 100) / 100;
-    const changeInDegrees = Math.round(accumulatedChange);
-    let nextAngleInDegrees = (originalAngleInDegrees + changeInDegrees) % 360;
-    if (shouldChangeByStepSize) {
-      nextAngleInDegrees = getStepSizedValue(nextAngleInDegrees, STEP_SIZE);
-    }
 
-    nextAngleInDegrees =
-      nextAngleInDegrees < 0 ? nextAngleInDegrees + 360 : nextAngleInDegrees;
+    scene.mutateElement(
+      latest,
+      { angle: nextAngle },
+      { informMutation: false, isDragging: false },
+    );
 
-    const nextAngle = degreesToRadians(nextAngleInDegrees as Degrees);
-
-    scene.mutateElement(latestElement, {
-      angle: nextAngle,
-    });
-
-    const boundTextElement = getBoundTextElement(latestElement, elementsMap);
-    if (boundTextElement && !isArrowElement(latestElement)) {
-      scene.mutateElement(boundTextElement, { angle: nextAngle });
+    const boundTextElement = getBoundTextElement(latest, elementsMap);
+    if (boundTextElement && !isArrowElement(latest)) {
+      scene.mutateElement(
+        boundTextElement,
+        { angle: nextAngle },
+        { informMutation: false, isDragging: false },
+      );
     }
   }
+
+  // Pass 2: update rotated arrows' own bindings, then re-route bound arrows
+  // attached to rotated bindable shapes once against final rotated angles.
+  const rotatedElements = editablePairs.map((pair) => pair.latest);
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+
+  for (const latest of rotatedElements) {
+    if (isArrowElement(latest)) {
+      updateBindings(latest, scene, app.state, {
+        renderEnvironment: app.renderEnvironment,
+      });
+    }
+  }
+
+  for (const latest of rotatedElements) {
+    if (!isArrowElement(latest)) {
+      updateBoundElements(latest, scene, {
+        simultaneouslyUpdated: rotatedElements,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+        updatedArrowIds,
+      });
+    }
+  }
+
   scene.triggerUpdate();
 };
 
@@ -106,7 +146,8 @@ const MultiAngle = ({
   property,
 }: MultiAngleProps) => {
   const editableLatestIndividualElements = elements.filter(
-    (el) => !isInGroup(el) && isPropertyEditable(el, "angle"),
+    (el) =>
+      !isInGroup(el) && !isElbowArrow(el) && isPropertyEditable(el, "angle"),
   );
   const angles = editableLatestIndividualElements.map(
     (el) => Math.round((radiansToDegrees(el.angle) % 360) * 100) / 100,

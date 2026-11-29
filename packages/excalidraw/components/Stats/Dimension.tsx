@@ -5,6 +5,7 @@ import {
   MINIMAL_CROP_SIZE,
   getNonDeletedElements,
   getUncroppedWidthAndHeight,
+  updateBoundElements,
 } from "@excalidraw/element";
 import { resizeSingleElement } from "@excalidraw/element";
 import { isImageElement } from "@excalidraw/element";
@@ -125,11 +126,20 @@ const handleDimensionChange: DragInputCallbackType<
           };
         }
 
-        scene.mutateElement(element, {
-          crop: nextCrop,
-          width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
-          height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+        scene.mutateElement(
+          element,
+          {
+            crop: nextCrop,
+            width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
+            height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+          },
+          { informMutation: false, isDragging: false },
+        );
+        updateBoundElements(element, scene, {
+          renderEnvironment: app.renderEnvironment,
+          informMutation: false,
         });
+        scene.triggerUpdate();
         return;
       }
 
@@ -156,11 +166,20 @@ const handleDimensionChange: DragInputCallbackType<
         height: nextCropHeight,
       };
 
-      scene.mutateElement(element, {
-        crop: nextCrop,
-        width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
-        height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+      scene.mutateElement(
+        element,
+        {
+          crop: nextCrop,
+          width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
+          height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+        },
+        { informMutation: false, isDragging: false },
+      );
+      updateBoundElements(element, scene, {
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
       });
+      scene.triggerUpdate();
 
       return;
     }
