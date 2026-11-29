@@ -114,6 +114,7 @@ type InteractiveCanvasProps = {
   interactionEnabled: boolean;
   navigationEnabled: boolean;
   directRenderRef?: React.MutableRefObject<InteractiveCanvasDirectRenderFn | null>;
+  directSyncNonce?: number;
   renderInteractiveSceneCallback: (
     data: RenderInteractiveSceneCallback,
   ) => void;
@@ -497,6 +498,7 @@ const areEqual = (
 ) => {
   // This could be further optimised if needed, as we don't have to render interactive canvas on each scene mutation
   if (
+    prevProps.directSyncNonce !== nextProps.directSyncNonce ||
     prevProps.selectionNonce !== nextProps.selectionNonce ||
     prevProps.canvasNonce !== nextProps.canvasNonce ||
     prevProps.scale !== nextProps.scale ||

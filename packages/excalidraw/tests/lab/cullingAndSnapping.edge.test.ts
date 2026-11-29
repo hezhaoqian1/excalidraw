@@ -4,6 +4,7 @@ import { vi } from "vitest";
 
 import {
   DEFAULT_FONT_FAMILY,
+  FRAME_STYLE,
   THEME,
   arrayToMap,
   toBrandedType,
@@ -2446,7 +2447,7 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       }
     });
 
-    it("flushes direct snapLines without duplicating observer notifications when frameToHighlight triggers a React commit mid-drag", async () => {
+    it("keeps direct frameToHighlight and snapLines off React on frame crossing, and flushes without duplicating observer notifications on a mid-drag React commit", async () => {
       mockBoundingClientRect({
         width: 800,
         height: 600,
@@ -2517,10 +2518,18 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       });
 
       const observedSnapTransitions: number[] = [];
-      const unsubscribe = h.app.api.onStateChange("snapLines", (lines) => {
+      const observedFrameTransitions: (string | null)[] = [];
+      const unsubscribeSnap = h.app.api.onStateChange("snapLines", (lines) => {
         observedSnapTransitions.push(lines.length);
       });
+      const unsubscribeFrame = h.app.api.onStateChange(
+        "frameToHighlight",
+        (highlighted) => {
+          observedFrameTransitions.push(highlighted?.id ?? null);
+        },
+      );
       const appRenderSpy = vi.spyOn(h.app, "render");
+      const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
       const interactiveRenderSpy = vi.spyOn(
         InteractiveScene,
         "renderInteractiveScene",
@@ -2534,7 +2543,10 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(h.state.selectedElementsAreBeingDragged).toBe(true);
 
         appRenderSpy.mockClear();
+        staticRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
         observedSnapTransitions.length = 0;
+        observedFrameTransitions.length = 0;
 
         // Move A: pointer at (280, 198) -> outside frame (y < 200), snapped on BOTH X (240) and Y (150)
         mouse.moveTo(280, 198);
@@ -2543,27 +2555,77 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         const directLines = h.app.api.getAppState().snapLines;
         expect(directLines.length).toBeGreaterThanOrEqual(2);
         expect(observedSnapTransitions).toEqual([directLines.length]);
+        expect(observedFrameTransitions).toEqual([]);
 
         // Move B: pointer crosses frame top border into (280, 203), within SNAP_DISTANCE=8
         // of y=150 so dragged stays snapped at exact (240, 150) with byte-identical snapLines.
-        // frameToHighlight triggers a React commit that must flush directLines without re-firing observer.
+        // frameToHighlight now routes directly to both canvases with 0 App.render() calls
+        // and notifies frameToHighlight once without re-firing snapLines observer.
         mouse.moveTo(280, 203);
-        expect(h.state.frameToHighlight?.id).toBe(frame.id);
-        expect(h.state.snapLines).toBe(directLines);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.state.frameToHighlight).toBeNull();
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
         expect(h.app.api.getAppState().snapLines).toBe(directLines);
+        expect(
+          staticRenderSpy.mock.calls[staticRenderSpy.mock.calls.length - 1]?.[0]
+            .appState.frameToHighlight?.id,
+        ).toBe(frame.id);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.frameToHighlight?.id,
+        ).toBe(frame.id);
         expect(
           interactiveRenderSpy.mock.calls[
             interactiveRenderSpy.mock.calls.length - 1
           ]?.[0].appState.snapLines,
         ).toBe(directLines);
         expect(observedSnapTransitions).toEqual([directLines.length]);
+        expect(observedFrameTransitions).toEqual([frame.id]);
 
+        // Unrelated mid-drag React commit (theme toggle) must preserve both direct overrides
+        // on rendered canvases without duplicating either observer notification.
+        act(() => {
+          h.app.api.updateScene({ appState: { theme: THEME.DARK } });
+        });
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        expect(h.app.api.getAppState().snapLines).toBe(directLines);
+        expect(
+          staticRenderSpy.mock.calls[staticRenderSpy.mock.calls.length - 1]?.[0]
+            .appState.frameToHighlight?.id,
+        ).toBe(frame.id);
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.snapLines,
+        ).toBe(directLines);
+        expect(observedSnapTransitions).toEqual([directLines.length]);
+        expect(observedFrameTransitions).toEqual([frame.id]);
+
+        // pointerUp must commit frame membership from the direct frameToHighlight,
+        // repaint both canvases with null highlight, and notify each observer once.
         mouse.upAt(280, 203);
         expect(h.app.api.getAppState().snapLines).toEqual([]);
         expect(h.state.snapLines).toEqual([]);
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(h.state.frameToHighlight).toBeNull();
+        expect(h.elements.find((el) => el.id === dragged.id)?.frameId).toBe(
+          frame.id,
+        );
+        expect(
+          staticRenderSpy.mock.calls[staticRenderSpy.mock.calls.length - 1]?.[0]
+            .appState.frameToHighlight,
+        ).toBeNull();
+        expect(
+          interactiveRenderSpy.mock.calls[
+            interactiveRenderSpy.mock.calls.length - 1
+          ]?.[0].appState.frameToHighlight,
+        ).toBeNull();
         expect(observedSnapTransitions).toEqual([directLines.length, 0]);
+        expect(observedFrameTransitions).toEqual([frame.id, null]);
       } finally {
-        unsubscribe();
+        unsubscribeSnap();
+        unsubscribeFrame();
       }
     });
 
@@ -5101,6 +5163,631 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         snapLines: [],
       });
       SnapCache.destroy();
+    });
+  });
+
+  describe("Drag Shot 5: direct frameToHighlight, direct elementsToHighlight, and Frame-resize direct path", () => {
+    it("routes frameToHighlight directly across enter/leave/re-enter with 0 App.render calls, preserves z-order preview, and commits enter and exit frame membership on pointerUp", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const frame = API.createElement({
+        type: "frame",
+        id: "shot5-frame",
+        x: 300,
+        y: 120,
+        width: 240,
+        height: 220,
+      });
+      const aboveFrame = API.createElement({
+        type: "rectangle",
+        id: "shot5-above-frame",
+        x: 620,
+        y: 120,
+        width: 80,
+        height: 80,
+      });
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "shot5-dragged",
+        x: 60,
+        y: 160,
+        width: 80,
+        height: 60,
+      });
+      API.setElements([frame, aboveFrame, dragged]);
+      API.setSelectedElements([dragged]);
+
+      const multiKeyEvents: (string | null)[] = [];
+      const selectorEvents: (string | null)[] = [];
+      const unsubMulti = h.app.api.onStateChange(
+        ["frameToHighlight", "snapLines"],
+        (values) => {
+          multiKeyEvents.push(values.frameToHighlight?.id ?? null);
+        },
+      );
+      const unsubSelector = h.app.api.onStateChange(
+        (state) => state.frameToHighlight?.id ?? null,
+        (id) => {
+          selectorEvents.push(id);
+        },
+      );
+
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        // 1. Drag from outside -> enter frame -> leave frame -> re-enter frame -> pointerUp
+        const mouse = new Pointer("mouse");
+        mouse.downAt(100, 190);
+        mouse.moveTo(130, 190);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+
+        appRenderSpy.mockClear();
+        staticRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
+        onChange.mockClear();
+        multiKeyEvents.length = 0;
+        selectorEvents.length = 0;
+
+        // Enter frame (0 App.render calls, StaticCanvas sorts dragged right after frame)
+        mouse.moveTo(400, 220);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        expect(onChange.mock.calls.at(-1)?.[1].frameToHighlight?.id).toBe(
+          frame.id,
+        );
+        const enterStaticCall = staticRenderSpy.mock.calls.at(-1)?.[0];
+        expect(enterStaticCall?.appState.frameToHighlight?.id).toBe(frame.id);
+        const enterOrder = enterStaticCall?.visibleElements.map((el) => el.id);
+        expect(enterOrder?.indexOf(dragged.id)).toBeLessThan(
+          enterOrder!.indexOf(aboveFrame.id),
+        );
+        expect(
+          interactiveRenderSpy.mock.calls.at(-1)?.[0].appState.frameToHighlight
+            ?.id,
+        ).toBe(frame.id);
+
+        // Leave frame (0 App.render calls)
+        mouse.moveTo(150, 220);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(
+          staticRenderSpy.mock.calls.at(-1)?.[0].appState.frameToHighlight,
+        ).toBeNull();
+
+        // Re-enter frame (0 App.render calls) and drop -> dragged.frameId === frame.id
+        mouse.moveTo(410, 230);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        expect(multiKeyEvents).toEqual([frame.id, null, frame.id]);
+        expect(selectorEvents).toEqual([frame.id, null, frame.id]);
+
+        mouse.upAt(410, 230);
+        expect(h.elements.find((el) => el.id === dragged.id)?.frameId).toBe(
+          frame.id,
+        );
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(multiKeyEvents).toEqual([frame.id, null, frame.id, null]);
+
+        // 2. Start Move 1 INSIDE frame (React state has frameToHighlight = frame),
+        // then Direct Move 2 exits frame (directFrameToHighlight = null) and drops ->
+        // dragged must LEAVE the frame (frameId === null)!
+        const movedDragged = h.elements.find((el) => el.id === dragged.id)!;
+        const startX = movedDragged.x + movedDragged.width / 2;
+        const startY = movedDragged.y + movedDragged.height / 2;
+        mouse.downAt(startX, startY);
+        mouse.moveTo(startX + 10, startY);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        expect(h.state.frameToHighlight?.id).toBe(frame.id);
+
+        appRenderSpy.mockClear();
+        selectorEvents.length = 0;
+
+        mouse.moveTo(80, 230);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(h.state.frameToHighlight?.id).toBe(frame.id);
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(selectorEvents).toEqual([null]);
+
+        mouse.upAt(80, 230);
+        expect(
+          h.elements.find((el) => el.id === dragged.id)?.frameId,
+        ).toBeNull();
+        expect(h.state.frameToHighlight).toBeNull();
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        // Zero duplicate null notification on pointerUp after direct exit
+        expect(selectorEvents).toEqual([null]);
+      } finally {
+        unsubMulti();
+        unsubSelector();
+      }
+    });
+
+    it("handles direct frameToHighlight aborts cleanly across updateScene, Escape, setActiveTool, and viewModeEnabled with deferred rAF", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      const onChange = vi.fn();
+      const { rerender } = await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+          viewModeEnabled: false,
+          onChange,
+        }),
+      );
+
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const frame = API.createElement({
+        type: "frame",
+        id: "shot5-abort-frame",
+        x: 300,
+        y: 120,
+        width: 240,
+        height: 220,
+      });
+      const dragged = API.createElement({
+        type: "rectangle",
+        id: "shot5-abort-rect",
+        x: 60,
+        y: 160,
+        width: 80,
+        height: 60,
+      });
+      API.setElements([frame, dragged]);
+      API.setSelectedElements([dragged]);
+
+      const observedFrames: (string | null)[] = [];
+      const unsub = h.app.api.onStateChange("frameToHighlight", (f) => {
+        observedFrames.push(f?.id ?? null);
+      });
+      const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        const mouse = new Pointer("mouse");
+
+        // Case A: non-null direct over null React state -> host updateScene aborts drag
+        mouse.downAt(100, 190);
+        mouse.moveTo(130, 190);
+        observedFrames.length = 0;
+        mouse.moveTo(400, 220);
+        expect(h.state.frameToHighlight).toBeNull();
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        expect(observedFrames).toEqual([frame.id]);
+
+        act(() => {
+          h.app.api.updateScene({
+            appState: { selectedElementsAreBeingDragged: false },
+          });
+        });
+        expect(h.state.frameToHighlight).toBeNull();
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(observedFrames).toEqual([frame.id, null]);
+        expect(
+          staticRenderSpy.mock.calls.at(-1)?.[0].appState.frameToHighlight,
+        ).toBeNull();
+        expect(
+          interactiveRenderSpy.mock.calls.at(-1)?.[0].appState.frameToHighlight,
+        ).toBeNull();
+        mouse.upAt(400, 220);
+
+        // Case B: null direct over null React state (null -> frame -> null) -> host abort emits 0 duplicate null
+        const draggedB = { ...dragged, x: 60, y: 160, frameId: null };
+        API.setElements([frame, draggedB]);
+        API.setSelectedElements([draggedB]);
+        mouse.downAt(100, 190);
+        mouse.moveTo(130, 190);
+        observedFrames.length = 0;
+        mouse.moveTo(400, 220);
+        mouse.moveTo(140, 220);
+        expect(observedFrames).toEqual([frame.id, null]);
+        act(() => {
+          h.app.api.updateScene({
+            appState: { selectedElementsAreBeingDragged: false },
+          });
+        });
+        expect(observedFrames).toEqual([frame.id, null]);
+        mouse.upAt(140, 220);
+
+        // Case C: Escape (actionDeselect) mid-drag clears directFrameToHighlight and canvas highlight
+        const draggedC = { ...dragged, x: 60, y: 160, frameId: null };
+        API.setElements([frame, draggedC]);
+        API.setSelectedElements([draggedC]);
+        mouse.downAt(100, 190);
+        mouse.moveTo(130, 190);
+        observedFrames.length = 0;
+        mouse.moveTo(400, 220);
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        Keyboard.keyPress("Escape");
+        expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+        expect(observedFrames).toEqual([frame.id, null]);
+        expect(
+          staticRenderSpy.mock.calls.at(-1)?.[0].appState.frameToHighlight,
+        ).toBeNull();
+        mouse.upAt(400, 220);
+
+        // Case D: Move 1 inside frame (React state = frame), Direct Move 2 exits (direct = null),
+        // then a REAL deferred throttleRAF Move 3 re-enters frame while viewModeEnabled flips true ->
+        // onMove.flush() must supply post-flush frameToHighlight (committing frame membership)
+        // AND keep observer / onChange free of stale resurrection!
+        let deferMove = false;
+        const throttleSpy = vi
+          .spyOn(ReactUtils, "withBatchedUpdatesThrottled")
+          .mockImplementation(((fn: (event?: unknown) => void) => {
+            let lastArgs: [unknown] | null = null;
+            const ret = ((event: unknown) => {
+              if (deferMove) {
+                lastArgs = [event];
+                return;
+              }
+              ReactUtils.withBatchedUpdates(fn)(event);
+            }) as ((event: unknown) => void) & {
+              flush: () => void;
+              cancel: () => void;
+            };
+            ret.flush = () => {
+              if (lastArgs) {
+                const args = lastArgs;
+                lastArgs = null;
+                ReactUtils.withBatchedUpdates(fn)(args[0]);
+              }
+            };
+            ret.cancel = () => {
+              lastArgs = null;
+            };
+            return ret;
+          }) as typeof ReactUtils.withBatchedUpdatesThrottled);
+
+        try {
+          const draggedD = {
+            ...dragged,
+            x: 360,
+            y: 180,
+            frameId: frame.id,
+          };
+          API.setElements([frame, draggedD]);
+          API.setSelectedElements([draggedD]);
+          mouse.downAt(400, 210);
+          mouse.moveTo(410, 210);
+          expect(h.state.frameToHighlight?.id).toBe(frame.id);
+
+          observedFrames.length = 0;
+          onChange.mockClear();
+          mouse.moveTo(100, 210);
+          expect(h.state.frameToHighlight?.id).toBe(frame.id);
+          expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+          expect(observedFrames).toEqual([null]);
+
+          // Queue deferred Move 3 re-entering frame before viewModeEnabled flips true
+          deferMove = true;
+          mouse.moveTo(410, 210);
+          deferMove = false;
+
+          onChange.mockClear();
+          rerender(
+            React.createElement(Excalidraw, {
+              handleKeyboardGlobally: true,
+              viewModeEnabled: true,
+              onChange,
+            }),
+          );
+          expect(h.state.frameToHighlight).toBeNull();
+          expect(h.app.api.getAppState().frameToHighlight).toBeNull();
+          // Flushed Move 3 re-entered frame before abort -> element must remain in frame!
+          expect(h.elements.find((el) => el.id === dragged.id)?.frameId).toBe(
+            frame.id,
+          );
+          // Zero stale frame resurrection and zero duplicate null
+          expect(observedFrames).toEqual([null]);
+          expect(
+            onChange.mock.calls.every(
+              (call) => call[1].frameToHighlight === null,
+            ),
+          ).toBe(true);
+          mouse.upAt(410, 210);
+        } finally {
+          throttleSpy.mockRestore();
+        }
+      } finally {
+        unsub();
+      }
+    });
+
+    it("uses the direct canvas fast path during Frame resize with direct elementsToHighlight, live .frame-name DOM sync, and viewport fallback", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+
+      const ownerDocument = GlobalTestState.interactiveCanvas.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      await waitFor(() => {
+        expect(h.state.width).toBe(800);
+        expect(h.state.height).toBe(600);
+      });
+
+      const frame = API.createElement({
+        type: "frame",
+        id: "shot5-resize-frame",
+        x: 100,
+        y: 100,
+        width: 160,
+        height: 140,
+      });
+      const box0 = API.createElement({
+        type: "rectangle",
+        id: "shot5-resize-box0",
+        x: 68,
+        y: 78,
+        width: 24,
+        height: 20,
+      });
+      const box1 = API.createElement({
+        type: "rectangle",
+        id: "shot5-resize-box1",
+        x: 280,
+        y: 120,
+        width: 60,
+        height: 60,
+      });
+      const box2 = API.createElement({
+        type: "rectangle",
+        id: "shot5-resize-box2",
+        x: 380,
+        y: 120,
+        width: 60,
+        height: 60,
+      });
+      API.setElements([frame, box0, box1, box2]);
+      API.setSelectedElements([frame]);
+
+      const frameNameId = `${h.app.id}-frame-name-${frame.id}`;
+      const frameNameDiv = ownerDocument.getElementById(frameNameId);
+      expect(frameNameDiv).not.toBeNull();
+
+      const observedHighlights: (string[] | null)[] = [];
+      const unsub = h.app.api.onStateChange("elementsToHighlight", (els) => {
+        observedHighlights.push(els ? els.map((e) => e.id) : null);
+      });
+      const appRenderSpy = vi.spyOn(h.app, "render");
+      const interactiveRenderSpy = vi.spyOn(
+        InteractiveScene,
+        "renderInteractiveScene",
+      );
+
+      try {
+        const mouse = new Pointer("mouse");
+        // Grab SE resize handle of frame at (260, 240)
+        // Margin on SE handle is outside corner at ~(264, 244)
+        mouse.downAt(264, 244);
+        // Move 1 enters isResizing = true via React commit
+        mouse.moveTo(290, 250);
+        expect(h.state.isResizing).toBe(true);
+
+        appRenderSpy.mockClear();
+        interactiveRenderSpy.mockClear();
+        observedHighlights.length = 0;
+
+        // Move 2 expands frame to cover box1 (280..340) -> 0 App.render() calls!
+        mouse.moveTo(360, 260);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(
+          h.app.api.getAppState().elementsToHighlight?.map((e) => e.id),
+        ).toEqual([box1.id]);
+        expect(
+          interactiveRenderSpy.mock.calls
+            .at(-1)?.[0]
+            .appState.elementsToHighlight?.map((e) => e.id),
+        ).toEqual([box1.id]);
+
+        const resizedFrameAfterMove2 = h.elements.find(
+          (el) => el.id === frame.id,
+        )!;
+        expect(frameNameDiv!.style.maxWidth).toBe(
+          `${resizedFrameAfterMove2.width * h.state.zoom.value}px`,
+        );
+
+        // Move 3 expands frame to cover box1 & box2 (380..440) -> 0 App.render() calls!
+        mouse.moveTo(470, 260);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(
+          h.app.api.getAppState().elementsToHighlight?.map((e) => e.id),
+        ).toEqual([box1.id, box2.id]);
+        expect(observedHighlights).toEqual([[box1.id], [box1.id, box2.id]]);
+
+        const resizedFrameAfterMove3 = h.elements.find(
+          (el) => el.id === frame.id,
+        )!;
+        expect(frameNameDiv!.style.left).toBe(
+          `${resizedFrameAfterMove3.x + h.state.scrollX}px`,
+        );
+        expect(frameNameDiv!.style.bottom).toBe(
+          `${
+            h.state.height +
+            FRAME_STYLE.nameOffsetY -
+            (resizedFrameAfterMove3.y + h.state.scrollY) +
+            h.state.offsetTop
+          }px`,
+        );
+        expect(frameNameDiv!.style.maxWidth).toBe(
+          `${resizedFrameAfterMove3.width * h.state.zoom.value}px`,
+        );
+
+        // pointerUp commits frame membership for box1 & box2 and clears elementsToHighlight to null
+        mouse.upAt(470, 260);
+        expect(h.app.api.getAppState().elementsToHighlight).toBeNull();
+        expect(h.state.elementsToHighlight).toBeNull();
+        expect(h.elements.find((el) => el.id === box1.id)?.frameId).toBe(
+          frame.id,
+        );
+        expect(h.elements.find((el) => el.id === box2.id)?.frameId).toBe(
+          frame.id,
+        );
+        expect(observedHighlights).toEqual([
+          [box1.id],
+          [box1.id, box2.id],
+          null,
+        ]);
+
+        // NW handle resize updates .frame-name left/bottom/maxWidth live with 0 App.render calls,
+        // brings box0 into directElementsToHighlight, and host abort clears directElementsToHighlight cleanly
+        const currentFrame = h.elements.find((el) => el.id === frame.id)!;
+        mouse.downAt(currentFrame.x - 4, currentFrame.y - 4);
+        mouse.moveTo(currentFrame.x - 8, currentFrame.y - 8);
+        expect(h.state.isResizing).toBe(true);
+        expect(h.state.elementsToHighlight?.map((e) => e.id)).toEqual([
+          box1.id,
+          box2.id,
+        ]);
+        const move1FrameSnapshot = {
+          ...frame,
+          x: h.elements.find((el) => el.id === frame.id)!.x,
+          y: h.elements.find((el) => el.id === frame.id)!.y,
+          width: h.elements.find((el) => el.id === frame.id)!.width,
+          height: h.elements.find((el) => el.id === frame.id)!.height,
+        };
+
+        appRenderSpy.mockClear();
+        mouse.moveTo(currentFrame.x - 45, currentFrame.y - 35);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        expect(
+          h.app.api.getAppState().elementsToHighlight?.map((e) => e.id),
+        ).toEqual([box1.id, box2.id, box0.id]);
+        const nwFrame = h.elements.find((el) => el.id === frame.id)!;
+        const liveDiv = ownerDocument.getElementById(frameNameId)!;
+        expect(liveDiv.style.left).toBe(`${nwFrame.x + h.state.scrollX}px`);
+        expect(liveDiv.style.bottom).toBe(
+          `${
+            h.state.height +
+            FRAME_STYLE.nameOffsetY -
+            (nwFrame.y + h.state.scrollY) +
+            h.state.offsetTop
+          }px`,
+        );
+        expect(liveDiv.style.maxWidth).toBe(
+          `${nwFrame.width * h.state.zoom.value}px`,
+        );
+
+        // Host abort via updateScene({ isResizing: false }) clears directElementsToHighlight,
+        // and reverting frame geometry back to Move 1's exact committed React Fiber style
+        // must re-sync `.frame-name` inline styles (no stale DOM style stuck at Move 2!).
+        act(() => {
+          h.app.api.updateScene({
+            elements: [move1FrameSnapshot, box0, box1, box2],
+            appState: { isResizing: false },
+          });
+        });
+        expect(h.app.api.getAppState().elementsToHighlight).toBeNull();
+        expect(h.state.elementsToHighlight).toBeNull();
+        const resyncedDiv = ownerDocument.getElementById(frameNameId)!;
+        expect(resyncedDiv.style.left).toBe(
+          `${move1FrameSnapshot.x + h.state.scrollX}px`,
+        );
+        expect(resyncedDiv.style.bottom).toBe(
+          `${
+            h.state.height +
+            FRAME_STYLE.nameOffsetY -
+            (move1FrameSnapshot.y + h.state.scrollY) +
+            h.state.offsetTop
+          }px`,
+        );
+        expect(resyncedDiv.style.maxWidth).toBe(
+          `${move1FrameSnapshot.width * h.state.zoom.value}px`,
+        );
+        mouse.upAt(currentFrame.x - 45, currentFrame.y - 35);
+
+        // Viewport-crossing fallback: shrinking frame completely offscreen to the right
+        // triggers React fallback to unmount .frame-name cleanly.
+        const offFrame = API.createElement({
+          type: "frame",
+          id: "shot5-offscreen-frame",
+          x: 740,
+          y: 120,
+          width: 200,
+          height: 160,
+        });
+        API.setElements([offFrame]);
+        API.setSelectedElements([offFrame]);
+        const edgeNameId = `${h.app.id}-frame-name-${offFrame.id}`;
+        expect(ownerDocument.getElementById(edgeNameId)).not.toBeNull();
+
+        // Grab W (left) handle of offFrame at x = 740 - 4 = 736, y = 200
+        mouse.downAt(736, 200);
+        mouse.moveTo(750, 200);
+        expect(h.state.isResizing).toBe(true);
+        appRenderSpy.mockClear();
+
+        // Drag W edge far right past x = 800 (+ stroke/title padding) so frame leaves viewport
+        mouse.moveTo(920, 200);
+        expect(appRenderSpy).toHaveBeenCalled();
+        expect(ownerDocument.getElementById(edgeNameId)).toBeNull();
+        mouse.upAt(920, 200);
+      } finally {
+        unsub();
+      }
     });
   });
 });

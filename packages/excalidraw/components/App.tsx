@@ -794,48 +794,178 @@ class App extends React.Component<AppProps, AppState> {
   private directCanvasBatchDepth = 0;
   private directCanvasPendingSceneUpdate = false;
   private directCanvasPendingInteractiveUpdate = false;
+  private directCanvasSyncNonce = 0;
   private commitDidUpdateDepth = 0;
+  private captureFlushedFrameToHighlight = false;
+  private flushedFrameToHighlight: AppState["frameToHighlight"] | undefined =
+    undefined;
+  private dirtyDirectFrameNameIds = new Set<ExcalidrawFrameLikeElement["id"]>();
   private directSnapLines: AppState["snapLines"] | null = null;
   private directSnapLinesBase: AppState["snapLines"] | null = null;
   private commitSnapLinesOverride: AppState["snapLines"] | null = null;
   private commitSnapLinesOverrideState: AppState | null = null;
   private lastNotifiedSnapLines: AppState["snapLines"] | null = null;
+  private directFrameToHighlight: AppState["frameToHighlight"] | undefined =
+    undefined;
+  private directFrameToHighlightBase: AppState["frameToHighlight"] | undefined =
+    undefined;
+  private commitFrameToHighlightOverride:
+    | AppState["frameToHighlight"]
+    | undefined = undefined;
+  private commitFrameToHighlightOverrideState: AppState | null = null;
+  private lastNotifiedFrameToHighlight:
+    | AppState["frameToHighlight"]
+    | undefined = undefined;
+  private directElementsToHighlight:
+    | AppState["elementsToHighlight"]
+    | undefined = undefined;
+  private directElementsToHighlightBase:
+    | AppState["elementsToHighlight"]
+    | undefined = undefined;
+  private commitElementsToHighlightOverride:
+    | AppState["elementsToHighlight"]
+    | undefined = undefined;
+  private commitElementsToHighlightOverrideState: AppState | null = null;
+  private lastNotifiedElementsToHighlight:
+    | AppState["elementsToHighlight"]
+    | undefined = undefined;
 
   private clearDirectSnapLines = () => {
     this.directSnapLines = null;
     this.directSnapLinesBase = null;
   };
 
+  private clearDirectFrameToHighlight = () => {
+    if (this.directFrameToHighlight !== undefined) {
+      this.directCanvasSyncNonce++;
+    }
+    this.directFrameToHighlight = undefined;
+    this.directFrameToHighlightBase = undefined;
+  };
+
+  private clearDirectElementsToHighlight = () => {
+    if (this.directElementsToHighlight !== undefined) {
+      this.directCanvasSyncNonce++;
+    }
+    this.directElementsToHighlight = undefined;
+    this.directElementsToHighlightBase = undefined;
+  };
+
   private hasActiveDirectSnapLines = (): boolean =>
     this.directSnapLines !== null &&
     this.state.snapLines === this.directSnapLinesBase;
 
+  private hasActiveDirectFrameToHighlight = (): boolean =>
+    this.directFrameToHighlight !== undefined &&
+    this.state.frameToHighlight === this.directFrameToHighlightBase;
+
+  private hasActiveDirectElementsToHighlight = (): boolean =>
+    this.directElementsToHighlight !== undefined &&
+    this.state.elementsToHighlight === this.directElementsToHighlightBase;
+
   private hasCommitSnapLinesOverride = (): boolean =>
     this.commitSnapLinesOverride !== null &&
     this.state === this.commitSnapLinesOverrideState;
+
+  private hasCommitFrameToHighlightOverride = (): boolean =>
+    this.commitFrameToHighlightOverride !== undefined &&
+    this.state === this.commitFrameToHighlightOverrideState;
+
+  private hasCommitElementsToHighlightOverride = (): boolean =>
+    this.commitElementsToHighlightOverride !== undefined &&
+    this.state === this.commitElementsToHighlightOverrideState;
+
+  private areElementsToHighlightEqual = (
+    prev: AppState["elementsToHighlight"],
+    next: AppState["elementsToHighlight"],
+  ): boolean => {
+    if (prev === next) {
+      return true;
+    }
+    if (prev === null || next === null || prev.length !== next.length) {
+      return false;
+    }
+    for (let i = 0; i < next.length; i++) {
+      if (prev[i] !== next[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   private getDirectOrStateSnapLines = (): AppState["snapLines"] =>
     this.hasActiveDirectSnapLines()
       ? this.directSnapLines!
       : this.state.snapLines;
 
-  private getDirectOrStateAppState = (): AppState =>
-    this.hasActiveDirectSnapLines()
-      ? { ...this.state, snapLines: this.directSnapLines! }
-      : this.state;
+  private getDirectOrStateFrameToHighlight = (): AppState["frameToHighlight"] =>
+    this.hasActiveDirectFrameToHighlight()
+      ? this.directFrameToHighlight!
+      : this.state.frameToHighlight;
+
+  public getDirectOrStateElementsToHighlight =
+    (): AppState["elementsToHighlight"] =>
+      this.hasActiveDirectElementsToHighlight()
+        ? this.directElementsToHighlight!
+        : this.state.elementsToHighlight;
+
+  private getDirectOrStateAppState = (): AppState => {
+    const hasSnapLines = this.hasActiveDirectSnapLines();
+    const hasFrameToHighlight = this.hasActiveDirectFrameToHighlight();
+    const hasElementsToHighlight = this.hasActiveDirectElementsToHighlight();
+    if (!hasSnapLines && !hasFrameToHighlight && !hasElementsToHighlight) {
+      return this.state;
+    }
+    return {
+      ...this.state,
+      ...(hasSnapLines ? { snapLines: this.directSnapLines! } : null),
+      ...(hasFrameToHighlight
+        ? { frameToHighlight: this.directFrameToHighlight! }
+        : null),
+      ...(hasElementsToHighlight
+        ? { elementsToHighlight: this.directElementsToHighlight! }
+        : null),
+    };
+  };
 
   public getEffectiveSnapLines = (): AppState["snapLines"] =>
     this.hasCommitSnapLinesOverride()
       ? this.commitSnapLinesOverride!
       : this.getDirectOrStateSnapLines();
 
+  public getEffectiveFrameToHighlight = (): AppState["frameToHighlight"] =>
+    this.hasCommitFrameToHighlightOverride()
+      ? this.commitFrameToHighlightOverride!
+      : this.getDirectOrStateFrameToHighlight();
+
+  public getEffectiveElementsToHighlight =
+    (): AppState["elementsToHighlight"] =>
+      this.hasCommitElementsToHighlightOverride()
+        ? this.commitElementsToHighlightOverride!
+        : this.getDirectOrStateElementsToHighlight();
+
   private getEffectiveAppState = (): AppState => {
-    const snapLines = this.hasCommitSnapLinesOverride()
-      ? this.commitSnapLinesOverride
-      : this.hasActiveDirectSnapLines()
-      ? this.directSnapLines
-      : null;
-    return snapLines !== null ? { ...this.state, snapLines } : this.state;
+    const hasSnapLines =
+      this.hasCommitSnapLinesOverride() || this.hasActiveDirectSnapLines();
+    const hasFrameToHighlight =
+      this.hasCommitFrameToHighlightOverride() ||
+      this.hasActiveDirectFrameToHighlight();
+    const hasElementsToHighlight =
+      this.hasCommitElementsToHighlightOverride() ||
+      this.hasActiveDirectElementsToHighlight();
+    if (!hasSnapLines && !hasFrameToHighlight && !hasElementsToHighlight) {
+      return this.state;
+    }
+    return {
+      ...this.state,
+      ...(hasSnapLines ? { snapLines: this.getEffectiveSnapLines() } : null),
+      ...(hasFrameToHighlight
+        ? { frameToHighlight: this.getEffectiveFrameToHighlight() }
+        : null),
+      ...(hasElementsToHighlight
+        ? { elementsToHighlight: this.getEffectiveElementsToHighlight() }
+        : null),
+    };
   };
 
   private getCommittedEmptySnapLines = (): AppState["snapLines"] | null => {
@@ -887,6 +1017,72 @@ class App extends React.Component<AppProps, AppState> {
     }
     this.clearDirectSnapLines();
     this.setState({ snapLines });
+  };
+
+  public setDirectFrameToHighlight = (
+    frameToHighlight: AppState["frameToHighlight"],
+  ) => {
+    if (this.captureFlushedFrameToHighlight) {
+      this.flushedFrameToHighlight = frameToHighlight;
+    }
+    if (this.getDirectOrStateFrameToHighlight() === frameToHighlight) {
+      return;
+    }
+    if (this.directCanvasBatchDepth > 0) {
+      this.directFrameToHighlight = frameToHighlight;
+      this.directFrameToHighlightBase = this.state.frameToHighlight;
+      this.directCanvasPendingSceneUpdate = true;
+      this.directCanvasPendingInteractiveUpdate = true;
+      return;
+    }
+    this.clearDirectFrameToHighlight();
+    this.setState({ frameToHighlight });
+  };
+
+  public setDirectElementsToHighlight = (
+    elementsToHighlight: AppState["elementsToHighlight"],
+  ) => {
+    if (
+      this.areElementsToHighlightEqual(
+        this.getDirectOrStateElementsToHighlight(),
+        elementsToHighlight,
+      )
+    ) {
+      return;
+    }
+    if (this.directCanvasBatchDepth > 0) {
+      this.directElementsToHighlight = elementsToHighlight;
+      this.directElementsToHighlightBase = this.state.elementsToHighlight;
+      this.directCanvasPendingInteractiveUpdate = true;
+      return;
+    }
+    this.clearDirectElementsToHighlight();
+    this.setState({ elementsToHighlight });
+  };
+
+  private flushActiveDirectStateToReact = (forceUpdateIfEmpty: boolean) => {
+    const pendingUpdates: Partial<AppState> = {};
+    let hasUpdates = false;
+    if (this.hasActiveDirectSnapLines()) {
+      pendingUpdates.snapLines = this.directSnapLines!;
+      this.clearDirectSnapLines();
+      hasUpdates = true;
+    }
+    if (this.hasActiveDirectFrameToHighlight()) {
+      pendingUpdates.frameToHighlight = this.directFrameToHighlight!;
+      this.clearDirectFrameToHighlight();
+      hasUpdates = true;
+    }
+    if (this.hasActiveDirectElementsToHighlight()) {
+      pendingUpdates.elementsToHighlight = this.directElementsToHighlight!;
+      this.clearDirectElementsToHighlight();
+      hasUpdates = true;
+    }
+    if (hasUpdates) {
+      this.setState(pendingUpdates as Pick<AppState, keyof AppState>);
+    } else if (forceUpdateIfEmpty) {
+      this.forceUpdate();
+    }
   };
 
   private getRenderOverrideConfig = () => ({
@@ -1004,7 +1200,7 @@ class App extends React.Component<AppProps, AppState> {
     this.library = new Library(this);
     this.actionManager = new ActionManager(
       this.syncActionResult,
-      () => this.state,
+      () => this.getEffectiveAppState(),
       () => this.scene.getElementsIncludingDeleted(),
       this,
     );
@@ -2450,6 +2646,7 @@ class App extends React.Component<AppProps, AppState> {
 
   public render() {
     const selectedElements = this.scene.getSelectedElements(this.state);
+    const directOrStateAppState = this.getDirectOrStateAppState();
     const { renderTopRightUI, renderTopLeftUI, renderCustomStats } = this.props;
 
     const {
@@ -2474,7 +2671,7 @@ class App extends React.Component<AppProps, AppState> {
       selectedElements,
       selectedElementsAreBeingDragged:
         this.state.selectedElementsAreBeingDragged,
-      frameToHighlight: this.state.frameToHighlight,
+      frameToHighlight: directOrStateAppState.frameToHighlight,
     });
     this.visibleElements = visibleElements;
     this.hasRenderableElements = renderableElementsMap.size > 0;
@@ -2751,7 +2948,7 @@ class App extends React.Component<AppProps, AppState> {
                                 ? this.renderer.getVisibleElementsWithRenderOffsets(
                                     visibleElements,
                                     renderableElementsMap,
-                                    this.state,
+                                    directOrStateAppState,
                                     this.elementRenderOffsets,
                                   )
                                 : visibleElements
@@ -2761,7 +2958,7 @@ class App extends React.Component<AppProps, AppState> {
                               this.state.selectionElement?.versionNonce
                             }
                             scale={this.ownerWindow.devicePixelRatio}
-                            appState={this.state}
+                            appState={directOrStateAppState}
                             renderConfig={{
                               imageCache: this.imageCache,
                               isExporting: false,
@@ -2781,6 +2978,7 @@ class App extends React.Component<AppProps, AppState> {
                               ...this.getRenderOverrideConfig(),
                             }}
                             directRenderRef={this.staticCanvasDirectRenderRef}
+                            directSyncNonce={this.directCanvasSyncNonce}
                           />
                           {previewElement && (
                             <NewElementCanvas
@@ -2829,7 +3027,7 @@ class App extends React.Component<AppProps, AppState> {
                               this.state.selectionElement?.versionNonce
                             }
                             scale={this.ownerWindow.devicePixelRatio}
-                            appState={this.getDirectOrStateAppState()}
+                            appState={directOrStateAppState}
                             renderScrollbars={
                               this.props.renderScrollbars === true
                             }
@@ -2839,6 +3037,7 @@ class App extends React.Component<AppProps, AppState> {
                             directRenderRef={
                               this.interactiveCanvasDirectRenderRef
                             }
+                            directSyncNonce={this.directCanvasSyncNonce}
                             renderInteractiveSceneCallback={
                               this.renderInteractiveSceneCallback
                             }
@@ -3314,12 +3513,33 @@ class App extends React.Component<AppProps, AppState> {
             : null;
       }
 
+      let normalizedActionSnapLines: AppState["snapLines"] | undefined;
+      if (actionResult.appState) {
+        if ("frameToHighlight" in actionResult.appState) {
+          this.clearDirectFrameToHighlight();
+        }
+        if ("elementsToHighlight" in actionResult.appState) {
+          this.clearDirectElementsToHighlight();
+        }
+        if (
+          "snapLines" in actionResult.appState &&
+          actionResult.appState.snapLines !== undefined
+        ) {
+          normalizedActionSnapLines = this.normalizeIncomingSnapLines(
+            actionResult.appState.snapLines,
+          );
+        }
+      }
+
       this.setState((prevAppState) => {
         const actionAppState = actionResult.appState || {};
 
         return {
           ...prevAppState,
           ...actionAppState,
+          ...(normalizedActionSnapLines !== undefined
+            ? { snapLines: normalizedActionSnapLines }
+            : null),
           // NOTE this will prevent opening context menu using an action
           // or programmatically from the host, so it will need to be
           // rewritten later
@@ -3485,6 +3705,8 @@ class App extends React.Component<AppProps, AppState> {
       : null;
     const committedEmptySnapLines = this.getCommittedEmptySnapLines();
     this.clearDirectSnapLines();
+    this.clearDirectFrameToHighlight();
+    this.clearDirectElementsToHighlight();
     this.setState((prevState) => ({
       contextMenu: null,
       // keep the main menu open when entering view mode, since that's where
@@ -4086,6 +4308,21 @@ class App extends React.Component<AppProps, AppState> {
     this.store.onDurableIncrementEmitter.clear();
     this.appStateObserver.clear();
     this.editorLifecycleEvents.clear();
+    this.clearDirectSnapLines();
+    this.clearDirectFrameToHighlight();
+    this.clearDirectElementsToHighlight();
+    this.commitSnapLinesOverride = null;
+    this.commitSnapLinesOverrideState = null;
+    this.lastNotifiedSnapLines = null;
+    this.commitFrameToHighlightOverride = undefined;
+    this.commitFrameToHighlightOverrideState = null;
+    this.lastNotifiedFrameToHighlight = undefined;
+    this.commitElementsToHighlightOverride = undefined;
+    this.commitElementsToHighlightOverrideState = null;
+    this.lastNotifiedElementsToHighlight = undefined;
+    this.captureFlushedFrameToHighlight = false;
+    this.flushedFrameToHighlight = undefined;
+    this.dirtyDirectFrameNameIds.clear();
     ShapeCache.destroy();
     SnapCache.destroy();
     clearTimeout(touchTimeout);
@@ -4423,6 +4660,9 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   componentDidUpdate(prevProps: AppProps, prevState: AppState) {
+    if (this.dirtyDirectFrameNameIds.size > 0) {
+      this.resyncDirtyDirectFrameNames();
+    }
     const renderOverridesUpdatePending = this.renderOverridesUpdatePending;
     const sceneUpdatePending = this.sceneUpdatePending;
     this.renderOverridesUpdatePending = false;
@@ -4441,14 +4681,41 @@ class App extends React.Component<AppProps, AppState> {
     const commitDirectSnapLines = this.hasActiveDirectSnapLines()
       ? this.directSnapLines
       : null;
+    const commitDirectFrameToHighlight = this.hasActiveDirectFrameToHighlight()
+      ? this.directFrameToHighlight
+      : undefined;
+    const commitDirectElementsToHighlight =
+      this.hasActiveDirectElementsToHighlight()
+        ? this.directElementsToHighlight
+        : undefined;
     if (prevState.snapLines !== this.state.snapLines) {
       this.clearDirectSnapLines();
     }
+    if (prevState.frameToHighlight !== this.state.frameToHighlight) {
+      this.clearDirectFrameToHighlight();
+    }
+    if (prevState.elementsToHighlight !== this.state.elementsToHighlight) {
+      this.clearDirectElementsToHighlight();
+    }
     const prevCommitSnapLinesOverride = this.commitSnapLinesOverride;
     const prevCommitSnapLinesOverrideState = this.commitSnapLinesOverrideState;
+    const prevCommitFrameToHighlightOverride =
+      this.commitFrameToHighlightOverride;
+    const prevCommitFrameToHighlightOverrideState =
+      this.commitFrameToHighlightOverrideState;
+    const prevCommitElementsToHighlightOverride =
+      this.commitElementsToHighlightOverride;
+    const prevCommitElementsToHighlightOverrideState =
+      this.commitElementsToHighlightOverrideState;
     this.commitSnapLinesOverride = commitDirectSnapLines;
     this.commitSnapLinesOverrideState =
       commitDirectSnapLines !== null ? this.state : null;
+    this.commitFrameToHighlightOverride = commitDirectFrameToHighlight;
+    this.commitFrameToHighlightOverrideState =
+      commitDirectFrameToHighlight !== undefined ? this.state : null;
+    this.commitElementsToHighlightOverride = commitDirectElementsToHighlight;
+    this.commitElementsToHighlightOverrideState =
+      commitDirectElementsToHighlight !== undefined ? this.state : null;
     this.commitDidUpdateDepth++;
 
     try {
@@ -4475,33 +4742,106 @@ class App extends React.Component<AppProps, AppState> {
         this.state.isResizing ||
         this.state.isRotating;
       let clearedEmptyAbortWithoutCommit = false;
+      let clearedNullFrameAbortWithoutCommit = false;
+      let clearedNullElementsAbortWithoutCommit = false;
+      const abortStateUpdates: Partial<AppState> = {};
+      let hasAbortStateUpdates = false;
       if (!isDirectGestureActive && this.hasActiveDirectSnapLines()) {
         const abortedSnapLines = this.directSnapLines!;
         this.clearDirectSnapLines();
         if (abortedSnapLines.length > 0) {
           // Gesture ended without resetting snapLines (e.g. host updateScene);
           // commit a fresh [] so InteractiveCanvas erases the direct snap lines.
-          this.setState({ snapLines: [] });
+          abortStateUpdates.snapLines = [];
+          hasAbortStateUpdates = true;
         } else if (this.state.snapLines.length > 0) {
           // Direct move already cleared visible snap lines while React state
           // still holds stale non-empty snapLines; sync state without resurrecting.
-          this.setState({ snapLines: abortedSnapLines });
+          abortStateUpdates.snapLines = abortedSnapLines;
+          hasAbortStateUpdates = true;
         } else {
           clearedEmptyAbortWithoutCommit = true;
         }
       }
+      if (
+        !this.state.selectedElementsAreBeingDragged &&
+        this.hasActiveDirectFrameToHighlight()
+      ) {
+        const abortedFrameToHighlight = this.directFrameToHighlight!;
+        this.clearDirectFrameToHighlight();
+        if (
+          abortedFrameToHighlight !== null ||
+          this.state.frameToHighlight !== null
+        ) {
+          abortStateUpdates.frameToHighlight = null;
+          hasAbortStateUpdates = true;
+        } else {
+          clearedNullFrameAbortWithoutCommit = true;
+        }
+      }
+      if (!this.state.isResizing && this.hasActiveDirectElementsToHighlight()) {
+        const abortedElementsToHighlight = this.directElementsToHighlight!;
+        this.clearDirectElementsToHighlight();
+        if (
+          abortedElementsToHighlight !== null ||
+          this.state.elementsToHighlight !== null
+        ) {
+          abortStateUpdates.elementsToHighlight = null;
+          hasAbortStateUpdates = true;
+        } else {
+          clearedNullElementsAbortWithoutCommit = true;
+        }
+      }
+      if (hasAbortStateUpdates) {
+        this.setState(abortStateUpdates as Pick<AppState, keyof AppState>);
+      }
 
       const commitAppState =
-        commitDirectSnapLines !== null
-          ? { ...this.state, snapLines: commitDirectSnapLines }
+        commitDirectSnapLines !== null ||
+        commitDirectFrameToHighlight !== undefined ||
+        commitDirectElementsToHighlight !== undefined
+          ? {
+              ...this.state,
+              ...(commitDirectSnapLines !== null
+                ? { snapLines: commitDirectSnapLines }
+                : null),
+              ...(commitDirectFrameToHighlight !== undefined
+                ? { frameToHighlight: commitDirectFrameToHighlight }
+                : null),
+              ...(commitDirectElementsToHighlight !== undefined
+                ? { elementsToHighlight: commitDirectElementsToHighlight }
+                : null),
+            }
           : this.state;
       const observerPrevState =
-        this.lastNotifiedSnapLines !== null
-          ? { ...prevState, snapLines: this.lastNotifiedSnapLines }
+        this.lastNotifiedSnapLines !== null ||
+        this.lastNotifiedFrameToHighlight !== undefined ||
+        this.lastNotifiedElementsToHighlight !== undefined
+          ? {
+              ...prevState,
+              ...(this.lastNotifiedSnapLines !== null
+                ? { snapLines: this.lastNotifiedSnapLines }
+                : null),
+              ...(this.lastNotifiedFrameToHighlight !== undefined
+                ? { frameToHighlight: this.lastNotifiedFrameToHighlight }
+                : null),
+              ...(this.lastNotifiedElementsToHighlight !== undefined
+                ? {
+                    elementsToHighlight: this.lastNotifiedElementsToHighlight,
+                  }
+                : null),
+            }
           : prevState;
       this.lastNotifiedSnapLines = clearedEmptyAbortWithoutCommit
         ? null
         : commitDirectSnapLines;
+      this.lastNotifiedFrameToHighlight = clearedNullFrameAbortWithoutCommit
+        ? undefined
+        : commitDirectFrameToHighlight;
+      this.lastNotifiedElementsToHighlight =
+        clearedNullElementsAbortWithoutCommit
+          ? undefined
+          : commitDirectElementsToHighlight;
       this.appStateObserver.flush(observerPrevState, commitAppState);
 
       this.updateEmbeddables();
@@ -4693,6 +5033,13 @@ class App extends React.Component<AppProps, AppState> {
       this.commitDidUpdateDepth--;
       this.commitSnapLinesOverride = prevCommitSnapLinesOverride;
       this.commitSnapLinesOverrideState = prevCommitSnapLinesOverrideState;
+      this.commitFrameToHighlightOverride = prevCommitFrameToHighlightOverride;
+      this.commitFrameToHighlightOverrideState =
+        prevCommitFrameToHighlightOverrideState;
+      this.commitElementsToHighlightOverride =
+        prevCommitElementsToHighlightOverride;
+      this.commitElementsToHighlightOverrideState =
+        prevCommitElementsToHighlightOverrideState;
     }
   }
 
@@ -4922,17 +5269,25 @@ class App extends React.Component<AppProps, AppState> {
     state,
     callback,
   ) => {
-    if (state && typeof state === "object" && "snapLines" in state) {
-      const nextSnapLines = this.normalizeIncomingSnapLines(
-        state.snapLines as AppState["snapLines"],
-      );
-      this.setState(
-        nextSnapLines !== state.snapLines
-          ? { ...state, snapLines: nextSnapLines }
-          : state,
-        callback,
-      );
-      return;
+    if (state && typeof state === "object") {
+      if ("frameToHighlight" in state) {
+        this.clearDirectFrameToHighlight();
+      }
+      if ("elementsToHighlight" in state) {
+        this.clearDirectElementsToHighlight();
+      }
+      if ("snapLines" in state) {
+        const nextSnapLines = this.normalizeIncomingSnapLines(
+          state.snapLines as AppState["snapLines"],
+        );
+        this.setState(
+          nextSnapLines !== state.snapLines
+            ? { ...state, snapLines: nextSnapLines }
+            : state,
+          callback,
+        );
+        return;
+      }
     }
     this.setState(state, callback);
   };
@@ -5189,6 +5544,12 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (appState) {
+        if ("frameToHighlight" in appState) {
+          this.clearDirectFrameToHighlight();
+        }
+        if ("elementsToHighlight" in appState) {
+          this.clearDirectElementsToHighlight();
+        }
         if ("snapLines" in appState) {
           const nextSnapLines = this.normalizeIncomingSnapLines(
             appState.snapLines as AppState["snapLines"],
@@ -5326,14 +5687,172 @@ class App extends React.Component<AppProps, AppState> {
       return false;
     }
 
+    const isFrameResizeOnly =
+      this.state.isResizing &&
+      !this.state.selectedElementsAreBeingDragged &&
+      !this.state.isRotating;
     for (let i = 0; i < selectedElements.length; i++) {
       const element = selectedElements[i];
-      if (isFrameLikeElement(element) || isIframeLikeElement(element)) {
+      if (isIframeLikeElement(element)) {
         return false;
+      }
+      if (isFrameLikeElement(element)) {
+        if (
+          !isFrameResizeOnly ||
+          (isMagicFrameElement(element) && selectedElements.length === 1)
+        ) {
+          return false;
+        }
       }
     }
 
     return true;
+  };
+
+  private trySyncSelectedFrameNamesDirectly = (
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+  ): boolean => {
+    if (!this.state.frameRendering.enabled || !this.state.frameRendering.name) {
+      return true;
+    }
+
+    let selectedFrames: ExcalidrawFrameLikeElement[] | null = null;
+    for (let i = 0; i < selectedElements.length; i++) {
+      const element = selectedElements[i];
+      if (isFrameLikeElement(element)) {
+        if (!selectedFrames) {
+          selectedFrames = [element];
+        } else {
+          selectedFrames.push(element);
+        }
+      }
+    }
+    if (!selectedFrames) {
+      return true;
+    }
+
+    const scale = this.ownerWindow.devicePixelRatio;
+    const viewportWidth = this.canvas.width / scale;
+    const viewportHeight = this.canvas.height / scale;
+    const viewportState = {
+      offsetLeft: this.state.offsetLeft,
+      offsetTop: this.state.offsetTop,
+      scrollX: this.state.scrollX,
+      scrollY: this.state.scrollY,
+      zoom: this.state.zoom,
+    };
+    const allElementsMap = this.scene.getNonDeletedElementsMap();
+    const visibleFrameNodes: {
+      frame: ExcalidrawFrameLikeElement;
+      div: HTMLElement;
+    }[] = [];
+
+    // Pass 1: verify viewport/DOM mount parity before mutating any DOM styles.
+    for (let i = 0; i < selectedFrames.length; i++) {
+      const frame = selectedFrames[i];
+      const inViewport = isElementInViewport(
+        frame,
+        viewportWidth,
+        viewportHeight,
+        viewportState,
+        allElementsMap,
+      );
+      const div = this.ownerDocument.getElementById(
+        this.getFrameNameDOMId(frame),
+      );
+      if (inViewport !== Boolean(div)) {
+        return false;
+      }
+      if (div) {
+        visibleFrameNodes.push({ frame, div });
+      }
+    }
+
+    if (!visibleFrameNodes.length) {
+      return true;
+    }
+
+    const focusedSearchMatch =
+      this.state.searchMatches?.focusedId &&
+      isFrameLikeElement(
+        this.scene.getElement(this.state.searchMatches.focusedId),
+      )
+        ? this.state.searchMatches.matches.find((sm) => sm.focus)
+        : null;
+
+    // Pass 2: update mounted `.frame-name` inline styles to match renderFrameNames().
+    for (let i = 0; i < visibleFrameNodes.length; i++) {
+      const { frame, div } = visibleFrameNodes[i];
+      this.applyFrameNameStyles(frame, div, { x: 0, y: 0 }, focusedSearchMatch);
+      this.dirtyDirectFrameNameIds.add(frame.id);
+    }
+
+    return true;
+  };
+
+  private applyFrameNameStyles = (
+    frame: ExcalidrawFrameLikeElement,
+    div: HTMLElement,
+    offset: { x: number; y: number },
+    focusedSearchMatch: { id: string; focus?: boolean } | null | undefined,
+  ) => {
+    const { x: x1, y: y1 } = sceneCoordsToViewportCoords(
+      {
+        sceneX: frame.x + offset.x,
+        sceneY: frame.y + offset.y,
+      },
+      this.state,
+    );
+    div.style.bottom = `${
+      this.state.height + FRAME_STYLE.nameOffsetY - y1 + this.state.offsetTop
+    }px`;
+    div.style.left = `${x1 - this.state.offsetLeft}px`;
+    div.style.maxWidth =
+      focusedSearchMatch?.id === frame.id && focusedSearchMatch?.focus
+        ? "none"
+        : `${frame.width * this.state.zoom.value}px`;
+  };
+
+  private resyncDirtyDirectFrameNames = () => {
+    if (!this.dirtyDirectFrameNameIds.size) {
+      return;
+    }
+    const idsToSync = Array.from(this.dirtyDirectFrameNameIds);
+    this.dirtyDirectFrameNameIds.clear();
+    if (!this.state.frameRendering.enabled || !this.state.frameRendering.name) {
+      return;
+    }
+    const focusedSearchMatch =
+      this.state.searchMatches?.focusedId &&
+      isFrameLikeElement(
+        this.scene.getElement(this.state.searchMatches.focusedId),
+      )
+        ? this.state.searchMatches.matches.find((sm) => sm.focus)
+        : null;
+    for (let i = 0; i < idsToSync.length; i++) {
+      const element = this.scene.getNonDeletedElement(idsToSync[i]);
+      if (!element || !isFrameLikeElement(element)) {
+        continue;
+      }
+      const div = this.ownerDocument.getElementById(
+        this.getFrameNameDOMId(element),
+      );
+      if (!div) {
+        continue;
+      }
+      const renderState = this.getElementRenderState(
+        element,
+        element.id === this.state.editingFrame
+          ? null
+          : this.elementRenderOverrides,
+      );
+      this.applyFrameNameStyles(
+        element,
+        div,
+        renderState.offset,
+        focusedSearchMatch,
+      );
+    }
   };
 
   public runDirectCanvasFrame = <T,>(
@@ -5351,6 +5870,13 @@ class App extends React.Component<AppProps, AppState> {
     const prevDirectSnapLines = this.directSnapLines;
     const prevDirectSnapLinesBase = this.directSnapLinesBase;
     const prevSnapLines = this.getDirectOrStateSnapLines();
+    const prevDirectFrameToHighlight = this.directFrameToHighlight;
+    const prevDirectFrameToHighlightBase = this.directFrameToHighlightBase;
+    const prevFrameToHighlight = this.getDirectOrStateFrameToHighlight();
+    const prevDirectElementsToHighlight = this.directElementsToHighlight;
+    const prevDirectElementsToHighlightBase =
+      this.directElementsToHighlightBase;
+    const prevElementsToHighlight = this.getDirectOrStateElementsToHighlight();
     let didSetState = false;
     const markSetState = () => {
       didSetState = true;
@@ -5369,6 +5895,10 @@ class App extends React.Component<AppProps, AppState> {
     } catch (error) {
       this.directSnapLines = prevDirectSnapLines;
       this.directSnapLinesBase = prevDirectSnapLinesBase;
+      this.directFrameToHighlight = prevDirectFrameToHighlight;
+      this.directFrameToHighlightBase = prevDirectFrameToHighlightBase;
+      this.directElementsToHighlight = prevDirectElementsToHighlight;
+      this.directElementsToHighlightBase = prevDirectElementsToHighlightBase;
       throw error;
     } finally {
       this.directCanvasPendingSceneUpdate = false;
@@ -5377,11 +5907,7 @@ class App extends React.Component<AppProps, AppState> {
     }
 
     if (didSetState) {
-      if (this.hasActiveDirectSnapLines()) {
-        const pendingSnapLines = this.directSnapLines!;
-        this.clearDirectSnapLines();
-        this.setState({ snapLines: pendingSnapLines });
-      }
+      this.flushActiveDirectStateToReact(false);
       return result;
     }
 
@@ -5392,23 +5918,21 @@ class App extends React.Component<AppProps, AppState> {
     if (
       this.scene.getNonDeletedElements() !== prevNonDeletedElements ||
       this.store.hasScheduledActions() ||
-      this.renderOverridesUpdatePending
+      this.renderOverridesUpdatePending ||
+      (pendingSceneUpdate &&
+        !this.trySyncSelectedFrameNamesDirectly(selectedElements))
     ) {
       this.renderOverridesUpdatePending = false;
       this.sceneUpdatePending = true;
-      if (this.hasActiveDirectSnapLines()) {
-        const pendingSnapLines = this.directSnapLines!;
-        this.clearDirectSnapLines();
-        this.setState({ snapLines: pendingSnapLines });
-      } else {
-        this.forceUpdate();
-      }
+      this.flushActiveDirectStateToReact(true);
       return result;
     }
 
     this.renderCanvasesDirectly({
       renderStatic: pendingSceneUpdate,
-      prevSnapLines: pendingInteractiveUpdate ? prevSnapLines : null,
+      prevSnapLines,
+      prevFrameToHighlight,
+      prevElementsToHighlight,
     });
     return result;
   };
@@ -5416,11 +5940,16 @@ class App extends React.Component<AppProps, AppState> {
   private renderCanvasesDirectly = ({
     renderStatic,
     prevSnapLines,
+    prevFrameToHighlight,
+    prevElementsToHighlight,
   }: {
     renderStatic: boolean;
-    prevSnapLines: AppState["snapLines"] | null;
+    prevSnapLines: AppState["snapLines"];
+    prevFrameToHighlight: AppState["frameToHighlight"];
+    prevElementsToHighlight: AppState["elementsToHighlight"];
   }) => {
     const selectedElements = this.scene.getSelectedElements(this.state);
+    const directAppState = this.getDirectOrStateAppState();
     const {
       elementsMap: renderableElementsMap,
       visibleElements,
@@ -5438,7 +5967,7 @@ class App extends React.Component<AppProps, AppState> {
       selectedElements,
       selectedElementsAreBeingDragged:
         this.state.selectedElementsAreBeingDragged,
-      frameToHighlight: this.state.frameToHighlight,
+      frameToHighlight: directAppState.frameToHighlight,
     });
     this.visibleElements = visibleElements;
     this.hasRenderableElements = renderableElementsMap.size > 0;
@@ -5451,7 +5980,7 @@ class App extends React.Component<AppProps, AppState> {
         ? this.renderer.getVisibleElementsWithRenderOffsets(
             visibleElements,
             renderableElementsMap,
-            this.state,
+            directAppState,
             this.elementRenderOffsets,
           )
         : visibleElements;
@@ -5462,7 +5991,7 @@ class App extends React.Component<AppProps, AppState> {
         visibleElements: staticVisibleElements,
         canvasNonce,
         scale,
-        appState: this.state,
+        appState: directAppState,
         renderConfig: {
           imageCache: this.imageCache,
           isExporting: false,
@@ -5480,8 +6009,6 @@ class App extends React.Component<AppProps, AppState> {
       });
     }
 
-    const interactiveAppState = this.getDirectOrStateAppState();
-
     this.interactiveCanvasDirectRenderRef.current?.({
       elementsMap: renderableElementsMap,
       visibleElements,
@@ -5490,26 +6017,49 @@ class App extends React.Component<AppProps, AppState> {
       canvasNonce,
       selectionNonce: this.state.selectionElement?.versionNonce,
       scale,
-      appState: interactiveAppState,
+      appState: directAppState,
     });
 
-    if (prevSnapLines !== null) {
-      const prevObserverAppState =
-        prevSnapLines === this.state.snapLines
-          ? this.state
-          : { ...this.state, snapLines: prevSnapLines };
-      this.lastNotifiedSnapLines = interactiveAppState.snapLines;
-      this.appStateObserver.flushForKey(
-        "snapLines",
+    const snapLinesChanged = prevSnapLines !== directAppState.snapLines;
+    const frameToHighlightChanged =
+      prevFrameToHighlight !== directAppState.frameToHighlight;
+    const elementsToHighlightChanged =
+      prevElementsToHighlight !== directAppState.elementsToHighlight;
+
+    if (
+      snapLinesChanged ||
+      frameToHighlightChanged ||
+      elementsToHighlightChanged
+    ) {
+      const changedKeys: (keyof AppState)[] = [];
+      const prevObserverAppState: AppState = { ...directAppState };
+      if (snapLinesChanged) {
+        changedKeys.push("snapLines");
+        prevObserverAppState.snapLines = prevSnapLines;
+        this.lastNotifiedSnapLines = directAppState.snapLines;
+      }
+      if (frameToHighlightChanged) {
+        changedKeys.push("frameToHighlight");
+        prevObserverAppState.frameToHighlight = prevFrameToHighlight;
+        this.lastNotifiedFrameToHighlight = directAppState.frameToHighlight;
+      }
+      if (elementsToHighlightChanged) {
+        changedKeys.push("elementsToHighlight");
+        prevObserverAppState.elementsToHighlight = prevElementsToHighlight;
+        this.lastNotifiedElementsToHighlight =
+          directAppState.elementsToHighlight;
+      }
+      this.appStateObserver.flushForKeys(
+        changedKeys,
         prevObserverAppState,
-        interactiveAppState,
+        directAppState,
       );
     }
 
     if (!this.state.isLoading) {
       const elements = this.scene.getElementsIncludingDeleted();
-      this.props.onChange?.(elements, interactiveAppState, this.files);
-      this.onChangeEmitter.trigger(elements, interactiveAppState, this.files);
+      this.props.onChange?.(elements, directAppState, this.files);
+      this.onChangeEmitter.trigger(elements, directAppState, this.files);
     }
   };
 
@@ -6264,6 +6814,8 @@ class App extends React.Component<AppProps, AppState> {
       ? this.directSnapLines
       : null;
     this.clearDirectSnapLines();
+    this.clearDirectFrameToHighlight();
+    this.clearDirectElementsToHighlight();
     this.setState((prevState) => {
       const commonResets = {
         snapLines: this.resolveClearedSnapLines(
@@ -6276,6 +6828,7 @@ class App extends React.Component<AppProps, AppState> {
           ? prevState.selectedLinearElement
           : null,
         frameToHighlight: null,
+        elementsToHighlight: null,
       } as const;
 
       if (nextActiveTool.type === "freedraw") {
@@ -7384,7 +7937,8 @@ class App extends React.Component<AppProps, AppState> {
   };
 
   updateFrameToHighlight = (frameToHighlight: AppState["frameToHighlight"]) => {
-    if (this.state.frameToHighlight !== frameToHighlight) {
+    if (this.getDirectOrStateFrameToHighlight() !== frameToHighlight) {
+      this.clearDirectFrameToHighlight();
       this.setState({ frameToHighlight });
     }
   };
@@ -8232,6 +8786,8 @@ class App extends React.Component<AppProps, AppState> {
       ? this.directSnapLines
       : null;
     this.clearDirectSnapLines();
+    this.clearDirectFrameToHighlight();
+    this.clearDirectElementsToHighlight();
     if (this.state.snapLines) {
       this.setAppState((prevState) => ({
         snapLines: this.resolveClearedSnapLines(
@@ -10131,8 +10687,20 @@ class App extends React.Component<AppProps, AppState> {
 
       this.removePointer(childEvent);
       pointerDownState.drag.blockDragging = false;
+      let flushedFrameToHighlight: AppState["frameToHighlight"] | undefined =
+        undefined;
       if (pointerDownState.eventListeners.onMove) {
-        pointerDownState.eventListeners.onMove.flush();
+        const prevCapture = this.captureFlushedFrameToHighlight;
+        const prevFlushed = this.flushedFrameToHighlight;
+        this.captureFlushedFrameToHighlight = true;
+        this.flushedFrameToHighlight = undefined;
+        try {
+          pointerDownState.eventListeners.onMove.flush();
+          flushedFrameToHighlight = this.flushedFrameToHighlight;
+        } finally {
+          this.captureFlushedFrameToHighlight = prevCapture;
+          this.flushedFrameToHighlight = prevFlushed;
+        }
       }
 
       this.textTool.handlePointerUp(childEvent, pointerDownState);
@@ -10171,11 +10739,17 @@ class App extends React.Component<AppProps, AppState> {
       } = this.state;
 
       this.activeResizeHandle = null;
+      const dragEndFrameToHighlight =
+        flushedFrameToHighlight !== undefined
+          ? flushedFrameToHighlight
+          : this.getEffectiveFrameToHighlight();
       const prevDirectSnapLines = this.hasActiveDirectSnapLines()
         ? this.directSnapLines
         : null;
       const committedEmptySnapLines = this.getCommittedEmptySnapLines();
       this.clearDirectSnapLines();
+      this.clearDirectFrameToHighlight();
+      this.clearDirectElementsToHighlight();
       this.setState((prevState) => ({
         isResizing: false,
         isRotating: false,
@@ -10725,7 +11299,10 @@ class App extends React.Component<AppProps, AppState> {
             }
           }
         } else {
-          this.selectionTool.handleSelectionDragOnPointerUp(childEvent);
+          this.selectionTool.handleSelectionDragOnPointerUp(
+            childEvent,
+            dragEndFrameToHighlight,
+          );
         }
       }
 

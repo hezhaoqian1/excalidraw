@@ -192,7 +192,7 @@ export class AppStateObserver {
   private flushListeners(
     prevState: AppState,
     state: AppState,
-    key?: keyof AppState,
+    keys?: readonly (keyof AppState)[],
   ) {
     if (!this.listeners.length) {
       return;
@@ -202,9 +202,9 @@ export class AppStateObserver {
 
     for (const listener of this.listeners) {
       if (
-        (key === undefined ||
+        (keys === undefined ||
           listener.watchedKeys === null ||
-          listener.watchedKeys.has(key)) &&
+          keys.some((key) => listener.watchedKeys!.has(key))) &&
         listener.predicate(state, prevState)
       ) {
         listener.callback(listener.getValue(state), state);
@@ -228,7 +228,18 @@ export class AppStateObserver {
     prevState: AppState,
     nextState: AppState = this.getState(),
   ) {
-    this.flushListeners(prevState, nextState, key);
+    this.flushListeners(prevState, nextState, [key]);
+  }
+
+  public flushForKeys(
+    keys: readonly (keyof AppState)[],
+    prevState: AppState,
+    nextState: AppState = this.getState(),
+  ) {
+    if (!keys.length) {
+      return;
+    }
+    this.flushListeners(prevState, nextState, keys);
   }
 
   public clear() {

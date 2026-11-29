@@ -50,6 +50,7 @@ type StaticCanvasProps = {
   appState: StaticCanvasAppState;
   renderConfig: StaticCanvasRenderConfig;
   directRenderRef?: React.MutableRefObject<StaticCanvasDirectRenderFn | null>;
+  directSyncNonce?: number;
 };
 
 const isSameStaticRender = (
@@ -245,6 +246,7 @@ const areEqual = (
   nextProps: StaticCanvasProps,
 ) => {
   if (
+    prevProps.directSyncNonce !== nextProps.directSyncNonce ||
     prevProps.canvasNonce !== nextProps.canvasNonce ||
     prevProps.scale !== nextProps.scale ||
     // we need to memoize on elementsMap because they may have renewed

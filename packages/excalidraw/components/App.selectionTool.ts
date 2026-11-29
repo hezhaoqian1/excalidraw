@@ -80,7 +80,7 @@ import {
 import { selectGroupsForSelectedElements } from "./App.selection";
 
 import type React from "react";
-import type { PointerDownState } from "../types";
+import type { AppState, PointerDownState } from "../types";
 import type App from "./App";
 
 /**
@@ -711,11 +711,8 @@ export class AppSelectionTool {
         )
       ) {
         if (selectedFrames.length === 0) {
-          if (this.app.state.elementsToHighlight?.length) {
-            markSetState();
-            this.app.setState({
-              elementsToHighlight: [],
-            });
+          if (this.app.getDirectOrStateElementsToHighlight()?.length) {
+            this.app.setDirectElementsToHighlight([]);
           }
         } else {
           const elementsToHighlightSet = new Set<NonDeletedExcalidrawElement>();
@@ -737,26 +734,7 @@ export class AppSelectionTool {
             });
           });
 
-          const nextElementsToHighlight = [...elementsToHighlightSet];
-          const prevElementsToHighlight = this.app.state.elementsToHighlight;
-          let didHighlightChange =
-            prevElementsToHighlight === null ||
-            prevElementsToHighlight.length !== nextElementsToHighlight.length;
-          if (!didHighlightChange && prevElementsToHighlight !== null) {
-            for (let i = 0; i < nextElementsToHighlight.length; i++) {
-              if (prevElementsToHighlight[i] !== nextElementsToHighlight[i]) {
-                didHighlightChange = true;
-                break;
-              }
-            }
-          }
-
-          if (didHighlightChange) {
-            markSetState();
-            this.app.setState({
-              elementsToHighlight: nextElementsToHighlight,
-            });
-          }
+          this.app.setDirectElementsToHighlight([...elementsToHighlightSet]);
         }
 
         return true;
@@ -828,11 +806,8 @@ export class AppSelectionTool {
               currentFrameId: getCommonFrameId(selectedElements),
               excludeElementIds: this.app.state.selectedElementIds,
             });
-        // Only update the state if there is a difference
-        if (this.app.state.frameToHighlight !== frameToHighlight) {
-          markSetState();
-          this.app.updateFrameToHighlight(frameToHighlight);
-        }
+        // Only update the highlight if there is a difference
+        this.app.setDirectFrameToHighlight(frameToHighlight);
 
         // Marking that click was used for dragging to check
         // if elements should be deselected on pointerup
@@ -1198,22 +1173,27 @@ export class AppSelectionTool {
    * After dragging the selection: the dragged elements join the frame they're
    * dropped in, or leave theirs (and the edited group, if they leave it).
    */
-  handleSelectionDragOnPointerUp = (childEvent: PointerEvent) => {
-    const sceneCoords = viewportCoordsToSceneCoords(childEvent, this.app.state);
+  handleSelectionDragOnPointerUp = (
+    childEvent: PointerEvent,
+    frameToHighlight: AppState["frameToHighlight"] = this.app.getEffectiveFrameToHighlight(),
+  ) => {
+    const appState =
+      frameToHighlight !== this.app.state.frameToHighlight
+        ? { ...this.app.state, frameToHighlight }
+        : this.app.state;
+    const sceneCoords = viewportCoordsToSceneCoords(childEvent, appState);
     // update the relationships between selected elements and frames
-    const selectedElements = this.app.scene.getSelectedElements(this.app.state);
+    const selectedElements = this.app.scene.getSelectedElements(appState);
     const topLayerFrame = this.app.getTopLayerFrameAtSceneCoords(sceneCoords, {
       currentFrameId: getCommonFrameId(selectedElements),
-      excludeElementIds: this.app.state.selectedElementIds,
+      excludeElementIds: appState.selectedElementIds,
     });
     let nextElements = this.app.scene.getElementsMapIncludingDeleted();
 
     const updateGroupIdsAfterEditingGroup = (elements: ExcalidrawElement[]) => {
       if (elements.length > 0) {
         for (const element of elements) {
-          const index = element.groupIds.indexOf(
-            this.app.state.editingGroupId!,
-          );
+          const index = element.groupIds.indexOf(appState.editingGroupId!);
 
           this.app.scene.mutateElement(
             element,
@@ -1248,12 +1228,12 @@ export class AppSelectionTool {
       }
     };
 
-    if (topLayerFrame && !this.app.state.selectedElementIds[topLayerFrame.id]) {
+    if (topLayerFrame && !appState.selectedElementIds[topLayerFrame.id]) {
       const elementsToAdd = selectedElements.filter((element) =>
-        isElementInFrame(element, nextElements, this.app.state),
+        isElementInFrame(element, nextElements, appState),
       );
 
-      if (this.app.state.editingGroupId) {
+      if (appState.editingGroupId) {
         updateGroupIdsAfterEditingGroup(
           elementsToAdd.filter(
             (element) => element.frameId !== topLayerFrame.id,
@@ -1267,11 +1247,11 @@ export class AppSelectionTool {
         topLayerFrame,
       );
     } else if (!topLayerFrame) {
-      if (this.app.state.editingGroupId) {
+      if (appState.editingGroupId) {
         const elementsToRemove = selectedElements.filter(
           (element) =>
             element.frameId &&
-            !isElementInFrame(element, nextElements, this.app.state),
+            !isElementInFrame(element, nextElements, appState),
         );
 
         updateGroupIdsAfterEditingGroup(elementsToRemove);
@@ -1280,7 +1260,7 @@ export class AppSelectionTool {
 
     nextElements = updateFrameMembershipOfSelectedElements(
       nextElements,
-      this.app.state,
+      appState,
       this.app,
     );
     // the dragged arrows, and those bound to the dragged elements
