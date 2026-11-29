@@ -11,7 +11,7 @@ import {
   isTextBindableContainer,
   isTextElement,
   orderByFractionalIndex,
-  syncInvalidIndices,
+  syncInvalidIndicesDeterministic,
   validateFractionalIndices,
 } from "@excalidraw/element";
 
@@ -227,23 +227,27 @@ const pickWinningBoundText = (
  * - Repaired elements are shallow-cloned with identical `version`/`versionNonce`
  *   so every peer deterministically converges to the exact same state.
  * - Relocated live bound texts are placed immediately after their live
- *   container with `index: null` so `syncInvalidIndices` assigns a key strictly
- *   between the container and its successor without cascading unrelated indices.
+ *   container with `index: null` so `syncInvalidIndicesDeterministic` assigns
+ *   a key strictly between the container and its successor without cascading
+ *   unrelated indices or drifting `version`/`versionNonce`/`updated`.
  */
 const repairReconciledElements = (
   orderedElements: OrderedExcalidrawElement[],
   localAppState: AppState,
-): ExcalidrawElement[] => {
-  if (orderedElements.length === 0) {
-    return orderedElements;
-  }
-
+): {
+  elements: ExcalidrawElement[];
+  inPlaceIds: Set<string>;
+} => {
   const protectedRefIds = new Set<string>();
   if (localAppState.newElement?.id) {
     protectedRefIds.add(localAppState.newElement.id);
   }
   if (localAppState.multiElement?.id) {
     protectedRefIds.add(localAppState.multiElement.id);
+  }
+
+  if (orderedElements.length === 0) {
+    return { elements: orderedElements, inPlaceIds: protectedRefIds };
   }
 
   let result = orderedElements;
@@ -532,9 +536,17 @@ const repairReconciledElements = (
     }
   }
 
+  const buildInPlaceIds = () => {
+    const ids = new Set<string>(protectedRefIds);
+    for (const id of clonedIds) {
+      ids.add(id);
+    }
+    return ids;
+  };
+
   // Pass 4: ensure every live bound text immediately follows its live container
   if (winningBoundTextIdByContainer.size === 0) {
-    return result;
+    return { elements: result, inPlaceIds: buildInPlaceIds() };
   }
 
   const liveBoundTextIds = new Set<string>(
@@ -554,7 +566,7 @@ const repairReconciledElements = (
   }
 
   if (alreadyAdjacentIds.size === liveBoundTextIds.size) {
-    return result;
+    return { elements: result, inPlaceIds: buildInPlaceIds() };
   }
 
   const reordered: ExcalidrawElement[] = [];
@@ -575,6 +587,7 @@ const repairReconciledElements = (
       } else if (clonedIds.has(boundTextId)) {
         reordered.push(Object.assign(boundText, { index: null }));
       } else {
+        clonedIds.add(boundTextId);
         reordered.push({
           ...boundText,
           index: null,
@@ -583,22 +596,17 @@ const repairReconciledElements = (
     }
   }
 
-  return reordered;
+  return { elements: reordered, inPlaceIds: buildInPlaceIds() };
 };
 
 const validateIndicesThrottled = throttle(
   (
-    orderedElements: readonly ExcalidrawElement[],
+    syncedElements: readonly OrderedExcalidrawElement[],
     localElements: readonly OrderedExcalidrawElement[],
     remoteElements: readonly RemoteExcalidrawElement[],
   ) => {
     if (isDevEnv() || isTestEnv() || window?.DEBUG_FRACTIONAL_INDICES) {
-      // create new instances due to the mutation
-      const elements = syncInvalidIndices(
-        orderedElements.map((x) => ({ ...x })),
-      );
-
-      validateFractionalIndices(elements, {
+      validateFractionalIndices(syncedElements, {
         // throw in dev & test only, to remain functional on `DEBUG_FRACTIONAL_INDICES`
         shouldThrow: isTestEnv() || isDevEnv(),
         includeBoundTextValidation: true,
@@ -651,15 +659,17 @@ export const reconcileElements = (
   }
 
   const orderedElements = orderByFractionalIndex(reconciledElements);
-  const repairedElements = repairReconciledElements(
+  const { elements: repairedElements, inPlaceIds } = repairReconciledElements(
     orderedElements,
     localAppState,
   );
 
-  validateIndicesThrottled(repairedElements, localElements, remoteElements);
+  // de-duplicate indices immutably and deterministically without bumping version/versionNonce/updated
+  const syncedElements = syncInvalidIndicesDeterministic(repairedElements, {
+    inPlaceIds,
+  });
 
-  // de-duplicate indices
-  syncInvalidIndices(repairedElements);
+  validateIndicesThrottled(syncedElements, localElements, remoteElements);
 
-  return repairedElements as ReconciledExcalidrawElement[];
+  return syncedElements as ReconciledExcalidrawElement[];
 };

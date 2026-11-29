@@ -43,6 +43,7 @@ import {
   updateBoundArrow,
   updateBoundElements,
   updateElbowArrowPoints,
+  validateFractionalIndices,
 } from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
 
@@ -63,6 +64,7 @@ import type {
   FixedPointBinding,
   FixedSegment,
   FontFamilyValues,
+  FractionalIndex,
   NonDeleted,
   NonDeletedExcalidrawElement,
   Ordered,
@@ -79,6 +81,10 @@ import {
 import { actionChangeArrowType } from "../../actions/actionProperties";
 import { getDefaultAppState } from "../../appState";
 import { serializeAsJSON } from "../../data/json";
+import {
+  reconcileElements,
+  type RemoteExcalidrawElement,
+} from "../../data/reconcile";
 import { restoreAppState, restoreElements } from "../../data/restore";
 import { History, HistoryDelta } from "../../history";
 import { API } from "../helpers/api";
@@ -5810,6 +5816,316 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
       } finally {
         restoreOriginalGetBoundingClientRect();
       }
+    });
+
+    it("keeps StoreSnapshot synced across deterministic post-merge re-indexing, same-version LWW tie-break, and structural repair so undo stays valid", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+
+      // 1. Deterministic post-merge re-indexing under CaptureUpdateAction.NEVER
+      const localB = {
+        ...API.createElement({
+          id: "B",
+          type: "rectangle",
+          x: 10,
+          y: 10,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 20,
+      };
+
+      API.updateScene({
+        elements: [localB],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      const remoteA = {
+        ...API.createElement({
+          id: "A",
+          type: "rectangle",
+          x: 200,
+          y: 10,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 10,
+      } as unknown as RemoteExcalidrawElement;
+
+      const reconciledCollision = reconcileElements(
+        h.app.scene.getElementsIncludingDeleted(),
+        [remoteA],
+        h.state,
+      );
+
+      // reconcileElements must NOT mutate live Scene element B in place before updateScene
+      expect(h.app.scene.getElement("B")?.index).toBe("a0");
+
+      API.updateScene({
+        elements: reconciledCollision,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      const liveA = h.app.scene.getElement("A")!;
+      const liveB = h.app.scene.getElement("B")!;
+      expect(liveA.index).toBe("a0");
+      expect(liveB.index! > liveA.index!).toBe(true);
+      expect(liveB.version).toBe(1);
+      expect(liveB.versionNonce).toBe(20);
+      expect(h.store.snapshot.elements.get("B")?.index).toBe(liveB.index);
+      expect(API.getUndoStack().length).toBe(0);
+
+      // Local edit on B + Ctrl+Z must preserve B's valid deduplicated index (never reverting to duplicate "a0")
+      API.updateScene({
+        elements: [liveA, newElementWith(liveB, { x: 250 })],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      expect(API.getUndoStack().length).toBe(1);
+      expect(h.app.scene.getElement("B")?.x).toBe(250);
+
+      Keyboard.undo();
+
+      const afterUndoA = h.app.scene.getElement("A")!;
+      const afterUndoB = h.app.scene.getElement("B")!;
+      expect(afterUndoB.x).toBe(10);
+      expect(afterUndoB.index).toBe(liveB.index);
+      expect(afterUndoB.index! > afterUndoA.index!).toBe(true);
+      expect(() =>
+        validateFractionalIndices(h.app.scene.getElementsIncludingDeleted(), {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+
+      // 2. Same-version lower-versionNonce remote LWW tie-break under CaptureUpdateAction.NEVER
+      const localT = {
+        ...API.createElement({
+          id: "T",
+          type: "rectangle",
+          x: 10,
+          y: 10,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 500,
+      };
+      API.updateScene({
+        elements: [localT],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      const remoteWinnerT = {
+        ...API.createElement({
+          id: "T",
+          type: "rectangle",
+          x: 333,
+          y: 10,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 100,
+      } as unknown as RemoteExcalidrawElement;
+
+      const reconciledTie = reconcileElements(
+        h.app.scene.getElementsIncludingDeleted(),
+        [remoteWinnerT],
+        h.state,
+      );
+      API.updateScene({
+        elements: reconciledTie,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      expect(h.app.scene.getElement("T")?.x).toBe(333);
+      expect(h.store.snapshot.elements.get("T")?.x).toBe(333);
+      expect(h.store.snapshot.elements.get("T")?.versionNonce).toBe(100);
+
+      API.updateScene({
+        elements: [newElementWith(h.app.scene.getElement("T")!, { x: 777 })],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      Keyboard.undo();
+      expect(h.app.scene.getElement("T")?.x).toBe(333);
+
+      // 3. Post-merge same-version structural repair (remote deletes frame -> child frameId cleared to null)
+      const frameF = {
+        ...API.createElement({
+          id: "F",
+          type: "frame",
+          x: 0,
+          y: 0,
+          width: 400,
+          height: 300,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 30,
+      };
+      const childC = {
+        ...API.createElement({
+          id: "C",
+          type: "rectangle",
+          x: 20,
+          y: 20,
+          frameId: "F",
+          index: "a1" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 42,
+      };
+      API.updateScene({
+        elements: [frameF, childC],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      const remoteDeletedF = newElementWith(h.app.scene.getElement("F")!, {
+        isDeleted: true,
+      }) as unknown as RemoteExcalidrawElement;
+
+      const reconciledRepair = reconcileElements(
+        h.app.scene.getElementsIncludingDeleted(),
+        [remoteDeletedF],
+        h.state,
+      );
+      API.updateScene({
+        elements: reconciledRepair,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      expect(h.app.scene.getElement("C")?.frameId).toBeNull();
+      expect(h.store.snapshot.elements.get("C")?.frameId).toBeNull();
+
+      API.updateScene({
+        elements: [
+          h.app.scene.getElement("F")!,
+          newElementWith(h.app.scene.getElement("C")!, { x: 120 }),
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      Keyboard.undo();
+      expect(h.app.scene.getElement("C")?.x).toBe(20);
+      expect(h.app.scene.getElement("C")?.frameId).toBeNull();
+
+      // 4. Blocker #1 regression: active multiElement already captured in StoreSnapshot
+      //    colliding on "a0" with a remote element gets in-place index update via inPlaceIds;
+      //    Store.scheduleMicroAction must still sync StoreSnapshot.index so finalizing + Undo
+      //    never reverts multiElement back to duplicate "a0".
+      const activeMultiLine = {
+        ...API.createElement({
+          id: "Z_MULTI",
+          type: "line",
+          x: 50,
+          y: 50,
+          width: 40,
+          height: 0,
+          points: [pointFrom(0, 0), pointFrom(40, 0)],
+          index: "a0" as FractionalIndex,
+        }),
+        version: 2,
+        versionNonce: 70,
+      };
+      // Capture initial multiElement state into StoreSnapshot (mirrors App.tsx:8353 past LINE_CONFIRM_THRESHOLD)
+      API.updateScene({
+        elements: [activeMultiLine],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      const liveMulti = h.app.scene.getNonDeletedElement(
+        "Z_MULTI",
+      )! as NonDeleted<ExcalidrawLineElement>;
+      API.setAppState({ multiElement: liveMulti });
+
+      // Simulate an uncommitted local point added to multiElement mid-gesture (version 3 in Scene, snapshot still at version 2)
+      act(() => {
+        h.scene.mutateElement(liveMulti, {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(40, 0),
+            pointFrom<LocalPoint>(80, 20),
+          ],
+          width: 80,
+          height: 20,
+        });
+      });
+      expect(h.store.snapshot.elements.get("Z_MULTI")?.index).toBe("a0");
+      expect(
+        (h.store.snapshot.elements.get("Z_MULTI") as ExcalidrawLineElement)
+          ?.points.length,
+      ).toBe(2);
+
+      // Remote peer sends "A_REMOTE" with colliding index "a0" while multiElement is active
+      const remoteBeforeMulti = {
+        ...API.createElement({
+          id: "A_REMOTE",
+          type: "rectangle",
+          x: 300,
+          y: 50,
+          index: "a0" as FractionalIndex,
+        }),
+        version: 1,
+        versionNonce: 15,
+      } as unknown as RemoteExcalidrawElement;
+
+      const reconciledMulti = reconcileElements(
+        h.app.scene.getElementsIncludingDeleted(),
+        [remoteBeforeMulti],
+        h.state,
+      );
+      // Active multiElement preserved exact === ref identity and got deduplicated index
+      expect(reconciledMulti.find((el) => el.id === "Z_MULTI")).toBe(liveMulti);
+      expect(liveMulti.index! > "a0").toBe(true);
+
+      API.updateScene({
+        elements: reconciledMulti,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      // StoreSnapshot MUST have synced Z_MULTI's new index WITHOUT swallowing uncommitted 3rd point
+      expect(h.store.snapshot.elements.get("Z_MULTI")?.index).toBe(
+        liveMulti.index,
+      );
+      expect(
+        (h.store.snapshot.elements.get("Z_MULTI") as ExcalidrawLineElement)
+          ?.points.length,
+      ).toBe(2);
+
+      // Finalize multiElement (clears multiElement and commits durable increment)
+      API.setAppState({ multiElement: null });
+      API.updateScene({
+        elements: [
+          h.app.scene.getElement("A_REMOTE")!,
+          newElementWith(liveMulti, {
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(40, 0),
+              pointFrom<LocalPoint>(80, 20),
+            ],
+            width: 80,
+            height: 20,
+          }),
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      // Undo must revert the uncommitted 3rd point back to 2 points while keeping Z_MULTI's valid deduplicated index
+      Keyboard.undo();
+      const undoneMulti = h.app.scene.getElement(
+        "Z_MULTI",
+      )! as ExcalidrawLineElement;
+      const undoneRemote = h.app.scene.getElement("A_REMOTE")!;
+      expect(undoneMulti.points.length).toBe(2);
+      expect(undoneMulti.index).toBe(liveMulti.index);
+      expect(undoneMulti.index! > undoneRemote.index!).toBe(true);
+      expect(() =>
+        validateFractionalIndices(h.app.scene.getElementsIncludingDeleted(), {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
     });
   });
 });

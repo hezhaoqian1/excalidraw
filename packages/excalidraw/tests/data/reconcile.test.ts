@@ -1751,4 +1751,198 @@ describe("elements reconciliation", () => {
       ).toBeNull();
     });
   });
+
+  describe("immutable deterministic post-merge re-indexing", () => {
+    const makeElement = (
+      id: string,
+      version: number,
+      versionNonce: number,
+      index: string,
+      extra?: Record<string, unknown>,
+    ): OrderedExcalidrawElement =>
+      ({
+        id,
+        type: extra?.containerId ? "text" : "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        angle: 0,
+        strokeColor: "#1e1e1e",
+        backgroundColor: "transparent",
+        fillStyle: "solid",
+        strokeWidth: 2,
+        strokeStyle: "solid",
+        roughness: 1,
+        opacity: 100,
+        groupIds: [],
+        frameId: null,
+        index,
+        roundness: null,
+        seed: 1,
+        version,
+        versionNonce,
+        isDeleted: false,
+        boundElements: null,
+        updated: 100,
+        link: null,
+        locked: false,
+        ...extra,
+      } as unknown as OrderedExcalidrawElement);
+
+    const deepFreeze = <T>(value: T): T => {
+      if (value && typeof value === "object") {
+        Object.freeze(value);
+        for (const prop of Object.values(value as Record<string, unknown>)) {
+          deepFreeze(prop);
+        }
+      }
+      return value;
+    };
+
+    const emptyState = {} as AppState;
+
+    it("does not throw on deeply frozen colliding inputs and preserves untouched references", () => {
+      const localA = deepFreeze(
+        makeElement("A", 1, 10, "a0", { updated: 111 }),
+      );
+      const remoteB = deepFreeze(
+        makeElement("B", 1, 20, "a0", { updated: 222 }),
+      ) as RemoteExcalidrawElement;
+      const localArr = deepFreeze([localA]);
+      const remoteArr = deepFreeze([remoteB]);
+
+      const merged = reconcileElements(localArr, remoteArr, emptyState);
+
+      expect(merged.map((e) => e.id)).toEqual(["A", "B"]);
+      // Untouched winner keeps exact object identity
+      expect(merged[0]).toBe(localA);
+      // Colliding element is shallow-cloned with deduplicated index and zero metadata drift
+      expect(merged[1]).not.toBe(remoteB);
+      expect(merged[1].index > merged[0].index).toBe(true);
+      expect(merged[1].version).toBe(1);
+      expect(merged[1].versionNonce).toBe(20);
+      expect(merged[1].updated).toBe(222);
+      // Frozen inputs remain untouched
+      expect(localA.index).toBe("a0");
+      expect(remoteB.index).toBe("a0");
+
+      // Frozen active newElement colliding on index also does not throw
+      const frozenNew = deepFreeze(
+        makeElement("Z_NEW", 1, 30, "a0", { updated: 333 }),
+      );
+      const mergedFrozenNew = reconcileElements(
+        deepFreeze([frozenNew]),
+        deepFreeze([localA as unknown as RemoteExcalidrawElement]),
+        { newElement: frozenNew } as unknown as AppState,
+      );
+      expect(mergedFrozenNew.map((e) => e.id)).toEqual(["A", "Z_NEW"]);
+      expect(mergedFrozenNew[1]).not.toBe(frozenNew);
+      expect(mergedFrozenNew[1].index > mergedFrozenNew[0].index).toBe(true);
+      expect(mergedFrozenNew[1].version).toBe(1);
+      expect(mergedFrozenNew[1].versionNonce).toBe(30);
+      expect(mergedFrozenNew[1].updated).toBe(333);
+
+      // Writable active newElement colliding on index keeps exact === reference without bumping version/versionNonce/updated
+      const writableNew = makeElement("Z_LIVE", 1, 40, "a0", { updated: 444 });
+      const mergedWritableNew = reconcileElements(
+        [writableNew],
+        [localA as unknown as RemoteExcalidrawElement],
+        { newElement: writableNew } as unknown as AppState,
+      );
+      expect(mergedWritableNew.map((e) => e.id)).toEqual(["A", "Z_LIVE"]);
+      expect(mergedWritableNew[1]).toBe(writableNew);
+      expect(writableNew.index > localA.index).toBe(true);
+      expect(writableNew.version).toBe(1);
+      expect(writableNew.versionNonce).toBe(40);
+      expect(writableNew.updated).toBe(444);
+    });
+
+    it("converges byte-identically across peers without forging version++ or random versionNonce on collisions or bound-text relocation", () => {
+      const peer1A = deepFreeze(
+        makeElement("A", 1, 10, "a0", { updated: 100 }),
+      );
+      const peer2B = deepFreeze(
+        makeElement("B", 1, 20, "a0", { updated: 200 }),
+      );
+
+      const merge12 = reconcileElements(
+        [peer1A],
+        [peer2B as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const merge21 = reconcileElements(
+        [peer2B],
+        [peer1A as RemoteExcalidrawElement],
+        emptyState,
+      );
+
+      // Full byte-for-byte convergence (index, version, versionNonce, updated)
+      expect(merge12).toEqual(merge21);
+      expect(merge12[1]).toMatchObject({
+        id: "B",
+        version: 1,
+        versionNonce: 20,
+        updated: 200,
+      });
+
+      // Because re-indexing did not forge v2 on B, a real concurrent v2 edit from Peer 2 ALWAYS wins (even with max versionNonce)
+      const realV2EditOnB = deepFreeze(
+        makeElement("B", 2, 2_000_000_000, "a0", { x: 555, updated: 300 }),
+      ) as RemoteExcalidrawElement;
+      const afterRealEdit = reconcileElements(
+        merge12,
+        [realV2EditOnB],
+        emptyState,
+      );
+      expect(afterRealEdit.find((e) => e.id === "B")).toMatchObject({
+        x: 555,
+        version: 2,
+        versionNonce: 2_000_000_000,
+      });
+      expect(afterRealEdit[1].index > afterRealEdit[0].index).toBe(true);
+
+      // Relocated bound text also converges byte-identically without version/nonce drift
+      const container = deepFreeze(
+        makeElement("R", 1, 50, "a0", {
+          boundElements: [{ id: "T", type: "text" }],
+          updated: 500,
+        }),
+      );
+      const spacer = deepFreeze(
+        makeElement("S", 1, 51, "a1", { updated: 501 }),
+      );
+      const detachedText = deepFreeze(
+        makeElement("T", 1, 52, "a2", {
+          type: "text",
+          containerId: "R",
+          updated: 502,
+        }),
+      );
+      const relocA = reconcileElements(
+        [container, spacer],
+        [detachedText as RemoteExcalidrawElement],
+        emptyState,
+      );
+      const relocB = reconcileElements(
+        [detachedText],
+        [container, spacer] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(relocA).toEqual(relocB);
+      expect(relocA.map((e) => e.id)).toEqual(["R", "T", "S"]);
+      expect(relocA[1]).toMatchObject({
+        id: "T",
+        version: 1,
+        versionNonce: 52,
+        updated: 502,
+      });
+      expect(() =>
+        validateFractionalIndices(relocA, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    });
+  });
 });

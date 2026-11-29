@@ -31,6 +31,7 @@ import type { ApplyToOptions } from "./delta";
 
 import type {
   ExcalidrawElement,
+  FractionalIndex,
   OrderedExcalidrawElement,
   SceneElementsMap,
 } from "./types";
@@ -147,6 +148,7 @@ export class Store {
     const { action } = params;
 
     let change: StoreChange;
+    let inPlaceRefIndices: Map<string, FractionalIndex> | undefined;
 
     if ("change" in params) {
       change = params.change;
@@ -160,29 +162,64 @@ export class Store {
         this.app.state,
       );
 
+      const syncedElements = params.elements
+        ? syncInvalidIndicesImmutable(params.elements)
+        : undefined;
+
       const scheduledSnapshot = currentSnapshot.maybeClone(
         action,
         // let's sync invalid indices first, so that we could detect this change
         // also have the synced elements immutable, so that we don't mutate elements,
         // that are already in the scene, otherwise we wouldn't see any change
-        params.elements
-          ? syncInvalidIndicesImmutable(params.elements)
-          : undefined,
+        syncedElements,
         params.appState,
       );
 
       change = StoreChange.create(currentSnapshot, scheduledSnapshot);
+
+      if (action === CaptureUpdateAction.NEVER && syncedElements) {
+        // Active draft elements (`newElement` / `multiElement`) can have their
+        // `index` updated in place during reconciliation to preserve live object
+        // identity. Because `currentSnapshot` reads the live scene, `change`
+        // skips identical refs even when `this.snapshot` still holds the old
+        // `index`; sync only `index` onto `this.snapshot` at flush time so we
+        // never swallow uncommitted local edits or revert to duplicate indices.
+        for (const nextElement of toIterable(syncedElements)) {
+          if (
+            !(nextElement.id in change.elements) &&
+            currentSnapshot.elements.get(nextElement.id) === nextElement &&
+            nextElement.index
+          ) {
+            if (!inPlaceRefIndices) {
+              inPlaceRefIndices = new Map();
+            }
+            inPlaceRefIndices.set(nextElement.id, nextElement.index);
+          }
+        }
+      }
     }
 
     const delta = "delta" in params ? params.delta : undefined;
 
-    this.scheduledMicroActions.push(() =>
+    this.scheduledMicroActions.push(() => {
+      if (inPlaceRefIndices) {
+        for (const [id, nextIndex] of inPlaceRefIndices) {
+          const snapshotElement = this.snapshot.elements.get(id);
+          if (snapshotElement && snapshotElement.index !== nextIndex) {
+            change.elements[id] = {
+              ...snapshotElement,
+              index: nextIndex,
+            };
+          }
+        }
+      }
+
       this.processAction({
         action,
         change,
         delta,
-      }),
-    );
+      });
+    });
   }
 
   /**
@@ -648,6 +685,71 @@ export class StoreDelta {
   }
 }
 
+const hasSameBoundElements = (
+  prev: ExcalidrawElement["boundElements"],
+  next: ExcalidrawElement["boundElements"],
+): boolean => {
+  if (prev === next) {
+    return true;
+  }
+  if (!prev || !next || prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i].id !== next[i].id || prev[i].type !== next[i].type) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const hasSameVersionElementChange = (
+  prevElement: OrderedExcalidrawElement,
+  nextElement: OrderedExcalidrawElement,
+): boolean => {
+  if (prevElement === nextElement) {
+    return false;
+  }
+
+  if (
+    !Object.is(prevElement.versionNonce, nextElement.versionNonce) ||
+    prevElement.index !== nextElement.index ||
+    prevElement.frameId !== nextElement.frameId ||
+    !Object.is(prevElement.angle, nextElement.angle) ||
+    !hasSameBoundElements(prevElement.boundElements, nextElement.boundElements)
+  ) {
+    return true;
+  }
+
+  if (
+    ("containerId" in prevElement ? prevElement.containerId : undefined) !==
+      ("containerId" in nextElement ? nextElement.containerId : undefined) ||
+    ("baseFontSize" in prevElement ? prevElement.baseFontSize : undefined) !==
+      ("baseFontSize" in nextElement ? nextElement.baseFontSize : undefined)
+  ) {
+    return true;
+  }
+
+  if (
+    ("startBinding" in prevElement
+      ? prevElement.startBinding?.elementId ?? null
+      : null) !==
+      ("startBinding" in nextElement
+        ? nextElement.startBinding?.elementId ?? null
+        : null) ||
+    ("endBinding" in prevElement
+      ? prevElement.endBinding?.elementId ?? null
+      : null) !==
+      ("endBinding" in nextElement
+        ? nextElement.endBinding?.elementId ?? null
+        : null)
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
 /**
  * Represents a snapshot of the captured or updated changes in the store,
  * used for producing deltas and emitting `DurableStoreIncrement`s.
@@ -776,15 +878,12 @@ export class StoreSnapshot {
     appState: AppState | ObservedAppState | undefined,
   ) {
     const options = {
-      shouldCompareHashes: false,
+      shouldCompareHashes: action === CaptureUpdateAction.EVENTUALLY,
+      // `NEVER` updates only synchronize the snapshot (never entering `ElementsDelta`),
+      // so they must also track same-version reconciled changes (deterministic re-indexing,
+      // same-version LWW tie-breaks, and post-merge structural repairs).
+      detectSameVersionChanges: action === CaptureUpdateAction.NEVER,
     };
-
-    if (action === CaptureUpdateAction.EVENTUALLY) {
-      // actions that do not update the snapshot immediately, must be additionally checked for changes against the latest hash
-      // as we are always comparing against the latest snapshot, so they would emit elements or appState as changed on every component update
-      // instead of just the first time the elements or appState actually changed
-      options.shouldCompareHashes = true;
-    }
 
     const nextElementsSnapshot = this.maybeCreateElementsSnapshot(
       elements,
@@ -855,8 +954,10 @@ export class StoreSnapshot {
     elements: SceneElementsMap | undefined,
     options: {
       shouldCompareHashes: boolean;
+      detectSameVersionChanges?: boolean;
     } = {
       shouldCompareHashes: false,
+      detectSameVersionChanges: false,
     },
   ): SceneElementsMap {
     if (!elements) {
@@ -917,8 +1018,10 @@ export class StoreSnapshot {
     nextElements: SceneElementsMap,
     options: {
       shouldCompareHashes: boolean;
+      detectSameVersionChanges?: boolean;
     } = {
       shouldCompareHashes: false,
+      detectSameVersionChanges: false,
     },
   ): SceneElementsMap | undefined {
     if (this.elements === nextElements) {
@@ -944,7 +1047,10 @@ export class StoreSnapshot {
 
       if (
         !prevElement || // element was added
-        prevElement.version < nextElement.version // element was updated
+        prevElement.version < nextElement.version || // element was updated
+        (options.detectSameVersionChanges &&
+          prevElement.version === nextElement.version &&
+          hasSameVersionElementChange(prevElement, nextElement))
       ) {
         if (
           isImageElement(nextElement) &&

@@ -5,6 +5,8 @@ import {
   generateNKeysBetween,
 } from "@excalidraw/fractional-indexing";
 
+import type { Mutable } from "@excalidraw/common/utility-types";
+
 import { mutateElement, newElementWith } from "./mutateElement";
 import { getBoundTextElementId } from "./textElement";
 import { hasBoundTextElement } from "./typeChecks";
@@ -251,6 +253,73 @@ export const syncInvalidIndicesImmutable = (
   }
 
   return syncedElements as SceneElementsMap;
+};
+
+const canMutateIndexInPlace = (element: ExcalidrawElement): boolean => {
+  if (Object.isFrozen(element)) {
+    return false;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(element, "index");
+  return descriptor
+    ? descriptor.writable === true
+    : Object.isExtensible(element);
+};
+
+/**
+ * Deterministically synchronizes invalid fractional indices within the array
+ * order without mutating input elements or bumping `version`/`versionNonce`/`updated`.
+ *
+ * - Untouched elements preserve object identity (`===`).
+ * - Re-indexed elements are shallow-cloned with only `index` updated so
+ *   concurrent peers converge to byte-identical element metadata.
+ * - Optional `inPlaceIds` (e.g. active draft refs `newElement`/`multiElement`
+ *   or freshly cloned elements) preserve object identity when writable, still
+ *   updating only `index` without bumping `version`/`versionNonce`/`updated`.
+ */
+export const syncInvalidIndicesDeterministic = <T extends ExcalidrawElement>(
+  elements: readonly T[],
+  options?: {
+    inPlaceIds?: ReadonlySet<string>;
+  },
+): Ordered<T>[] => {
+  const indicesGroups = getInvalidIndicesGroups(elements);
+  if (indicesGroups.length === 0) {
+    return elements as Ordered<T>[];
+  }
+
+  const elementsUpdates = generateIndices(elements, indicesGroups);
+  if (elementsUpdates.size === 0) {
+    return elements as Ordered<T>[];
+  }
+
+  const inPlaceIds = options?.inPlaceIds;
+  let didCloneArray = false;
+  let result = elements as Ordered<T>[];
+
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const update = elementsUpdates.get(element);
+    if (!update || element.index === update.index) {
+      continue;
+    }
+
+    if (inPlaceIds?.has(element.id) && canMutateIndexInPlace(element)) {
+      (element as Mutable<T>).index = update.index;
+      continue;
+    }
+
+    if (!didCloneArray) {
+      result = elements.slice() as Ordered<T>[];
+      didCloneArray = true;
+    }
+
+    result[i] = {
+      ...element,
+      index: update.index,
+    } as Ordered<T>;
+  }
+
+  return result;
 };
 
 /**
