@@ -1,4 +1,15 @@
+import { vi } from "vitest";
+
 import { KEYS } from "@excalidraw/common";
+import {
+  LinearElementEditor,
+  alignElements,
+  bindBindingElement,
+  getCommonBoundingBox,
+  getTextElementWithAccuratePosition,
+  updateBoundArrow,
+} from "@excalidraw/element";
+import { pointFrom } from "@excalidraw/math";
 
 import {
   actionAlignVerticallyCentered,
@@ -15,10 +26,20 @@ import { Excalidraw } from "@excalidraw/excalidraw";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { UI, Pointer, Keyboard } from "@excalidraw/excalidraw/tests/helpers/ui";
 import {
+  GlobalTestState,
   act,
   unmountComponent,
   render,
 } from "@excalidraw/excalidraw/tests/test-utils";
+
+import type { LocalPoint } from "@excalidraw/math";
+import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
+  ExcalidrawTextElement,
+  NonDeleted,
+} from "@excalidraw/element/types";
 
 const mouse = new Pointer("mouse");
 
@@ -1093,5 +1114,410 @@ describe("aligning", () => {
 
     expect(API.getElement(boundText).x).toEqual(20);
     expect(API.getElement(boundText).y).toEqual(140);
+  });
+
+  describe("bound arrows during alignElements", () => {
+    const getH = () =>
+      GlobalTestState.interactiveCanvas.ownerDocument.defaultView!.h;
+
+    const getArrowEndpointsGlobal = (
+      arrow: NonDeleted<ExcalidrawArrowElement>,
+    ) => {
+      const elementsMap = getH().scene.getNonDeletedElementsMap();
+      return {
+        start: LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          arrow,
+          0,
+          elementsMap,
+        ),
+        end: LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          arrow,
+          -1,
+          elementsMap,
+        ),
+      };
+    };
+
+    const expectPointNearRect = (
+      pt: readonly [number, number],
+      rect: { x: number; y: number; width: number; height: number },
+      maxGap = 25,
+    ) => {
+      const dx = Math.max(rect.x - pt[0], 0, pt[0] - (rect.x + rect.width));
+      const dy = Math.max(rect.y - pt[1], 0, pt[1] - (rect.y + rect.height));
+      expect(Math.hypot(dx, dy)).toBeLessThanOrEqual(maxGap);
+    };
+
+    it("keeps a selected ungrouped bound arrow and its bound label attached to both targets on alignTop without launching them into mid-air", () => {
+      const r1 = API.createElement({
+        type: "rectangle",
+        id: "align-r1",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+      });
+      const r2 = API.createElement({
+        type: "rectangle",
+        id: "align-r2",
+        x: 260,
+        y: 180,
+        width: 100,
+        height: 80,
+      });
+      const arrowLabel = API.createElement({
+        type: "text",
+        id: "align-arrow-label",
+        x: 150,
+        y: -80,
+        width: 60,
+        height: 24,
+        text: "flow",
+        containerId: "align-arrow",
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "align-arrow",
+        x: 100,
+        y: 40,
+        width: 160,
+        height: 180,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(160, 180)],
+        boundElements: [{ id: arrowLabel.id, type: "text" }],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      API.setElements([r1, r2, arrow, arrowLabel]);
+      const h = getH();
+      const scene = h.scene;
+      act(() => {
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElement(
+            r1.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          scene,
+          h.state.zoom,
+        );
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElement(
+            r2.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "end",
+          scene,
+          h.state.zoom,
+        );
+        updateBoundArrow(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene,
+          scene.getNonDeletedElementsMap(),
+        );
+      });
+
+      API.setSelectedElements([
+        scene.getNonDeletedElement(r1.id)!,
+        scene.getNonDeletedElement(r2.id)!,
+        scene.getNonDeletedElement(arrow.id)!,
+        scene.getNonDeletedElement(arrowLabel.id)!,
+      ]);
+
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+      act(() => {
+        alignElements(
+          scene.getSelectedElements(h.state),
+          { position: "start", axis: "y" },
+          scene,
+          h.state,
+        );
+      });
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      triggerSpy.mockRestore();
+
+      const r1After = scene.getNonDeletedElement(r1.id)!;
+      const r2After = scene.getNonDeletedElement(r2.id)!;
+      const arrowAfter = scene.getNonDeletedElement(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const labelAfter = scene.getNonDeletedElement(
+        arrowLabel.id,
+      ) as NonDeleted<ExcalidrawTextElement>;
+
+      // Neither the dependent arrow nor its above-top label (y=-80) distorted alignTop target (y=0)
+      expect(r1After.y).toBe(0);
+      expect(r2After.y).toBe(0);
+      expect(arrowAfter.startBinding?.elementId).toBe(r1.id);
+      expect(arrowAfter.endBinding?.elementId).toBe(r2.id);
+
+      const { start, end } = getArrowEndpointsGlobal(arrowAfter);
+      expectPointNearRect(start, r1After);
+      expectPointNearRect(end, r2After);
+      // Rendered bound label stays centered along the re-routed arrow
+      const positionedLabel = getTextElementWithAccuratePosition(
+        labelAfter,
+        scene.getNonDeletedElementsMap(),
+      );
+      const labelCenterY = positionedLabel.y + positionedLabel.height / 2;
+      expect(Math.abs(labelCenterY - (start[1] + end[1]) / 2)).toBeLessThan(20);
+    });
+
+    it("routes an unselected bound elbow arrow once against final positions in 2 passes with a single triggerUpdate", () => {
+      const r1 = API.createElement({
+        type: "rectangle",
+        id: "elbow-align-r1",
+        x: 0,
+        y: 220,
+        width: 100,
+        height: 80,
+      });
+      const r2 = API.createElement({
+        type: "rectangle",
+        id: "elbow-align-r2",
+        x: 280,
+        y: 120,
+        width: 100,
+        height: 80,
+      });
+      const r3 = API.createElement({
+        type: "rectangle",
+        id: "elbow-align-r3",
+        x: 560,
+        y: 0,
+        width: 100,
+        height: 80,
+      });
+      const elbow = API.createElement({
+        type: "arrow",
+        id: "elbow-align-arrow",
+        elbowed: true,
+        x: 100,
+        y: 260,
+        width: 180,
+        height: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(90, 0),
+          pointFrom<LocalPoint>(90, -100),
+          pointFrom<LocalPoint>(180, -100),
+        ],
+      }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      API.setElements([r1, r2, r3, elbow]);
+      const h = getH();
+      const scene = h.scene;
+      act(() => {
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            elbow.id,
+          ) as NonDeleted<ExcalidrawElbowArrowElement>,
+          scene.getNonDeletedElement(
+            r1.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          scene,
+          h.state.zoom,
+        );
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            elbow.id,
+          ) as NonDeleted<ExcalidrawElbowArrowElement>,
+          scene.getNonDeletedElement(
+            r2.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "end",
+          scene,
+          h.state.zoom,
+        );
+        updateBoundArrow(
+          scene.getNonDeletedElement(
+            elbow.id,
+          ) as NonDeleted<ExcalidrawElbowArrowElement>,
+          scene,
+          scene.getNonDeletedElementsMap(),
+        );
+      });
+
+      API.setSelectedElements([
+        scene.getNonDeletedElement(r1.id)!,
+        scene.getNonDeletedElement(r2.id)!,
+        scene.getNonDeletedElement(r3.id)!,
+      ]);
+
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+      act(() => {
+        alignElements(
+          scene.getSelectedElements(h.state),
+          { position: "start", axis: "y" },
+          scene,
+          h.state,
+        );
+      });
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      triggerSpy.mockRestore();
+
+      const r1After = scene.getNonDeletedElement(r1.id)!;
+      const r2After = scene.getNonDeletedElement(r2.id)!;
+      const elbowAfter = scene.getNonDeletedElement(
+        elbow.id,
+      ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      expect(r1After.y).toBe(0);
+      expect(r2After.y).toBe(0);
+      const { start, end } = getArrowEndpointsGlobal(elbowAfter);
+      expectPointNearRect(start, r1After);
+      expectPointNearRect(end, r2After);
+    });
+
+    it("translates a self-contained group with its bound arrow rigidly and unbinds an arrow moved away from an unselected stationary target", () => {
+      // 1. Self-contained group [g1, g2, gArrow] aligned with standalone target
+      const grp = "self-contained-arrow-group";
+      const g1 = API.createElement({
+        type: "rectangle",
+        id: "grp-r1",
+        x: 0,
+        y: 200,
+        width: 80,
+        height: 60,
+        groupIds: [grp],
+      });
+      const g2 = API.createElement({
+        type: "rectangle",
+        id: "grp-r2",
+        x: 200,
+        y: 200,
+        width: 80,
+        height: 60,
+        groupIds: [grp],
+      });
+      const gArrow = API.createElement({
+        type: "arrow",
+        id: "grp-arrow",
+        x: 85,
+        y: 230,
+        width: 110,
+        height: 0,
+        groupIds: [grp],
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(55, -25),
+          pointFrom<LocalPoint>(110, 0),
+        ],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const anchor = API.createElement({
+        type: "rectangle",
+        id: "grp-anchor",
+        x: 400,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+
+      // 2. Stationary unselected target + arrow bound to it, aligned with anchor
+      const stationary = API.createElement({
+        type: "rectangle",
+        id: "stationary-target",
+        x: 0,
+        y: 400,
+        width: 80,
+        height: 60,
+      });
+      const detachedArrow = API.createElement({
+        type: "arrow",
+        id: "detached-arrow",
+        x: 85,
+        y: 430,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      API.setElements([g1, g2, gArrow, anchor, stationary, detachedArrow]);
+      const h = getH();
+      const scene = h.scene;
+      act(() => {
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            gArrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElement(
+            g1.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          scene,
+          h.state.zoom,
+        );
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            gArrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElement(
+            g2.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "end",
+          scene,
+          h.state.zoom,
+        );
+        bindBindingElement(
+          scene.getNonDeletedElement(
+            detachedArrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElement(
+            stationary.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          scene,
+          h.state.zoom,
+        );
+      });
+
+      const midPointBefore = (
+        scene.getNonDeletedElement(
+          gArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>
+      ).points[1];
+
+      API.setSelectedElements([
+        scene.getNonDeletedElement(g1.id)!,
+        scene.getNonDeletedElement(g2.id)!,
+        scene.getNonDeletedElement(gArrow.id)!,
+        scene.getNonDeletedElement(anchor.id)!,
+        scene.getNonDeletedElement(detachedArrow.id)!,
+      ]);
+
+      API.executeAction(actionAlignTop);
+
+      const gArrowAfter = scene.getNonDeletedElement(
+        gArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      expect(gArrowAfter.startBinding?.elementId).toBe(g1.id);
+      expect(gArrowAfter.endBinding?.elementId).toBe(g2.id);
+      expect(gArrowAfter.points[1]).toEqual(midPointBefore);
+      const { start, end } = getArrowEndpointsGlobal(gArrowAfter);
+      expectPointNearRect(start, scene.getNonDeletedElement(g1.id)!);
+      expectPointNearRect(end, scene.getNonDeletedElement(g2.id)!);
+
+      // Arrow moved away from unselected stationary target aligns its bbox top to 0 and cleanly unbinds
+      const detachedAfter = scene.getNonDeletedElement(
+        detachedArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      expect(getCommonBoundingBox([detachedAfter]).minY).toBeCloseTo(0, 5);
+      expect(detachedAfter.startBinding).toBeNull();
+      expect(
+        scene.getNonDeletedElement(stationary.id)?.boundElements ?? [],
+      ).toEqual([]);
+    });
   });
 });

@@ -1,8 +1,9 @@
 import type { AppState } from "@excalidraw/excalidraw/types";
 
-import { updateBoundElements } from "./binding";
+import { unbindBindingElement, updateBoundElements } from "./binding";
 import { getCommonBoundingBox } from "./bounds";
 import { getSelectedElementsByGroup } from "./groups";
+import { isArrowElement, isBindableElement, isTextElement } from "./typeChecks";
 
 import { getNonDeletedElements } from ".";
 
@@ -10,12 +11,106 @@ import type { RenderEnvironment } from "./renderEnvironment";
 import type { Scene } from "./Scene";
 
 import type { BoundingBox } from "./bounds";
-import type { ExcalidrawElement, NonDeletedExcalidrawElement } from "./types";
+import type {
+  ElementsMap,
+  ExcalidrawArrowElement,
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+} from "./types";
 
 export interface Alignment {
   position: "start" | "center" | "end";
   axis: "x" | "y";
 }
+
+const getLiveBoundTargetId = (
+  binding: ExcalidrawArrowElement["startBinding"],
+  elementsMap: ElementsMap,
+): string | null => {
+  if (!binding) {
+    return null;
+  }
+  const target = elementsMap.get(binding.elementId);
+  return target && !target.isDeleted && isBindableElement(target)
+    ? target.id
+    : null;
+};
+
+const partitionBucketsForBoundArrows = (
+  rawGroups: readonly (readonly NonDeletedExcalidrawElement[])[],
+  elementsMap: ElementsMap,
+) => {
+  const allSelectedIds = new Set<string>();
+  for (const group of rawGroups) {
+    for (const el of group) {
+      allSelectedIds.add(el.id);
+    }
+  }
+
+  const dependentArrowIds = new Set<string>();
+  const unbindOnMoveArrowIds = new Set<string>();
+
+  for (const group of rawGroups) {
+    const bucketIds = new Set<string>();
+    for (const el of group) {
+      bucketIds.add(el.id);
+    }
+
+    for (const el of group) {
+      if (!isArrowElement(el)) {
+        continue;
+      }
+      const startTargetId = getLiveBoundTargetId(el.startBinding, elementsMap);
+      const endTargetId = getLiveBoundTargetId(el.endBinding, elementsMap);
+      const hasTargetOutsideBucket =
+        (startTargetId !== null && !bucketIds.has(startTargetId)) ||
+        (endTargetId !== null && !bucketIds.has(endTargetId));
+
+      if (!hasTargetOutsideBucket) {
+        continue;
+      }
+
+      const hasAnyTargetInSelection =
+        (startTargetId !== null && allSelectedIds.has(startTargetId)) ||
+        (endTargetId !== null && allSelectedIds.has(endTargetId));
+
+      if (hasAnyTargetInSelection) {
+        dependentArrowIds.add(el.id);
+      } else {
+        unbindOnMoveArrowIds.add(el.id);
+      }
+    }
+  }
+
+  const dependentElements: NonDeletedExcalidrawElement[] = [];
+  const layoutGroups: NonDeletedExcalidrawElement[][] = [];
+
+  for (const group of rawGroups) {
+    const rigidMembers: NonDeletedExcalidrawElement[] = [];
+    for (const el of group) {
+      if (
+        dependentArrowIds.has(el.id) ||
+        (isTextElement(el) &&
+          el.containerId !== null &&
+          dependentArrowIds.has(el.containerId))
+      ) {
+        dependentElements.push(el);
+      } else {
+        rigidMembers.push(el);
+      }
+    }
+
+    if (rigidMembers.length > 0) {
+      layoutGroups.push(rigidMembers);
+    }
+  }
+
+  return {
+    layoutGroups,
+    dependentElements,
+    unbindOnMoveArrowIds,
+  };
+};
 
 export const alignElements = (
   selectedElements: NonDeletedExcalidrawElement[],
@@ -25,34 +120,103 @@ export const alignElements = (
   /** measures the labels of the bound arrows the alignment moves */
   renderEnvironment?: RenderEnvironment,
 ): NonDeletedExcalidrawElement[] => {
-  const groups = getSelectedElementsByGroup(
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const rawGroups = getSelectedElementsByGroup(
     selectedElements,
-    scene.getNonDeletedElementsMap(),
+    elementsMap,
     appState,
-  ).map(getNonDeletedElements); // Nothing to align on deleted elements
-  const selectionBoundingBox = getCommonBoundingBox(selectedElements);
+  )
+    .map(getNonDeletedElements) // Nothing to align on deleted elements
+    .filter((group) => group.length > 0);
 
-  return groups.flatMap((group) => {
-    const translation = calculateTranslation(
-      group,
-      selectionBoundingBox,
-      alignment,
-    );
-    return group.map((element) => {
-      // update element
-      const updatedEle = scene.mutateElement(element, {
-        x: element.x + translation.x,
-        y: element.y + translation.y,
-      });
+  const { layoutGroups, dependentElements, unbindOnMoveArrowIds } =
+    partitionBucketsForBoundArrows(rawGroups, elementsMap);
 
-      // update bound elements
+  if (layoutGroups.length < 2) {
+    return selectedElements;
+  }
+
+  const selectionBoundingBox = getCommonBoundingBox(layoutGroups.flat());
+
+  const groupTranslations = layoutGroups.map((group) => ({
+    group,
+    translation: calculateTranslation(group, selectionBoundingBox, alignment),
+  }));
+
+  const updatedElements: NonDeletedExcalidrawElement[] = [];
+  const rigidlyMovedElements: NonDeletedExcalidrawElement[] = [];
+  const movedBindableElements: NonDeletedExcalidrawElement[] = [];
+  let didMutate = false;
+
+  // Pass 1: translate all layout buckets without triggering intermediate
+  // bound-arrow re-routes or observer updates, and unbind arrows moved away
+  // from stationary unselected targets.
+  for (const { group, translation } of groupTranslations) {
+    const hasMoved = translation.x !== 0 || translation.y !== 0;
+    for (const element of group) {
+      if (hasMoved) {
+        const updatedEle = scene.mutateElement(
+          element,
+          {
+            x: element.x + translation.x,
+            y: element.y + translation.y,
+          },
+          { informMutation: false, isDragging: false },
+        );
+        didMutate = true;
+        rigidlyMovedElements.push(updatedEle);
+
+        if (
+          unbindOnMoveArrowIds.has(updatedEle.id) &&
+          isArrowElement(updatedEle)
+        ) {
+          if (updatedEle.startBinding) {
+            unbindBindingElement(updatedEle, "start", scene, {
+              informMutation: false,
+            });
+          }
+          if (updatedEle.endBinding) {
+            unbindBindingElement(updatedEle, "end", scene, {
+              informMutation: false,
+            });
+          }
+        } else if (isBindableElement(updatedEle)) {
+          movedBindableElements.push(updatedEle);
+        }
+
+        updatedElements.push(updatedEle);
+      } else {
+        rigidlyMovedElements.push(element);
+        updatedElements.push(element);
+      }
+    }
+  }
+
+  // Pass 2: update bound arrows (both unselected and selected dependent arrows)
+  // once against final target coordinates, deduplicating shared arrows.
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (const element of movedBindableElements) {
+    if (
       updateBoundElements(element, scene, {
-        simultaneouslyUpdated: group,
+        simultaneouslyUpdated: rigidlyMovedElements,
         renderEnvironment,
-      });
-      return updatedEle;
-    });
-  });
+        informMutation: false,
+        updatedArrowIds,
+      })
+    ) {
+      didMutate = true;
+    }
+  }
+
+  for (const dep of dependentElements) {
+    updatedElements.push(scene.getNonDeletedElement(dep.id) ?? dep);
+  }
+
+  if (didMutate) {
+    scene.triggerUpdate();
+  }
+
+  return updatedElements;
 };
 
 const calculateTranslation = (
