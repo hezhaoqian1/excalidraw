@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 23:01 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#46` `23d63ce` Landed)**
+> Updated: `2026-11-29 23:58 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#47` `53f108a` Landed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#46`)
+## 1. Latest Landed Commits (`#20` -> `#47`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -58,8 +58,10 @@
 | `09fd78e` (`#45` **`[P0]` Post-Merge Bound-Text Z-Order & Relational Integrity Repair**) | Added 4-pass tombstone-safe `repairReconciledElements(orderedElements, localAppState)` in `reconcile.ts` (lazy shallow-clone only on repaired live elements, preserving `version`/`versionNonce`, untouched object identity `===`, and active-gesture `newElement`/`multiElement`/`resizingElement` refs): Pass 1 clears orphaned `frameId`, detaches orphaned bound text & stale `baseFontSize` (incl. sticky-note-to-shape conversions & unbound text), resolves concurrent 2-text conflicts via pure associative/commutative total order `isBetterBoundTextCandidate`, and syncs bound-text `angle` (`Number.isFinite` guarded, `0` for arrows) & `frameId`; Pass 2 clears invalid live linear `startBinding`/`endBinding`; Pass 3 symmetrically reconciles live `boundElements` (preserving concurrent N-arrow binds & canonical `(type, id)` sort when changed); Pass 4 relocates buried/separated live bound text immediately after its container with `index: null` (zero unrelated index cascades, passes `validateFractionalIndices`); fixed `#44` half-bound test fixture & added 7 comprehensive regression tests (incl. 3-peer associativity for 2-text & 3-arrow binds, active-gesture `.toBe` refs, and sticky-note conversion) in `reconcile.test.ts` (`13/13`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`171/171` PASS** incl. `reconcile.test.ts` `13/13`, `restore.test.ts` `70/70`, `history.test.tsx` `70/70`, `textWysiwyg.outside.test.tsx` `12/12`, `created.test.tsx` `6/6`, 0 `.snap` diffs; spot-check verified **7/7 new tests FAIL on `09fd78e~1` (`PRE_FIX_EXIT=1`) & 13/13 PASS on `09fd78e` (`POST_FIX_EXIT=0`)**; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 | `23bb064` | Recorded `#45` (`09fd78e`) post-merge z-order & relational integrity repair in `HOURLY_BRIEF.md` | Local |
 | `23d63ce` (`#46` **`[P1]` Frame Rename `store.scheduleCapture()`, `editingFrame` Undo/Redo Guard & Deleted-Frame Failsafe**) | Hardened `App.tsx:resetEditingFrame` to look up latest live frame (covering `frameRendering.name/enabled` off-toggles too), avoid redundant `mutateElement` when already trimmed, guard duplicate post-unmount blur (`!this.state.editingFrame`), and call `this.store.scheduleCapture()` so every frame rename records a discrete undo entry instead of letting `Ctrl+Z` delete the entire Frame or revert the rename alongside the next unrelated action; added `!appState.editingFrame` guard in `actionHistory.tsx` + mirror deleted/missing/non-frame `editingFrame` failsafe in `App.tsx:componentDidUpdate` (preventing permanent Undo/Redo lockup on remote/API frame deletion); added end-to-end `<Excalidraw />` regression test in `undoRedoStateMachine.fuzz.test.ts` (`15/15`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`196/196` PASS** incl. `undoRedoStateMachine.fuzz.test.ts` `15/15`, `frame.test.tsx` `45/45`, `history.test.tsx` `70/70`, `interactivity.test.tsx` `60/60`, `viewMode.test.tsx` `6/6`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** in Round 2 after catching & closing deleted-frame `editingFrame` lockup failsafe) |
+| `04ed1e5` | Recorded `#46` (`23d63ce`) frame rename undo/redo fix & 4-domain audit queue in `HOURLY_BRIEF.md` | Local |
+| `53f108a` (`#47` **Drag Shot 7 — Direct Canvas Fast Path for Populated Frame Drag**) | Enabled non-magic Frame drag in `App.tsx:canUseDirectCanvasFrame` (reusing Shot 5's two-pass `.frame-name` DOM sync & `dirtyDirectFrameNameIds` return-to-origin resync) while checking `this.scene.getNonDeletedIframeLikes()` in O(#iframes) so frames containing `iframe`/`embeddable` children (and single-selected `MagicFrame`s with `<ElementCanvasButtons>`) safely fall back to React; added comprehensive `<Excalidraw />` regression test (0 `App.render` calls on populated frame drag, child & `.frame-name` sync, return-to-origin Fiber resync, off-screen unmount fallback, iframe-child & MagicFrame guards) in `cullingAndSnapping.edge.test.ts` (`47/47`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`150/150` PASS** incl. `cullingAndSnapping.edge.test.ts` `47/47`, `frame.test.tsx` `45/45`, `renderOverrides.test.tsx` `54/54`, `move.test.tsx` `4/4`, 0 `.snap` diffs; `:16573` FD1 `react_ui 65.28 -> 26.38 ms (-59.6%)`, `performWorkOnRoot 73.54 -> 26.64 ms (-63.8%)`, `rAF > 50ms 11/5/9 -> 3/0/2 (-80%)`, `.excalidraw` SHA-256 **byte-exact `6c1d7f13...`**, screenshot verified clean, `PORT_16573_OPEN=False`; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (49 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (51 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -94,16 +96,30 @@
 | **Phase 2** (15 steps) | **Total `activeJsMs`** (`gcMs`) | `95.74 ms` (`3.21 ms`) | `90.02 ms` (`2.47 ms`) | **`86.91 ms` (`5.79 ms/step`, `gcMs 2.90 ms`)** | **`0/0/0` dropped `rAF` across all 3 trials!** |
 | **Phase 3** (20 steps) | **Total `activeJsMs`** (`gcMs`) | `202.10 ms` (`9.33 ms`) | `109.39 ms` (`1.76 ms`) | **`133.16 ms` (`6.66 ms/step`, `gcMs 2.18 ms`)** | **`0/0/0` dropped `rAF` across all 3 trials (`-72.3%` to `-77.3%` vs `481.56 ms` baseline)!** |
 
+### Drag Shot 7 (`53f108a`) — Live `:16573` Populated Frame Drag (`FD1`: 20-child Frame across 2,000 elements, 30 steps, `zoom=1`, snap ON)
+| Metric | Before (`04ed1e5`) | **After Shot 7 (`53f108a`)** | Delta |
+| --- | :-: | :-: | :-: |
+| `pointerMove p50` (3 trials) | `31.89 / 24.02 / 39.36 ms` | **`20.77 / 17.51 / 29.13 ms`** | **`-32%` median** |
+| `pointerMove p95` (3 trials) | `79.39 / 62.71 / 83.85 ms` | **`73.82 / 39.06 / 48.66 ms`** | **`-37%`** |
+| `rAF max` (3 trials) | `83.5 / 66.8 / 83.5 ms` | **`50.1 / 50.0 / 50.1 ms`** | **`-35%`** |
+| `rAF > 50ms` severe drops (3 trials) | `11 / 5 / 9` | **`3 / 0 / 2`** | **`-80%` eliminated!** |
+| V8 CPU `performWorkOnRoot` | `73.54 ms` (`45.1%`) | **`26.64 ms` (`21.7%`)** *(Step 1 + pointerUp only)* | **`-63.8%`** |
+| V8 CPU `react_ui` bucket | `65.28 ms` (`40.0%`) | **`26.38 ms` (`21.5%`)** | **`-59.6%`** |
+| V8 CPU `activeJsMs` (`per step`) | `163.13 ms` (`5.44 ms/step`) | **`122.85 ms` (`4.09 ms/step`)** | **`-24.7%`** |
+| Standard `.excalidraw` Export SHA-256 | `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` | **`6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc`** | **100% byte-exact (`2,000` els, `0` errors, `0` LongTasks)** |
+
+> **Next Frame-Drag Insight (`programMs = 391.72 ms`)**: Even with active JS now down to `4.09 ms/step`, `FD1` still spends ~`13 ms/frame` in Chrome Blink Layout/Composite (`programMs`) because `applyFrameNameStyles` mutates layout-triggering `div.style.left` / `div.style.bottom` on `.frame-name` every `pointermove`. Switching `.frame-name` drag sync to GPU-composited `transform: translate3d(...)` (Shot 7b) is the next surgical win toward locked 60fps Frame drag.
+
 ---
 
-## 3. Next Single-Shot Priorities (4-Domain Audit `[P1]` + Multiplayer `reconcile.ts`, 1 Atomic Commit Each)
+## 3. Next Single-Shot Priorities (4-Domain Audit `[P1]` + Frame Drag 7b + Multiplayer `reconcile.ts`, 1 Atomic Commit Each)
 
 *(Fresh read-only 4-domain audit by `d1c64878` @ `23bb064`: **0 regressions from `#20`–`#45`**; **Export: `NO NEW P0/P1 FOUND`**; remaining verified `[P1]` gaps queued below alongside Multiplayer `C4–C5`.)*
 
-1. **`#47` `[P1]` (Bound Arrows) — 2-Pass `alignElements` & `distributeElements`** (`align.ts` / `distribute.ts`): prevent selected bound arrows from launching detached into mid-air and prevent unselected elbow/simple bound arrows from routing single-pass against half-moved targets.
-2. **`#48` `[P1]` (Bound Arrows) — 2-Pass Keyboard Nudge (`App.tsx:6438`), Post-Flip Re-Center (`actionFlip.ts:186`) & Stats Inspector (`MultiAngle` / `MultiDimension` / cropped `Dimension`) Bound-Arrow Updates**.
-3. **`#49` `[P1]` (Drag Jank) — Frame Drag Direct Canvas Fast Path** (`App.tsx:5689-5706`): enable non-magic Frame drag (when no child is `iframeLike`) on `runDirectCanvasFrame` using Shot 5's existing in-place `.frame-name` DOM sync instead of forcing full React re-renders every `pointermove`.
-4. **`#50` `[P1]` (Undo/Redo) — Stats `DragInput` Label Scrubbing Mid-Gesture Undo/Redo Guard** (`DragInput.tsx:240-346` / `actionHistory.tsx`).
-5. **`#51` `[P0]` (Multiplayer `C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
-6. **`#52` `[P1]` (Multiplayer `C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
-7. **`#53` `[P1]` (Multiplayer `C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness, Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks & Deterministic Same-`(version, versionNonce)` Tie-Breaking**.
+1. **`#48` `[P1]` (Drag Shot 7b — Compositor-Only `.frame-name` Drag Sync)** (`App.tsx`): replace per-frame `div.style.left`/`div.style.bottom` layout mutations during direct Frame drag with GPU-composited `transform: translate3d(dx, dy, 0)` (re-committing exact `left`/`bottom` on React commit/teardown) to eliminate remaining `programMs` Blink layout/composite jank (`12–17` `>33ms` frames on `FD1`).
+2. **`#49` `[P1]` (Bound Arrows) — 2-Pass `alignElements` & `distributeElements`** (`align.ts` / `distribute.ts`): prevent selected bound arrows from launching detached into mid-air and prevent unselected elbow/simple bound arrows from routing single-pass against half-moved targets.
+3. **`#50` `[P1]` (Bound Arrows) — 2-Pass Keyboard Nudge (`App.tsx:6438`), Post-Flip Re-Center (`actionFlip.ts:186`) & Stats Inspector (`MultiAngle` / `MultiDimension` / cropped `Dimension`) Bound-Arrow Updates**.
+4. **`#51` `[P1]` (Undo/Redo) — Stats `DragInput` Label Scrubbing Mid-Gesture Undo/Redo Guard** (`DragInput.tsx:240-346` / `actionHistory.tsx`).
+5. **`#52` `[P0]` (Multiplayer `C5` + `C2`) — Immutable Post-Merge Re-Indexing** (`reconcile.ts` / `fractionalIndex.ts` / `App.tsx`): stop in-place `syncInvalidIndices` mutation of live `localElements` (prevents undo-stack leakage, frozen-input crash, and random `versionNonce` divergence).
+6. **`#53` `[P1]` (Multiplayer `C4`) — `orderByFractionalIndex` Strict Weak Ordering, Duplicate ID Deduplication & Malformed-Index Isolation**.
+7. **`#54` `[P1]` (Multiplayer `C5` + `C2`) — `StoreSnapshot.detectChangedElements` `versionNonce` Awareness, Removing `Collab.tsx` `bumpElementVersions` Forged-Version Rollbacks & Deterministic Same-`(version, versionNonce)` Tie-Breaking**.
