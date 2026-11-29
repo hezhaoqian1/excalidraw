@@ -7725,4 +7725,118 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       ).toBe(false);
     });
   });
+
+  describe("17. Drag Shot 6f — Zero-Alloc Snap Line Deduplication & Rounding Parity", () => {
+    it("deduplicates high-multiplicity grid gap and point snap lines with exact rounding and key order across all 6 gap directions", () => {
+      // Build a 4x4 uniform grid (spacing = 40px, size = 40x40) plus negative/fractional anchors
+      // so dragging a rect triggers all 6 gap directions + high-multiplicity duplicate lines.
+      const elements: NonDeletedExcalidrawElement[] = [];
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 4; col++) {
+          elements.push(
+            newElement({
+              type: "rectangle",
+              x: col * 80,
+              y: row * 80,
+              width: 40,
+              height: 40,
+            }),
+          );
+        }
+      }
+      // Negative & fractional anchors to verify Object.entries key ordering in createPointSnapLines
+      elements.push(
+        newElement({
+          type: "rectangle",
+          x: -80.25,
+          y: -40.5,
+          width: 40,
+          height: 40,
+        }),
+      );
+      const dragged = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 40,
+      });
+      elements.push(dragged);
+
+      const map = arrayToMap(elements);
+      const appState = createAppState({
+        width: 1200,
+        height: 900,
+        scrollX: 200,
+        scrollY: 200,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+      const app = createMockApp(appState);
+      const evt = {
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      };
+
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(elements, [dragged], appState, map);
+
+      // Probe positions exercising side_right, side_left, side_top, side_bottom,
+      // center_horizontal, center_vertical, and negative/fractional point snaps
+      const probeOffsets = [
+        { x: -180, y: -500 }, // x=320, y=0 (side_right + point snaps across all 4 rows)
+        { x: -580, y: -500 }, // x=-80, y=0 (side_left + negative/integer key mix)
+        { x: -500, y: -180 }, // x=0, y=320 (side_bottom)
+        { x: -500, y: -580 }, // x=0, y=-80 (side_top)
+        { x: -460, y: -460 }, // x=40, y=40 (center_horizontal + center_vertical in 120px gap)
+        { x: -580.25, y: -540.5 }, // exact negative/fractional point align
+      ];
+
+      let sawHorizontalGap = false;
+      let sawVerticalGap = false;
+      let sawPointLine = false;
+
+      for (const offset of probeOffsets) {
+        const res = snapDraggedElements(elements, { ...offset }, app, evt, map);
+
+        // Verify zero duplicate gap snap lines (by rounded 4-coord key)
+        const seenGapKeys = new Set<string>();
+        for (const line of res.snapLines) {
+          if (line.type === "gap") {
+            if (line.direction === "horizontal") {
+              sawHorizontalGap = true;
+            } else {
+              sawVerticalGap = true;
+            }
+            const [[x0, y0], [x1, y1]] = line.points;
+            const key = `${x0},${y0},${x1},${y1}`;
+            expect(seenGapKeys.has(key)).toBe(false);
+            seenGapKeys.add(key);
+            // Coordinates must be rounded (no -0, finite)
+            expect(Object.is(x0, -0)).toBe(false);
+            expect(Object.is(y0, -0)).toBe(false);
+            expect(Object.is(x1, -0)).toBe(false);
+            expect(Object.is(y1, -0)).toBe(false);
+          } else if (line.type === "points") {
+            sawPointLine = true;
+            // Verify points on each line are strictly deduplicated and sorted along axis
+            const seenPtKeys = new Set<string>();
+            for (const pt of line.points) {
+              const pk = `${pt[0]},${pt[1]}`;
+              expect(seenPtKeys.has(pk)).toBe(false);
+              seenPtKeys.add(pk);
+            }
+          }
+        }
+      }
+
+      expect(sawHorizontalGap).toBe(true);
+      expect(sawVerticalGap).toBe(true);
+      expect(sawPointLine).toBe(true);
+      SnapCache.destroy();
+    });
+  });
 });

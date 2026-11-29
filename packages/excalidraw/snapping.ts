@@ -1,9 +1,4 @@
-import {
-  pointFrom,
-  rangeInclusive,
-  rangeIntersection,
-  type GlobalPoint,
-} from "@excalidraw/math";
+import { pointFrom, rangeInclusive, type GlobalPoint } from "@excalidraw/math";
 
 import { TOOL_TYPE, KEYS } from "@excalidraw/common";
 import {
@@ -2899,105 +2894,114 @@ export const snapDraggedElements = (
   };
 };
 
-const dedupePoints = (points: GlobalPoint[]): GlobalPoint[] => {
-  const map = new Map<string, GlobalPoint>();
-
-  for (const point of points) {
-    const key = point.join(",");
-
-    if (!map.has(key)) {
-      map.set(key, point);
+const buildDedupedAxisPoints = (
+  fixedCoord: number,
+  coords: number[],
+  fixedIsX: boolean,
+): GlobalPoint[] => {
+  coords.sort((a, b) => a - b);
+  const len = coords.length;
+  let hasNaN = false;
+  for (let i = 0; i < len; i++) {
+    if (Number.isNaN(coords[i])) {
+      hasNaN = true;
+      break;
     }
   }
 
-  return Array.from(map.values());
+  const result: GlobalPoint[] = [];
+  if (!hasNaN) {
+    let prev = NaN;
+    for (let i = 0; i < len; i++) {
+      const c = coords[i];
+      if (i > 0 && c === prev) {
+        continue;
+      }
+      prev = c;
+      result.push(
+        fixedIsX
+          ? pointFrom<GlobalPoint>(fixedCoord, c)
+          : pointFrom<GlobalPoint>(c, fixedCoord),
+      );
+    }
+    return result;
+  }
+
+  const seen = new Set<number>();
+  for (let i = 0; i < len; i++) {
+    const c = coords[i];
+    if (!seen.has(c)) {
+      seen.add(c);
+      result.push(
+        fixedIsX
+          ? pointFrom<GlobalPoint>(fixedCoord, c)
+          : pointFrom<GlobalPoint>(c, fixedCoord),
+      );
+    }
+  }
+  return result;
 };
 
 const createPointSnapLines = (
   nearestSnapsX: Snaps,
   nearestSnapsY: Snaps,
 ): PointSnapLine[] => {
-  const snapsX = {} as { [key: string]: GlobalPoint[] };
-  const snapsY = {} as { [key: string]: GlobalPoint[] };
+  const snapsX: { [key: string]: number[] } = {};
+  const snapsY: { [key: string]: number[] } = {};
 
-  if (nearestSnapsX.length > 0) {
-    for (const snap of nearestSnapsX) {
-      if (snap.type === "point") {
-        // key = thisPoint.x
-        const key = round(snap.points[0][0]);
-        if (!snapsX[key]) {
-          snapsX[key] = [];
-        }
-        snapsX[key].push(
-          ...snap.points.map((p) =>
-            pointFrom<GlobalPoint>(round(p[0]), round(p[1])),
-          ),
-        );
+  for (let i = 0; i < nearestSnapsX.length; i++) {
+    const snap = nearestSnapsX[i];
+    if (snap.type === "point") {
+      // key = thisPoint.x
+      const key = round(snap.points[0][0]);
+      let ys = snapsX[key];
+      if (!ys) {
+        ys = [];
+        snapsX[key] = ys;
+      }
+      const pts = snap.points;
+      for (let j = 0; j < pts.length; j++) {
+        ys.push(round(pts[j][1]));
       }
     }
   }
 
-  if (nearestSnapsY.length > 0) {
-    for (const snap of nearestSnapsY) {
-      if (snap.type === "point") {
-        // key = thisPoint.y
-        const key = round(snap.points[0][1]);
-        if (!snapsY[key]) {
-          snapsY[key] = [];
-        }
-        snapsY[key].push(
-          ...snap.points.map((p) =>
-            pointFrom<GlobalPoint>(round(p[0]), round(p[1])),
-          ),
-        );
+  for (let i = 0; i < nearestSnapsY.length; i++) {
+    const snap = nearestSnapsY[i];
+    if (snap.type === "point") {
+      // key = thisPoint.y
+      const key = round(snap.points[0][1]);
+      let xs = snapsY[key];
+      if (!xs) {
+        xs = [];
+        snapsY[key] = xs;
+      }
+      const pts = snap.points;
+      for (let j = 0; j < pts.length; j++) {
+        xs.push(round(pts[j][0]));
       }
     }
   }
 
-  return Object.entries(snapsX)
-    .map(([key, points]) => {
-      return {
-        type: "points",
-        points: dedupePoints(
-          points
-            .map((p) => {
-              return pointFrom<GlobalPoint>(Number(key), p[1]);
-            })
-            .sort((a, b) => a[1] - b[1]),
-        ),
-      } as PointSnapLine;
-    })
-    .concat(
-      Object.entries(snapsY).map(([key, points]) => {
-        return {
-          type: "points",
-          points: dedupePoints(
-            points
-              .map((p) => {
-                return pointFrom<GlobalPoint>(p[0], Number(key));
-              })
-              .sort((a, b) => a[0] - b[0]),
-          ),
-        } as PointSnapLine;
-      }),
-    );
-};
-
-const dedupeGapSnapLines = (gapSnapLines: GapSnapLine[]) => {
-  const map = new Map<string, GapSnapLine>();
-
-  for (const gapSnapLine of gapSnapLines) {
-    const key = gapSnapLine.points
-      .flat()
-      .map((point) => [round(point)])
-      .join(",");
-
-    if (!map.has(key)) {
-      map.set(key, gapSnapLine);
-    }
+  const lines: PointSnapLine[] = [];
+  const entriesX = Object.entries(snapsX);
+  for (let i = 0; i < entriesX.length; i++) {
+    const [key, ys] = entriesX[i];
+    lines.push({
+      type: "points",
+      points: buildDedupedAxisPoints(Number(key), ys, true),
+    });
+  }
+  const entriesY = Object.entries(snapsY);
+  for (let i = 0; i < entriesY.length; i++) {
+    const [key, xs] = entriesY[i];
+    lines.push({
+      type: "points",
+      points: buildDedupedAxisPoints(Number(key), xs, false),
+    });
   }
 
-  return Array.from(map.values());
+  return lines;
 };
 
 const createGapSnapLines = (
@@ -3014,170 +3018,168 @@ const createGapSnapLines = (
   const maxX = baseBounds[2] + dragOffset.x;
   const maxY = baseBounds[3] + dragOffset.y;
 
-  const gapSnapLines: GapSnapLine[] = [];
+  const rMinX = round(minX);
+  const rMinY = round(minY);
+  const rMaxX = round(maxX);
+  const rMaxY = round(maxY);
 
-  for (const gapSnap of gapSnaps) {
-    const [startMinX, startMinY, startMaxX, startMaxY] =
-      gapSnap.gap.startBounds;
-    const [endMinX, endMinY, endMaxX, endMaxY] = gapSnap.gap.endBounds;
+  const seen = new Set<string>();
+  const result: GapSnapLine[] = [];
 
-    const verticalIntersection = rangeIntersection(
-      rangeInclusive(minY, maxY),
-      gapSnap.gap.overlap,
-    );
+  const pushUniqueGapLine = (
+    direction: "horizontal" | "vertical",
+    rx0: number,
+    ry0: number,
+    rx1: number,
+    ry1: number,
+  ) => {
+    const key = `${rx0},${ry0},${rx1},${ry1}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push({
+        type: "gap",
+        direction,
+        points: [pointFrom(rx0, ry0), pointFrom(rx1, ry1)],
+      });
+    }
+  };
 
-    const horizontalGapIntersection = rangeIntersection(
-      rangeInclusive(minX, maxX),
-      gapSnap.gap.overlap,
-    );
+  for (let i = 0; i < gapSnaps.length; i++) {
+    const gapSnap = gapSnaps[i];
+    const gap = gapSnap.gap;
+    const overlap = gap.overlap;
+    const startBounds = gap.startBounds;
+    const endBounds = gap.endBounds;
 
     switch (gapSnap.direction) {
       case "center_horizontal": {
-        if (verticalIntersection) {
-          const gapLineY =
-            (verticalIntersection[0] + verticalIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [
-                pointFrom(gapSnap.gap.startSide[0][0], gapLineY),
-                pointFrom(minX, gapLineY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [
-                pointFrom(maxX, gapLineY),
-                pointFrom(gapSnap.gap.endSide[0][0], gapLineY),
-              ],
-            },
+        const rangeStart = Math.max(minY, overlap[0]);
+        const rangeEnd = Math.min(maxY, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineY = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "horizontal",
+            round(gap.startSide[0][0]),
+            rGapLineY,
+            rMinX,
+            rGapLineY,
+          );
+          pushUniqueGapLine(
+            "horizontal",
+            rMaxX,
+            rGapLineY,
+            round(gap.endSide[0][0]),
+            rGapLineY,
           );
         }
         break;
       }
       case "center_vertical": {
-        if (horizontalGapIntersection) {
-          const gapLineX =
-            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [
-                pointFrom(gapLineX, gapSnap.gap.startSide[0][1]),
-                pointFrom(gapLineX, minY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [
-                pointFrom(gapLineX, maxY),
-                pointFrom(gapLineX, gapSnap.gap.endSide[0][1]),
-              ],
-            },
+        const rangeStart = Math.max(minX, overlap[0]);
+        const rangeEnd = Math.min(maxX, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineX = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            round(gap.startSide[0][1]),
+            rGapLineX,
+            rMinY,
+          );
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            rMaxY,
+            rGapLineX,
+            round(gap.endSide[0][1]),
           );
         }
         break;
       }
       case "side_right": {
-        if (verticalIntersection) {
-          const gapLineY =
-            (verticalIntersection[0] + verticalIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [
-                pointFrom(startMaxX, gapLineY),
-                pointFrom(endMinX, gapLineY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [pointFrom(endMaxX, gapLineY), pointFrom(minX, gapLineY)],
-            },
+        const rangeStart = Math.max(minY, overlap[0]);
+        const rangeEnd = Math.min(maxY, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineY = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "horizontal",
+            round(startBounds[2]),
+            rGapLineY,
+            round(endBounds[0]),
+            rGapLineY,
+          );
+          pushUniqueGapLine(
+            "horizontal",
+            round(endBounds[2]),
+            rGapLineY,
+            rMinX,
+            rGapLineY,
           );
         }
         break;
       }
       case "side_left": {
-        if (verticalIntersection) {
-          const gapLineY =
-            (verticalIntersection[0] + verticalIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [
-                pointFrom(maxX, gapLineY),
-                pointFrom(startMinX, gapLineY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "horizontal",
-              points: [
-                pointFrom(startMaxX, gapLineY),
-                pointFrom(endMinX, gapLineY),
-              ],
-            },
+        const rangeStart = Math.max(minY, overlap[0]);
+        const rangeEnd = Math.min(maxY, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineY = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "horizontal",
+            rMaxX,
+            rGapLineY,
+            round(startBounds[0]),
+            rGapLineY,
+          );
+          pushUniqueGapLine(
+            "horizontal",
+            round(startBounds[2]),
+            rGapLineY,
+            round(endBounds[0]),
+            rGapLineY,
           );
         }
         break;
       }
       case "side_top": {
-        if (horizontalGapIntersection) {
-          const gapLineX =
-            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [
-                pointFrom(gapLineX, maxY),
-                pointFrom(gapLineX, startMinY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [
-                pointFrom(gapLineX, startMaxY),
-                pointFrom(gapLineX, endMinY),
-              ],
-            },
+        const rangeStart = Math.max(minX, overlap[0]);
+        const rangeEnd = Math.min(maxX, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineX = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            rMaxY,
+            rGapLineX,
+            round(startBounds[1]),
+          );
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            round(startBounds[3]),
+            rGapLineX,
+            round(endBounds[1]),
           );
         }
         break;
       }
       case "side_bottom": {
-        if (horizontalGapIntersection) {
-          const gapLineX =
-            (horizontalGapIntersection[0] + horizontalGapIntersection[1]) / 2;
-
-          gapSnapLines.push(
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [
-                pointFrom(gapLineX, startMaxY),
-                pointFrom(gapLineX, endMinY),
-              ],
-            },
-            {
-              type: "gap",
-              direction: "vertical",
-              points: [pointFrom(gapLineX, endMaxY), pointFrom(gapLineX, minY)],
-            },
+        const rangeStart = Math.max(minX, overlap[0]);
+        const rangeEnd = Math.min(maxX, overlap[1]);
+        if (rangeStart <= rangeEnd) {
+          const rGapLineX = round((rangeStart + rangeEnd) / 2);
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            round(startBounds[3]),
+            rGapLineX,
+            round(endBounds[1]),
+          );
+          pushUniqueGapLine(
+            "vertical",
+            rGapLineX,
+            round(endBounds[3]),
+            rGapLineX,
+            rMinY,
           );
         }
         break;
@@ -3185,16 +3187,7 @@ const createGapSnapLines = (
     }
   }
 
-  return dedupeGapSnapLines(
-    gapSnapLines.map((gapSnapLine) => {
-      return {
-        ...gapSnapLine,
-        points: gapSnapLine.points.map((p) =>
-          pointFrom(round(p[0]), round(p[1])),
-        ) as PointPair,
-      };
-    }),
-  );
+  return result;
 };
 
 export const snapResizingElements = (
