@@ -8,9 +8,12 @@ import {
   isTestEnv,
   toArray,
 } from "@excalidraw/common";
-import { isNonDeletedElement } from "@excalidraw/element";
-import { isFrameLikeElement } from "@excalidraw/element";
-import { getElementsInGroup } from "@excalidraw/element";
+import {
+  isNonDeletedElement,
+  isFrameLikeElement,
+  isIframeLikeElement,
+  getElementsInGroup,
+} from "@excalidraw/element";
 
 import {
   syncInvalidIndices,
@@ -27,6 +30,7 @@ import type {
   NonDeletedExcalidrawElement,
   NonDeleted,
   ExcalidrawFrameLikeElement,
+  ExcalidrawIframeLikeElement,
   ElementsMapOrArray,
   SceneElementsMap,
   NonDeletedSceneElementsMap,
@@ -121,6 +125,9 @@ export class Scene {
   private elements: readonly OrderedExcalidrawElement[] = [];
   private nonDeletedFramesLikes: readonly NonDeleted<ExcalidrawFrameLikeElement>[] =
     [];
+  private nonDeletedIframeLikes: readonly Ordered<
+    NonDeleted<ExcalidrawIframeLikeElement>
+  >[] = [];
   private frames: readonly ExcalidrawFrameLikeElement[] = [];
   private elementsMap = toBrandedType<SceneElementsMap>(new Map());
   private selectedElementsCache: {
@@ -225,6 +232,12 @@ export class Scene {
     return this.nonDeletedFramesLikes;
   }
 
+  getNonDeletedIframeLikes(): readonly Ordered<
+    NonDeleted<ExcalidrawIframeLikeElement>
+  >[] {
+    return this.nonDeletedIframeLikes;
+  }
+
   getElement<T extends ExcalidrawElement>(id: T["id"]): T | null {
     return (this.elementsMap.get(id) as T | undefined) || null;
   }
@@ -277,6 +290,9 @@ export class Scene {
     // we do trust the insertion order on the map, though maybe we shouldn't and should prefer order defined by fractional indices
     const _nextElements = toArray(nextElements);
     const nextFrameLikes: ExcalidrawFrameLikeElement[] = [];
+    const nextNonDeletedIframeLikes: Ordered<
+      NonDeleted<ExcalidrawIframeLikeElement>
+    >[] = [];
 
     if (!options?.skipValidation) {
       validateIndicesThrottled(_nextElements);
@@ -287,6 +303,10 @@ export class Scene {
     this.elements.forEach((element) => {
       if (isFrameLikeElement(element)) {
         nextFrameLikes.push(element);
+      } else if (!element.isDeleted && isIframeLikeElement(element)) {
+        nextNonDeletedIframeLikes.push(
+          element as Ordered<NonDeleted<ExcalidrawIframeLikeElement>>,
+        );
       }
       this.elementsMap.set(element.id, element);
     });
@@ -296,6 +316,7 @@ export class Scene {
 
     this.frames = nextFrameLikes;
     this.nonDeletedFramesLikes = getNonDeletedElements(this.frames).elements;
+    this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
 
     this.triggerUpdate();
   }
@@ -326,6 +347,7 @@ export class Scene {
     this.elements = [];
     this.nonDeletedElements = [];
     this.nonDeletedFramesLikes = [];
+    this.nonDeletedIframeLikes = [];
     this.frames = [];
     this.elementsMap.clear();
     this.selectedElementsCache.selectedElementIds = null;

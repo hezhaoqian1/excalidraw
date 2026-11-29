@@ -10,12 +10,22 @@ import {
   elementOverlapsWithFrame,
   getLockedLinearCursorAlignSize,
   getPerfectElementSize,
+  hasBoundingBox,
+  hitElementBoundText,
+  hitElementBoundingBox,
+  hitElementItself,
+  isCursorInFrame,
   isElementInViewport,
   isElementIntersectingFrame,
+  isFrameLikeElement,
+  isIframeLikeElement,
+  isTextElement,
   newArrowElement,
   newElement,
+  newEmbeddableElement,
   newFrameElement,
   newFreeDrawElement,
+  newIframeElement,
   newLinearElement,
   newTextElement,
   syncInvalidIndices,
@@ -39,7 +49,7 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
-import type { LocalPoint, Radians } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import {
   SAVE_TO_LOCAL_STORAGE_TIMEOUT,
@@ -3109,6 +3119,650 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         throttleSpy.mockRestore();
         unsub();
       }
+    });
+  });
+
+  describe("Drag Shot 2 hit-testing & getTopLayerFrameAtSceneCoords parity", () => {
+    it("Scene.getNonDeletedIframeLikes tracks iframes and embeddables in z-order, skips deleted, and clears on destroy", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+      const iframe1 = newIframeElement({
+        type: "iframe",
+        x: 10,
+        y: 10,
+        width: 120,
+        height: 80,
+      });
+      const deletedEmbeddable = {
+        ...newEmbeddableElement({
+          type: "embeddable",
+          x: 20,
+          y: 20,
+          width: 120,
+          height: 80,
+        }),
+        isDeleted: true,
+      };
+      const embeddable2 = newEmbeddableElement({
+        type: "embeddable",
+        x: 30,
+        y: 30,
+        width: 120,
+        height: 80,
+      });
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 300,
+      });
+
+      const scene = new Scene([
+        rect,
+        iframe1,
+        deletedEmbeddable,
+        frame,
+        embeddable2,
+      ]);
+
+      expect(scene.getNonDeletedIframeLikes().map((el) => el.id)).toEqual([
+        iframe1.id,
+        embeddable2.id,
+      ]);
+
+      scene.replaceAllElements([rect, frame]);
+      expect(scene.getNonDeletedIframeLikes()).toEqual([]);
+
+      scene.replaceAllElements([embeddable2, iframe1]);
+      expect(scene.getNonDeletedIframeLikes().map((el) => el.id)).toEqual([
+        embeddable2.id,
+        iframe1.id,
+      ]);
+
+      scene.destroy();
+      expect(scene.getNonDeletedIframeLikes()).toEqual([]);
+    });
+
+    it("getTopLayerFrameAtSceneCoords preserves exact parity for iframe z-priority, locked/unlocked upper frames, clipped children, protruding bound text, and rotated/negative bounds", async () => {
+      await render(
+        React.createElement(Excalidraw, { handleKeyboardGlobally: true }),
+      );
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      // Independent reference oracle matching the exact pre-Shot-2 specification
+      // (without calling canPossiblyHitElement or top-down Pass 1/Pass 2).
+      const referenceHitElement = (
+        x: number,
+        y: number,
+        element: NonDeletedExcalidrawElement,
+      ) => {
+        const elementsMap = h.app.scene.getNonDeletedElementsMap();
+        const threshold = h.app.getElementHitThreshold(element);
+        const pt = pointFrom<GlobalPoint>(x, y);
+        if (
+          h.app.state.selectedElementIds[element.id] &&
+          hasBoundingBox([element], h.app.state, h.app.editorInterface) &&
+          hitElementBoundingBox(pt, element, elementsMap, threshold)
+        ) {
+          return true;
+        }
+        if (hitElementBoundText(pt, element, elementsMap)) {
+          return true;
+        }
+        return hitElementItself({
+          point: pt,
+          element,
+          threshold,
+          elementsMap,
+          frameNameBound: isFrameLikeElement(element)
+            ? h.app.frameNameBoundsCache.get(element)
+            : null,
+        });
+      };
+
+      const referenceGetElementsAtPosition = (
+        x: number,
+        y: number,
+        opts?: {
+          includeBoundTextElement?: boolean;
+          includeLockedElements?: boolean;
+        },
+      ) => {
+        const iframeLikes: NonDeletedExcalidrawElement[] = [];
+        const nonIframes: NonDeletedExcalidrawElement[] = [];
+        for (const el of h.app.scene.getNonDeletedElements()) {
+          if (
+            (!opts?.includeLockedElements && el.locked) ||
+            (!opts?.includeBoundTextElement &&
+              isTextElement(el) &&
+              el.containerId)
+          ) {
+            continue;
+          }
+          if (
+            !referenceHitElement(x, y, el) ||
+            h.app.isClippedByFrameAt(x, y, el)
+          ) {
+            continue;
+          }
+          if (isIframeLikeElement(el)) {
+            iframeLikes.push(el);
+          } else {
+            nonIframes.push(el);
+          }
+        }
+        return nonIframes.concat(iframeLikes);
+      };
+
+      const referenceGetTopLayerFrameAtSceneCoords = (
+        sceneCoords: { x: number; y: number },
+        opts?: {
+          excludeElementIds?: AppState["selectedElementIds"];
+          currentFrameId?: string | null;
+        },
+      ) => {
+        const elementsMap = h.app.scene.getNonDeletedElementsMap();
+        const framesUnderCursor = h.app.scene
+          .getNonDeletedFramesLikes()
+          .filter(
+            (frame) =>
+              !frame.locked && isCursorInFrame(sceneCoords, frame, elementsMap),
+          );
+        if (!framesUnderCursor.length) {
+          return null;
+        }
+        const topLayerFrame = framesUnderCursor.at(-1)!;
+        const hits = referenceGetElementsAtPosition(
+          sceneCoords.x,
+          sceneCoords.y,
+          { includeLockedElements: true },
+        );
+        const hitElement = hits.findLast(
+          (el) => !opts?.excludeElementIds?.[el.id],
+        );
+        if (hitElement) {
+          if (isFrameLikeElement(hitElement) && !hitElement.locked) {
+            return topLayerFrame;
+          }
+          const hitIndex = h.app.scene.getElementIndex(hitElement.id);
+          const topIndex = h.app.scene.getElementIndex(topLayerFrame.id);
+          if (hitIndex !== -1 && topIndex !== -1 && hitIndex <= topIndex) {
+            return topLayerFrame;
+          }
+          const currentFrame = opts?.currentFrameId
+            ? framesUnderCursor.find((f) => f.id === opts.currentFrameId) ??
+              null
+            : null;
+          if (currentFrame) {
+            return currentFrame;
+          }
+          return hitElement.frameId
+            ? framesUnderCursor.find((f) => f.id === hitElement.frameId) ?? null
+            : null;
+        }
+        return topLayerFrame;
+      };
+
+      // Construct an adversarial scene containing EVERY edge case:
+      // 1) iframe BELOW baseFrame, while a filled rect sits ABOVE baseFrame at same coords
+      const iframeBelow = newIframeElement({
+        type: "iframe",
+        x: 50,
+        y: 50,
+        width: 120,
+        height: 120,
+      });
+      const baseFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 500,
+        height: 400,
+        name: "Base Frame",
+      });
+      const clipOwnerFrame = newFrameElement({
+        x: 600,
+        y: 0,
+        width: 180,
+        height: 180,
+        name: "Clip Owner",
+      });
+      // Child of clipOwnerFrame extending into baseFrame — must be clipped outside clipOwnerFrame
+      const clippedChild = newElement({
+        type: "rectangle",
+        x: 350,
+        y: 40,
+        width: 300,
+        height: 80,
+        backgroundColor: "#ff0000",
+        fillStyle: "solid",
+        frameId: clipOwnerFrame.id,
+      });
+      // Non-iframe covering (90, 90) ABOVE baseFrame (conflicts with iframeBelow)
+      const blockerAbove = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 60,
+        width: 100,
+        height: 100,
+        backgroundColor: "#00ff00",
+        fillStyle: "solid",
+      });
+      // Embeddable ABOVE baseFrame at (220, 60)
+      const embeddableAbove = newEmbeddableElement({
+        type: "embeddable",
+        x: 200,
+        y: 50,
+        width: 90,
+        height: 90,
+      });
+      // Locked frame ABOVE baseFrame (outline at x=300..420, y=200..300)
+      const lockedUpperFrame = newFrameElement({
+        x: 300,
+        y: 200,
+        width: 120,
+        height: 100,
+        locked: true,
+        name: "Locked Frame",
+      });
+      // Unlocked frame ABOVE baseFrame (cursor on its exterior outline tolerance at y=217)
+      const unlockedUpperFrame = newFrameElement({
+        x: 40,
+        y: 220,
+        width: 120,
+        height: 100,
+        name: "Unlocked Frame",
+      });
+      // Non-frame blocker ABOVE both baseFrame and unlockedUpperFrame at (80, 260)
+      // to exercise multi-frame `framesUnderCursor` lookup (`findFrameUnderCursor`).
+      const multiFrameBlocker = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 245,
+        width: 40,
+        height: 30,
+        backgroundColor: "#ffaa00",
+        fillStyle: "solid",
+      });
+      // Unselected rotated ellipse to exercise canPossiblyHitElement rotated-ellipse geometry
+      const unselectedRotatedEllipse = newElement({
+        type: "ellipse",
+        x: 110,
+        y: 335,
+        width: 60,
+        height: 36,
+        angle: (Math.PI / 5) as Radians,
+        backgroundColor: "#00aa88",
+        fillStyle: "solid",
+      });
+      // Container with protruding bound text (text taller than rect) ABOVE baseFrame
+      const smallBoxId = "protruding-box";
+      const protrudingTextId = "protruding-text";
+      const smallBox = newElement({
+        type: "rectangle",
+        x: 190,
+        y: 240,
+        width: 60,
+        height: 20,
+        backgroundColor: "#cccccc",
+        fillStyle: "solid",
+        boundElements: [{ id: protrudingTextId, type: "text" }],
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      smallBox.id = smallBoxId;
+      const protrudingText = newTextElement({
+        x: 170,
+        y: 205,
+        width: 100,
+        height: 90,
+        text: "Line 1\nLine 2\nLine 3\nLine 4",
+        containerId: smallBoxId,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      protrudingText.id = protrudingTextId;
+
+      // Rotated diamond, rotated ellipse, negative-width rect, and freedraw ABOVE baseFrame
+      const rotatedDiamond = newElement({
+        type: "diamond",
+        x: 400,
+        y: 310,
+        width: 70,
+        height: 50,
+        angle: (Math.PI / 4) as Radians,
+        backgroundColor: "#0000ff",
+        fillStyle: "solid",
+      });
+      const rotatedEllipse = newElement({
+        type: "ellipse",
+        x: 260,
+        y: 310,
+        width: 80,
+        height: 40,
+        angle: (-Math.PI / 3) as Radians,
+        backgroundColor: "#ff00ff",
+        fillStyle: "solid",
+      });
+      const negativeRect = newElement({
+        type: "rectangle",
+        x: 480,
+        y: 180,
+        width: -60,
+        height: -40,
+        angle: (Math.PI / 6) as Radians,
+        backgroundColor: "#ffff00",
+        fillStyle: "solid",
+      });
+      const freedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 10,
+        y: 340,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(30, 10),
+          pointFrom<LocalPoint>(60, -10),
+        ],
+        simulatePressure: true,
+        strokeWidth: 4,
+      });
+
+      // Add 300 filler rectangles outside probe zone to exercise fast AABB rejection
+      const fillers: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 300; i++) {
+        fillers.push(
+          newElement({
+            type:
+              i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "ellipse" : "diamond",
+            x: 1000 + (i % 20) * 80,
+            y: 1000 + Math.floor(i / 20) * 80,
+            width: 60,
+            height: 40,
+            angle: (i % 5 === 0 ? 0.4 : 0) as Radians,
+            backgroundColor: "#eeeeee",
+            fillStyle: "solid",
+          }),
+        );
+      }
+
+      API.setElements([
+        iframeBelow,
+        baseFrame,
+        clipOwnerFrame,
+        clippedChild,
+        blockerAbove,
+        embeddableAbove,
+        lockedUpperFrame,
+        unlockedUpperFrame,
+        multiFrameBlocker,
+        unselectedRotatedEllipse,
+        smallBox,
+        protrudingText,
+        rotatedDiamond,
+        rotatedEllipse,
+        negativeRect,
+        freedraw,
+        ...fillers,
+      ]);
+
+      act(() => {
+        h.setState({
+          frameRendering: {
+            enabled: true,
+            name: true,
+            outline: true,
+            clip: true,
+          },
+          selectedElementIds: { [rotatedEllipse.id]: true },
+        });
+      });
+
+      // Explicitly assert the signature edge cases first
+      // (a) iframeBelow + blockerAbove at (90, 90): iframeBelow wins tail priority -> index <= baseFrame -> returns baseFrame
+      expect(h.app.getTopLayerFrameAtSceneCoords({ x: 90, y: 90 })?.id).toBe(
+        baseFrame.id,
+      );
+      // Excluding iframeBelow exposes blockerAbove -> blocks baseFrame (returns null)
+      expect(
+        h.app.getTopLayerFrameAtSceneCoords(
+          { x: 90, y: 90 },
+          { excludeElementIds: { [iframeBelow.id]: true } },
+        ),
+      ).toBeNull();
+      // With currentFrameId = baseFrame.id even when blockerAbove blocks -> returns baseFrame
+      expect(
+        h.app.getTopLayerFrameAtSceneCoords(
+          { x: 90, y: 90 },
+          {
+            excludeElementIds: { [iframeBelow.id]: true },
+            currentFrameId: baseFrame.id,
+          },
+        )?.id,
+      ).toBe(baseFrame.id);
+
+      // (b) embeddableAbove at (240, 90) -> above baseFrame -> blocks baseFrame
+      expect(h.app.getTopLayerFrameAtSceneCoords({ x: 240, y: 90 })).toBeNull();
+
+      // (c) lockedUpperFrame outline at (300, 250) -> blocks baseFrame
+      expect(
+        h.app.getTopLayerFrameAtSceneCoords({ x: 300, y: 250 }),
+      ).toBeNull();
+
+      // (c2) unlockedUpperFrame outline just outside its top edge at (80, 217) -> isCursorInFrame(unlockedUpperFrame) is false,
+      // hitElement is unlockedUpperFrame (!locked) -> returns baseFrame!
+      expect(h.app.getTopLayerFrameAtSceneCoords({ x: 80, y: 217 })?.id).toBe(
+        baseFrame.id,
+      );
+
+      // (d) clippedChild at (400, 80) is outside clipOwnerFrame -> ignored -> returns baseFrame!
+      expect(h.app.getTopLayerFrameAtSceneCoords({ x: 400, y: 80 })?.id).toBe(
+        baseFrame.id,
+      );
+
+      // (e) protrudingText at (220, 215) is outside smallBox [190..250, 240..260] -> smallBox MUST still hit & block baseFrame!
+      expect(
+        h.app.getTopLayerFrameAtSceneCoords({ x: 220, y: 215 }),
+      ).toBeNull();
+
+      // (f) Dense probe sweep comparing BOTH getElementsAtPosition AND getTopLayerFrameAtSceneCoords against oracle
+      const probePoints: Array<{ x: number; y: number }> = [
+        { x: 10, y: 10 },
+        { x: 90, y: 90 },
+        { x: 165, y: 90 },
+        { x: 240, y: 90 },
+        { x: 400, y: 80 },
+        { x: 640, y: 80 },
+        { x: 300, y: 250 },
+        { x: 350, y: 250 },
+        { x: 80, y: 217 },
+        { x: 80, y: 260 },
+        { x: 140, y: 353 },
+        { x: 220, y: 215 },
+        { x: 220, y: 250 },
+        { x: 435, y: 335 },
+        { x: 465, y: 335 },
+        { x: 300, y: 330 },
+        { x: 450, y: 160 },
+        { x: 480, y: 180 },
+        { x: 40, y: 350 },
+        { x: -20, y: -20 },
+        { x: 520, y: 250 },
+      ];
+
+      const optionCombos: Array<{
+        excludeElementIds?: AppState["selectedElementIds"];
+        currentFrameId?: string | null;
+      }> = [
+        {},
+        { excludeElementIds: { [iframeBelow.id]: true } },
+        { excludeElementIds: { [baseFrame.id]: true } },
+        { excludeElementIds: { [blockerAbove.id]: true, [smallBox.id]: true } },
+        { currentFrameId: baseFrame.id },
+        { currentFrameId: unlockedUpperFrame.id },
+        {
+          excludeElementIds: { [iframeBelow.id]: true },
+          currentFrameId: baseFrame.id,
+        },
+      ];
+
+      for (const pt of probePoints) {
+        for (const includeLockedElements of [false, true]) {
+          for (const includeBoundTextElement of [false, true]) {
+            const actualIds = h.app
+              .getElementsAtPosition(pt.x, pt.y, {
+                includeLockedElements,
+                includeBoundTextElement,
+              })
+              .map((el) => el.id);
+            const expectedIds = referenceGetElementsAtPosition(pt.x, pt.y, {
+              includeLockedElements,
+              includeBoundTextElement,
+            }).map((el) => el.id);
+            expect(actualIds).toEqual(expectedIds);
+          }
+        }
+
+        for (const opts of optionCombos) {
+          const actualFrame = h.app.getTopLayerFrameAtSceneCoords(pt, opts);
+          const expectedFrame = referenceGetTopLayerFrameAtSceneCoords(
+            pt,
+            opts,
+          );
+          expect(actualFrame?.id ?? null).toBe(expectedFrame?.id ?? null);
+        }
+      }
+    });
+
+    it("hitElementItself matches exact rotated bounds at ±0.5px tolerance and never caches stale container-bound labels", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 100,
+        height: 40,
+        angle: (Math.PI / 4) as Radians,
+        backgroundColor: "#ff0000",
+        fillStyle: "solid",
+      });
+      const elementsMap = arrayToMap([rect]);
+      const cx = 150;
+      const cy = 120;
+      const cos = Math.cos(Math.PI / 4);
+      const sin = Math.sin(Math.PI / 4);
+      const rotateLocal = (lx: number, ly: number) =>
+        pointFrom<GlobalPoint>(
+          cx + lx * cos - ly * sin,
+          cy + lx * sin + ly * cos,
+        );
+
+      const threshold = 5;
+      // Right edge in local space is lx = +50; with threshold=5, +54.5 hits and +55.5 misses
+      expect(
+        hitElementItself({
+          point: rotateLocal(54.5, 0),
+          element: rect,
+          threshold,
+          elementsMap,
+        }),
+      ).toBe(true);
+      expect(
+        hitElementItself({
+          point: rotateLocal(55.5, 0),
+          element: rect,
+          threshold,
+          elementsMap,
+        }),
+      ).toBe(false);
+      // Far outside circumscribed radius (exercises fast rejection path)
+      expect(
+        hitElementItself({
+          point: pointFrom<GlobalPoint>(400, 400),
+          element: rect,
+          threshold,
+          elementsMap,
+        }),
+      ).toBe(false);
+
+      // Direct frameNameBound ±0.5px boundary check (exercises isPointInAxisAlignedBounds)
+      const frame = newFrameElement({
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 150,
+      });
+      const frameMap = arrayToMap([frame]);
+      const frameNameBound = { x: 100, y: 76, width: 80, height: 18 };
+      expect(
+        hitElementItself({
+          point: pointFrom<GlobalPoint>(184.5, 85),
+          element: frame,
+          threshold: 5,
+          elementsMap: frameMap,
+          frameNameBound,
+        }),
+      ).toBe(true);
+      expect(
+        hitElementItself({
+          point: pointFrom<GlobalPoint>(185.5, 85),
+          element: frame,
+          threshold: 5,
+          elementsMap: frameMap,
+          frameNameBound,
+        }),
+      ).toBe(false);
+
+      // Container-bound arrow label: moving arrow without bumping label version must NOT reuse cached hit
+      const arrowId = "cache-arrow-id";
+      const labelId = "cache-label-id";
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        boundElements: [{ id: labelId, type: "text" }],
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = arrowId;
+      const label = newTextElement({
+        x: 80,
+        y: -10,
+        width: 40,
+        height: 20,
+        text: "lbl",
+        containerId: arrowId,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = labelId;
+
+      const map1 = arrayToMap([arrow, label]);
+      const probe = pointFrom<GlobalPoint>(100, 0);
+      expect(
+        hitElementItself({
+          point: probe,
+          element: label,
+          threshold: 5,
+          elementsMap: map1,
+        }),
+      ).toBe(true);
+
+      // Move the arrow far away while keeping label.version & label.versionNonce unchanged
+      const movedArrow = {
+        ...arrow,
+        x: 500,
+        y: 500,
+        version: arrow.version + 1,
+      };
+      const map2 = arrayToMap([movedArrow, label]);
+      expect(
+        hitElementItself({
+          point: probe,
+          element: label,
+          threshold: 5,
+          elementsMap: map2,
+        }),
+      ).toBe(false);
     });
   });
 });

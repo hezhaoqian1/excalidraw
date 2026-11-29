@@ -33,7 +33,6 @@ import { isPathALoop } from "./utils";
 import {
   doBoundsIntersect,
   elementCenterPoint,
-  getCenterForBounds,
   getCubicBezierCurveBound,
   getDiamondPoints,
   getElementBounds,
@@ -134,6 +133,19 @@ const frameNameBoundsEqual = (
     a.width === b.width &&
     a.height === b.height);
 
+const isPointInAxisAlignedBounds = (
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+) =>
+  px <= Math.max(x1, x2) &&
+  px >= Math.min(x1, x2) &&
+  py <= Math.max(y1, y2) &&
+  py >= Math.min(y1, y2);
+
 export const hitElementItself = ({
   point,
   element,
@@ -149,19 +161,19 @@ export const hitElementItself = ({
   // Skipped for container-bound labels — their position can change without
   // their version being bumped (see ElementBounds.getBounds).
   if (
-    !isBoundToContainer(element) &&
     cachedPoint &&
     pointsEqual(point, cachedPoint) &&
-    (cachedHit ? cachedThreshold <= threshold : cachedThreshold >= threshold) &&
     overrideShouldTestInside === cachedOverrideShouldTestInside &&
-    frameNameBoundsEqual(frameNameBound, cachedFrameNameBound)
+    (cachedHit ? cachedThreshold <= threshold : cachedThreshold >= threshold)
   ) {
     const derefElement = cachedElement?.deref();
     if (
       derefElement &&
       derefElement.id === element.id &&
       derefElement.version === element.version &&
-      derefElement.versionNonce === element.versionNonce
+      derefElement.versionNonce === element.versionNonce &&
+      !isBoundToContainer(element) &&
+      frameNameBoundsEqual(frameNameBound, cachedFrameNameBound)
     ) {
       return cachedHit;
     }
@@ -169,13 +181,13 @@ export const hitElementItself = ({
 
   // Hit test against a frame's name
   const hitFrameName = frameNameBound
-    ? isPointWithinBounds(
-        pointFrom(frameNameBound.x - threshold, frameNameBound.y - threshold),
-        point,
-        pointFrom(
-          frameNameBound.x + frameNameBound.width + threshold,
-          frameNameBound.y + frameNameBound.height + threshold,
-        ),
+    ? isPointInAxisAlignedBounds(
+        point[0],
+        point[1],
+        frameNameBound.x - threshold,
+        frameNameBound.y - threshold,
+        frameNameBound.x + frameNameBound.width + threshold,
+        frameNameBound.y + frameNameBound.height + threshold,
       )
     : false;
 
@@ -235,16 +247,41 @@ const isPointInRotatedBounds = (
   angle: Radians,
   tolerance = 0,
 ) => {
-  const adjustedPoint =
-    angle === 0
-      ? point
-      : pointRotateRads(point, getCenterForBounds(bounds), -angle as Radians);
+  const x1 = bounds[0] - tolerance;
+  const y1 = bounds[1] - tolerance;
+  const x2 = bounds[2] + tolerance;
+  const y2 = bounds[3] + tolerance;
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
 
-  return isPointWithinBounds(
-    pointFrom(bounds[0] - tolerance, bounds[1] - tolerance),
-    adjustedPoint,
-    pointFrom(bounds[2] + tolerance, bounds[3] + tolerance),
-  );
+  let px = point[0];
+  let py = point[1];
+
+  if (angle) {
+    const cx = bounds[0] + (bounds[2] - bounds[0]) / 2;
+    const cy = bounds[1] + (bounds[3] - bounds[1]) / 2;
+    const dx = px - cx;
+    const dy = py - cy;
+    // Fast circumscribed-square rejection before computing trig.
+    // Rotation around (cx, cy) preserves Euclidean distance, so any rotated
+    // point landing inside [minX, maxX] x [minY, maxY] satisfies
+    // |dx|, |dy| <= hypot(hx, hy) <= hx + hy.
+    const hx = Math.max(Math.abs(minX - cx), Math.abs(maxX - cx));
+    const hy = Math.max(Math.abs(minY - cy), Math.abs(maxY - cy));
+    const maxRadius = hx + hy + 1e-6;
+    if (Math.abs(dx) > maxRadius || Math.abs(dy) > maxRadius) {
+      return false;
+    }
+
+    const cos = Math.cos(-angle);
+    const sin = Math.sin(-angle);
+    px = dx * cos - dy * sin + cx;
+    py = dx * sin + dy * cos + cy;
+  }
+
+  return px <= maxX && px >= minX && py <= maxY && py >= minY;
 };
 
 export const hitElementBoundingBox = (

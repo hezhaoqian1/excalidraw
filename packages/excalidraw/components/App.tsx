@@ -6487,36 +6487,57 @@ class App extends React.Component<AppProps, AppState> {
       includeLockedElements?: boolean;
     },
   ): NonDeleted<ExcalidrawElement>[] {
-    const iframeLikes: Ordered<NonDeleted<ExcalidrawIframeLikeElement>>[] = [];
+    const includeBoundTextElement = !!opts?.includeBoundTextElement;
+    const includeLockedElements = !!opts?.includeLockedElements;
+    const nonDeletedElements = this.scene.getNonDeletedElements();
+    const elementsMap = this.scene.getNonDeletedElementsMap();
+    const point = pointFrom<GlobalPoint>(x, y);
+    const baseThreshold = this.getBaseHitThreshold();
 
-    const elements = (
-      opts?.includeBoundTextElement && opts?.includeLockedElements
-        ? this.scene.getNonDeletedElements()
-        : this.scene
-            .getNonDeletedElements()
-            .filter(
-              (element) =>
-                (opts?.includeLockedElements || !element.locked) &&
-                (opts?.includeBoundTextElement ||
-                  !(isTextElement(element) && element.containerId)),
-            )
-    )
-      .filter((el) => this.hitElement(x, y, el))
-      .filter((element) => !this.isClippedByFrameAt(x, y, element))
-      .filter((el) => {
-        // The parameter elements comes ordered from lower z-index to higher.
-        // We want to preserve that order on the returned array.
-        // Exception being embeddables which should be on top of everything else in
-        // terms of hit testing.
-        if (isIframeLikeElement(el)) {
-          iframeLikes.push(el);
-          return false;
+    const result: Ordered<NonDeletedExcalidrawElement>[] = [];
+    let iframeLikes: Ordered<NonDeleted<ExcalidrawIframeLikeElement>>[] | null =
+      null;
+
+    for (let i = 0; i < nonDeletedElements.length; i++) {
+      const element = nonDeletedElements[i];
+      if (
+        (!includeLockedElements && element.locked) ||
+        (!includeBoundTextElement &&
+          isTextElement(element) &&
+          element.containerId)
+      ) {
+        continue;
+      }
+
+      if (
+        !this.hitElementAt(x, y, point, element, elementsMap, baseThreshold) ||
+        this.isClippedByFrameAt(x, y, element)
+      ) {
+        continue;
+      }
+
+      // The parameter elements comes ordered from lower z-index to higher.
+      // We want to preserve that order on the returned array.
+      // Exception being embeddables which should be on top of everything else in
+      // terms of hit testing.
+      if (isIframeLikeElement(element)) {
+        if (!iframeLikes) {
+          iframeLikes = [element];
+        } else {
+          iframeLikes.push(element);
         }
-        return true;
-      })
-      .concat(iframeLikes) as NonDeleted<ExcalidrawElement>[];
+      } else {
+        result.push(element);
+      }
+    }
 
-    return elements;
+    if (iframeLikes) {
+      for (let i = 0; i < iframeLikes.length; i++) {
+        result.push(iframeLikes[i]);
+      }
+    }
+
+    return result as NonDeleted<ExcalidrawElement>[];
   }
 
   /**
@@ -6545,22 +6566,93 @@ class App extends React.Component<AppProps, AppState> {
     );
   }
 
-  getElementHitThreshold(element: ExcalidrawElement) {
-    return Math.max(
-      element.strokeWidth / 2 + 0.1,
-      // NOTE: Here be dragons. Do not go under the 0.63 multiplier unless you're
-      // willing to test extensively. The hit testing starts to become unreliable
-      // due to FP imprecision under 0.63 in high zoom levels.
-      0.85 * (DEFAULT_COLLISION_THRESHOLD / this.state.zoom.value),
-    );
+  private getBaseHitThreshold() {
+    // NOTE: Here be dragons. Do not go under the 0.63 multiplier unless you're
+    // willing to test extensively. The hit testing starts to become unreliable
+    // due to FP imprecision under 0.63 in high zoom levels.
+    return 0.85 * (DEFAULT_COLLISION_THRESHOLD / this.state.zoom.value);
   }
 
-  hitElement(
+  getElementHitThreshold(element: ExcalidrawElement) {
+    return Math.max(element.strokeWidth / 2 + 0.1, this.getBaseHitThreshold());
+  }
+
+  /**
+   * Conservative, allocation-free AABB pre-reject for simple elements whose
+   * unrotated bounds are strictly defined by `[x, y, x + width, y + height]`.
+   * Always returns `true` for frames (external title), linear/freedraw
+   * elements, bound text containers/labels, selected elements, and any other
+   * type that may hit outside its raw rect.
+   */
+  private canPossiblyHitElement(
     x: number,
     y: number,
     element: NonDeletedExcalidrawElement,
+    threshold: number,
+  ) {
+    if (this.state.selectedElementIds[element.id]) {
+      return true;
+    }
+
+    if (
+      element.type !== "rectangle" &&
+      element.type !== "diamond" &&
+      element.type !== "ellipse" &&
+      element.type !== "image" &&
+      element.type !== "embeddable" &&
+      element.type !== "iframe" &&
+      !(element.type === "text" && !element.containerId)
+    ) {
+      return true;
+    }
+
+    if (element.boundElements && element.boundElements.length > 0) {
+      for (let i = 0; i < element.boundElements.length; i++) {
+        if (element.boundElements[i].type === "text") {
+          return true;
+        }
+      }
+    }
+
+    if (element.angle === 0) {
+      const x1 = element.x;
+      const x2 = x1 + element.width;
+      const y1 = element.y;
+      const y2 = y1 + element.height;
+      const minX = x1 < x2 ? x1 : x2;
+      const maxX = x1 < x2 ? x2 : x1;
+      const minY = y1 < y2 ? y1 : y2;
+      const maxY = y1 < y2 ? y2 : y1;
+      const pad = threshold + 1e-3;
+      return (
+        x >= minX - pad && x <= maxX + pad && y >= minY - pad && y <= maxY + pad
+      );
+    }
+
+    const cx = element.x + element.width * 0.5;
+    const cy = element.y + element.height * 0.5;
+    const halfSpan =
+      (Math.abs(element.width) + Math.abs(element.height)) * 0.5 +
+      2 * threshold +
+      1e-3;
+    return Math.abs(x - cx) <= halfSpan && Math.abs(y - cy) <= halfSpan;
+  }
+
+  private hitElementAt(
+    x: number,
+    y: number,
+    point: GlobalPoint,
+    element: NonDeletedExcalidrawElement,
+    elementsMap: NonDeletedSceneElementsMap,
+    baseThreshold: number,
     considerBoundingBox = true,
   ) {
+    const threshold = Math.max(element.strokeWidth / 2 + 0.1, baseThreshold);
+
+    if (!this.canPossiblyHitElement(x, y, element, threshold)) {
+      return false;
+    }
+
     // if the element is selected, then hit test is done against its bounding box
     if (
       considerBoundingBox &&
@@ -6569,37 +6661,45 @@ class App extends React.Component<AppProps, AppState> {
     ) {
       // if hitting the bounding box, return early
       // but if not, we should check for other cases as well (e.g. frame name)
-      if (
-        hitElementBoundingBox(
-          pointFrom(x, y),
-          element,
-          this.scene.getNonDeletedElementsMap(),
-          this.getElementHitThreshold(element),
-        )
-      ) {
+      if (hitElementBoundingBox(point, element, elementsMap, threshold)) {
         return true;
       }
     }
 
     // take bound text element into consideration for hit collision as well
-    const hitBoundTextOfElement = hitElementBoundText(
-      pointFrom(x, y),
-      element,
-      this.scene.getNonDeletedElementsMap(),
-    );
-    if (hitBoundTextOfElement) {
+    if (
+      element.boundElements?.length &&
+      hitElementBoundText(point, element, elementsMap)
+    ) {
       return true;
     }
 
     return hitElementItself({
-      point: pointFrom(x, y),
+      point,
       element,
-      threshold: this.getElementHitThreshold(element),
-      elementsMap: this.scene.getNonDeletedElementsMap(),
+      threshold,
+      elementsMap,
       frameNameBound: isFrameLikeElement(element)
         ? this.frameNameBoundsCache.get(element)
         : null,
     });
+  }
+
+  hitElement(
+    x: number,
+    y: number,
+    element: NonDeletedExcalidrawElement,
+    considerBoundingBox = true,
+  ) {
+    return this.hitElementAt(
+      x,
+      y,
+      pointFrom<GlobalPoint>(x, y),
+      element,
+      this.scene.getNonDeletedElementsMap(),
+      this.getBaseHitThreshold(),
+      considerBoundingBox,
+    );
   }
 
   private startImageCropping = (image: ExcalidrawImageElement) => {
@@ -7150,26 +7250,84 @@ class App extends React.Component<AppProps, AppState> {
     },
   ) => {
     const elementsMap = this.scene.getNonDeletedElementsMap();
-    const framesUnderCursor = this.scene
-      .getNonDeletedFramesLikes()
-      .filter(
-        (frame) =>
-          !frame.locked && isCursorInFrame(sceneCoords, frame, elementsMap),
-      );
+    const nonDeletedFrames = this.scene.getNonDeletedFramesLikes();
+    let framesUnderCursor: NonDeleted<ExcalidrawFrameLikeElement>[] | null =
+      null;
+    let topLayerFrame: NonDeleted<ExcalidrawFrameLikeElement> | null = null;
 
-    if (!framesUnderCursor.length) {
+    for (let i = 0; i < nonDeletedFrames.length; i++) {
+      const frame = nonDeletedFrames[i];
+      if (!frame.locked && isCursorInFrame(sceneCoords, frame, elementsMap)) {
+        if (!topLayerFrame) {
+          topLayerFrame = frame;
+        } else {
+          if (!framesUnderCursor) {
+            framesUnderCursor = [topLayerFrame, frame];
+          } else {
+            framesUnderCursor.push(frame);
+          }
+          topLayerFrame = frame;
+        }
+      }
+    }
+
+    if (!topLayerFrame) {
       return null;
     }
 
-    const topLayerFrame = framesUnderCursor.at(-1)!;
+    const { x, y } = sceneCoords;
+    const excludeElementIds = opts?.excludeElementIds;
+    const point = pointFrom<GlobalPoint>(x, y);
+    const baseThreshold = this.getBaseHitThreshold();
 
-    const hitElement = this.getElementsAtPosition(
-      sceneCoords.x,
-      sceneCoords.y,
-      {
-        includeLockedElements: true,
-      },
-    ).findLast((element) => !opts?.excludeElementIds?.[element.id]);
+    let hitElement: NonDeletedExcalidrawElement | null = null;
+    let hitElementIsIframe = false;
+
+    // Pass 1: iframe-like elements sit above non-iframe elements in
+    // `getElementsAtPosition` hit-testing order regardless of scene index,
+    // so check non-deleted iframeLikes in reverse z-order first.
+    const iframeLikes = this.scene.getNonDeletedIframeLikes();
+    for (let i = iframeLikes.length - 1; i >= 0; i--) {
+      const el = iframeLikes[i];
+      if (excludeElementIds?.[el.id]) {
+        continue;
+      }
+      if (
+        this.hitElementAt(x, y, point, el, elementsMap, baseThreshold) &&
+        !this.isClippedByFrameAt(x, y, el)
+      ) {
+        hitElement = el;
+        hitElementIsIframe = true;
+        break;
+      }
+    }
+
+    // Pass 2: if no iframe-like element was hit, scan non-iframe elements
+    // strictly above `topLayerFrame` from top z-index downwards. Any non-iframe
+    // hit at or below `topLayerFrame` (or no hit at all) returns `topLayerFrame`.
+    if (!hitElement) {
+      const nonDeletedElements = this.scene.getNonDeletedElements();
+      for (let i = nonDeletedElements.length - 1; i >= 0; i--) {
+        const el = nonDeletedElements[i];
+        if (el === topLayerFrame) {
+          return topLayerFrame;
+        }
+        if (
+          excludeElementIds?.[el.id] ||
+          isIframeLikeElement(el) ||
+          (isTextElement(el) && el.containerId)
+        ) {
+          continue;
+        }
+        if (
+          this.hitElementAt(x, y, point, el, elementsMap, baseThreshold) &&
+          !this.isClippedByFrameAt(x, y, el)
+        ) {
+          hitElement = el;
+          break;
+        }
+      }
+    }
 
     if (hitElement) {
       if (
@@ -7181,32 +7339,45 @@ class App extends React.Component<AppProps, AppState> {
         return topLayerFrame;
       }
 
-      const hitElementIndex = this.scene.getElementIndex(hitElement.id);
-      const topLayerFrameIndex = this.scene.getElementIndex(topLayerFrame.id);
+      if (hitElementIsIframe) {
+        const hitElementIndex = this.scene.getElementIndex(hitElement.id);
+        const topLayerFrameIndex = this.scene.getElementIndex(topLayerFrame.id);
 
-      if (
-        hitElementIndex !== -1 &&
-        topLayerFrameIndex !== -1 &&
-        hitElementIndex <= topLayerFrameIndex
-      ) {
-        return topLayerFrame;
+        if (
+          hitElementIndex !== -1 &&
+          topLayerFrameIndex !== -1 &&
+          hitElementIndex <= topLayerFrameIndex
+        ) {
+          return topLayerFrame;
+        }
       }
+
+      const findFrameUnderCursor = (
+        frameId: ExcalidrawElement["frameId"] | undefined,
+      ) => {
+        if (!frameId) {
+          return null;
+        }
+        if (!framesUnderCursor) {
+          return topLayerFrame.id === frameId ? topLayerFrame : null;
+        }
+        for (let i = 0; i < framesUnderCursor.length; i++) {
+          if (framesUnderCursor[i].id === frameId) {
+            return framesUnderCursor[i];
+          }
+        }
+        return null;
+      };
 
       // to support a case of dragging a pre-existing frame child underneath
       // a non-frame element covering the cursor
-      const currentFrame = opts?.currentFrameId
-        ? framesUnderCursor.find((frame) => frame.id === opts.currentFrameId) ??
-          null
-        : null;
+      const currentFrame = findFrameUnderCursor(opts?.currentFrameId);
 
       if (currentFrame) {
         return currentFrame;
       }
 
-      return hitElement.frameId
-        ? framesUnderCursor.find((frame) => frame.id === hitElement.frameId) ??
-            null
-        : null;
+      return findFrameUnderCursor(hitElement.frameId);
     }
 
     return topLayerFrame;
