@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 18:30 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
+> Updated: `2026-11-29 19:01 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#41`)
+## 1. Latest Landed Commits (`#20` -> `#42`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -48,8 +48,10 @@
 | `a3fa949` (`#40` **`[P1]` Finding 8 — 2-Pass `dragSelectedElements`, Deduplicated Bound Arrows & Single `scene.triggerUpdate()`**) | Split `dragElements.ts:dragSelectedElements` into Pass 1 (translate all selected/frame elements & bound text + unbind moved arrows with `{ informMutation: false }`) and Pass 2 (`updateBoundElements` with `informMutation: false` + shared `updatedArrowIds` dedup Set, then `moveFrameArrows` with `informMutation: false`), aggregating `didMutate` from all 4 paths into a single `scene.triggerUpdate()`; plumbed optional `informMutation` (default `true`) through `binding.ts`, `linearElementEditor.ts`, `textElement.ts`, and `stickyNote.ts` while preserving 7-arg `handleBindTextResize` spy contract; added 3 regression tests in `renderCacheAndBindingUndo.fuzz.test.ts` (`16/16`, 0 new files) proving single atomic `triggerUpdate`, zero torn observer state, byte-exact oracle parity, crossover `fixedSegments` elbow preservation, and no-op / zero-offset unbind semantics | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 8 suites **`222/222` PASS** incl. `renderCacheAndBindingUndo.fuzz.test.ts` `16/16`, `dragElements.test.ts` `7/7`, `binding.test.tsx` `33/33`, `linearElementEditor.test.tsx` `59/59`, `elbowAndBinding.fuzz.test.ts` `14/14`, `largeCanvas.perf.test.ts` `8/8`, `stickyNote.test.ts` `48/48`, `stickyNotes.test.tsx` `37/37`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 | `20d0474` | Recorded `#40` (`a3fa949`) 2-pass batched `dragSelectedElements` fix in `HOURLY_BRIEF.md` | Local |
 | `61dfcce` (`#41` **`[P1]` `rotateMultipleElements` 2-Pass Bound-Arrow Fix, Deduplication & Single `scene.triggerUpdate()`**) | Refactored `resizeElements.ts:rotateMultipleElements` into Pass 1 (rotate non-frame/non-elbow elements & container bound text + unbind selected arrows with unselected targets, all `informMutation: false`) and Pass 2A/2B (re-route `selectedElbowArrows` against final rotated targets via `getArrowLocalFixedPoints` + rewrap elbow labels, then `updateBoundElements` with shared `updatedArrowIds` dedup Set & `informMutation: false`), emitting a single `if (didMutate) { scene.triggerUpdate(); }`; added 3 regression tests in `rotatedBoundsAndSelection.fuzz.test.ts` (`14/14`, 0 new files) proving z-order invariance across `[elbow, boxA, boxB]`/`[boxA, elbow, boxB]`/`[boxA, boxB, elbow]`, pre-route unbinding, single atomic `triggerUpdate`, deduplicated unselected simple/`fixedSegments`-elbow arrows matching 2-pass oracle, and frame-only 0-trigger suppression | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`120/120` PASS** incl. `rotatedBoundsAndSelection.fuzz.test.ts` `14/14`, `binding.test.tsx` `33/33`, `elbowAndBinding.fuzz.test.ts` `14/14`, `linearElementEditor.test.tsx` `59/59`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
+| `9c33194` | Recorded `#41` (`61dfcce`) 2-pass `rotateMultipleElements` fix in `HOURLY_BRIEF.md` | Local |
+| `d5bf338` (`#42` **`[P1]` Finding 4 — `ElementBounds`, `BoundTextPositionCache`, `LinearElementPathMetricsCache` & `ElementShapesCache` Invalidation Hardening**) | Replaced truthy `version`-only checks in `bounds.ts:ElementBounds` with primitive-only `ElementBoundsCacheEntry` (`version`, `versionNonce`, `x/y/width/height/angle/roundness/points` + bound-text snapshot for `isLinearElement`), fixed `version === 0` caching, and skipped WeakMap read/write for `isBoundToContainer`; upgraded `linearElementEditor.ts:BoundTextPositionCache` to 2-level WeakMap `(element, boundTextElement)` & hardened `LinearElementPathMetricsCache` + `utils.ts:ElementShapesCache` with `versionNonce` + geometry keys (zero GC leaks); added 3 regression tests in `rotatedBoundsAndSelection.fuzz.test.ts` (`17/17`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`146/146` PASS** incl. `rotatedBoundsAndSelection.fuzz.test.ts` `17/17`, `cullingAndSnapping.edge.test.ts` `46/46`, `renderCacheAndBindingUndo.fuzz.test.ts` `16/16`, `linearElementEditor.test.tsx` `59/59`, `largeCanvas.perf.test.ts` `8/8`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (38 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (40 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -89,6 +91,5 @@
 
 ## 3. Next Single-Shot Priorities (`[P1]` Correctness Queue, 1 Atomic Commit Each)
 
-1. **`#42` `[P1]` Finding 4 — `versionNonce` / `version === 0` / Bound-Text Cache Invalidation** (`bounds.ts`, `linearElementEditor.ts`, `utils.ts`).
-2. **`#43` `[P1]` Mid-Gesture Undo/Redo Guards** (`actionHistory.tsx:31-43`): block `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
-3. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) + `:16573` regression check -> Multiplayer `reconcile.ts` (`C1–C6`).
+1. **`#43` `[P1]` Mid-Gesture Undo/Redo Guards** (`actionHistory.tsx:31-43`): block `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
+2. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) + `:16573` regression check -> Multiplayer `reconcile.ts` (`C1–C6`).
