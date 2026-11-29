@@ -117,8 +117,11 @@ export const dragSelectedElements = (
   );
   const frameArrowIds = getFrameArrowIdsToReattach(elementsToUpdateArray);
   const elementsMap = scene.getNonDeletedElementsMap();
+  const nonArrowElementsToUpdate: NonDeletedExcalidrawElement[] = [];
   let didMutate = false;
 
+  // Pass 1: translate all selected/frame elements (except frame arrows to
+  // reattach) and unbind dragged arrows whose targets are not moving.
   elementsToUpdate.forEach((element) => {
     if (frameArrowIds.has(element.id)) {
       // moved with their frame once the rest has (below)
@@ -145,10 +148,7 @@ export const dragSelectedElements = (
           didMutate = true;
         }
       }
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elementsToUpdateArray,
-        renderEnvironment,
-      });
+      nonArrowElementsToUpdate.push(element);
     } else if (
       // NOTE: Add a little initial drag to the arrow dragging when the arrow
       // is the single element being dragged to avoid accidentally unbinding
@@ -176,19 +176,59 @@ export const dragSelectedElements = (
         // the arrow outside a filled shape suddenly forcing the arrow start
         // and end point to jump "outside" the shape.
         if (shouldUnbindStart) {
-          unbindBindingElement(element, "start", scene);
+          const unboundId = unbindBindingElement(element, "start", scene, {
+            informMutation: false,
+          });
+          if (
+            unboundId !== null &&
+            (scene.getElement(element.id) !== null ||
+              scene.getElement(unboundId) !== null)
+          ) {
+            didMutate = true;
+          }
         }
         if (shouldUnbindEnd) {
-          unbindBindingElement(element, "end", scene);
+          const unboundId = unbindBindingElement(element, "end", scene, {
+            informMutation: false,
+          });
+          if (
+            unboundId !== null &&
+            (scene.getElement(element.id) !== null ||
+              scene.getElement(unboundId) !== null)
+          ) {
+            didMutate = true;
+          }
         }
       }
     }
   });
 
-  moveFrameArrows(frameArrowIds, adjustedOffset, scene, {
-    originalElements: pointerDownState.originalElements,
-    renderEnvironment,
-  });
+  // Pass 2: update bound arrows and frame arrows now that every moved element
+  // has its final Pass 1 coordinates, deduplicating shared arrows and keeping
+  // all mutations batched under a single scene.triggerUpdate().
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (const element of nonArrowElementsToUpdate) {
+    if (
+      updateBoundElements(element, scene, {
+        simultaneouslyUpdated: elementsToUpdateArray,
+        renderEnvironment,
+        informMutation: false,
+        updatedArrowIds,
+      })
+    ) {
+      didMutate = true;
+    }
+  }
+
+  if (
+    moveFrameArrows(frameArrowIds, adjustedOffset, scene, {
+      originalElements: pointerDownState.originalElements,
+      renderEnvironment,
+      informMutation: false,
+    })
+  ) {
+    didMutate = true;
+  }
 
   if (didMutate) {
     scene.triggerUpdate();
@@ -250,7 +290,9 @@ const updateElementCoords = (
       isDragging: false,
     },
   );
-  return element.version !== prevVersion;
+  return (
+    scene.getElement(element.id) !== null && element.version !== prevVersion
+  );
 };
 
 export const getDragOffsetXY = (

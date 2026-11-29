@@ -169,6 +169,7 @@ export const handleBindTextResize = (
   shouldResizeFromCenter = false,
   flipByY = false,
   renderEnvironment?: RenderEnvironment,
+  informMutation = true,
 ) => {
   if (isStickyNoteElement(container)) {
     // resize callers pass their intents to `updateStickyNoteLayout` directly
@@ -176,6 +177,7 @@ export const handleBindTextResize = (
     updateStickyNoteLayout(container, scene, {
       bindings: false,
       renderEnvironment,
+      informMutation,
     });
     return;
   }
@@ -232,18 +234,22 @@ export const handleBindTextResize = (
           transformHandleType === "ne" ||
           transformHandleType === "nw") !== flipByY;
 
-      scene.mutateElement(container, {
-        height: containerHeight,
-        ...getPositionAfterHeightChange(
-          container,
-          containerHeight,
-          shouldResizeFromCenter
-            ? "center"
-            : shouldResizeFromTop
-            ? "bottom"
-            : "top",
-        ),
-      });
+      scene.mutateElement(
+        container,
+        {
+          height: containerHeight,
+          ...getPositionAfterHeightChange(
+            container,
+            containerHeight,
+            shouldResizeFromCenter
+              ? "center"
+              : shouldResizeFromTop
+              ? "bottom"
+              : "top",
+          ),
+        },
+        { informMutation, isDragging: false },
+      );
     }
 
     if (!isArrowElement(container) && nextWidth > maxWidth) {
@@ -251,19 +257,28 @@ export const handleBindTextResize = (
         nextWidth,
         container.type,
       );
-      scene.mutateElement(container, { width: containerWidth });
+      scene.mutateElement(
+        container,
+        { width: containerWidth },
+        { informMutation, isDragging: false },
+      );
     }
 
-    scene.mutateElement(textElement, {
-      text,
-      width: nextWidth,
-      height: nextHeight,
-    });
+    scene.mutateElement(
+      textElement,
+      {
+        text,
+        width: nextWidth,
+        height: nextHeight,
+      },
+      { informMutation, isDragging: false },
+    );
 
     if (!isArrowElement(container)) {
       scene.mutateElement(
         textElement,
         computeBoundTextPosition(container, textElement, elementsMap),
+        { informMutation, isDragging: false },
       );
     }
   }

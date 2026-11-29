@@ -848,6 +848,7 @@ export const updateStickyNoteLayout = (
   {
     text,
     bindings,
+    informMutation = true,
     ...layoutOpts
   }: StickyNoteLayoutOpts & {
     /** the label to lay out when it is an uncommitted clone (font actions clone before install) */
@@ -855,6 +856,7 @@ export const updateStickyNoteLayout = (
     bindings?:
       | { simultaneouslyUpdated?: readonly NonDeletedExcalidrawElement[] }
       | false;
+    informMutation?: boolean;
   } = {},
 ): StickyNoteLayout => {
   const elementsMap = scene.getNonDeletedElementsMap();
@@ -862,14 +864,21 @@ export const updateStickyNoteLayout = (
     text === undefined ? getBoundTextElement(container, elementsMap) : text;
   const layout = getStickyNoteLayout(container, textElement, layoutOpts);
 
-  scene.mutateElement(container, layout.container);
+  scene.mutateElement(container, layout.container, {
+    informMutation,
+    isDragging: false,
+  });
   if (textElement && layout.text) {
-    scene.mutateElement(textElement, layout.text);
+    scene.mutateElement(textElement, layout.text, {
+      informMutation,
+      isDragging: false,
+    });
   }
   if (bindings !== false && !container.isDeleted) {
     updateBoundElements(container as NonDeletedExcalidrawElement, scene, {
       ...bindings,
       renderEnvironment: layoutOpts.renderEnvironment,
+      informMutation,
     });
   }
 

@@ -1284,6 +1284,7 @@ export const unbindBindingElement = (
   arrow: ExcalidrawArrowElement,
   startOrEnd: "start" | "end",
   scene: Scene,
+  options?: { informMutation?: boolean },
 ): ExcalidrawBindableElement["id"] | null => {
   const field = startOrEnd === "start" ? "startBinding" : "endBinding";
   const binding = arrow[field];
@@ -1292,6 +1293,7 @@ export const unbindBindingElement = (
     return null;
   }
 
+  const informMutation = options?.informMutation ?? true;
   const oppositeBinding =
     arrow[startOrEnd === "start" ? "endBinding" : "startBinding"];
   if (!oppositeBinding || oppositeBinding.elementId !== binding.elementId) {
@@ -1303,15 +1305,23 @@ export const unbindBindingElement = (
       | NonDeleted<ExcalidrawBindableElement>
       | undefined;
     if (boundElement) {
-      scene.mutateElement(boundElement, {
-        boundElements: boundElement.boundElements?.filter(
-          (element) => element.id !== arrow.id,
-        ),
-      });
+      scene.mutateElement(
+        boundElement,
+        {
+          boundElements: boundElement.boundElements?.filter(
+            (element) => element.id !== arrow.id,
+          ),
+        },
+        { informMutation, isDragging: false },
+      );
     }
   }
 
-  scene.mutateElement(arrow, { [field]: null });
+  scene.mutateElement(
+    arrow,
+    { [field]: null },
+    { informMutation, isDragging: false },
+  );
 
   return binding.elementId;
 };
@@ -1435,7 +1445,8 @@ export const updateBoundArrow = (
    * start), rather than only at its ends
    */
   boundElementMoved = true,
-) => {
+  informMutation = true,
+): boolean => {
   const startBindingElement = arrow.startBinding
     ? elementsMap.get(arrow.startBinding.elementId)
     : null;
@@ -1445,6 +1456,8 @@ export const updateBoundArrow = (
       ? startBindingElement
       : elementsMap.get(arrow.endBinding.elementId)
     : null;
+
+  const prevArrowVersion = arrow.version;
 
   LinearElementEditor.movePoints(
     arrow,
@@ -1456,10 +1469,23 @@ export const updateBoundArrow = (
         boundElementMoved &&
         !!startBindingElement &&
         startBindingElement?.id === endBindingElement?.id,
+      informMutation,
     },
   );
 
-  updateArrowLabel(arrow, scene, elementsMap, renderEnvironment);
+  const didMutateLabel = updateArrowLabel(
+    arrow,
+    scene,
+    elementsMap,
+    renderEnvironment,
+    informMutation,
+  );
+
+  return (
+    (scene.getElement(arrow.id) !== null &&
+      arrow.version !== prevArrowVersion) ||
+    didMutateLabel
+  );
 };
 
 /**
@@ -1509,19 +1535,39 @@ const updateArrowLabel = (
   scene: Scene,
   elementsMap: ElementsMap,
   renderEnvironment?: RenderEnvironment,
-) => {
+  informMutation = true,
+): boolean => {
   const boundText = getBoundTextElement(arrow, elementsMap);
   if (boundText && !boundText.isDeleted) {
-    handleBindTextResize(
-      arrow,
-      scene,
-      false,
-      false,
-      false,
-      false,
-      renderEnvironment,
+    const prevVersion = boundText.version;
+    if (informMutation) {
+      handleBindTextResize(
+        arrow,
+        scene,
+        false,
+        false,
+        false,
+        false,
+        renderEnvironment,
+      );
+    } else {
+      handleBindTextResize(
+        arrow,
+        scene,
+        false,
+        false,
+        false,
+        false,
+        renderEnvironment,
+        false,
+      );
+    }
+    return (
+      scene.getElement(boundText.id) !== null &&
+      boundText.version !== prevVersion
     );
   }
+  return false;
 };
 
 /** Whether `arrow` is bound to an element not in `elementIds`. */
@@ -1573,14 +1619,18 @@ export const moveFrameArrows = (
     originalElements?: ElementsMap;
     /** measures the arrows' labels */
     renderEnvironment?: RenderEnvironment;
+    informMutation?: boolean;
   },
-) => {
+): boolean => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const informMutation = opts?.informMutation ?? true;
+  let didMutate = false;
   for (const id of arrowIds) {
     const arrow = elementsMap.get(id);
     if (!isArrowElement(arrow)) {
       continue;
     }
+    const prevArrowVersion = arrow.version;
     const original =
       (opts?.originalElements?.get(id) as typeof arrow | undefined) ?? arrow;
     // its points too, as putting its ends on what they're bound to (which
@@ -1590,17 +1640,22 @@ export const moveFrameArrows = (
       y: original.y + offset.y,
       points: original.points,
     };
+    let didMutateChild = false;
     if (isElbowArrow(arrow)) {
       if (isElbowArrow(original) && original.fixedSegments?.length) {
         // routing it keeps its fixed segments, as placed relative to its
         // route where it is, so first put its route where it was, moved (which
         // doesn't route it, its fixed segments being given)
-        scene.mutateElement(arrow, {
-          ...moved,
-          fixedSegments: original.fixedSegments,
-          startIsSpecial: original.startIsSpecial,
-          endIsSpecial: original.endIsSpecial,
-        });
+        scene.mutateElement(
+          arrow,
+          {
+            ...moved,
+            fixedSegments: original.fixedSegments,
+            startIsSpecial: original.startIsSpecial,
+            endIsSpecial: original.endIsSpecial,
+          },
+          { informMutation, isDragging: false },
+        );
       }
       // updating its points routes it, so route it once, with its bound ends
       // already on what they're bound to (where its route heads off)
@@ -1610,11 +1665,21 @@ export const moveFrameArrows = (
           points[index] = point;
         },
       );
-      scene.mutateElement(arrow, { ...moved, points });
-      updateArrowLabel(arrow, scene, elementsMap, opts?.renderEnvironment);
+      scene.mutateElement(
+        arrow,
+        { ...moved, points },
+        { informMutation, isDragging: false },
+      );
+      didMutateChild = updateArrowLabel(
+        arrow,
+        scene,
+        elementsMap,
+        opts?.renderEnvironment,
+        informMutation,
+      );
     } else {
-      scene.mutateElement(arrow, moved);
-      updateBoundArrow(
+      scene.mutateElement(arrow, moved, { informMutation, isDragging: false });
+      didMutateChild = updateBoundArrow(
         arrow,
         scene,
         elementsMap,
@@ -1622,9 +1687,18 @@ export const moveFrameArrows = (
         // it moved, not what it's bound to: an arrow bound to one element at
         // both ends thus keeps its midpoints moved with the frame too
         false,
+        informMutation,
       );
     }
+    if (
+      didMutateChild ||
+      (scene.getElement(arrow.id) !== null &&
+        arrow.version !== prevArrowVersion)
+    ) {
+      didMutate = true;
+    }
   }
+  return didMutate;
 };
 
 // Supports translating, rotating and scaling `changedElement` with bound
@@ -1638,16 +1712,22 @@ export const updateBoundElements = (
     changedElements?: Map<string, ExcalidrawElement>;
     /** measures the labels of the arrows it updates (the host's, in the editor) */
     renderEnvironment?: RenderEnvironment;
+    informMutation?: boolean;
+    /** deduplicates arrows shared across multiple updated elements in a batch */
+    updatedArrowIds?: Set<ExcalidrawElement["id"]>;
   },
-) => {
+): boolean => {
   if (!isBindableElement(changedElement)) {
-    return;
+    return false;
   }
 
   const { simultaneouslyUpdated } = options ?? {};
   const simultaneouslyUpdatedElementIds = getSimultaneouslyUpdatedElementIds(
     simultaneouslyUpdated,
   );
+  const informMutation = options?.informMutation ?? true;
+  const updatedArrowIds = options?.updatedArrowIds;
+  let didMutate = false;
 
   let elementsMap: ElementsMap = scene.getNonDeletedElementsMap();
   if (options?.changedElements) {
@@ -1683,10 +1763,27 @@ export const updateBoundElements = (
       return;
     }
 
-    updateBoundArrow(element, scene, elementsMap, options?.renderEnvironment);
+    if (updatedArrowIds?.has(element.id)) {
+      return;
+    }
+    updatedArrowIds?.add(element.id);
+
+    if (
+      updateBoundArrow(
+        element,
+        scene,
+        elementsMap,
+        options?.renderEnvironment,
+        true,
+        informMutation,
+      )
+    ) {
+      didMutate = true;
+    }
   };
 
   boundElementsVisitor(elementsMap, changedElement, visitor);
+  return didMutate;
 };
 
 const updateArrowBindings = (

@@ -19,16 +19,24 @@ import type {
 import type {
   ElementRenderOverrides,
   NormalizedZoomValue,
+  PointerDownState,
   StaticCanvasAppState,
 } from "@excalidraw/excalidraw/types";
 
 import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import { Scene } from "../../src/Scene";
-import { BindableElement, updateBoundElements } from "../../src/binding";
+import {
+  BindableElement,
+  moveFrameArrows,
+  unbindBindingElement,
+  updateBoundArrow,
+  updateBoundElements,
+} from "../../src/binding";
 import { getElementAbsoluteCoords } from "../../src/bounds";
 import { isPointInElement } from "../../src/collision";
 import { ElementsDelta } from "../../src/delta";
+import { dragSelectedElements } from "../../src/dragElements";
 import { updateElbowArrowPoints } from "../../src/elbowArrow";
 import { syncInvalidIndices } from "../../src/fractionalIndex";
 import { LinearElementEditor } from "../../src/linearElementEditor";
@@ -2340,6 +2348,584 @@ describe("Round 4: Render Cache, Binding Undo/Redo Symmetry & Analytical Collisi
           }
         }
       }
+    });
+  });
+
+  describe("4. 2-Pass dragSelectedElements & Single scene.triggerUpdate() Batching (dragElements.ts)", () => {
+    const createPointerDownState = (scene: Scene): PointerDownState =>
+      ({
+        originalElements: new Map(
+          scene.getNonDeletedElements().map((el) => [
+            el.id,
+            {
+              ...el,
+              ...(isArrowElement(el)
+                ? {
+                    points: el.points.map((pt) =>
+                      pointFrom<LocalPoint>(pt[0], pt[1]),
+                    ),
+                  }
+                : {}),
+              ...(isElbowArrow(el) && el.fixedSegments
+                ? {
+                    fixedSegments: el.fixedSegments.map((seg) => ({
+                      ...seg,
+                      start: pointFrom<LocalPoint>(seg.start[0], seg.start[1]),
+                      end: pointFrom<LocalPoint>(seg.end[0], seg.end[1]),
+                    })),
+                  }
+                : {}),
+            },
+          ]),
+        ),
+      } as PointerDownState);
+
+    const buildMultiDragFixture = () => {
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 200,
+        name: "DragFrame",
+        seed: 4101,
+        version: 1,
+        versionNonce: 4101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = "drag-frame";
+
+      const childRect = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 30,
+        width: 100,
+        height: 60,
+        frameId: frame.id,
+        boundElements: [{ id: "drag-child-label", type: "text" }],
+        seed: 4102,
+        version: 1,
+        versionNonce: 4102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      childRect.id = "drag-child-rect";
+
+      const childLabel = newTextElement({
+        x: 35,
+        y: 50,
+        text: "Child",
+        originalText: "Child",
+        containerId: childRect.id,
+        frameId: frame.id,
+        seed: 4103,
+        version: 1,
+        versionNonce: 4103,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      childLabel.id = "drag-child-label";
+
+      const outsideAnchor = newElement({
+        type: "rectangle",
+        x: 700,
+        y: 40,
+        width: 120,
+        height: 80,
+        boundElements: [
+          { id: "drag-frame-arrow", type: "arrow" },
+          { id: "drag-unbound-arrow", type: "arrow" },
+        ],
+        seed: 4104,
+        version: 1,
+        versionNonce: 4104,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      outsideAnchor.id = "drag-outside-anchor";
+
+      const frameArrow = newArrowElement({
+        type: "arrow",
+        x: 140,
+        y: 80,
+        width: 560,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(560, 0)],
+        frameId: frame.id,
+        boundElements: [{ id: "drag-frame-arrow-label", type: "text" }],
+        elbowed: false,
+        seed: 4105,
+        version: 1,
+        versionNonce: 4105,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      frameArrow.id = "drag-frame-arrow";
+      frameArrow.endBinding = {
+        elementId: outsideAnchor.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const frameArrowLabel = newTextElement({
+        x: 400,
+        y: 70,
+        text: "FrameLinkLongLabelText",
+        originalText: "FrameLinkLongLabelText",
+        containerId: frameArrow.id,
+        frameId: frame.id,
+        seed: 4106,
+        version: 1,
+        versionNonce: 4106,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      frameArrowLabel.id = "drag-frame-arrow-label";
+
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 300,
+        width: 100,
+        height: 80,
+        boundElements: [
+          { id: "drag-simple-arrow", type: "arrow" },
+          { id: "drag-elbow-arrow", type: "arrow" },
+        ],
+        seed: 4107,
+        version: 1,
+        versionNonce: 4107,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxA.id = "drag-box-a";
+
+      const boxB = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 300,
+        width: 100,
+        height: 80,
+        boundElements: [
+          { id: "drag-simple-arrow", type: "arrow" },
+          { id: "drag-elbow-arrow", type: "arrow" },
+        ],
+        seed: 4108,
+        version: 1,
+        versionNonce: 4108,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxB.id = "drag-box-b";
+
+      const simpleArrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 340,
+        width: 220,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+        boundElements: [{ id: "drag-simple-arrow-label", type: "text" }],
+        elbowed: false,
+        seed: 4109,
+        version: 1,
+        versionNonce: 4109,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      simpleArrow.id = "drag-simple-arrow";
+      simpleArrow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      simpleArrow.endBinding = {
+        elementId: boxB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const simpleArrowLabel = newTextElement({
+        x: 190,
+        y: 330,
+        text: "Connector",
+        originalText: "Connector",
+        containerId: simpleArrow.id,
+        seed: 4110,
+        version: 1,
+        versionNonce: 4110,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      simpleArrowLabel.id = "drag-simple-arrow-label";
+
+      const elbowArrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 340,
+        width: 220,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+        elbowed: true,
+        seed: 4111,
+        version: 1,
+        versionNonce: 4111,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbowArrow.id = "drag-elbow-arrow";
+      elbowArrow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      elbowArrow.endBinding = {
+        elementId: boxB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const draggedBoundArrow = newArrowElement({
+        type: "arrow",
+        x: 700,
+        y: 80,
+        width: 120,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 40)],
+        elbowed: false,
+        seed: 4112,
+        version: 1,
+        versionNonce: 4112,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      draggedBoundArrow.id = "drag-unbound-arrow";
+      draggedBoundArrow.startBinding = {
+        elementId: outsideAnchor.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const allElements = [
+        frame,
+        childRect,
+        childLabel,
+        outsideAnchor,
+        frameArrow,
+        frameArrowLabel,
+        boxA,
+        boxB,
+        simpleArrow,
+        simpleArrowLabel,
+        elbowArrow,
+        draggedBoundArrow,
+      ];
+      const scene = new Scene(syncInvalidIndices(allElements));
+      return {
+        scene,
+        frame,
+        childRect,
+        childLabel,
+        outsideAnchor,
+        frameArrow,
+        frameArrowLabel,
+        boxA,
+        boxB,
+        simpleArrow,
+        simpleArrowLabel,
+        elbowArrow,
+        draggedBoundArrow,
+      };
+    };
+
+    const snapshotScene = (scene: Scene) =>
+      scene.getNonDeletedElements().map((el) => ({
+        id: el.id,
+        x: el.x,
+        y: el.y,
+        width: el.width,
+        height: el.height,
+        points: isArrowElement(el)
+          ? el.points.map((pt) => [pt[0], pt[1]])
+          : null,
+        startBinding: isArrowElement(el) ? el.startBinding : null,
+        endBinding: isArrowElement(el) ? el.endBinding : null,
+        boundElements: el.boundElements
+          ? el.boundElements.map((b) => ({ id: b.id, type: b.type }))
+          : null,
+      }));
+
+    it("batches all multi-select drag mutations into a single scene.triggerUpdate(), exposes zero torn observer state, deduplicates shared bound arrows, and matches oracle byte-for-byte", () => {
+      const batched = buildMultiDragFixture();
+      const oracle = buildMultiDragFixture();
+      const env = getRenderEnvironment();
+      const offset = { x: 60, y: 40 };
+
+      const pointerDown = createPointerDownState(batched.scene);
+      const oraclePointerDown = createPointerDownState(oracle.scene);
+
+      const prevNonce = batched.scene.getSceneNonce();
+      const simplePrevVersion = batched.simpleArrow.version;
+      const elbowPrevVersion = batched.elbowArrow.version;
+
+      const triggerSpy = vi.spyOn(batched.scene, "triggerUpdate");
+      const observerSnapshots: ReturnType<typeof snapshotScene>[] = [];
+      const unsubscribe = batched.scene.onUpdate(() => {
+        observerSnapshots.push(snapshotScene(batched.scene));
+      });
+
+      try {
+        dragSelectedElements(
+          pointerDown,
+          [
+            batched.frame,
+            batched.boxA,
+            batched.boxB,
+            batched.draggedBoundArrow,
+          ],
+          offset,
+          batched.scene,
+          { x: 0, y: 0 },
+          null,
+          env,
+        );
+      } finally {
+        unsubscribe();
+      }
+
+      // 1. Single batched triggerUpdate + single atomic observer notification
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(observerSnapshots).toHaveLength(1);
+      expect(batched.scene.getSceneNonce()).not.toBe(prevNonce);
+
+      const finalSnapshot = snapshotScene(batched.scene);
+      expect(observerSnapshots[0]).toEqual(finalSnapshot);
+
+      // 2. Shared unselected bound arrows between boxA & boxB are updated ONCE (deduplicated)
+      expect(batched.simpleArrow.version).toBe(simplePrevVersion + 1);
+      expect(batched.elbowArrow.version).toBe(elbowPrevVersion + 1);
+
+      // 3. Direct coordinate & unbind invariants
+      expect(batched.frame.x).toBe(60);
+      expect(batched.frame.y).toBe(40);
+      expect(batched.childRect.x).toBe(80);
+      expect(batched.childRect.y).toBe(70);
+      expect(batched.childLabel.x).toBe(95);
+      expect(batched.childLabel.y).toBe(90);
+      expect(batched.boxA.x).toBe(60);
+      expect(batched.boxA.y).toBe(340);
+      expect(batched.boxB.x).toBe(380);
+      expect(batched.boxB.y).toBe(340);
+      expect(batched.outsideAnchor.x).toBe(700);
+      expect(batched.outsideAnchor.y).toBe(40);
+      expect(batched.draggedBoundArrow.startBinding).toBeNull();
+      expect(batched.outsideAnchor.boundElements).toEqual([
+        { id: batched.frameArrow.id, type: "arrow" },
+      ]);
+
+      // 4. Independent unbatched 2-pass oracle parity (byte-for-byte on every element)
+      for (const el of [
+        oracle.frame,
+        oracle.childRect,
+        oracle.childLabel,
+        oracle.frameArrowLabel,
+        oracle.boxA,
+        oracle.boxB,
+        oracle.draggedBoundArrow,
+      ]) {
+        const orig = oraclePointerDown.originalElements.get(el.id)!;
+        oracle.scene.mutateElement(el, {
+          x: orig.x + offset.x,
+          y: orig.y + offset.y,
+        });
+      }
+      unbindBindingElement(oracle.draggedBoundArrow, "start", oracle.scene);
+      const oracleMap = oracle.scene.getNonDeletedElementsMap();
+      updateBoundArrow(oracle.simpleArrow, oracle.scene, oracleMap, env);
+      updateBoundArrow(oracle.elbowArrow, oracle.scene, oracleMap, env);
+      moveFrameArrows(new Set([oracle.frameArrow.id]), offset, oracle.scene, {
+        originalElements: oraclePointerDown.originalElements,
+        renderEnvironment: env,
+      });
+
+      expect(finalSnapshot).toEqual(snapshotScene(oracle.scene));
+    });
+
+    it("prevents transient crossover corruption and double routing on an unselected elbow arrow with fixedSegments when dragging both connected shapes past each other", () => {
+      const makeCrossoverFixture = () => {
+        const boxA = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 100,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "cross-elbow", type: "arrow" }],
+          seed: 4201,
+          version: 1,
+          versionNonce: 4201,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxA.id = "cross-box-a";
+
+        const boxB = newElement({
+          type: "rectangle",
+          x: 300,
+          y: 260,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "cross-elbow", type: "arrow" }],
+          seed: 4202,
+          version: 1,
+          versionNonce: 4202,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxB.id = "cross-box-b";
+
+        const elbow = newArrowElement({
+          type: "arrow",
+          x: 100,
+          y: 140,
+          width: 200,
+          height: 160,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(90, 0),
+            pointFrom<LocalPoint>(90, 160),
+            pointFrom<LocalPoint>(200, 160),
+          ],
+          fixedSegments: [
+            {
+              index: 2,
+              start: pointFrom<LocalPoint>(90, 0),
+              end: pointFrom<LocalPoint>(90, 160),
+            },
+          ],
+          elbowed: true,
+          seed: 4203,
+          version: 1,
+          versionNonce: 4203,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+        elbow.id = "cross-elbow";
+        elbow.startBinding = {
+          elementId: boxA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        elbow.endBinding = {
+          elementId: boxB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const scene = new Scene(syncInvalidIndices([boxA, boxB, elbow]));
+        return { scene, boxA, boxB, elbow };
+      };
+
+      const dragged = makeCrossoverFixture();
+      const oracle = makeCrossoverFixture();
+      const env = getRenderEnvironment();
+      // Large horizontal drag (+450): boxA moves to x=450, strictly past boxB's OLD x=300!
+      const offset = { x: 450, y: 30 };
+
+      const pointerDown = createPointerDownState(dragged.scene);
+      const prevElbowVersion = dragged.elbow.version;
+      const triggerSpy = vi.spyOn(dragged.scene, "triggerUpdate");
+
+      dragSelectedElements(
+        pointerDown,
+        [dragged.boxA, dragged.boxB],
+        offset,
+        dragged.scene,
+        { x: 0, y: 0 },
+        null,
+        env,
+      );
+
+      // Single triggerUpdate + single elbow mutation (no transient (450, 300) routing pass!)
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(dragged.elbow.version).toBe(prevElbowVersion + 1);
+
+      // Oracle: both boxes moved BEFORE routing elbow arrow ONCE
+      oracle.scene.mutateElement(oracle.boxA, {
+        x: oracle.boxA.x + offset.x,
+        y: oracle.boxA.y + offset.y,
+      });
+      oracle.scene.mutateElement(oracle.boxB, {
+        x: oracle.boxB.x + offset.x,
+        y: oracle.boxB.y + offset.y,
+      });
+      updateBoundArrow(
+        oracle.elbow,
+        oracle.scene,
+        oracle.scene.getNonDeletedElementsMap(),
+        env,
+      );
+
+      expect(dragged.elbow.x).toBe(oracle.elbow.x);
+      expect(dragged.elbow.y).toBe(oracle.elbow.y);
+      expect(dragged.elbow.points).toEqual(oracle.elbow.points);
+      expect(dragged.elbow.fixedSegments).toEqual(oracle.elbow.fixedSegments);
+      expect(dragged.elbow.startIsSpecial).toBe(oracle.elbow.startIsSpecial);
+      expect(dragged.elbow.endIsSpecial).toBe(oracle.elbow.endIsSpecial);
+    });
+
+    it("suppresses scene.triggerUpdate() on empty, single-bound-elbow, and zero-offset no-op drags, yet still fires once when zero-offset drag unbinds a bound arrow", () => {
+      const fixture = buildMultiDragFixture();
+      const pointerDown = createPointerDownState(fixture.scene);
+      const triggerSpy = vi.spyOn(fixture.scene, "triggerUpdate");
+
+      // 1. Empty selection -> 0 triggers
+      const nonce0 = fixture.scene.getSceneNonce();
+      dragSelectedElements(
+        pointerDown,
+        [],
+        { x: 50, y: 50 },
+        fixture.scene,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(triggerSpy).toHaveBeenCalledTimes(0);
+      expect(fixture.scene.getSceneNonce()).toBe(nonce0);
+
+      // 2. Single bound elbow arrow -> 0 triggers
+      dragSelectedElements(
+        pointerDown,
+        [fixture.elbowArrow],
+        { x: 50, y: 50 },
+        fixture.scene,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(triggerSpy).toHaveBeenCalledTimes(0);
+      expect(fixture.scene.getSceneNonce()).toBe(nonce0);
+
+      // 3. Zero-offset drag of [boxA, boxB] after arrows are already settled on
+      //    their orbit-gap endpoints -> 0 triggers, versions & nonce unchanged
+      updateBoundElements(fixture.boxA, fixture.scene);
+      triggerSpy.mockClear();
+      const settledPointerDown = createPointerDownState(fixture.scene);
+      const settledNonce = fixture.scene.getSceneNonce();
+      const boxAVer = fixture.boxA.version;
+      const boxBVer = fixture.boxB.version;
+      const simpleVer = fixture.simpleArrow.version;
+      const elbowVer = fixture.elbowArrow.version;
+      dragSelectedElements(
+        settledPointerDown,
+        [fixture.boxA, fixture.boxB],
+        { x: 0, y: 0 },
+        fixture.scene,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(triggerSpy).toHaveBeenCalledTimes(0);
+      expect(fixture.scene.getSceneNonce()).toBe(settledNonce);
+      expect(fixture.boxA.version).toBe(boxAVer);
+      expect(fixture.boxB.version).toBe(boxBVer);
+      expect(fixture.simpleArrow.version).toBe(simpleVer);
+      expect(fixture.elbowArrow.version).toBe(elbowVer);
+
+      // 4. Zero-offset drag of [boxA, draggedBoundArrow] -> coords unchanged,
+      //    yet unbindBindingElement mutates draggedBoundArrow & outsideAnchor -> 1 trigger!
+      dragSelectedElements(
+        settledPointerDown,
+        [fixture.boxA, fixture.draggedBoundArrow],
+        { x: 0, y: 0 },
+        fixture.scene,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(fixture.scene.getSceneNonce()).not.toBe(settledNonce);
+      expect(fixture.draggedBoundArrow.startBinding).toBeNull();
     });
   });
 });
