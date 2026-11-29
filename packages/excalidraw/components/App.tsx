@@ -3730,11 +3730,14 @@ class App extends React.Component<AppProps, AppState> {
       activeLockedId: null,
       selectedElementsAreBeingDragged: false,
       selectionElement: null,
+      newElement: null,
+      multiElement: null,
       resizingElement: null,
       isResizing: false,
       isRotating: false,
       isCropping: false,
       croppingElementId: null,
+      selectedLinearElement: null,
       suggestedBinding: null,
       frameToHighlight: null,
       elementsToHighlight: null,
@@ -5024,6 +5027,30 @@ class App extends React.Component<AppProps, AppState> {
           !isFrameLikeElement(sceneElement)
         ) {
           this.setState({ editingFrame: null });
+        }
+      }
+
+      if (this.state.selectedLinearElement) {
+        const sceneElement = this.scene.getElement(
+          this.state.selectedLinearElement.elementId,
+        );
+        if (
+          !sceneElement ||
+          sceneElement.isDeleted ||
+          !isLinearElement(sceneElement)
+        ) {
+          const staleId = this.state.selectedLinearElement.elementId;
+          this.setState((prevState) => ({
+            selectedLinearElement: null,
+            multiElement:
+              prevState.multiElement?.id === staleId
+                ? null
+                : prevState.multiElement,
+            newElement:
+              prevState.newElement?.id === staleId
+                ? null
+                : prevState.newElement,
+          }));
         }
       }
 
@@ -10924,6 +10951,7 @@ class App extends React.Component<AppProps, AppState> {
             selectedLinearElement: {
               ...this.state.selectedLinearElement,
               draggedFocusPointBinding: null,
+              isDragging: false,
               initialState: {
                 ...this.state.selectedLinearElement.initialState,
                 arrowOtherEndpointInitialBinding: null,

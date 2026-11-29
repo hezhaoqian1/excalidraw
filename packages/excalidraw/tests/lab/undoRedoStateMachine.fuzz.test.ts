@@ -5132,5 +5132,280 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
         restoreOriginalGetBoundingClientRect();
       }
     });
+
+    it("clears selectedLinearElement on disableInteraction (viewMode), remote deletion while non-editing, and focus-point pointerup so Undo/Redo never locks up", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const canvas = GlobalTestState.interactiveCanvas;
+        const ownerWindow = canvas.ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(800);
+          expect(h.state.height).toBe(600);
+        });
+
+        const arrow = UI.createElement("arrow", {
+          x: 100,
+          y: 120,
+          width: 140,
+          height: 0,
+        });
+        const rect = UI.createElement("rectangle", {
+          x: 340,
+          y: 120,
+          width: 80,
+          height: 60,
+        });
+        const getLiveArrow = () =>
+          h.scene.getNonDeletedElements().find((el) => el.id === arrow.id) as
+            | NonDeleted<ExcalidrawArrowElement>
+            | undefined;
+
+        const liveArrow = getLiveArrow()!;
+        expect(liveArrow).toBeDefined();
+
+        // 1. ViewMode toggle (disableInteraction) while non-editing selectedLinearElement.isDragging === true
+        API.setSelectedElements([liveArrow]);
+        act(() => {
+          h.app.setState({
+            selectedLinearElement: {
+              ...new LinearElementEditor(
+                liveArrow,
+                h.scene.getNonDeletedElementsMap(),
+                false,
+              ),
+              isDragging: true,
+            },
+          });
+        });
+        expect(h.state.selectedLinearElement?.isDragging).toBe(true);
+
+        // Enter & exit view mode
+        API.setAppState({ viewModeEnabled: true });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(true);
+        });
+        API.setAppState({ viewModeEnabled: false });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(false);
+        });
+
+        expect(h.state.selectedLinearElement).toBeNull();
+        Keyboard.undo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(0);
+        Keyboard.redo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(1);
+
+        // 2. ViewMode toggle while non-editing draggedFocusPointBinding === "start"
+        API.setSelectedElements([getLiveArrow()!]);
+        act(() => {
+          h.app.setState({
+            selectedLinearElement: {
+              ...new LinearElementEditor(
+                getLiveArrow()!,
+                h.scene.getNonDeletedElementsMap(),
+                false,
+              ),
+              draggedFocusPointBinding: "start",
+            },
+          });
+        });
+        API.setAppState({ viewModeEnabled: true });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(true);
+        });
+        API.setAppState({ viewModeEnabled: false });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(false);
+        });
+        expect(h.state.selectedLinearElement).toBeNull();
+
+        // 3. Pointerup on focus-point drag clears BOTH draggedFocusPointBinding AND isDragging
+        const mouse = new Pointer("mouse");
+        API.setSelectedElements([getLiveArrow()!]);
+        act(() => {
+          mouse.downAt(100, 120);
+        });
+        act(() => {
+          h.app.setState({
+            selectedLinearElement: {
+              ...new LinearElementEditor(
+                getLiveArrow()!,
+                h.scene.getNonDeletedElementsMap(),
+                false,
+              ),
+              isDragging: true,
+              draggedFocusPointBinding: "start",
+            },
+          });
+        });
+        act(() => {
+          mouse.upAt(100, 120);
+        });
+        expect(
+          h.state.selectedLinearElement?.draggedFocusPointBinding ?? null,
+        ).toBeNull();
+        expect(h.state.selectedLinearElement?.isDragging ?? false).toBe(false);
+
+        // 4. Remote/API deletion of arrow while selectedLinearElement is non-editing & dragging
+        const liveArrowBeforeDelete = getLiveArrow()!;
+        API.setSelectedElements([liveArrowBeforeDelete]);
+        act(() => {
+          h.app.setState({
+            selectedLinearElement: {
+              ...new LinearElementEditor(
+                liveArrowBeforeDelete,
+                h.scene.getNonDeletedElementsMap(),
+                false,
+              ),
+              isDragging: true,
+              draggedFocusPointBinding: "end",
+            },
+          });
+        });
+
+        const nextElements = h.elements.map((el) =>
+          el.id === arrow.id ? newElementWith(el, { isDeleted: true }) : el,
+        );
+        act(() => {
+          API.updateScene({
+            elements: nextElements,
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+        });
+
+        await waitFor(() => {
+          expect(h.state.selectedLinearElement).toBeNull();
+        });
+
+        // Subsequent Undo/Redo MUST work without lockout
+        const afterDeleteRect = UI.createElement("rectangle", {
+          x: 500,
+          y: 240,
+          width: 70,
+          height: 50,
+        });
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
+        ).toHaveLength(1);
+        Keyboard.undo();
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
+        ).toHaveLength(0);
+        Keyboard.redo();
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterDeleteRect.id,
+          ),
+        ).toHaveLength(1);
+
+        // 5. Multi-point line + viewModeEnabled toggle must clear multiElement, newElement, and selectedLinearElement
+        // so exiting viewMode and clicking with the line tool never hits the invariant crash or Undo lockout
+        act(() => {
+          h.app.setActiveTool({ type: "line" });
+        });
+        act(() => {
+          mouse.downAt(80, 320);
+          mouse.upAt(80, 320);
+        });
+        expect(h.state.multiElement).not.toBeNull();
+        expect(h.state.selectedLinearElement).not.toBeNull();
+
+        API.setAppState({ viewModeEnabled: true });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(true);
+        });
+        API.setAppState({ viewModeEnabled: false });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(false);
+        });
+
+        expect(h.state.selectedLinearElement).toBeNull();
+        expect(h.state.multiElement).toBeNull();
+        expect(h.state.newElement).toBeNull();
+
+        // Clicking canvas with line tool still active MUST NOT throw invariant crash
+        act(() => {
+          h.app.setActiveTool({ type: "line" });
+        });
+        expect(() => {
+          act(() => {
+            mouse.downAt(140, 320);
+            mouse.upAt(140, 320);
+          });
+        }).not.toThrow();
+
+        // 6. Multi-point line soft-deleted via API.updateScene must clear multiElement, newElement, and selectedLinearElement
+        const activeMultiId = h.state.multiElement?.id;
+        expect(activeMultiId).toBeDefined();
+        expect(h.state.selectedLinearElement?.elementId).toBe(activeMultiId);
+
+        act(() => {
+          API.updateScene({
+            elements: h.elements.map((el) =>
+              el.id === activeMultiId
+                ? newElementWith(el, { isDeleted: true })
+                : el,
+            ),
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+        });
+
+        await waitFor(() => {
+          expect(h.state.selectedLinearElement).toBeNull();
+          expect(h.state.multiElement).toBeNull();
+          expect(h.state.newElement).toBeNull();
+        });
+
+        // Subsequent canvas click does not crash and Undo/Redo works cleanly
+        act(() => {
+          h.app.setActiveTool({ type: "selection" });
+        });
+        const finalRect = UI.createElement("rectangle", {
+          x: 520,
+          y: 360,
+          width: 60,
+          height: 40,
+        });
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === finalRect.id),
+        ).toHaveLength(1);
+        Keyboard.undo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === finalRect.id),
+        ).toHaveLength(0);
+        Keyboard.redo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === finalRect.id),
+        ).toHaveLength(1);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
   });
 });
