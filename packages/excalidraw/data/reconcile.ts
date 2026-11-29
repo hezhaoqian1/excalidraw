@@ -1,6 +1,6 @@
 import throttle from "lodash.throttle";
 
-import { arrayToMap, isDevEnv, isTestEnv } from "@excalidraw/common";
+import { isDevEnv, isTestEnv } from "@excalidraw/common";
 
 import {
   isArrowElement,
@@ -621,40 +621,87 @@ const validateIndicesThrottled = throttle(
   { leading: true, trailing: false },
 );
 
+const emptyAppStateForDedupe = {} as AppState;
+
+const isPinnedLocalElement = (
+  localAppState: AppState,
+  element: OrderedExcalidrawElement,
+): boolean =>
+  element === localAppState.newElement ||
+  element === localAppState.multiElement ||
+  element === localAppState.resizingElement;
+
+const pickPreferredDuplicate = <T extends OrderedExcalidrawElement>(
+  existing: T,
+  candidate: T,
+  localAppState?: AppState,
+): T => {
+  if (localAppState) {
+    const existingPinned = isPinnedLocalElement(localAppState, existing);
+    const candidatePinned = isPinnedLocalElement(localAppState, candidate);
+    if (existingPinned !== candidatePinned) {
+      return candidatePinned ? candidate : existing;
+    }
+  }
+
+  return shouldDiscardRemoteElement(
+    emptyAppStateForDedupe,
+    existing,
+    candidate as unknown as RemoteExcalidrawElement,
+  )
+    ? existing
+    : candidate;
+};
+
+const dedupeElementsById = <T extends OrderedExcalidrawElement>(
+  elements: readonly T[],
+  localAppState?: AppState,
+): Map<string, T> => {
+  const map = new Map<string, T>();
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const existing = map.get(element.id);
+    if (!existing) {
+      map.set(element.id, element);
+    } else {
+      const winner = pickPreferredDuplicate(existing, element, localAppState);
+      if (winner !== existing) {
+        map.set(element.id, winner);
+      }
+    }
+  }
+  return map;
+};
+
 export const reconcileElements = (
   localElements: readonly OrderedExcalidrawElement[],
   remoteElements: readonly RemoteExcalidrawElement[],
   localAppState: AppState,
 ): ReconciledExcalidrawElement[] => {
-  const localElementsMap = arrayToMap(localElements);
+  const localElementsMap = dedupeElementsById(localElements, localAppState);
+  const remoteElementsMap = dedupeElementsById(remoteElements);
   const reconciledElements: OrderedExcalidrawElement[] = [];
-  const added = new Set<string>();
 
-  // process remote elements
-  for (const remoteElement of remoteElements) {
-    if (!added.has(remoteElement.id)) {
-      const localElement = localElementsMap.get(remoteElement.id);
-      const discardRemoteElement = shouldDiscardRemoteElement(
-        localAppState,
-        localElement,
-        remoteElement,
-      );
+  // process deduplicated remote elements
+  for (const remoteElement of remoteElementsMap.values()) {
+    const localElement = localElementsMap.get(remoteElement.id);
+    const discardRemoteElement = shouldDiscardRemoteElement(
+      localAppState,
+      localElement,
+      remoteElement,
+    );
 
-      if (localElement && discardRemoteElement) {
-        reconciledElements.push(localElement);
-        added.add(localElement.id);
-      } else {
-        reconciledElements.push(remoteElement);
-        added.add(remoteElement.id);
-      }
+    if (localElement && discardRemoteElement) {
+      reconciledElements.push(localElement);
+    } else {
+      reconciledElements.push(remoteElement);
     }
   }
 
   // process remaining local elements
-  for (const localElement of localElements) {
-    if (!added.has(localElement.id)) {
+  for (const localElement of localElementsMap.values()) {
+    if (!remoteElementsMap.has(localElement.id)) {
       reconciledElements.push(localElement);
-      added.add(localElement.id);
     }
   }
 

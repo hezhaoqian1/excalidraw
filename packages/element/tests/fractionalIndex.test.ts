@@ -3,7 +3,9 @@ import { arrayToMap } from "@excalidraw/common";
 
 import {
   InvalidFractionalIndexError,
+  orderByFractionalIndex,
   syncInvalidIndices,
+  syncInvalidIndicesDeterministic,
   syncMovedIndices,
   validateFractionalIndices,
 } from "@excalidraw/element";
@@ -161,6 +163,168 @@ describe("sync invalid indices with array order", () => {
       expect: {
         unchangedElements: ["A", "C"],
       },
+    });
+
+    // Malformed high keys (e.g. "zd0032", "a1!") must never poison lowerBound/upperBound
+    // or cascade re-indexing onto valid neighboring elements
+    testInvalidIndicesSync({
+      elements: [
+        { id: "A", index: "a1" },
+        { id: "B", index: "zd0032" },
+        { id: "C", index: "a4" },
+      ],
+      expect: {
+        unchangedElements: ["A", "C"],
+      },
+    });
+
+    testInvalidIndicesSync({
+      elements: [
+        { id: "A", index: "zd0032" },
+        { id: "B", index: "a1" },
+        { id: "C", index: "a4" },
+      ],
+      expect: {
+        unchangedElements: ["B", "C"],
+      },
+    });
+
+    testInvalidIndicesSync({
+      elements: [
+        { id: "A", index: "a0" },
+        { id: "B", index: "a1!" },
+        { id: "C", index: "a0V" },
+        { id: "D", index: "a2" },
+      ],
+      expect: {
+        unchangedElements: ["A", "C", "D"],
+      },
+    });
+
+    it("isolates non-string corrupt indices in syncInvalidIndicesDeterministic without throwing or disturbing valid neighbors", () => {
+      const a = API.createElement({
+        id: "A",
+        index: "a1" as FractionalIndex,
+      });
+      const bad = {
+        ...API.createElement({ id: "B", index: "a2" as FractionalIndex }),
+        index: 123 as unknown as FractionalIndex,
+      };
+      const c = API.createElement({
+        id: "C",
+        index: "a4" as FractionalIndex,
+      });
+
+      const synced = syncInvalidIndicesDeterministic([a, bad, c]);
+      expect(synced[0]).toBe(a);
+      expect(synced[2]).toBe(c);
+      expect(synced[1]).not.toBe(bad);
+      expect(synced[1].index! > "a1" && synced[1].index! < "a4").toBe(true);
+      expect(() =>
+        validateFractionalIndices(synced, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+
+      // Leading non-string corrupt index must also never poison lowerBound for valid successors
+      const leadingBadSynced = syncInvalidIndicesDeterministic([bad, a, c]);
+      expect(leadingBadSynced[1]).toBe(a);
+      expect(leadingBadSynced[2]).toBe(c);
+      expect(leadingBadSynced[0]).not.toBe(bad);
+      expect(leadingBadSynced[0].index! < "a1").toBe(true);
+      expect(() =>
+        validateFractionalIndices(leadingBadSynced, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+    });
+  });
+
+  describe("orderByFractionalIndex strict weak ordering", () => {
+    it("produces permutation-invariant strict weak order across valid, missing, and malformed indices", () => {
+      const make = (id: string, index: unknown) =>
+        ({
+          ...API.createElement({ id }),
+          index,
+        } as unknown as Parameters<typeof orderByFractionalIndex>[0][number]);
+
+      const baseline = [
+        make("v0a", "a0"),
+        make("v0b", "a0"),
+        make("v1", "a1"),
+        make("v2", "a2"),
+        make("v3", "a3"),
+        make("v4", "a4"),
+        make("v5", "a5"),
+        make("v6", "a6"),
+        make("v7", "a7"),
+        make("v8", "a8"),
+        make("u_null_b", null),
+        make("u_null_a", null),
+        make("u_undef", undefined),
+        make("u_empty", ""),
+        make("u_bad_z", "zd0032"),
+        make("u_bad_bang", "a!"),
+      ];
+
+      const expectedIds = [
+        "v0a",
+        "v0b",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "v5",
+        "v6",
+        "v7",
+        "v8",
+        "u_bad_bang",
+        "u_bad_z",
+        "u_empty",
+        "u_null_a",
+        "u_null_b",
+        "u_undef",
+      ];
+
+      // Forward, reversed, and interleaved permutations (16 items triggers TimSort merge runs)
+      const permutations = [
+        baseline.slice(),
+        baseline.slice().reverse(),
+        [
+          baseline[14],
+          baseline[3],
+          baseline[10],
+          baseline[0],
+          baseline[15],
+          baseline[8],
+          baseline[12],
+          baseline[1],
+          baseline[11],
+          baseline[5],
+          baseline[13],
+          baseline[2],
+          baseline[7],
+          baseline[4],
+          baseline[9],
+          baseline[6],
+        ],
+      ];
+
+      for (const perm of permutations) {
+        const sorted = orderByFractionalIndex(perm);
+        expect(sorted.map((el) => el.id)).toEqual(expectedIds);
+      }
+
+      // Duplicate identical elements must not violate reflexivity
+      const dup = make("dup", "a0");
+      expect(orderByFractionalIndex([dup, dup]).map((el) => el.id)).toEqual([
+        "dup",
+        "dup",
+      ]);
     });
   });
 

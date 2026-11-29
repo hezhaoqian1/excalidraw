@@ -1944,5 +1944,94 @@ describe("elements reconciliation", () => {
         }),
       ).not.toThrow();
     });
+
+    it("deduplicates duplicate IDs inside localElements and remoteElements via LWW and converges with missing/malformed indices", () => {
+      // 1. Duplicate IDs inside remoteElements: higher version always wins regardless of order
+      const rOld = deepFreeze(makeElement("A", 1, 10, "a0", { x: 10 }));
+      const rNew = deepFreeze(makeElement("A", 5, 20, "a0", { x: 500 }));
+      const remoteForward = reconcileElements(
+        [],
+        [rOld, rNew] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const remoteBackward = reconcileElements(
+        [],
+        [rNew, rOld] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(remoteForward).toHaveLength(1);
+      expect(remoteForward[0]).toBe(rNew);
+      expect(remoteBackward).toEqual(remoteForward);
+
+      // Same-version duplicate IDs inside remoteElements: lower versionNonce wins regardless of order
+      const rTieHi = deepFreeze(makeElement("T", 2, 500, "a0", { x: 10 }));
+      const rTieLo = deepFreeze(makeElement("T", 2, 100, "a0", { x: 99 }));
+      expect(
+        reconcileElements(
+          [],
+          [rTieHi, rTieLo] as RemoteExcalidrawElement[],
+          emptyState,
+        )[0],
+      ).toBe(rTieLo);
+      expect(
+        reconcileElements(
+          [],
+          [rTieLo, rTieHi] as RemoteExcalidrawElement[],
+          emptyState,
+        )[0],
+      ).toBe(rTieLo);
+
+      // 2. Duplicate IDs inside localElements: trailing stale duplicate must NOT shadow newer local copy
+      const localNew = deepFreeze(makeElement("L", 5, 20, "a0", { x: 555 }));
+      const localStale = deepFreeze(makeElement("L", 1, 10, "a0", { x: 11 }));
+      const remoteMid = deepFreeze(
+        makeElement("L", 2, 30, "a0", { x: 222 }),
+      ) as RemoteExcalidrawElement;
+      const mergedLocalDup = reconcileElements(
+        [localNew, localStale],
+        [remoteMid],
+        emptyState,
+      );
+      expect(mergedLocalDup).toHaveLength(1);
+      expect(mergedLocalDup[0]).toBe(localNew);
+
+      // Pinned active newElement wins over higher-version stale duplicate in localElements
+      const staleHigher = deepFreeze(makeElement("N", 9, 5, "a0", { x: 1 }));
+      const activeNew = makeElement("N", 1, 99, "a0", { x: 77 });
+      const mergedPinned = reconcileElements([staleHigher, activeNew], [], {
+        newElement: activeNew,
+      } as unknown as AppState);
+      expect(mergedPinned).toHaveLength(1);
+      expect(mergedPinned[0]).toBe(activeNew);
+
+      // 3. Peer convergence with missing (null) and malformed ("zd0032", "a!") indices
+      const valid1 = deepFreeze(makeElement("V1", 1, 10, "a1"));
+      const valid2 = deepFreeze(makeElement("V2", 1, 11, "a4"));
+      const badZ = deepFreeze(makeElement("BAD_Z", 1, 12, "zd0032"));
+      const missingIdx = deepFreeze(
+        makeElement("NO_IDX", 1, 13, null as unknown as string),
+      );
+      const peer1 = reconcileElements(
+        [valid1, badZ],
+        [missingIdx, valid2] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      const peer2 = reconcileElements(
+        [missingIdx, valid2],
+        [badZ, valid1] as RemoteExcalidrawElement[],
+        emptyState,
+      );
+      expect(peer1).toEqual(peer2);
+      expect(peer1.map((e) => e.id)).toEqual(["V1", "V2", "BAD_Z", "NO_IDX"]);
+      // Valid elements keep exact original indices and references
+      expect(peer1[0]).toBe(valid1);
+      expect(peer1[1]).toBe(valid2);
+      expect(() =>
+        validateFractionalIndices(peer1, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    });
   });
 });

@@ -145,28 +145,45 @@ export const validateFractionalIndices = (
 };
 
 /**
- * Order the elements based on the fractional indices.
- * - when fractional indices are identical, break the tie based on the element id
- * - when there is no fractional index in one of the elements, respect the order of the array
+ * Order the elements based on the fractional indices using a strict weak ordering:
+ * - elements with valid fractional indices sort ascending by `index`, breaking ties by `id`
+ * - elements with missing or malformed indices sort after valid ones, breaking ties by `id`
  */
 export const orderByFractionalIndex = (
   elements: OrderedExcalidrawElement[],
 ) => {
-  return elements.sort((a, b) => {
-    // in case the indices are not the defined at runtime
-    if (isOrderedElement(a) && isOrderedElement(b)) {
-      if (a.index < b.index) {
-        return -1;
-      } else if (a.index > b.index) {
-        return 1;
+  // Precompute invalid/missing indices once in O(N) so the comparator stays O(1)
+  // and allocates nothing on the common all-valid path.
+  let invalidOrderedElements: Set<OrderedExcalidrawElement> | null = null;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (!isValidOrderKey(element.index)) {
+      if (!invalidOrderedElements) {
+        invalidOrderedElements = new Set();
       }
+      invalidOrderedElements.add(element);
+    }
+  }
 
-      // break ties based on the element id
-      return a.id < b.id ? -1 : 1;
+  return elements.sort((a, b) => {
+    const aOrdered = !invalidOrderedElements?.has(a);
+    const bOrdered = !invalidOrderedElements?.has(b);
+
+    if (aOrdered !== bOrdered) {
+      return aOrdered ? -1 : 1;
     }
 
-    // defensively keep the array order
-    return 1;
+    if (aOrdered && bOrdered) {
+      if (a.index < b.index) {
+        return -1;
+      }
+      if (a.index > b.index) {
+        return 1;
+      }
+    }
+
+    // Strict weak ordering: reflexive (0 on equal id) and deterministic across peers
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 };
 
@@ -364,23 +381,26 @@ const getMovedIndicesGroups = (
  */
 const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
   const indicesGroups: number[][] = [];
+  // Validate format once in O(N) so malformed/non-string keys can never poison
+  // lowerBound/upperBound or cascade re-indexing onto valid neighbors.
+  const validIndices: (FractionalIndex | undefined)[] = elements.map((el) =>
+    isValidOrderKey(el.index) ? el.index : undefined,
+  );
 
   // once we find lowerBound / upperBound, it cannot be lower than that, so we cache it for better perf.
-  let lowerBound: ExcalidrawElement["index"] | undefined = undefined;
-  let upperBound: ExcalidrawElement["index"] | undefined = undefined;
+  let lowerBound: FractionalIndex | undefined = undefined;
+  let upperBound: FractionalIndex | undefined = undefined;
   let lowerBoundIndex: number = -1;
   let upperBoundIndex: number = 0;
 
-  /** @returns maybe valid lowerBound */
+  /** @returns always format-valid lowerBound (or undefined) */
   const getLowerBound = (
     index: number,
-  ): [ExcalidrawElement["index"] | undefined, number] => {
-    const lowerBound = elements[lowerBoundIndex]
-      ? elements[lowerBoundIndex].index
-      : undefined;
+  ): [FractionalIndex | undefined, number] => {
+    const lowerBound = validIndices[lowerBoundIndex];
 
     // we are already iterating left to right, therefore there is no need for additional looping
-    const candidate = elements[index - 1]?.index;
+    const candidate = validIndices[index - 1];
 
     if (
       (!lowerBound && candidate) || // first lowerBound
@@ -394,13 +414,11 @@ const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
     return [lowerBound, lowerBoundIndex];
   };
 
-  /** @returns always valid upperBound */
+  /** @returns always format-valid upperBound (or undefined) */
   const getUpperBound = (
     index: number,
-  ): [ExcalidrawElement["index"] | undefined, number] => {
-    const upperBound = elements[upperBoundIndex]
-      ? elements[upperBoundIndex].index
-      : undefined;
+  ): [FractionalIndex | undefined, number] => {
+    const upperBound = validIndices[upperBoundIndex];
 
     // cache hit! don't let it find the upper bound again
     if (upperBound && index < upperBoundIndex) {
@@ -410,7 +428,7 @@ const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
     // set the current upperBoundIndex as the starting point
     let i = upperBoundIndex;
     while (++i < elements.length) {
-      const candidate = elements[i]?.index;
+      const candidate = validIndices[i];
 
       if (
         (!upperBound && candidate) || // first upperBound
@@ -427,20 +445,20 @@ const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
   let i = 0;
 
   while (i < elements.length) {
-    const current = elements[i].index;
+    const current = validIndices[i];
     [lowerBound, lowerBoundIndex] = getLowerBound(i);
     [upperBound, upperBoundIndex] = getUpperBound(i);
 
-    if (!isValidFractionalIndex(current, lowerBound, upperBound)) {
+    if (!isWithinValidBounds(current, lowerBound, upperBound)) {
       // push the lower bound index as the first item
       const indicesGroup = [lowerBoundIndex, i];
 
       while (++i < elements.length) {
-        const current = elements[i].index;
+        const current = validIndices[i];
         const [nextLowerBound, nextLowerBoundIndex] = getLowerBound(i);
         const [nextUpperBound, nextUpperBoundIndex] = getUpperBound(i);
 
-        if (isValidFractionalIndex(current, nextLowerBound, nextUpperBound)) {
+        if (isWithinValidBounds(current, nextLowerBound, nextUpperBound)) {
           break;
         }
 
@@ -462,19 +480,25 @@ const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
   return indicesGroups;
 };
 
-const isValidFractionalIndex = (
-  index: ExcalidrawElement["index"] | undefined,
-  predecessor: ExcalidrawElement["index"] | undefined,
-  successor: ExcalidrawElement["index"] | undefined,
-) => {
-  if (!index) {
+const isValidOrderKey = (index: unknown): index is FractionalIndex => {
+  if (typeof index !== "string" || !index) {
     return false;
   }
 
   try {
-    // Format validation
     validateOrderKey(index);
+    return true;
   } catch {
+    return false;
+  }
+};
+
+const isWithinValidBounds = (
+  index: FractionalIndex | undefined,
+  predecessor: ExcalidrawElement["index"] | undefined,
+  successor: ExcalidrawElement["index"] | undefined,
+) => {
+  if (!index) {
     return false;
   }
 
@@ -493,7 +517,19 @@ const isValidFractionalIndex = (
   }
 
   // only element in the array
-  return !!index;
+  return true;
+};
+
+const isValidFractionalIndex = (
+  index: ExcalidrawElement["index"] | undefined,
+  predecessor: ExcalidrawElement["index"] | undefined,
+  successor: ExcalidrawElement["index"] | undefined,
+) => {
+  if (!isValidOrderKey(index)) {
+    return false;
+  }
+
+  return isWithinValidBounds(index, predecessor, successor);
 };
 
 const generateIndices = (
@@ -525,18 +561,4 @@ const generateIndices = (
   }
 
   return elementsUpdates;
-};
-
-const isOrderedElement = (
-  element: ExcalidrawElement,
-): element is OrderedExcalidrawElement => {
-  // for now it's sufficient whether the index is there
-  // meaning, the element was already ordered in the past
-  // meaning, it is not a newly inserted element, not an unrestored element, etc.
-  // it does not have to mean that the index itself is valid
-  if (element.index) {
-    return true;
-  }
-
-  return false;
 };
