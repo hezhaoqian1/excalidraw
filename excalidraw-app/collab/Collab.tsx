@@ -65,6 +65,7 @@ import {
 import {
   generateCollaborationLinkData,
   getCollaborationLink,
+  getSceneSyncFingerprint,
   getSyncableElements,
 } from "../data";
 import {
@@ -144,6 +145,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   private socketInitializationTimer?: number;
   private lastBroadcastedOrReceivedSceneVersion: number = -1;
+  private lastBroadcastedOrReceivedSceneFingerprint: string | null = null;
   private collaborators = new Map<SocketId, Collaborator>();
   /** the socket ids of the users following the current user */
   private followedBy = new Set<SocketId>();
@@ -421,6 +423,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   private destroySocketClient = (opts?: { isUnload: boolean }) => {
     this.lastBroadcastedOrReceivedSceneVersion = -1;
+    this.lastBroadcastedOrReceivedSceneFingerprint = null;
     this.portal.close();
     this.fileManager.reset();
     this.followedBy = new Set();
@@ -746,9 +749,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           this.portal.socket,
         );
         if (elements) {
-          this.setLastBroadcastedOrReceivedSceneVersion(
-            getSceneVersion(elements),
-          );
+          this.markSceneBroadcastedOrReceived(elements);
 
           return {
             elements,
@@ -792,9 +793,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     // we just received!
     // Note: this needs to be set before updating the scene as it
     // synchronously calls render.
-    this.setLastBroadcastedOrReceivedSceneVersion(
-      getSceneVersion(reconciledElements),
-    );
+    this.markSceneBroadcastedOrReceived(reconciledElements);
 
     return reconciledElements;
   };
@@ -924,6 +923,14 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     });
   };
 
+  private markSceneBroadcastedOrReceived = (
+    elements: readonly OrderedExcalidrawElement[],
+  ) => {
+    this.setLastBroadcastedOrReceivedSceneVersion(getSceneVersion(elements));
+    this.lastBroadcastedOrReceivedSceneFingerprint =
+      getSceneSyncFingerprint(elements);
+  };
+
   public setLastBroadcastedOrReceivedSceneVersion = (version: number) => {
     this.lastBroadcastedOrReceivedSceneVersion = version;
   };
@@ -965,12 +972,11 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   broadcastElements = (elements: readonly OrderedExcalidrawElement[]) => {
-    if (
-      getSceneVersion(elements) >
-      this.getLastBroadcastedOrReceivedSceneVersion()
-    ) {
+    const sceneFingerprint = getSceneSyncFingerprint(elements);
+    if (sceneFingerprint !== this.lastBroadcastedOrReceivedSceneFingerprint) {
       this.portal.broadcastScene(WS_SUBTYPES.UPDATE, elements, false);
       this.lastBroadcastedOrReceivedSceneVersion = getSceneVersion(elements);
+      this.lastBroadcastedOrReceivedSceneFingerprint = sceneFingerprint;
       this.queueBroadcastAllElements();
     }
   };
@@ -981,17 +987,13 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   queueBroadcastAllElements = throttle(() => {
-    this.portal.broadcastScene(
-      WS_SUBTYPES.UPDATE,
-      this.excalidrawAPI.getSceneElementsIncludingDeleted(),
-      true,
-    );
+    const elements = this.excalidrawAPI.getSceneElementsIncludingDeleted();
+    this.portal.broadcastScene(WS_SUBTYPES.UPDATE, elements, true);
     const currentVersion = this.getLastBroadcastedOrReceivedSceneVersion();
-    const newVersion = Math.max(
-      currentVersion,
-      getSceneVersion(this.getSceneElementsIncludingDeleted()),
-    );
+    const newVersion = Math.max(currentVersion, getSceneVersion(elements));
     this.setLastBroadcastedOrReceivedSceneVersion(newVersion);
+    this.lastBroadcastedOrReceivedSceneFingerprint =
+      getSceneSyncFingerprint(elements);
   }, SYNC_FULL_SCENE_INTERVAL_MS);
 
   queueSaveToFirebase = throttle(

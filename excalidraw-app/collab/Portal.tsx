@@ -12,7 +12,7 @@ import type {
 } from "@excalidraw/excalidraw/types";
 
 import { WS_EVENTS, FILE_UPLOAD_TIMEOUT, WS_SUBTYPES } from "../app_constants";
-import { isSyncableElement } from "../data";
+import { getElementSyncSignature, isSyncableElement } from "../data";
 
 import type {
   SocketUpdateData,
@@ -28,7 +28,7 @@ class Portal {
   socketInitialized: boolean = false; // we don't want the socket to emit any updates until it is fully initialized
   roomId: string | null = null;
   roomKey: string | null = null;
-  broadcastedElementVersions: Map<string, number> = new Map();
+  broadcastedElementSignatures: Map<string, string> = new Map();
 
   constructor(collab: TCollabClass) {
     this.collab = collab;
@@ -70,7 +70,7 @@ class Portal {
     this.roomId = null;
     this.roomKey = null;
     this.socketInitialized = false;
-    this.broadcastedElementVersions = new Map();
+    this.broadcastedElementSignatures = new Map();
   }
 
   isOpen() {
@@ -148,20 +148,25 @@ class Portal {
       throw new Error("syncAll must be true when sending SCENE.INIT");
     }
 
-    // sync out only the elements we think we need to to save bandwidth.
+    // sync out only the elements whose sync signature changed to save bandwidth.
     // periodically we'll resync the whole thing to make sure no one diverges
     // due to a dropped message (server goes down etc).
-    const syncableElements = elements.reduce((acc, element) => {
-      if (
-        (syncAll ||
-          !this.broadcastedElementVersions.has(element.id) ||
-          element.version > this.broadcastedElementVersions.get(element.id)!) &&
-        isSyncableElement(element)
-      ) {
-        acc.push(element);
+    const syncableElements: SyncableExcalidrawElement[] = [];
+    const nextSignatures: [string, string][] = [];
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      if (!isSyncableElement(element)) {
+        continue;
       }
-      return acc;
-    }, [] as SyncableExcalidrawElement[]);
+      const signature = getElementSyncSignature(element);
+      if (
+        syncAll ||
+        this.broadcastedElementSignatures.get(element.id) !== signature
+      ) {
+        syncableElements.push(element);
+        nextSignatures.push([element.id, signature]);
+      }
+    }
 
     const data: SocketUpdateDataSource[typeof updateType] = {
       type: updateType,
@@ -170,11 +175,9 @@ class Portal {
       },
     };
 
-    for (const syncableElement of syncableElements) {
-      this.broadcastedElementVersions.set(
-        syncableElement.id,
-        syncableElement.version,
-      );
+    for (let i = 0; i < nextSignatures.length; i++) {
+      const [id, signature] = nextSignatures[i];
+      this.broadcastedElementSignatures.set(id, signature);
     }
 
     this.queueFileUpload();

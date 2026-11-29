@@ -62,6 +62,123 @@ export const getSyncableElements = (
     isSyncableElement(element),
   ) as SyncableExcalidrawElement[];
 
+const FNV_SEED = 0x811c9dc5;
+const FNV_PRIME = 16777619;
+const XXH_SEED = 0x9e3779b1;
+const XXH_PRIME = 2246822519;
+
+const mixUint32 = (h: number, v: number, mul: number): number =>
+  Math.imul(h ^ (v | 0), mul) >>> 0;
+
+const mixString = (h: number, s: string, mul: number): number => {
+  h = mixUint32(h, s.length, mul);
+  for (let i = 0; i < s.length; i++) {
+    h = mixUint32(h, s.charCodeAt(i), mul);
+  }
+  return h;
+};
+
+const mixNumber = (h: number, n: number, mul: number): number => {
+  if (Number.isNaN(n)) {
+    return mixUint32(h, 0x7fc00001, mul);
+  }
+  if (!Number.isFinite(n)) {
+    return mixUint32(h, n > 0 ? 0x7f800001 : 0x7f800002, mul);
+  }
+  const normalized = Object.is(n, -0) ? 0 : n;
+  const intPart = Math.trunc(normalized);
+  const hi = Math.floor(intPart / 0x100000000);
+  const lo = intPart | 0;
+  const fracPart = Math.round((normalized - intPart) * 1e6);
+  return mixUint32(mixUint32(mixUint32(h, hi, mul), lo, mul), fracPart, mul);
+};
+
+const mixElement = (
+  h: number,
+  element: ExcalidrawElement,
+  mul: number,
+): number => {
+  h = mixString(h, element.id, mul);
+  h = mixNumber(h, element.version, mul);
+  h = mixNumber(h, element.versionNonce, mul);
+  h = mixNumber(h, element.updated, mul);
+  h = mixString(h, element.index ?? "", mul);
+  h = mixUint32(h, element.isDeleted ? 1 : 0, mul);
+  h = mixString(h, element.frameId ?? "", mul);
+  h = mixNumber(h, element.angle, mul);
+
+  // Treat null / undefined / [] boundElements identically so restoreElements
+  // normalization (`null -> []`) does not cause spurious fingerprint misses.
+  const boundElements = element.boundElements;
+  const boundLen = boundElements ? boundElements.length : 0;
+  h = mixUint32(h, boundLen, mul);
+  if (boundElements) {
+    for (let i = 0; i < boundElements.length; i++) {
+      h = mixString(h, boundElements[i].id, mul);
+      h = mixString(h, boundElements[i].type, mul);
+    }
+  }
+
+  h = mixString(
+    h,
+    "containerId" in element && element.containerId ? element.containerId : "",
+    mul,
+  );
+  h = mixNumber(
+    h,
+    "baseFontSize" in element && element.baseFontSize != null
+      ? element.baseFontSize
+      : -1,
+    mul,
+  );
+  h = mixString(
+    h,
+    "startBinding" in element && element.startBinding
+      ? element.startBinding.elementId
+      : "",
+    mul,
+  );
+  h = mixString(
+    h,
+    "endBinding" in element && element.endBinding
+      ? element.endBinding.elementId
+      : "",
+    mul,
+  );
+
+  return h;
+};
+
+/**
+ * Per-element sync signature capturing version, versionNonce, updated, index,
+ * deletion flag, and post-merge structural repair fields without heap churn.
+ */
+export const getElementSyncSignature = (element: ExcalidrawElement): string => {
+  const h1 = mixElement(FNV_SEED, element, FNV_PRIME);
+  const h2 = mixElement(XXH_SEED, element, XXH_PRIME);
+  return `${element.version}:${element.versionNonce}:${h1.toString(
+    36,
+  )}:${h2.toString(36)}`;
+};
+
+/**
+ * Zero-per-element-allocation 64-bit scene fingerprint + element count.
+ * Detects same-version LWW tie-breaks, deterministic re-indexing, structural
+ * repairs, and lower-version-sum imports that `getSceneVersion` sum misses.
+ */
+export const getSceneSyncFingerprint = (
+  elements: readonly ExcalidrawElement[],
+): string => {
+  let h1 = FNV_SEED;
+  let h2 = XXH_SEED;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    h1 = mixElement(h1, element, FNV_PRIME);
+    h2 = mixElement(h2, element, XXH_PRIME);
+  }
+  return `${elements.length}:${h1.toString(36)}:${h2.toString(36)}`;
+};
+
 const BACKEND_V2_GET = import.meta.env.VITE_APP_BACKEND_V2_GET_URL;
 const BACKEND_V2_POST = import.meta.env.VITE_APP_BACKEND_V2_POST_URL;
 

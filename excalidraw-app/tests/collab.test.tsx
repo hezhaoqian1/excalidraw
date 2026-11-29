@@ -11,11 +11,17 @@ import { vi } from "vitest";
 import { StoreIncrement } from "@excalidraw/element";
 
 import type { DurableIncrement, EphemeralIncrement } from "@excalidraw/element";
-import type { FractionalIndex } from "@excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  FractionalIndex,
+  OrderedExcalidrawElement,
+} from "@excalidraw/element/types";
 import type {
   ReconciledExcalidrawElement,
   RemoteExcalidrawElement,
 } from "@excalidraw/excalidraw/data/reconcile";
+
+import { WS_SUBTYPES } from "../app_constants";
 
 import ExcalidrawApp from "../App";
 
@@ -340,5 +346,174 @@ describe("collaboration", () => {
       version: 3,
       versionNonce: 2_000_000_000,
     });
+  });
+
+  it("broadcasts lower-version-sum scene imports and relays same-version LWW/re-indexed deltas without echoing received updates", async () => {
+    const { container } = await render(<ExcalidrawApp />);
+    const ownerWindow = container.ownerDocument.defaultView! as unknown as {
+      collab: {
+        portal: {
+          broadcastScene: (
+            updateType: typeof WS_SUBTYPES.INIT | typeof WS_SUBTYPES.UPDATE,
+            elements: readonly OrderedExcalidrawElement[],
+            syncAll: boolean,
+          ) => Promise<void>;
+          _broadcastSocketData: (
+            data: {
+              type: string;
+              payload: { elements: readonly ExcalidrawElement[] };
+            },
+            volatile?: boolean,
+          ) => Promise<void>;
+        };
+        _reconcileElements: (
+          remoteElements: readonly RemoteExcalidrawElement[],
+        ) => ReconciledExcalidrawElement[];
+        broadcastElements: (
+          elements: readonly OrderedExcalidrawElement[],
+        ) => void;
+        queueBroadcastAllElements: { cancel?: () => void };
+      };
+    };
+
+    const { collab } = ownerWindow;
+    const broadcastedPayloads: (readonly ExcalidrawElement[])[] = [];
+    const socketSpy = vi
+      .spyOn(collab.portal, "_broadcastSocketData")
+      .mockImplementation(async (data) => {
+        if (data.type === WS_SUBTYPES.UPDATE) {
+          broadcastedPayloads.push(data.payload.elements);
+        }
+      });
+
+    try {
+      // 1. Live room starts at high sceneVersion sum (50 = 5 elements * v10)
+      const highVersionElements: OrderedExcalidrawElement[] = Array.from(
+        { length: 5 },
+        (_, i) =>
+          ({
+            ...API.createElement({
+              id: `HIGH_${i}`,
+              type: "rectangle",
+              x: i * 100,
+              y: 0,
+            }),
+            index: `a${i}` as FractionalIndex,
+            version: 10,
+            versionNonce: 100 + i,
+          } as OrderedExcalidrawElement),
+      );
+
+      collab.broadcastElements(highVersionElements);
+      expect(broadcastedPayloads).toHaveLength(1);
+      expect(broadcastedPayloads[0]).toHaveLength(5);
+
+      // Identical scene must NOT re-broadcast
+      collab.broadcastElements(highVersionElements);
+      expect(broadcastedPayloads).toHaveLength(1);
+
+      // 2. Repro B: importing a local .excalidraw file with LOWER version sum (2 <= 50)
+      //    MUST still broadcast immediately instead of silently freezing peers
+      const importedElements: OrderedExcalidrawElement[] = [
+        {
+          ...API.createElement({
+            id: "IMP_1",
+            type: "rectangle",
+            x: 10,
+            y: 10,
+          }),
+          index: "a0" as FractionalIndex,
+          version: 1,
+          versionNonce: 1001,
+        } as OrderedExcalidrawElement,
+        {
+          ...API.createElement({
+            id: "IMP_2",
+            type: "ellipse",
+            x: 150,
+            y: 10,
+          }),
+          index: "a1" as FractionalIndex,
+          version: 1,
+          versionNonce: 1002,
+        } as OrderedExcalidrawElement,
+      ];
+
+      collab.broadcastElements(importedElements);
+      expect(broadcastedPayloads).toHaveLength(2);
+      expect(broadcastedPayloads[1].map((el) => el.id)).toEqual([
+        "IMP_1",
+        "IMP_2",
+      ]);
+
+      // 3. Repro A2: Portal incremental delta broadcast must relay same-version LWW
+      //    tie-break winners and deterministically re-indexed elements, without re-sending unchanged ones
+      const localE: OrderedExcalidrawElement = {
+        ...API.createElement({
+          id: "TIE_E",
+          type: "rectangle",
+          x: 20,
+          y: 20,
+        }),
+        index: "a0" as FractionalIndex,
+        version: 2,
+        versionNonce: 500,
+      } as OrderedExcalidrawElement;
+      await collab.portal.broadcastScene(WS_SUBTYPES.UPDATE, [localE], false);
+      expect(broadcastedPayloads[broadcastedPayloads.length - 1]).toHaveLength(
+        1,
+      );
+
+      // Same-version lower-versionNonce winner (version still 2, versionNonce 100)
+      const winnerE: OrderedExcalidrawElement = {
+        ...localE,
+        x: 777,
+        version: 2,
+        versionNonce: 100,
+      };
+      await collab.portal.broadcastScene(WS_SUBTYPES.UPDATE, [winnerE], false);
+      const afterTie = broadcastedPayloads[broadcastedPayloads.length - 1];
+      expect(afterTie.map((el) => el.id)).toEqual(["TIE_E"]);
+      expect(afterTie[0]).toMatchObject({
+        id: "TIE_E",
+        x: 777,
+        version: 2,
+        versionNonce: 100,
+      });
+
+      // Re-sending identical winnerE must emit 0 delta elements
+      await collab.portal.broadcastScene(WS_SUBTYPES.UPDATE, [winnerE], false);
+      expect(broadcastedPayloads[broadcastedPayloads.length - 1]).toEqual([]);
+
+      // Deterministic re-indexing at same (version, versionNonce) must also be relayed once
+      const reindexedE: OrderedExcalidrawElement = {
+        ...winnerE,
+        index: "a1" as FractionalIndex,
+      };
+      await collab.portal.broadcastScene(
+        WS_SUBTYPES.UPDATE,
+        [reindexedE],
+        false,
+      );
+      expect(
+        broadcastedPayloads[broadcastedPayloads.length - 1].map((el) => el.id),
+      ).toEqual(["TIE_E"]);
+
+      // 4. Zero echo loop: receiving remote tie-break via _reconcileElements followed by
+      //    broadcastElements(reconciled) must NOT immediately echo back
+      API.updateScene({
+        elements: [localE],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      const countBeforeReconcile = broadcastedPayloads.length;
+      const reconciled = collab._reconcileElements([
+        winnerE as unknown as RemoteExcalidrawElement,
+      ]);
+      collab.broadcastElements(reconciled);
+      expect(broadcastedPayloads.length).toBe(countBeforeReconcile);
+    } finally {
+      collab.queueBroadcastAllElements.cancel?.();
+      socketSpy.mockRestore();
+    }
   });
 });
