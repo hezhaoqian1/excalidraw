@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-29 14:17 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
+> Updated: `2026-11-29 14:53 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · 8/8 Lab Suites Committed)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#33`)
+## 1. Latest Landed Commits (`#20` -> `#34`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -32,62 +32,60 @@
 | `cf69ea6` (`#32` **Drag Shot 5 — Direct `frameToHighlight`, `elementsToHighlight` & Frame-Resize Fast Path**) | Generalized `AppStateObserver.flushForKeys`; added `directSyncNonce` to `StaticCanvas`/`InteractiveCanvas` `React.memo(areEqual)`; routed `frameToHighlight` & `elementsToHighlight` through `runDirectCanvasFrame`/`renderCanvasesDirectly`; enabled Frame resize on direct path with Pass-1/Pass-2 `.frame-name` in-place DOM sync + `componentDidUpdate` dirty-style resync against Fiber style diffs; captured flushed `frameToHighlight` across `onMove.flush()` for `pointerUp` membership commit; updated & added 3 targeted regression suites in `cullingAndSnapping.edge.test.ts` (`31/31`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 8 suites **`339/339` PASS** incl. `frame.test.tsx`, `history.test.tsx`, `renderOverrides.test.tsx`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after closing Fiber-style & deferred-flush blockers) |
 | `963e102` | Recorded `after_shot5` (`cf69ea6`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
 | `9709f96` (`#33` **Drag Shot 6a — Incremental Viewport Visibility Cache & Scalar `isElementInViewport`**) | Added version-stamped incremental `viewportVisibilityCache` (`Float64Array` versions/nonces + `Uint8Array` flags/external-deps + cached `viewportSceneBounds`, `destroy()` cleanup) and `sceneNonce`+`viewportVisibilityRevision` invalidation for `_getVisibleElementsWithRenderOffsets` in `Renderer.ts`; scalarized `isElementInViewport` in `sizeHelpers.ts`; added 4 parity/spy/offset-invalidation tests in `cullingAndSnapping.edge.test.ts` (`35/35`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`224/224` PASS** incl. `renderOverrides.test.tsx` `54/54`, `frame.test.tsx` `45/45`, `selection.test.tsx` `67/67`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after catching & closing render-offset memoization blocker) |
+| `eedde95` | Recorded `after_shot6a` (`9709f96`) `:16573` 3-trial & CPU profile metrics in `HOURLY_BRIEF.md` | Local |
+| `18eb352` (`#34` **Drag Shot 6b — Fast `getSelectedElements`, Bitmask `Scene` Cache & Hot UI Panel Routing**) | Added O(1) empty/single-select `Map.get` fast path + lazy `Set` + indexed array loop in `selection.ts` (`getSelectedElements`, `isSomeElementSelected`); replaced string-hash `Map` cache in `Scene.ts` with 4-slot bitmask tuple + `nonDeletedElementsMap` O(1) route + fresh-Map reset in `Scene.destroy()`; eliminated scan allocs in `showSelectedShapeActions.ts`; added optional precomputed `{ elementsMap, selectedElements }` in `colorTargets.ts`; routed `Actions.tsx`, `shapeActionPredicates.ts`, `actionProperties.tsx` (`getFormValue` + color/fill/roundness panels), and `actionLink.tsx` through cached `app.scene` helpers; added 3 parity/spy/cache tests in `cullingAndSnapping.edge.test.ts` (`38/38`, 0 new files) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`292/292` PASS** incl. `selection.test.tsx` `67/67`, `frame.test.tsx` `45/45`, `renderOverrides.test.tsx` `54/54`, `stickyNotes.test.tsx` `37/37`, `regressionTests.test.tsx` `51/51`, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`** after closing `Scene.destroy()` `nonDeletedElementsMap` blocker) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (21 commits) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (23 commits) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas Drag Measurements (`after_shot6a` `9709f96` vs `after_shot5` `cf69ea6` vs `after_shot3`)
+## 2. Live `:16573` Large-Canvas Drag Measurements (`after_shot6b` `18eb352` vs `after_shot6a` `9709f96` vs `after_shot5`)
 
 **Scene**: Deterministic `2,000` elements + `4` Frames + `25`-pt freedraw strokes on `http://127.0.0.1:16573` (3 uninstrumented Playwright Chromium trials + V8 CPU Profile; `:16573` killed immediately after capture, `PORT_16573_OPEN=False`).
 
-### Export Byte-Exactness & Visual Check (`after_shot6a` `9709f96`, all 3 trials)
-- **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot5`, and all 3 `after_shot6a` trials; `2,000` elements).
+### Export Byte-Exactness & Visual Check (`after_shot6b` `18eb352`, all 3 trials)
+- **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline, `after_23`, `after_shot1`–`after_shot6a`, and all 3 `after_shot6b` trials; `2,000` elements).
 - **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 trials.
-- **Visual Check**: `verify_16573_large_canvas_after_shot6a_t1.png` inspected — pixel-clean, 0 visual regressions.
+- **Visual Check**: `verify_16573_large_canvas_after_shot6b_t1.png` inspected — pixel-clean, 0 visual regressions.
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
-| Phase | Metric | `after_shot3` (`994f509`) | `after_shot5` (`cf69ea6`) | **`after_shot6a` (`9709f96`)** |
+| Phase | Metric | `after_shot5` (`cf69ea6`) | `after_shot6a` (`9709f96`) | **`after_shot6b` (`18eb352`)** |
 | --- | --- | :-: | :-: | :-: |
-| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `16.74 / 16.64 / 16.05 ms` | `19.00 / 16.38 / 17.15 ms` | **`16.16 / 17.91 / 17.44 ms`** |
-| | `p95` | `31.66 / 33.30 / 51.54 ms` | `50.09 / 17.97 / 30.74 ms` | `55.60 / 69.51 / 36.70 ms` |
-| | `max` | `52.10 / 33.96 / 55.01 ms` | `50.86 / 18.21 / 40.79 ms` | `60.99 / 78.27 / 62.73 ms` |
-| | `rAF max` / `>33ms` | `30.0 / 16.8 / 31.0 ms` / `0/0/0` | `33.4 / 16.8 / 33.4 ms` / `1/0/2` | `50.0 / 66.9 / 45.7 ms` / `3/2/2` |
-| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `16.92 / 16.52 / 16.35 ms` | `18.84 / 16.62 / 16.98 ms` | **`16.99 / 16.77 / 17.30 ms`** |
-| | `p95` = `max` | `29.05 / 26.87 / 26.14 ms` | `70.19 / 29.69 / 30.99 ms` | **`28.14 / 38.49 / 27.39 ms`** (steady-state `10.8–19.9 ms`) |
-| | `rAF max` / `>33ms` | `16.9 / 16.8 / 16.8 ms` / `0/0/0` | `66.7 / 16.8 / 16.8 ms` / `1/0/0` | **`16.9 / 16.9 / 16.9 ms` / `0/0/0`** |
-| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.71 / 16.83 / 16.99 ms` | `16.82 / 17.01 / 17.19 ms` | **`16.50 / 16.23 / 17.16 ms`** |
-| | `p95` | `37.66 / 50.54 / 42.23 ms` | `33.99 / 29.30 / 46.62 ms` | **`43.43 / 23.40 / 47.83 ms`** |
-| | `max` | `46.52 / 52.81 / 44.93 ms` | `39.28 / 37.33 / 57.32 ms` | **`59.73 / 33.18 / 54.90 ms`** (strictly Step 0–1 cold build; T2 new all-time best!) |
-| | `rAF max` / `>33ms` | `16.9 / 31.03 / 16.8 ms` / `0/0/0` | `16.8 / 16.8 / 16.8 ms` / `0/0/0` | `33.3 / 16.8 / 33.4 ms` / `1/0/1` |
+| **Phase 1** (30 steps, single rect into Frame, `zoom=1`) | `p50` | `19.00 / 16.38 / 17.15 ms` | `16.16 / 17.91 / 17.44 ms` | **`16.70 / 16.63 / 16.74 ms`** |
+| | `p95` | `50.09 / 17.97 / 30.74 ms` | `55.60 / 69.51 / 36.70 ms` | **`21.20 / 18.84 / 23.03 ms`** |
+| | `max` | `50.86 / 18.21 / 40.79 ms` | `60.99 / 78.27 / 62.73 ms` | **`49.84 / 34.77 / 31.46 ms`** (Step 0 only) |
+| | `rAF max` / `>33ms` | `33.4 / 16.8 / 33.4 ms` / `1/0/2` | `50.0 / 66.9 / 45.7 ms` / `3/2/2` | **`31.0 / 16.9 / 16.8 ms` / `0/0/0`** |
+| **Phase 2** (15 steps, Frame resize across 2,000 els, `zoom=1`) | `p50` | `18.84 / 16.62 / 16.98 ms` | `16.99 / 16.77 / 17.30 ms` | **`17.11 / 16.28 / 15.79 ms`** |
+| | `p95` = `max` | `70.19 / 29.69 / 30.99 ms` | `28.14 / 38.49 / 27.39 ms` | **`22.96 / 22.19 / 21.34 ms`** (ALL steps `<23 ms`!) |
+| | `rAF max` / `>33ms` | `66.7 / 16.8 / 16.8 ms` / `1/0/0` | `16.9 / 16.9 / 16.9 ms` / `0/0/0` | **`16.8 / 16.8 / 16.9 ms` / `0/0/0`** |
+| **Phase 3** (20 steps, 40-el orange group across Frame, `zoom=0.35`, snap ON) | `p50` | `16.82 / 17.01 / 17.19 ms` | `16.50 / 16.23 / 17.16 ms` | **`16.48 / 16.83 / 16.48 ms`** |
+| | `p95` | `33.99 / 29.30 / 46.62 ms` | `43.43 / 23.40 / 47.83 ms` | **`25.60 / 29.52 / 23.55 ms`** |
+| | `max` | `39.28 / 37.33 / 57.32 ms` | `59.73 / 33.18 / 54.90 ms` | **`44.19 / 51.43 / 28.15 ms`** (T3 all steps `<=28.2 ms`!) |
+| | `rAF max` / `>33ms` | `16.8 / 16.8 / 16.8 ms` / `0/0/0` | `33.3 / 16.8 / 33.4 ms` / `1/0/1` | **`16.8 / 33.3 / 16.9 ms` / `0/1/0`** |
 
-### V8 CPU Profile — Shot 6a Breakdown & New #1 Hotspots (`after_shot6a` `9709f96` vs `after_shot5` `cf69ea6`)
-| Phase | Metric / Top Self Function | `after_shot5` (`cf69ea6`) | **`after_shot6a` (`9709f96`)** | Delta & Next Bottleneck Exposed |
+### V8 CPU Profile — Shot 6b Breakdown & New #1 Hotspots (`after_shot6b` `18eb352` vs `after_shot6a` `9709f96`)
+| Phase | Metric / Bucket | `after_shot6a` (`9709f96`) | **`after_shot6b` (`18eb352`)** | Delta & Next Bottleneck Exposed |
 | --- | --- | :-: | :-: | --- |
-| **Phase 1** (30 steps) | **Total `activeJsMs`** (`perStep`) | `198.31 ms` (`6.61 ms/step`) | **`169.94 ms` (`5.66 ms/step`)** | **`-14.3%`** |
-| | `isElementInViewport` (self) | `9.36 ms` (`#1`, `4.7%`) | **Gone (`<2.1 ms`)** | **Eliminated!** (`getBounds` also fell `8.23 -> 2.55 ms`, `-69.0%`!) |
-| | `getSelectedElements` (self) | `8.32 ms` (`4.2%`) | `5.99 ms` (`3.5%`) | Now `#2` user self-time (`selection.ts:87`) |
-| | `setElementShapesCacheEntry` (self) | — | **`18.34 ms` (`10.8%`)** | New Phase 1 `#1` self (`utils.ts:51` hit-test shape cache churn) |
-| **Phase 2** (15 steps) | **Total `activeJsMs`** (`perStep`) | `139.67 ms` (`9.31 ms/step`) | **`98.23 ms` (`6.55 ms/step`)** | **`-29.7%`!!** (`rAF max = 16.9 ms`, `0/0/0` dropped frames across all 3 trials!) |
-| | `isElementInViewport` / `getBounds` (self) | `4.93 ms` / `6.45 ms` | **`1.66 ms` / Gone (`<1.3 ms`)** | **`-66.3%` / `-80%+`** |
-| | **New #1 Non-Render**: `frame_membership` | `34.02 ms` (`24.4%`) | **`20.86 ms` (`21.2%`)** | `isBoundToContainer 4.82 ms` + `elementsOverlappingBBox 4.58 ms` |
-| **Phase 3** (20 steps) | **Total `activeJsMs`** (`perStep`) | `237.36 ms` (`11.87 ms/step`) | **`195.67 ms` (`9.78 ms/step`)** | **`-17.6%`!!** (T2 `p95=23.40 ms, max=33.18 ms`, new all-time best!) |
-| | `isElementInViewport` (self) | `11.55 ms` (`#1`, `4.9%`) | **Gone (`<2.4 ms`)** | **Eliminated!** |
-| | **New #1 Self**: `getSelectedElements` | `10.51 ms` (`4.4%`) | **`11.41 ms` (`5.8%`)** | **Now #1 self-time function in Phase 3 (`selection.ts:87`)!** |
-| | `snapping` bucket (Step 0 cold build) | `39.21 ms` (`16.5%`) | **`31.97 ms` (`16.3%`)** | `getReferenceSnapPointsAndVisibleGaps 5.28 ms` + `computeVisibleGapsFromGroups 5.17 ms` -> sole Step 0–1 spike! |
+| **Phase 1** (30 steps) | **Total `activeJsMs`** (`perStep`) | `169.94 ms` (`5.66 ms/step`) | **`111.54 ms` (`3.72 ms/step`)** | **`-34.4%`!!** (`0/0/0` dropped `rAF` frames!) |
+| | `selection_scan` / `getSelectedElements` | `6.42 ms` / `5.99 ms` | **`0.00 ms` / Gone** | **100% eliminated!** |
+| | `react_ui` / `performWorkOnRoot` | `39.53 ms` / `39.80 ms` | **`25.93 ms` / `22.73 ms`** | **`-34.4%` / `-42.9%`!!** |
+| **Phase 2** (15 steps) | **Total `activeJsMs`** (`perStep`) | `98.23 ms` (`6.55 ms/step`) | `110.50 ms` (`7.37 ms/step`) | Uninstrumented `p95=max`: **`21.34–22.96 ms`**, `0/0/0` dropped `rAF`! |
+| | `selection_scan` / `getSelectedElements` | `3.25 ms` / `3.25 ms` | **`0.00 ms` / Gone** | **100% eliminated!** |
+| | **New #1 Self**: `elementsOverlappingBBox` | `4.58 ms` (`4.7%`) | **`9.76 ms` (`8.8%`; `frame_membership 24.89 ms`, `22.5%`)** | **Now clear #1 non-render bottleneck in Frame resize (`bounds.ts:1074`)!** |
+| **Phase 3** (20 steps) | **Total `activeJsMs`** (`perStep`) | `195.67 ms` (`9.78 ms/step`) | **`134.25 ms` (`6.71 ms/step`)** | **`-31.4%`!! (`-72.1%` vs `481.56 ms` baseline!)** |
+| | `selection_scan` / `getSelectedElements` | `10.88 ms` / `11.41 ms` (`#1`) | **`0.61 ms` (`0.5%`) / Gone** | **`-94.4%` — wiped out from Top 15!** |
+| | `react_ui` / `performWorkOnRoot` | `39.34 ms` / `48.13 ms` | **`23.60 ms` / `24.90 ms`** | **`-40.0%` / `-48.3%`!!** |
+| | **New #1 Non-Render**: `snapping` (Step 0 cold build) | `31.97 ms` (`16.3%`) | **`25.80 ms` (`19.2%`; `maybeCacheSnapData 18.06 ms`)** | Sole remaining Step 0 spike (`computeVisibleGapsFromGroups 3.40 ms` + `buildGapIntervalIndex 3.12 ms`)! |
 
 ---
 
 ## 3. Next Single-Shot Priorities (One User-Visible Fix Per Commit)
 
-1. **Drag Shot 6b (`getSelectedElements` O(1) fast path + bitmask `Scene` cache + hot UI panel routing)** OR **Drag Shot 6c (`snapping.ts` direct SoA Step 0 cold build + radix sort)**:
-   - `getSelectedElements` is now the **#1 self-time function in Phase 3 (`11.41 ms`, `5.8%`)**, #2 in Phase 1 (`5.99 ms`), and #4 in Phase 2 (`3.25 ms`).
-   - `snapping.ts` Step 0 cold build (`31.97 ms`) is the **sole cause of the Phase 3 Step 0–1 `33–59 ms` spike**.
-   - `bounds.ts:elementsOverlappingBBox` (`frame_membership 20.86 ms`, `21.2%`) is the **#1 non-render JS cost in Phase 2 Frame resize**.
-2. **Confirmed User-Visible `[P1]` Correctness Queue (1 small atomic commit each)**:
+1. **Drag Shot 6c (`bounds.ts:elementsOverlappingBBox` lazy `selectionEdges` + disjoint AABB pre-reject)** — attacks the **#1 self-time function in Phase 2 Frame Resize (`9.76 ms` self / `frame_membership 24.89 ms`, `22.5%`)** in 1 small production file (`packages/element/src/bounds.ts`)!
+2. **Drag Shot 6d (`snapping.ts` direct SoA Step 0 cold build + stable Float64 LSD radix sort + hoisted pair loop + `selection.ts`/`groups.ts`)** — attacks the **sole remaining Step 0–1 spike in Phase 3 (`maybeCacheSnapData 18.06 ms` / `snapping 25.80 ms`)**.
+3. **Confirmed User-Visible `[P1]` Correctness Queue (1 small atomic commit each)**:
    - `shape.ts` + `renderElement.ts`: key `ShapeCache` & `elementWithCanvasCache` on `canvasBackgroundColor` so outline arrowheads stay synced with PNG/SVG export after background color change/undo.
    - `dragElements.ts` (Finding 8) & `resizeElements.ts` (`rotateMultipleElements`): 2-pass bound-arrow updates + single batched `scene.triggerUpdate()` (fixes detached/corrupted elbow arrows on multi-select drag/rotate).
    - `bounds.ts` + `linearElementEditor.ts` + `utils.ts` (Finding 4): `versionNonce` & bound-text cache invalidation.
    - `actionHistory.tsx:31-43`: block mid-gesture `Ctrl+Z`/`Ctrl+Shift+Z` during Lasso-tool `isResizing`/`isRotating`/`isCropping` & linear point/focus drag.
-   *(Note: verified earlier audit item on `staticSvgScene.ts` `fitsLegacyBounds` is NOT a clipping bug inside standard `viewBox="0 0 W H"`, and native `export.test.ts:312-331` explicitly asserts legacy bounds — skipped cleanly.)*
-3. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) -> Multiplayer `reconcile.ts` (`C1–C6`).
+4. **Final Verification & Multiplayer**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`) -> Multiplayer `reconcile.ts` (`C1–C6`).
