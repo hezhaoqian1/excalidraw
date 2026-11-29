@@ -5407,5 +5407,409 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
         restoreOriginalGetBoundingClientRect();
       }
     });
+
+    it("blocks Undo/Redo mid-gesture during Stats DragInput label scrubbing and tears down cleanly on pointerup, pointercancel, viewMode, and panel unmount", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const canvas = GlobalTestState.interactiveCanvas;
+        const ownerDocument = canvas.ownerDocument;
+        const ownerWindow = ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(800);
+          expect(h.state.height).toBe(600);
+        });
+
+        const rect = UI.createElement("rectangle", {
+          x: 100,
+          y: 100,
+          width: 120,
+          height: 80,
+        });
+        const extraRect = UI.createElement("rectangle", {
+          x: 320,
+          y: 100,
+          width: 60,
+          height: 60,
+        });
+        // Undo extraRect so both undoStack AND redoStack are non-empty
+        Keyboard.undo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === extraRect.id),
+        ).toHaveLength(0);
+
+        const getLiveRect = () => h.scene.getNonDeletedElement(rect.id)!;
+
+        API.setSelectedElements([getLiveRect()]);
+        API.setAppState({
+          stats: { ...h.state.stats, open: true },
+        });
+
+        const getWidthLabel = async () =>
+          waitFor(() => {
+            const label = ownerDocument.querySelector(
+              '[data-testid="W"] .drag-input-label',
+            ) as HTMLElement | null;
+            expect(label).not.toBeNull();
+            return label!;
+          });
+
+        // 1. Mid-scrub Undo & Redo MUST be blocked, then work cleanly after pointerup
+        const widthLabel1 = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabel1, { clientX: 100, clientY: 100 });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 150,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(170);
+
+        // Mid-scrub Undo & Redo MUST be no-ops (must NOT delete rect or restore extraRect!)
+        Keyboard.undo();
+        expect(getLiveRect()).toBeDefined();
+        expect(getLiveRect().width).toBe(170);
+        Keyboard.redo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === extraRect.id),
+        ).toHaveLength(0);
+
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointerup", {
+              bubbles: true,
+              clientX: 150,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+
+        // After pointerup, Undo reverts the scrub cleanly in 1 step, Redo restores it
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(120);
+        Keyboard.redo();
+        expect(getLiveRect().width).toBe(170);
+
+        // 2. pointercancel mid-scrub tears down listeners, cursor class, and Undo guard
+        const widthLabel2 = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabel2, { clientX: 100, clientY: 100 });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 130,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(200);
+
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointercancel", {
+              bubbles: true,
+              clientX: 130,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+        // Stray pointermove after pointercancel MUST NOT mutate width
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 220,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(200);
+        // Undo works immediately (no permanent lockout)
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(170);
+
+        // 3. viewModeEnabled toggle mid-scrub tears down cleanly so Undo works after exiting viewMode
+        const widthLabel3 = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabel3, { clientX: 100, clientY: 100 });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 140,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(210);
+
+        API.setAppState({ viewModeEnabled: true });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(true);
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+        // Stray pointermove in viewMode MUST NOT mutate width
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 260,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(210);
+
+        API.setAppState({ viewModeEnabled: false });
+        await waitFor(() => {
+          expect(h.state.viewModeEnabled).toBe(false);
+        });
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(170);
+
+        // Re-select rect after viewMode cleared selection
+        API.setSelectedElements([getLiveRect()]);
+
+        // 4. Right-click (non-primary button) on label must NOT start scrub or lock Undo/Redo
+        const widthLabelRightClick = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabelRightClick, {
+            button: 2,
+            clientX: 100,
+            clientY: 100,
+          });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 200,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+        expect(getLiveRect().width).toBe(170);
+        expect(h.app.isScrubbingStatsInput()).toBe(false);
+
+        // 5. window blur mid-scrub commits partial scrub, removes cursor class, ignores stray moves, and unblocks Undo/Redo
+        const widthLabelBlur = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabelBlur, { clientX: 100, clientY: 100 });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 135,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(205);
+        expect(h.app.isScrubbingStatsInput()).toBe(true);
+
+        act(() => {
+          ownerWindow.dispatchEvent(new ownerWindow.Event("blur"));
+        });
+        expect(h.app.isScrubbingStatsInput()).toBe(false);
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+        // Stray pointermove after blur must NOT mutate width
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 280,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(205);
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(170);
+
+        // 6. Double pointerdown preserves active resize cursor for scrub #2 and commits scrub #1 cleanly
+        API.setSelectedElements([getLiveRect()]);
+        const widthLabelDouble = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabelDouble, {
+            clientX: 100,
+            clientY: 100,
+          });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 115,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(185);
+        // Start scrub #2 without pointerup on scrub #1
+        act(() => {
+          fireEvent.pointerDown(widthLabelDouble, {
+            clientX: 100,
+            clientY: 100,
+          });
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(true);
+        act(() => {
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 110,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointerup", {
+              bubbles: true,
+              clientX: 110,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(195);
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(185);
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(170);
+
+        // 7. Unmounting Stats panel mid-scrub cleans up listeners, cursor class, and Undo guard
+        API.setSelectedElements([getLiveRect()]);
+        const widthLabel4 = await getWidthLabel();
+        act(() => {
+          fireEvent.pointerDown(widthLabel4, { clientX: 100, clientY: 100 });
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 100,
+              clientY: 100,
+            }),
+          );
+          ownerWindow.dispatchEvent(
+            new ownerWindow.PointerEvent("pointermove", {
+              bubbles: true,
+              clientX: 120,
+              clientY: 100,
+            }),
+          );
+        });
+        expect(getLiveRect().width).toBe(190);
+
+        API.setAppState({
+          stats: { ...h.state.stats, open: false },
+        });
+        await waitFor(() => {
+          expect(
+            ownerDocument.querySelector('[data-testid="W"] .drag-input-label'),
+          ).toBeNull();
+        });
+        expect(
+          ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+        ).toBe(false);
+        // Partial scrub committed cleanly on panel unmount -> Undo immediately reverts 190 -> 170
+        Keyboard.undo();
+        expect(getLiveRect().width).toBe(170);
+        // Subsequent edits & Undo work normally after closing Stats mid-scrub
+        const afterCloseRect = UI.createElement("rectangle", {
+          x: 500,
+          y: 300,
+          width: 50,
+          height: 50,
+        });
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterCloseRect.id,
+          ),
+        ).toHaveLength(1);
+        Keyboard.undo();
+        expect(
+          h.elements.filter(
+            (el) => !el.isDeleted && el.id === afterCloseRect.id,
+          ),
+        ).toHaveLength(0);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
   });
 });

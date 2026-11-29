@@ -1283,6 +1283,10 @@ export type AppClassProperties = {
   drawShape: App["drawShape"];
   lassoTrail: App["lassoTrail"];
   eraserTrail: App["eraserTrail"];
+  isScrubbingStatsInput: App["isScrubbingStatsInput"];
+  beginStatsInputScrub: App["beginStatsInputScrub"];
+  endStatsInputScrub: App["endStatsInputScrub"];
+  cancelStatsInputScrub: App["cancelStatsInputScrub"];
   arrowText: App["arrowText"];
   text: App["text"];
   textTool: App["textTool"];

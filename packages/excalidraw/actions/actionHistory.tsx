@@ -43,6 +43,7 @@ const executeHistoryAction = (
     !appState.selectedLinearElement?.draggedFocusPointBinding &&
     !app.lassoTrail?.hasCurrentTrail &&
     !app.eraserTrail?.hasCurrentTrail &&
+    !app.isScrubbingStatsInput?.() &&
     !app.flowchart.isCreatingChart &&
     // a drawShape sketch in progress isn't visible via `newElement` while
     // the stroke is still unrecognized — block history mid-gesture the same

@@ -604,6 +604,35 @@ class App extends React.Component<AppProps, AppState> {
 
   private excalidrawContainerRef = React.createRef<HTMLDivElement>();
   private zenModeTransitionTimer = 0;
+  private activeStatsScrubCleanup: ((commit: boolean) => void) | null = null;
+
+  public isScrubbingStatsInput = () => this.activeStatsScrubCleanup !== null;
+
+  public beginStatsInputScrub = (cancel: (commit: boolean) => void) => {
+    if (
+      this.activeStatsScrubCleanup &&
+      this.activeStatsScrubCleanup !== cancel
+    ) {
+      const prevCancel = this.activeStatsScrubCleanup;
+      this.activeStatsScrubCleanup = null;
+      prevCancel(true);
+    }
+    this.activeStatsScrubCleanup = cancel;
+  };
+
+  public endStatsInputScrub = (cancel: (commit: boolean) => void) => {
+    if (this.activeStatsScrubCleanup === cancel) {
+      this.activeStatsScrubCleanup = null;
+    }
+  };
+
+  public cancelStatsInputScrub = (commit = true) => {
+    if (this.activeStatsScrubCleanup) {
+      const cancel = this.activeStatsScrubCleanup;
+      this.activeStatsScrubCleanup = null;
+      cancel(commit);
+    }
+  };
 
   public get ownerDocument(): Document {
     return (
@@ -3575,6 +3604,7 @@ class App extends React.Component<AppProps, AppState> {
   // Lifecycle
 
   private onBlur = withBatchedUpdates(() => {
+    this.cancelStatsInputScrub(true);
     this.pan.setSpaceHeld(false);
     this.modifiers.reset();
     this.setState({
@@ -3718,6 +3748,7 @@ class App extends React.Component<AppProps, AppState> {
     this.clearDirectElementsToHighlight();
     this.lassoTrail.endPath();
     this.eraserTrail.endPath();
+    this.cancelStatsInputScrub(true);
     this.setState((prevState) => ({
       contextMenu: null,
       // keep the main menu open when entering view mode, since that's where
@@ -3927,6 +3958,7 @@ class App extends React.Component<AppProps, AppState> {
    */
   private resetScene = withBatchedUpdates(
     (opts?: { resetLoadingState: boolean }) => {
+      this.cancelStatsInputScrub(false);
       this.clearDirectSnapLines();
       this.elementRenderOverrides = new Map();
       this.elementRenderOffsets = new Map();
@@ -4269,6 +4301,7 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   public componentWillUnmount() {
+    this.cancelStatsInputScrub(false);
     // we're recreating the api object reference so that the
     // <ExcalidrawAPIContext.Provider/> picks up on it
     this.api = { ...this.api, isDestroyed: true };

@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import { useEffect, useRef, useState } from "react";
 
-import { EVENT, KEYS, cloneJSON } from "@excalidraw/common";
+import { EVENT, KEYS, POINTER_BUTTON, cloneJSON } from "@excalidraw/common";
 
 import { deepCopyElement } from "@excalidraw/element";
 
@@ -179,8 +179,7 @@ const StatsDragInput = <
   const callbacksRef = useRef<
     Partial<{
       handleInputValue: typeof handleInputValue;
-      onPointerUp: (event: PointerEvent) => void;
-      onPointerMove: (event: PointerEvent) => void;
+      cancelScrub: (commit: boolean) => void;
     }>
   >({});
   callbacksRef.current.handleInputValue = handleInputValue;
@@ -200,19 +199,9 @@ const StatsDragInput = <
         );
       }
 
-      // generally not needed, but in case `pointerup` doesn't fire and
-      // we don't remove the listeners that way, we should at least remove
-      // on unmount
-      ownerWindow.removeEventListener(
-        EVENT.POINTER_MOVE,
-        callbacks.onPointerMove!,
-        false,
-      );
-      ownerWindow.removeEventListener(
-        EVENT.POINTER_UP,
-        callbacks.onPointerUp!,
-        false,
-      );
+      // Tear down any active label scrub so window listeners, cursor class,
+      // and Undo/Redo scrub guard never leak on unmount.
+      callbacks.cancelScrub?.(true);
     };
   }, [
     // we need to track change of `editable` state as mount/unmount
@@ -238,7 +227,16 @@ const StatsDragInput = <
         className="drag-input-label"
         ref={labelRef}
         onPointerDown={(event) => {
+          if (
+            event.button !== POINTER_BUTTON.MAIN &&
+            event.button !== POINTER_BUTTON.TOUCH
+          ) {
+            return;
+          }
           if (inputRef.current && editable) {
+            // Finish any previous active scrub before adding the resize cursor
+            // class and snapshotting originalElementsMap for the new scrub.
+            app.cancelStatsInputScrub?.(true);
             ownerDocument.body.classList.add("excalidraw-cursor-resize");
 
             let startValue = Number(inputRef.current.value);
@@ -266,6 +264,8 @@ const StatsDragInput = <
 
             let accumulatedChange = 0;
             let stepChange = 0;
+            let didScrub = false;
+            let ended = false;
 
             const onPointerMove = (event: PointerEvent) => {
               if (
@@ -284,6 +284,7 @@ const StatsDragInput = <
                       Math.floor(Math.abs(stepChange) / sensitivity);
 
                     accumulatedChange += stepChange;
+                    didScrub = true;
 
                     dragInputCallback({
                       accumulatedChange,
@@ -311,42 +312,69 @@ const StatsDragInput = <
               };
             };
 
-            const onPointerUp = () => {
+            const finishScrub = (commit: boolean, forceCommit = false) => {
+              if (ended) {
+                return;
+              }
+              ended = true;
+
               ownerWindow.removeEventListener(
                 EVENT.POINTER_MOVE,
                 onPointerMove,
                 false,
               );
+              ownerWindow.removeEventListener(
+                EVENT.POINTER_UP,
+                onPointerUp,
+                false,
+              );
+              ownerWindow.removeEventListener(
+                EVENT.POINTER_CANCEL,
+                onPointerCancel,
+                false,
+              );
+              ownerDocument.body.classList.remove("excalidraw-cursor-resize");
+              app.endStatsInputScrub?.(cancelScrub);
+              if (callbacksRef.current.cancelScrub === cancelScrub) {
+                callbacksRef.current.cancelScrub = undefined;
+              }
 
-              app.syncActionResult({
-                captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-              });
-
-              // Notify implementors
-              dragFinishedCallback?.({
-                app,
-                setAppState,
-                originalElements,
-                originalAppState,
-              });
-
+              const capturedOriginalElements = originalElements;
               lastPointer = null;
               accumulatedChange = 0;
               stepChange = 0;
               originalElements = null;
               originalElementsMap = null;
 
-              ownerDocument.body.classList.remove("excalidraw-cursor-resize");
+              if (commit && (forceCommit || didScrub)) {
+                app.syncActionResult({
+                  captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+                });
 
-              ownerWindow.removeEventListener(
-                EVENT.POINTER_UP,
-                onPointerUp,
-                false,
-              );
+                // Notify implementors
+                dragFinishedCallback?.({
+                  app,
+                  setAppState,
+                  originalElements: capturedOriginalElements,
+                  originalAppState,
+                });
+              }
             };
 
-            callbacksRef.current.onPointerMove = onPointerMove;
-            callbacksRef.current.onPointerUp = onPointerUp;
+            const cancelScrub = (commit: boolean) => {
+              finishScrub(commit, false);
+            };
+
+            const onPointerUp = () => {
+              finishScrub(true, true);
+            };
+
+            const onPointerCancel = () => {
+              finishScrub(true, false);
+            };
+
+            app.beginStatsInputScrub?.(cancelScrub);
+            callbacksRef.current.cancelScrub = cancelScrub;
 
             ownerWindow.addEventListener(
               EVENT.POINTER_MOVE,
@@ -354,6 +382,11 @@ const StatsDragInput = <
               false,
             );
             ownerWindow.addEventListener(EVENT.POINTER_UP, onPointerUp, false);
+            ownerWindow.addEventListener(
+              EVENT.POINTER_CANCEL,
+              onPointerCancel,
+              false,
+            );
           }
         }}
         onPointerEnter={() => {
