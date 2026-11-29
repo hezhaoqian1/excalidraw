@@ -5709,10 +5709,10 @@ class App extends React.Component<AppProps, AppState> {
       return false;
     }
 
-    const isFrameResizeOnly =
-      this.state.isResizing &&
-      !this.state.selectedElementsAreBeingDragged &&
-      !this.state.isRotating;
+    const canDirectlySyncFrames =
+      !this.state.isRotating &&
+      (this.state.isResizing || this.state.selectedElementsAreBeingDragged);
+    let selectedFrameIds: Set<string> | null = null;
     for (let i = 0; i < selectedElements.length; i++) {
       const element = selectedElements[i];
       if (isIframeLikeElement(element)) {
@@ -5720,9 +5720,25 @@ class App extends React.Component<AppProps, AppState> {
       }
       if (isFrameLikeElement(element)) {
         if (
-          !isFrameResizeOnly ||
+          !canDirectlySyncFrames ||
           (isMagicFrameElement(element) && selectedElements.length === 1)
         ) {
+          return false;
+        }
+        if (this.state.selectedElementsAreBeingDragged) {
+          if (!selectedFrameIds) {
+            selectedFrameIds = new Set();
+          }
+          selectedFrameIds.add(element.id);
+        }
+      }
+    }
+
+    if (selectedFrameIds) {
+      const iframeLikes = this.scene.getNonDeletedIframeLikes();
+      for (let i = 0; i < iframeLikes.length; i++) {
+        const frameId = iframeLikes[i].frameId;
+        if (frameId !== null && selectedFrameIds.has(frameId)) {
           return false;
         }
       }

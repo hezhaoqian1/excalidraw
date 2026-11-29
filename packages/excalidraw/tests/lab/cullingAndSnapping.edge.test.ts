@@ -7839,4 +7839,188 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       SnapCache.destroy();
     });
   });
+
+  describe("18. Drag Shot 7 — Direct Canvas Fast Path for Populated Frame Drag", () => {
+    it("drags a populated frame on the direct canvas path with 0 App.render calls, live .frame-name DOM sync, return-to-origin resync, viewport fallback, and iframe/MagicFrame guards", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const ownerDocument = GlobalTestState.interactiveCanvas.ownerDocument;
+        const ownerWindow = ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(800);
+          expect(h.state.height).toBe(600);
+        });
+
+        const frame = API.createElement({
+          type: "frame",
+          id: "shot7-drag-frame",
+          x: 100,
+          y: 120,
+          width: 220,
+          height: 160,
+        });
+        const child = API.createElement({
+          type: "rectangle",
+          id: "shot7-frame-child",
+          x: 130,
+          y: 150,
+          width: 60,
+          height: 40,
+          frameId: frame.id,
+        });
+        const outside = API.createElement({
+          type: "rectangle",
+          id: "shot7-outside-rect",
+          x: 420,
+          y: 120,
+          width: 80,
+          height: 60,
+        });
+        API.setElements([frame, child, outside]);
+        API.setSelectedElements([frame]);
+
+        const frameNameId = `${h.app.id}-frame-name-${frame.id}`;
+        const frameNameDiv = ownerDocument.getElementById(frameNameId);
+        expect(frameNameDiv).not.toBeNull();
+
+        const appRenderSpy = vi.spyOn(h.app, "render");
+        const mouse = new Pointer("mouse");
+
+        // Grab top border of frame at (160, 120), away from resize handles
+        mouse.downAt(160, 120);
+        // Move 1 enters selectedElementsAreBeingDragged = true via React commit
+        mouse.moveTo(180, 130);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        const move1Frame = h.elements.find((e) => e.id === frame.id)!;
+        const move1Child = h.elements.find((e) => e.id === child.id)!;
+        const move1X = move1Frame.x;
+        const move1Y = move1Frame.y;
+        const move1ChildX = move1Child.x;
+        const move1ChildY = move1Child.y;
+
+        appRenderSpy.mockClear();
+
+        // Moves 2 & 3 MUST stay on direct canvas path (0 App.render calls),
+        // move frame + children, and sync .frame-name left/bottom live
+        mouse.moveTo(260, 190);
+        mouse.moveTo(310, 220);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+
+        const movedFrame = h.elements.find((e) => e.id === frame.id)!;
+        const movedChild = h.elements.find((e) => e.id === child.id)!;
+        expect(movedFrame.x).toBe(move1X + 130);
+        expect(movedFrame.y).toBe(move1Y + 90);
+        expect(movedChild.x).toBe(move1ChildX + 130);
+        expect(movedChild.y).toBe(move1ChildY + 90);
+
+        const liveDiv = ownerDocument.getElementById(frameNameId)!;
+        expect(liveDiv.style.left).toBe(`${movedFrame.x + h.state.scrollX}px`);
+        expect(liveDiv.style.bottom).toBe(
+          `${
+            h.state.height +
+            FRAME_STYLE.nameOffsetY -
+            (movedFrame.y + h.state.scrollY) +
+            h.state.offsetTop
+          }px`,
+        );
+
+        // Drag back to Move 1's exact committed position and release:
+        // resyncDirtyDirectFrameNames MUST sync DOM styles even when React Fiber sees identical props
+        mouse.moveTo(180, 130);
+        expect(appRenderSpy).not.toHaveBeenCalled();
+        mouse.upAt(180, 130);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(false);
+        const settledDiv = ownerDocument.getElementById(frameNameId)!;
+        expect(settledDiv.style.left).toBe(`${move1X + h.state.scrollX}px`);
+        expect(settledDiv.style.bottom).toBe(
+          `${
+            h.state.height +
+            FRAME_STYLE.nameOffsetY -
+            (move1Y + h.state.scrollY) +
+            h.state.offsetTop
+          }px`,
+        );
+
+        // Viewport-crossing fallback: dragging frame completely off-screen right
+        // triggers React fallback so .frame-name unmounts cleanly
+        mouse.downAt(move1X + 60, move1Y);
+        mouse.moveTo(move1X + 80, move1Y);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        appRenderSpy.mockClear();
+        mouse.moveTo(move1X + 950, move1Y);
+        expect(appRenderSpy).toHaveBeenCalled();
+        expect(ownerDocument.getElementById(frameNameId)).toBeNull();
+        mouse.upAt(move1X + 950, move1Y);
+
+        // Frame containing an iframe/embeddable child MUST fall back to React during drag
+        const iframeFrame = API.createElement({
+          type: "frame",
+          id: "shot7-iframe-frame",
+          x: 100,
+          y: 120,
+          width: 240,
+          height: 180,
+        });
+        const iframeChild = API.createElement({
+          type: "iframe",
+          id: "shot7-iframe-child",
+          x: 130,
+          y: 150,
+          width: 120,
+          height: 90,
+          frameId: iframeFrame.id,
+        });
+        API.setElements([iframeFrame, iframeChild]);
+        API.setSelectedElements([iframeFrame]);
+
+        mouse.downAt(160, 120);
+        mouse.moveTo(180, 130);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        appRenderSpy.mockClear();
+        mouse.moveTo(230, 170);
+        expect(appRenderSpy).toHaveBeenCalled();
+        mouse.upAt(230, 170);
+
+        // Single selected MagicFrame MUST still fall back to React during drag (ElementCanvasButtons)
+        const magicFrame = API.createElement({
+          type: "magicframe",
+          id: "shot7-magic-frame",
+          x: 100,
+          y: 120,
+          width: 240,
+          height: 180,
+        });
+        API.setElements([magicFrame]);
+        API.setSelectedElements([magicFrame]);
+
+        mouse.downAt(160, 120);
+        mouse.moveTo(180, 130);
+        expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+        appRenderSpy.mockClear();
+        mouse.moveTo(230, 170);
+        expect(appRenderSpy).toHaveBeenCalled();
+        mouse.upAt(230, 170);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
+  });
 });
