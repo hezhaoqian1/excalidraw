@@ -6501,6 +6501,13 @@ class App extends React.Component<AppProps, AppState> {
           offsetY = step;
         }
 
+        const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+        const batchBoundUpdates =
+          movedElements.length > 1 || frameArrowIds.size > 0;
+        let didMutate = false;
+
+        // Pass 1: translate all non-frame-arrow elements without triggering
+        // intermediate bound-arrow re-routes or observer updates.
         movedElements.forEach((element) => {
           if (frameArrowIds.has(element.id)) {
             // moved with their frame once the rest has (below)
@@ -6514,22 +6521,49 @@ class App extends React.Component<AppProps, AppState> {
             },
             { informMutation: false, isDragging: false },
           );
+          didMutate = true;
+        });
 
-          updateBoundElements(element, this.scene, {
-            simultaneouslyUpdated: movedElements,
-            renderEnvironment: this.renderEnvironment,
-          });
+        // Pass 2: update bound arrows once against final target coordinates,
+        // deduplicating shared arrows across moved elements.
+        movedElements.forEach((element) => {
+          if (frameArrowIds.has(element.id)) {
+            return;
+          }
+          if (
+            updateBoundElements(element, this.scene, {
+              simultaneouslyUpdated: movedElements,
+              renderEnvironment: this.renderEnvironment,
+              informMutation: !batchBoundUpdates,
+              updatedArrowIds,
+            })
+          ) {
+            didMutate = true;
+          }
         });
-        moveFrameArrows(frameArrowIds, { x: offsetX, y: offsetY }, this.scene, {
-          renderEnvironment: this.renderEnvironment,
-        });
+
+        if (
+          moveFrameArrows(
+            frameArrowIds,
+            { x: offsetX, y: offsetY },
+            this.scene,
+            {
+              renderEnvironment: this.renderEnvironment,
+              informMutation: false,
+            },
+          )
+        ) {
+          didMutate = true;
+        }
         // a moved arrow's ends may have left its frame
         removeArrowsWithoutEndInFrame(
           movedElements,
           this.scene.getNonDeletedElementsMap(),
         );
 
-        this.scene.triggerUpdate();
+        if (didMutate || movedElements.length > 0) {
+          this.scene.triggerUpdate();
+        }
 
         event.preventDefault();
       } else if (event.key === KEYS.ENTER) {

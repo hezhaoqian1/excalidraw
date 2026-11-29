@@ -7,6 +7,7 @@ import { resizeMultipleElements } from "@excalidraw/element";
 import {
   isArrowElement,
   isElbowArrow,
+  updateBoundElements,
   updateElbowArrowRoute,
 } from "@excalidraw/element";
 import { updateFrameMembershipOfSelectedElements } from "@excalidraw/element";
@@ -172,8 +173,8 @@ const flipElements = (
   const { elbowArrows, otherElements } = selectedElements.reduce(
     (
       acc: {
-        elbowArrows: ExcalidrawElbowArrowElement[];
-        otherElements: ExcalidrawElement[];
+        elbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[];
+        otherElements: NonDeleted<ExcalidrawElement>[];
       },
       element,
     ) =>
@@ -186,18 +187,38 @@ const flipElements = (
   const { midX: newMidX, midY: newMidY } =
     getCommonBoundingBox(selectedElements);
   const [diffX, diffY] = [midX - newMidX, midY - newMidY];
-  otherElements.forEach((element) =>
-    app.scene.mutateElement(element, {
-      x: element.x + diffX,
-      y: element.y + diffY,
-    }),
-  );
-  elbowArrows.forEach((element) =>
-    app.scene.mutateElement(element, {
-      x: element.x + diffX,
-      y: element.y + diffY,
-    }),
-  );
+  if (diffX !== 0 || diffY !== 0) {
+    otherElements.forEach((element) =>
+      app.scene.mutateElement(
+        element,
+        {
+          x: element.x + diffX,
+          y: element.y + diffY,
+        },
+        { informMutation: false, isDragging: false },
+      ),
+    );
+    elbowArrows.forEach((element) =>
+      app.scene.mutateElement(
+        element,
+        {
+          x: element.x + diffX,
+          y: element.y + diffY,
+        },
+        { informMutation: false, isDragging: false },
+      ),
+    );
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    otherElements.forEach((element) => {
+      updateBoundElements(element, app.scene, {
+        simultaneouslyUpdated: selectedElements,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+        updatedArrowIds,
+      });
+    });
+    app.scene.triggerUpdate();
+  }
   // ---------------------------------------------------------------------------
 
   return selectedElements;

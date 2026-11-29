@@ -1,12 +1,19 @@
 import React from "react";
 import { vi } from "vitest";
 import { KEYS, reseed, DEFAULT_ZOOM } from "@excalidraw/common";
-import { bindBindingElement } from "@excalidraw/element";
+import {
+  LinearElementEditor,
+  bindBindingElement,
+  updateBoundArrow,
+} from "@excalidraw/element";
+import { pointFrom } from "@excalidraw/math";
 import "@excalidraw/utils/test-utils";
 
+import type { LocalPoint } from "@excalidraw/math";
 import type {
   ExcalidrawArrowElement,
   ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   NonDeleted,
 } from "@excalidraw/element/types";
 
@@ -213,5 +220,210 @@ describe("duplicate element on move when ALT is clicked", () => {
     expect([h.elements[1].x, h.elements[1].y]).toEqual([-10, 60]);
 
     h.elements.forEach((element) => expect(element).toMatchSnapshot());
+  });
+});
+
+describe("2-pass keyboard nudge bound arrows", () => {
+  it("routes unselected shared bound arrows once against final coordinates with a single triggerUpdate on multi-select nudge and frame nudge", async () => {
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "nudge-r1",
+      x: 40,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "nudge-r2",
+      x: 260,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const elbow = API.createElement({
+      type: "arrow",
+      id: "nudge-elbow",
+      elbowed: true,
+      x: 140,
+      y: 140,
+      width: 120,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+    }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+    const frame = API.createElement({
+      type: "frame",
+      id: "nudge-frame",
+      x: 20,
+      y: 260,
+      width: 240,
+      height: 160,
+    });
+    const fRect = API.createElement({
+      type: "rectangle",
+      id: "nudge-f-rect",
+      frameId: frame.id,
+      x: 60,
+      y: 300,
+      width: 80,
+      height: 60,
+    });
+    const outsideRect = API.createElement({
+      type: "rectangle",
+      id: "nudge-outside-rect",
+      x: 340,
+      y: 300,
+      width: 80,
+      height: 60,
+    });
+    const fArrow = API.createElement({
+      type: "arrow",
+      id: "nudge-f-arrow",
+      frameId: frame.id,
+      x: 145,
+      y: 330,
+      width: 190,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(190, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([r1, r2, elbow, frame, fRect, outsideRect, fArrow]);
+    act(() => {
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          elbow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          fArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          fRect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        h.scene.getNonDeletedElement(
+          fArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene.getNonDeletedElement(
+          outsideRect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(
+        h.scene.getNonDeletedElement(
+          fArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+    });
+
+    // 1. Multi-select [r1, r2] nudge -> unselected elbow arrow routes ONCE with 1 triggerUpdate
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+    ]);
+    const elbowBeforeVersion = h.scene.getNonDeletedElement(elbow.id)!.version;
+    const triggerSpy = vi.spyOn(h.scene, "triggerUpdate");
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      Keyboard.keyDown(KEYS.ARROW_RIGHT);
+    });
+    expect(triggerSpy).toHaveBeenCalledTimes(1);
+    // Elbow arrow was updated exactly ONCE (version bumped by 1, not 2!)
+    expect(h.scene.getNonDeletedElement(elbow.id)!.version).toBe(
+      elbowBeforeVersion + 1,
+    );
+
+    const elementsMap1 = h.scene.getNonDeletedElementsMap();
+    const r1After = elementsMap1.get(r1.id)!;
+    const r2After = elementsMap1.get(r2.id)!;
+    const elbowAfter = elementsMap1.get(
+      elbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    expect(r1After.x).toBe(45);
+    expect(r2After.x).toBe(265);
+    const eStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      elbowAfter,
+      0,
+      elementsMap1,
+    );
+    const eEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      elbowAfter,
+      -1,
+      elementsMap1,
+    );
+    expect(Math.abs(eStart[0] - (r1After.x + r1After.width))).toBeLessThan(15);
+    expect(Math.abs(eEnd[0] - r2After.x)).toBeLessThan(15);
+
+    // 2. Frame nudge with frame arrow bound to outside target -> single triggerUpdate
+    triggerSpy.mockClear();
+    API.setSelectedElements([h.scene.getNonDeletedElement(frame.id)!]);
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      Keyboard.keyDown(KEYS.ARROW_DOWN);
+    });
+    expect(triggerSpy).toHaveBeenCalledTimes(1);
+    triggerSpy.mockRestore();
+
+    const elementsMap2 = h.scene.getNonDeletedElementsMap();
+    const fRectAfter = elementsMap2.get(fRect.id)!;
+    const outAfter = elementsMap2.get(outsideRect.id)!;
+    const fArrowAfter = elementsMap2.get(
+      fArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    expect(fRectAfter.y).toBe(305);
+    const fStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      fArrowAfter,
+      0,
+      elementsMap2,
+    );
+    const fEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      fArrowAfter,
+      -1,
+      elementsMap2,
+    );
+    expect(
+      Math.abs(fStart[1] - (fRectAfter.y + fRectAfter.height / 2)),
+    ).toBeLessThan(20);
+    expect(Math.abs(fEnd[1] - (outAfter.y + outAfter.height / 2))).toBeLessThan(
+      20,
+    );
   });
 });
