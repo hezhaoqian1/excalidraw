@@ -1623,18 +1623,21 @@ export const resizeMultipleElements = (
      */
     const [flipFactorX, flipFactorY] = [flipByX ? -1 : 1, flipByY ? -1 : 1];
 
+    type ResizeElementUpdate = Mutable<
+      Pick<ExcalidrawElement, "x" | "y" | "width" | "height" | "angle">
+    > & {
+      points?: ExcalidrawLinearElement["points"];
+      fontSize?: ExcalidrawTextElement["fontSize"];
+      scale?: ExcalidrawImageElement["scale"];
+      startBinding?: ExcalidrawElbowArrowElement["startBinding"];
+      endBinding?: ExcalidrawElbowArrowElement["endBinding"];
+      fixedSegments?: ExcalidrawElbowArrowElement["fixedSegments"];
+    };
+
     const elementsAndUpdates: {
       element: NonDeletedExcalidrawElement;
-      update: Mutable<
-        Pick<ExcalidrawElement, "x" | "y" | "width" | "height" | "angle">
-      > & {
-        points?: ExcalidrawLinearElement["points"];
-        fontSize?: ExcalidrawTextElement["fontSize"];
-        scale?: ExcalidrawImageElement["scale"];
+      update: ResizeElementUpdate & {
         boundTextFontSize?: ExcalidrawTextElement["fontSize"];
-        startBinding?: ExcalidrawElbowArrowElement["startBinding"];
-        endBinding?: ExcalidrawElbowArrowElement["endBinding"];
-        fixedSegments?: ExcalidrawElbowArrowElement["fixedSegments"];
       };
     }[] = [];
 
@@ -1779,28 +1782,133 @@ export const resizeMultipleElements = (
       NonDeletedExcalidrawElement
     >(elementsAndUpdates.map(({ element }) => [element.id, element]));
 
+    const selectedElbowUpdates: {
+      element: NonDeleted<ExcalidrawElbowArrowElement>;
+      boundTextFontSize: ExcalidrawTextElement["fontSize"] | undefined;
+      update: ResizeElementUpdate;
+    }[] = [];
+    let didMutate = false;
+
+    const unbindUnselectedArrowEnds = (
+      element: NonDeletedExcalidrawElement,
+    ) => {
+      if (!isBindingElement(element)) {
+        return;
+      }
+      if (
+        element.startBinding &&
+        !resizedElementsMap.has(element.startBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "start", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
+        }
+      }
+      if (
+        element.endBinding &&
+        !resizedElementsMap.has(element.endBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "end", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
+        }
+      }
+    };
+
+    const resizeBoundText = (
+      element: NonDeletedExcalidrawElement,
+      boundTextFontSize: ExcalidrawTextElement["fontSize"] | undefined,
+      angle: Radians,
+    ) => {
+      const boundTextElement = getBoundTextElement(element, elementsMap);
+      if (boundTextElement && boundTextFontSize) {
+        const prevContainerVersion = element.version;
+        const prevTextVersion = boundTextElement.version;
+        scene.mutateElement(
+          boundTextElement,
+          {
+            fontSize: boundTextFontSize,
+            angle: isLinearElement(element) ? undefined : angle,
+          },
+          { informMutation: false, isDragging: false },
+        );
+        handleBindTextResize(
+          element,
+          scene,
+          handleDirection,
+          true,
+          shouldResizeFromCenter,
+          flipByY,
+          renderEnvironment,
+          false,
+        );
+        if (
+          (scene.getElement(element.id) !== null &&
+            element.version !== prevContainerVersion) ||
+          (scene.getElement(boundTextElement.id) !== null &&
+            boundTextElement.version !== prevTextVersion)
+        ) {
+          didMutate = true;
+        }
+      }
+    };
+
+    // Pass 1: resize all non-elbow elements (and settle sticky note / bound-text
+    // layout) and unbind any selected arrows whose targets are outside the selection.
     for (const {
       element,
       update: { boundTextFontSize, ...update },
     } of elementsAndUpdates) {
-      const { angle } = update;
-
-      scene.mutateElement(element, update);
-
-      if (isBindingElement(element)) {
-        if (element.startBinding) {
-          if (!resizedElementsMap.has(element.startBinding.elementId)) {
-            unbindBindingElement(element, "start", scene);
-          }
+      if (isElbowArrow(element)) {
+        unbindUnselectedArrowEnds(element);
+        let nextUpdate = update;
+        if (!element.startBinding && "startBinding" in nextUpdate) {
+          const { startBinding: _, ...rest } = nextUpdate;
+          nextUpdate = rest;
         }
-        if (element.endBinding) {
-          if (!resizedElementsMap.has(element.endBinding.elementId)) {
-            unbindBindingElement(element, "end", scene);
-          }
+        if (!element.endBinding && "endBinding" in nextUpdate) {
+          const { endBinding: _, ...rest } = nextUpdate;
+          nextUpdate = rest;
         }
+        selectedElbowUpdates.push({
+          element,
+          boundTextFontSize,
+          update: nextUpdate,
+        });
+        continue;
       }
 
+      const { angle } = update;
+      const prevVersion = element.version;
+      scene.mutateElement(element, update, {
+        informMutation: false,
+        isDragging: false,
+      });
+      if (
+        scene.getElement(element.id) !== null &&
+        element.version !== prevVersion
+      ) {
+        didMutate = true;
+      }
+
+      unbindUnselectedArrowEnds(element);
+
       if (isStickyNoteElement(element)) {
+        const prevStickyVersion = element.version;
+        const stickyText = getBoundTextElement(element, elementsMap);
+        const prevStickyTextVersion = stickyText?.version;
         // the content correction runs before the (single) arrow pass below
         updateStickyNoteLayout(element, scene, {
           ...getStickyNoteResizeIntent(
@@ -1815,36 +1923,58 @@ export const resizeMultipleElements = (
           ),
           bindings: false,
           renderEnvironment,
+          informMutation: false,
         });
-      } else {
-        const boundTextElement = getBoundTextElement(element, elementsMap);
-        if (boundTextElement && boundTextFontSize) {
-          scene.mutateElement(boundTextElement, {
-            fontSize: boundTextFontSize,
-            angle: isLinearElement(element) ? undefined : angle,
-          });
-          handleBindTextResize(
-            element,
-            scene,
-            handleDirection,
-            true,
-            shouldResizeFromCenter,
-            flipByY,
-            renderEnvironment,
-          );
+        if (
+          (scene.getElement(element.id) !== null &&
+            element.version !== prevStickyVersion) ||
+          (stickyText &&
+            scene.getElement(stickyText.id) !== null &&
+            stickyText.version !== prevStickyTextVersion)
+        ) {
+          didMutate = true;
         }
+      } else {
+        resizeBoundText(element, boundTextFontSize, angle);
       }
     }
 
-    // Update bound arrows only after every resized element has settled its
-    // final geometry (including sticky note & bound-text container expansion).
-    for (const element of elementsToUpdate) {
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elementsToUpdate,
-        renderEnvironment,
+    // Pass 2A: route selected elbow arrows (and their bound text) against
+    // final Pass 1 target bounds (including sticky note & text-expanded containers).
+    for (const { element, boundTextFontSize, update } of selectedElbowUpdates) {
+      const prevVersion = element.version;
+      scene.mutateElement(element, update, {
+        informMutation: false,
+        isDragging: false,
       });
+      if (
+        scene.getElement(element.id) !== null &&
+        element.version !== prevVersion
+      ) {
+        didMutate = true;
+      }
+
+      resizeBoundText(element, boundTextFontSize, update.angle);
     }
 
-    scene.triggerUpdate();
+    // Pass 2B: update unselected bound arrows once against every resized
+    // element's final geometry.
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const element of elementsToUpdate) {
+      if (
+        updateBoundElements(element, scene, {
+          simultaneouslyUpdated: elementsToUpdate,
+          renderEnvironment,
+          informMutation: false,
+          updatedArrowIds,
+        })
+      ) {
+        didMutate = true;
+      }
+    }
+
+    if (didMutate) {
+      scene.triggerUpdate();
+    }
   }
 };

@@ -20,6 +20,7 @@ import {
   updateBoundElements,
   updateBoundPoint,
 } from "../../src/binding";
+import { distanceToElement } from "../../src/distance";
 import { ElementsDelta } from "../../src/delta";
 import { dragSelectedElements } from "../../src/dragElements";
 import { BASE_PADDING, updateElbowArrowPoints } from "../../src/elbowArrow";
@@ -2201,6 +2202,370 @@ describe("PR-1C: Zero-Dim Resize, Binding/Heading, Elbow Arrow & Undo/Redo Harde
           );
         }
       }
+    });
+  });
+
+  describe("resizeMultipleElements 2-pass bound-arrow routing & batched triggerUpdate contract", () => {
+    const buildSelectedElbowFixture = (
+      order: "elbow-first" | "elbow-middle" | "elbow-last",
+    ) => {
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        strokeWidth: 2,
+        roundness: null,
+        seed: 6001,
+        version: 1,
+        versionNonce: 6001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxA.id = "rm-boxA";
+
+      const boxB = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 100,
+        height: 100,
+        strokeWidth: 2,
+        roundness: null,
+        seed: 6002,
+        version: 1,
+        versionNonce: 6002,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxB.id = "rm-boxB";
+
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: 105,
+        y: 50,
+        width: 190,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(190, 0)],
+        endArrowhead: "arrow",
+        elbowed: true,
+        seed: 6003,
+        version: 1,
+        versionNonce: 6003,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow.id = "rm-elbow";
+      elbow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      elbow.endBinding = {
+        elementId: boxB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const label = newTextElement({
+        x: 180,
+        y: 40,
+        text: "edge",
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY,
+        containerId: elbow.id,
+        seed: 6004,
+        version: 1,
+        versionNonce: 6004,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElement>>;
+      label.id = "rm-elbow-label";
+
+      boxA.boundElements = [{ id: elbow.id, type: "arrow" }];
+      boxB.boundElements = [{ id: elbow.id, type: "arrow" }];
+      elbow.boundElements = [{ id: label.id, type: "text" }];
+
+      const ordered =
+        order === "elbow-first"
+          ? [elbow, label, boxA, boxB]
+          : order === "elbow-middle"
+          ? [boxA, elbow, label, boxB]
+          : [boxA, boxB, elbow, label];
+
+      const scene = new Scene(syncInvalidIndices(ordered));
+      // Normalize initial elbow route
+      scene.mutateElement(
+        elbow,
+        updateElbowArrowPoints(elbow, scene.getNonDeletedElementsMap(), {
+          points: elbow.points,
+        }),
+      );
+
+      const originalElementsMap = new Map(
+        scene.getNonDeletedElements().map((el) => [
+          el.id,
+          {
+            ...el,
+            ...("points" in el
+              ? {
+                  points: el.points.map((pt) =>
+                    pointFrom<LocalPoint>(pt[0], pt[1]),
+                  ),
+                }
+              : {}),
+          } as NonDeleted<ExcalidrawElement>,
+        ]),
+      );
+
+      return { scene, boxA, boxB, elbow, label, originalElementsMap };
+    };
+
+    it("routes selected bound elbow arrows identically regardless of z-order ([elbow, A, B] vs [A, elbow, B] vs [A, B, elbow]) in a single triggerUpdate", () => {
+      const results = (
+        ["elbow-first", "elbow-middle", "elbow-last"] as const
+      ).map((order) => {
+        const { scene, boxA, boxB, elbow, label, originalElementsMap } =
+          buildSelectedElbowFixture(order);
+        const selected = [elbow, boxA, boxB];
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+        resizeMultipleElements(
+          selected,
+          scene.getNonDeletedElementsMap(),
+          "se",
+          scene,
+          originalElementsMap,
+          {
+            nextWidth: 600,
+            nextHeight: 200,
+            shouldMaintainAspectRatio: false,
+          },
+        );
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+
+        const elementsMap = scene.getNonDeletedElementsMap();
+        const startGlobal = pointFrom<GlobalPoint>(
+          elbow.x + elbow.points[0][0],
+          elbow.y + elbow.points[0][1],
+        );
+        const endPt = elbow.points[elbow.points.length - 1];
+        const endGlobal = pointFrom<GlobalPoint>(
+          elbow.x + endPt[0],
+          elbow.y + endPt[1],
+        );
+
+        expect(
+          distanceToElement(boxA, elementsMap, startGlobal),
+        ).toBeLessThanOrEqual(getBindingGap(boxA) + 2);
+        expect(
+          distanceToElement(boxB, elementsMap, endGlobal),
+        ).toBeLessThanOrEqual(getBindingGap(boxB) + 2);
+
+        return {
+          x: elbow.x,
+          y: elbow.y,
+          points: elbow.points.map((p) => [p[0], p[1]]),
+          labelX: label.x,
+          labelY: label.y,
+        };
+      });
+
+      expect(results[0]).toEqual(results[2]);
+      expect(results[1]).toEqual(results[2]);
+
+      // Also verify horizontal flip (flipByX: true) is z-order invariant and stays attached
+      const flipResults = (
+        ["elbow-first", "elbow-middle", "elbow-last"] as const
+      ).map((order) => {
+        const { scene, boxA, boxB, elbow, label, originalElementsMap } =
+          buildSelectedElbowFixture(order);
+        const selected = [elbow, boxA, boxB];
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+        resizeMultipleElements(
+          selected,
+          scene.getNonDeletedElementsMap(),
+          "nw",
+          scene,
+          originalElementsMap,
+          {
+            flipByX: true,
+            shouldResizeFromCenter: true,
+            shouldMaintainAspectRatio: true,
+          },
+        );
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+
+        const elementsMap = scene.getNonDeletedElementsMap();
+        const startGlobal = pointFrom<GlobalPoint>(
+          elbow.x + elbow.points[0][0],
+          elbow.y + elbow.points[0][1],
+        );
+        const endPt = elbow.points[elbow.points.length - 1];
+        const endGlobal = pointFrom<GlobalPoint>(
+          elbow.x + endPt[0],
+          elbow.y + endPt[1],
+        );
+
+        expect(
+          distanceToElement(boxA, elementsMap, startGlobal),
+        ).toBeLessThanOrEqual(getBindingGap(boxA) + 2);
+        expect(
+          distanceToElement(boxB, elementsMap, endGlobal),
+        ).toBeLessThanOrEqual(getBindingGap(boxB) + 2);
+
+        return {
+          x: elbow.x,
+          y: elbow.y,
+          points: elbow.points.map((p) => [p[0], p[1]]),
+          labelX: label.x,
+          labelY: label.y,
+        };
+      });
+
+      expect(flipResults[0]).toEqual(flipResults[2]);
+      expect(flipResults[1]).toEqual(flipResults[2]);
+    });
+
+    it("unbinds unselected targets BEFORE routing selected elbow arrows and keeps them unbound across multi-frame drags", () => {
+      const {
+        scene,
+        boxA,
+        boxB: boxC,
+        elbow,
+        originalElementsMap,
+      } = buildSelectedElbowFixture("elbow-first");
+      const selected = [elbow, boxA]; // boxC is UNSELECTED
+
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+      // Frame 1: resize [elbow, boxA] wider; end bound to unselected boxC must unbind BEFORE routing
+      resizeMultipleElements(
+        selected,
+        scene.getNonDeletedElementsMap(),
+        "se",
+        scene,
+        originalElementsMap,
+        {
+          nextWidth: 500,
+          nextHeight: 200,
+          shouldMaintainAspectRatio: false,
+        },
+      );
+
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(elbow.startBinding?.elementId).toBe(boxA.id);
+      expect(elbow.endBinding).toBeNull();
+      expect(boxC.boundElements ?? []).toEqual([]);
+
+      const frame1EndGlobalX =
+        elbow.x + elbow.points[elbow.points.length - 1][0];
+      // Unbound end must have scaled right past boxC's original x=300 border (not stayed pinned to boxC!)
+      expect(frame1EndGlobalX).toBeGreaterThan(380);
+
+      // Frame 2: same pointerDown originalElementsMap (which still has orig.endBinding = boxC)
+      triggerSpy.mockClear();
+      resizeMultipleElements(
+        selected,
+        scene.getNonDeletedElementsMap(),
+        "se",
+        scene,
+        originalElementsMap,
+        {
+          nextWidth: 600,
+          nextHeight: 220,
+          shouldMaintainAspectRatio: false,
+        },
+      );
+
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(elbow.startBinding?.elementId).toBe(boxA.id);
+      expect(elbow.endBinding).toBeNull();
+      expect(boxC.boundElements ?? []).toEqual([]);
+    });
+
+    it("deduplicates unselected shared bound arrows, exposes zero torn observer state, and suppresses triggerUpdate on empty selection", () => {
+      const {
+        scene,
+        boxA,
+        boxB,
+        elbow: sharedArrow,
+        originalElementsMap,
+      } = buildSelectedElbowFixture("elbow-last");
+      // Select ONLY boxA and boxB; sharedArrow is UNSELECTED and connects both.
+      const selected = [boxA, boxB];
+      const arrowVersionBefore = sharedArrow.version;
+
+      const observedSnapshots: {
+        boxAX: number;
+        boxBX: number;
+        startDist: number;
+        endDist: number;
+      }[] = [];
+
+      const unsub = scene.onUpdate(() => {
+        const elementsMap = scene.getNonDeletedElementsMap();
+        const startGlobal = pointFrom<GlobalPoint>(
+          sharedArrow.x + sharedArrow.points[0][0],
+          sharedArrow.y + sharedArrow.points[0][1],
+        );
+        const endPt = sharedArrow.points[sharedArrow.points.length - 1];
+        const endGlobal = pointFrom<GlobalPoint>(
+          sharedArrow.x + endPt[0],
+          sharedArrow.y + endPt[1],
+        );
+        observedSnapshots.push({
+          boxAX: boxA.x,
+          boxBX: boxB.x,
+          startDist: distanceToElement(boxA, elementsMap, startGlobal),
+          endDist: distanceToElement(boxB, elementsMap, endGlobal),
+        });
+      });
+
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+      try {
+        resizeMultipleElements(
+          selected,
+          scene.getNonDeletedElementsMap(),
+          "se",
+          scene,
+          originalElementsMap,
+          {
+            nextWidth: 600,
+            nextHeight: 200,
+            shouldMaintainAspectRatio: false,
+          },
+        );
+      } finally {
+        unsub();
+      }
+
+      // Single atomic triggerUpdate with zero torn intermediate states
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(observedSnapshots).toHaveLength(1);
+      expect(observedSnapshots[0].startDist).toBeLessThanOrEqual(
+        getBindingGap(boxA) + 2,
+      );
+      expect(observedSnapshots[0].endDist).toBeLessThanOrEqual(
+        getBindingGap(boxB) + 2,
+      );
+      // Shared unselected arrow routed ONCE (version bumped by exactly 1)
+      expect(sharedArrow.version).toBe(arrowVersionBefore + 1);
+
+      // Empty selection must not emit spurious triggerUpdate
+      triggerSpy.mockClear();
+      resizeMultipleElements(
+        [],
+        scene.getNonDeletedElementsMap(),
+        "se",
+        scene,
+        originalElementsMap,
+        {
+          nextWidth: 600,
+          nextHeight: 200,
+        },
+      );
+      expect(triggerSpy).not.toHaveBeenCalled();
     });
   });
 });
