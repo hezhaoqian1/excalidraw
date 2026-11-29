@@ -539,8 +539,7 @@ export class AppDuplicate {
         }
       });
 
-      this.app.maybeCacheVisibleGaps(event, selectedElements, true);
-      this.app.maybeCacheReferenceSnapPoints(event, selectedElements, true);
+      this.app.maybeCacheSnapData(event, selectedElements, true);
     });
   };
 }

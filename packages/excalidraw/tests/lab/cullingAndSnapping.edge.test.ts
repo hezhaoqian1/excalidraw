@@ -6772,4 +6772,553 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       ).toEqual([]);
     });
   });
+
+  describe("15. Drag Shot 6d — Direct SoA SnapCache, Stable Float64 LSD Radix Sort & Hoisted Pair Loop", () => {
+    it("matches legacy SnapCache bit-for-bit across mixed shapes, -0/+0 ties, equal-minY stability, rotated freedraw, groups, and lazy materialization", () => {
+      const elements: NonDeletedExcalidrawElement[] = [];
+
+      // Dragged target
+      const dragged = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 50,
+        width: 60,
+        height: 40,
+      });
+      elements.push(dragged);
+
+      // Explicit -0 / +0 and equal-minY shapes (intentionally unsorted in X to test
+      // horizontal -> vertical sort tie-break stability!)
+      elements.push(
+        newElement({
+          type: "rectangle",
+          x: 320,
+          y: -0,
+          width: 40,
+          height: 30,
+        }),
+        newElement({
+          type: "rectangle",
+          x: -0,
+          y: 0,
+          width: 40,
+          height: 30,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 160,
+          y: 0,
+          width: 40,
+          height: 30,
+        }),
+        newElement({
+          type: "rectangle",
+          x: -120.123456,
+          y: -40.654321,
+          width: 55.5,
+          height: 35.25,
+        }),
+        // Wide frame spanning many elements
+        newFrameElement({
+          x: -200,
+          y: -100,
+          width: 1400,
+          height: 900,
+        }),
+        // Unrotated freedraw with half-way rounding coordinate (1.0000005)
+        newFreeDrawElement({
+          type: "freedraw",
+          x: 1.0000005,
+          y: 220,
+          width: 90,
+          height: 45,
+          angle: 0 as Radians,
+          simulatePressure: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(45, 22.5),
+            pointFrom<LocalPoint>(90, 45),
+          ],
+        }),
+        // Rotated freedraw
+        newFreeDrawElement({
+          type: "freedraw",
+          x: 260,
+          y: 240,
+          width: 80,
+          height: 40,
+          angle: 0.45 as Radians,
+          simulatePressure: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(80, 15),
+            pointFrom<LocalPoint>(30, 40),
+          ],
+        }),
+        // Rotated diamond & ellipse (midpoint snap shapes)
+        newElement({
+          type: "diamond",
+          x: 420,
+          y: 120,
+          width: 70,
+          height: 50,
+          angle: 0.3 as Radians,
+        }),
+        newElement({
+          type: "ellipse",
+          x: 540,
+          y: 120,
+          width: 80,
+          height: 60,
+          angle: -0.25 as Radians,
+        }),
+      );
+
+      // Arrow with bound text + container with bound text in a multi-element group
+      const groupedContainer = newElement({
+        type: "rectangle",
+        x: 660,
+        y: 180,
+        width: 90,
+        height: 50,
+        groupIds: ["grp-alpha"],
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const containerLabel = newTextElement({
+        x: 675,
+        y: 195,
+        text: "lbl",
+        width: 60,
+        height: 20,
+        containerId: groupedContainer.id,
+        groupIds: ["grp-alpha"],
+      });
+      groupedContainer.boundElements = [
+        { id: containerLabel.id, type: "text" },
+      ];
+      const groupedPeer = newElement({
+        type: "rectangle",
+        x: 780,
+        y: 200,
+        width: 60,
+        height: 40,
+        groupIds: ["grp-alpha"],
+      });
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 360,
+        width: 150,
+        height: 30,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 30)],
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const arrowLabel = newTextElement({
+        x: 170,
+        y: 365,
+        text: "edge",
+        width: 40,
+        height: 20,
+        containerId: arrow.id,
+      });
+      arrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+
+      elements.push(
+        groupedContainer,
+        containerLabel,
+        groupedPeer,
+        arrow,
+        arrowLabel,
+      );
+
+      // Push > 80 additional grid shapes (crossing count > 64 LSD radix-sort threshold!)
+      for (let i = 0; i < 84; i++) {
+        const col = i % 12;
+        const row = Math.floor(i / 12);
+        elements.push(
+          newElement({
+            type:
+              i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+            x: -180 + col * 110 + (i % 5 === 0 ? -0 : (i % 7) * 0.125),
+            y: 420 + row * 75 + (row % 2 === 0 ? 0 : 0.375),
+            width: 50 + (i % 4) * 5,
+            height: 35 + (i % 3) * 4,
+            angle: (i % 6 === 0 ? 0.2 : 0) as Radians,
+          }),
+        );
+      }
+
+      // Off-screen element (must be excluded by getVisibleAndNonSelectedElements)
+      elements.push(
+        newElement({
+          type: "rectangle",
+          x: 9000,
+          y: 9000,
+          width: 100,
+          height: 100,
+        }),
+      );
+
+      const map = arrayToMap(elements);
+      const appState = createAppState({
+        width: 1600,
+        height: 1200,
+        scrollX: 300,
+        scrollY: 200,
+        zoom: { value: 0.8 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+      const app = createMockApp(appState);
+      const evt = {
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      };
+
+      const offsets = Array.from({ length: 25 }, (_, i) => ({
+        x: -140 + i * 37.5,
+        y: -70 + (i % 7) * 82.25,
+      }));
+
+      // 1. Legacy oracle path
+      SnapCache.destroy();
+      const { referenceSnapPoints: oraclePoints, visibleGaps: oracleGaps } =
+        getReferenceSnapPointsAndVisibleGaps(
+          elements,
+          [dragged],
+          appState,
+          map,
+        );
+      SnapCache.setVisibleGaps(oracleGaps);
+      SnapCache.setReferenceSnapPoints(oraclePoints);
+
+      const legacyResults = offsets.map((off) =>
+        snapDraggedElements(elements, { ...off }, app, evt, map),
+      );
+
+      // 2. Direct SoA path — test snapping BEFORE lazy materialization
+      SnapCache.destroy();
+      expect(SnapCache.hasVisibleGaps()).toBe(false);
+      expect(SnapCache.hasReferenceSnapPoints()).toBe(false);
+
+      SnapCache.cacheSnapData(elements, [dragged], appState, map);
+      expect(SnapCache.hasVisibleGaps()).toBe(true);
+      expect(SnapCache.hasReferenceSnapPoints()).toBe(true);
+
+      const soaResults = offsets.map((off) =>
+        snapDraggedElements(elements, { ...off }, app, evt, map),
+      );
+      expect(soaResults).toEqual(legacyResults);
+
+      // 3. Lazy materialization parity
+      expect(SnapCache.getReferenceSnapPoints()).toEqual(oraclePoints);
+      expect(SnapCache.getVisibleGaps()).toEqual(oracleGaps);
+
+      // 4. Partial caching (points-only then gaps-only) and teardown
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(elements, [dragged], appState, map, {
+        points: true,
+        gaps: false,
+      });
+      expect(SnapCache.hasReferenceSnapPoints()).toBe(true);
+      expect(SnapCache.hasVisibleGaps()).toBe(false);
+      expect(SnapCache.getVisibleGaps()).toBeNull();
+
+      SnapCache.cacheSnapData(elements, [dragged], appState, map, {
+        points: false,
+        gaps: true,
+      });
+      expect(SnapCache.hasVisibleGaps()).toBe(true);
+      expect(SnapCache.getReferenceSnapPoints()).toEqual(oraclePoints);
+      expect(SnapCache.getVisibleGaps()).toEqual(oracleGaps);
+
+      // Empty scene parity
+      SnapCache.destroy();
+      SnapCache.cacheSnapData([], [], appState, new Map());
+      expect(SnapCache.hasVisibleGaps()).toBe(true);
+      expect(SnapCache.hasReferenceSnapPoints()).toBe(true);
+      expect(SnapCache.getReferenceSnapPoints()).toEqual([]);
+      expect(SnapCache.getVisibleGaps()).toEqual({
+        horizontalGaps: [],
+        verticalGaps: [],
+      });
+
+      SnapCache.setVisibleGaps(null);
+      SnapCache.setReferenceSnapPoints(null);
+      expect(SnapCache.hasVisibleGaps()).toBe(false);
+      expect(SnapCache.hasReferenceSnapPoints()).toBe(false);
+      expect(SnapCache.getVisibleGaps()).toBeNull();
+      expect(SnapCache.getReferenceSnapPoints()).toBeNull();
+    });
+
+    it("preserves exact 99,999-pair VISIBLE_GAPS_LIMIT_PER_AXIS cutoff and falls back safely on non-finite coordinates", () => {
+      // 460 elements -> 460 * 459 / 2 = 105,570 > 99,999 pairs per axis
+      const overflowEls: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 460; i++) {
+        const col = i % 23;
+        const row = Math.floor(i / 23);
+        overflowEls.push(
+          newElement({
+            type: "rectangle",
+            x: col * 70,
+            y: row * 50,
+            width: 40,
+            height: 28,
+          }),
+        );
+      }
+      const dragged = overflowEls[0];
+      const overflowMap = arrayToMap(overflowEls);
+      const appState = createAppState({
+        width: 2400,
+        height: 1600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+      const app = createMockApp(appState);
+      const evt = {
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      };
+
+      // Pure unoptimized reference oracle for exact ++c > 99999 semantics
+      const refRects = overflowEls
+        .slice(1)
+        .map((el) => [el.x, el.y, el.x + el.width, el.y + el.height]);
+      const hSorted = [...refRects].sort((a, b) => a[0] - b[0]);
+      let oracleHCount = 0;
+      let c = 0;
+      outerH: for (let i = 0; i < hSorted.length; i++) {
+        for (let j = i + 1; j < hSorted.length; j++) {
+          if (++c > 99999) {
+            break outerH;
+          }
+          if (
+            hSorted[i][2] < hSorted[j][0] &&
+            hSorted[i][1] <= hSorted[j][3] &&
+            hSorted[j][1] <= hSorted[i][3]
+          ) {
+            oracleHCount++;
+          }
+        }
+      }
+      const vSorted = [...hSorted].sort((a, b) => a[1] - b[1]);
+      let oracleVCount = 0;
+      c = 0;
+      outerV: for (let i = 0; i < vSorted.length; i++) {
+        for (let j = i + 1; j < vSorted.length; j++) {
+          if (++c > 99999) {
+            break outerV;
+          }
+          if (
+            vSorted[i][3] < vSorted[j][1] &&
+            vSorted[i][0] <= vSorted[j][2] &&
+            vSorted[j][0] <= vSorted[i][2]
+          ) {
+            oracleVCount++;
+          }
+        }
+      }
+
+      const legacyGaps = getVisibleGaps(
+        overflowEls,
+        [dragged],
+        appState,
+        overflowMap,
+      );
+      expect(legacyGaps.horizontalGaps.length).toBe(oracleHCount);
+      expect(legacyGaps.verticalGaps.length).toBe(oracleVCount);
+
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(overflowEls, [dragged], appState, overflowMap);
+
+      const soaSnap = snapDraggedElements(
+        overflowEls,
+        { x: 15, y: 12 },
+        app,
+        evt,
+        overflowMap,
+      );
+      const soaGaps = SnapCache.getVisibleGaps()!;
+      expect(soaGaps.horizontalGaps.length).toBe(oracleHCount);
+      expect(soaGaps.verticalGaps.length).toBe(oracleVCount);
+      expect(soaGaps.horizontalGaps[0]).toEqual(legacyGaps.horizontalGaps[0]);
+      expect(soaGaps.horizontalGaps[oracleHCount - 1]).toEqual(
+        legacyGaps.horizontalGaps[oracleHCount - 1],
+      );
+      expect(soaGaps.verticalGaps[0]).toEqual(legacyGaps.verticalGaps[0]);
+      expect(soaGaps.verticalGaps[oracleVCount - 1]).toEqual(
+        legacyGaps.verticalGaps[oracleVCount - 1],
+      );
+
+      SnapCache.destroy();
+      SnapCache.setVisibleGaps(legacyGaps);
+      SnapCache.setReferenceSnapPoints(
+        getReferenceSnapPoints(overflowEls, [dragged], appState, overflowMap),
+      );
+      const legacySnap = snapDraggedElements(
+        overflowEls,
+        { x: 15, y: 12 },
+        app,
+        evt,
+        overflowMap,
+      );
+      expect(soaSnap).toEqual(legacySnap);
+
+      // Non-finite resilience: NaN / Infinity coordinates must not throw
+      const normalA = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const normalB = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const nanRect = newElement({
+        type: "rectangle",
+        x: Number.NaN,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const infRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: Number.POSITIVE_INFINITY,
+        width: 50,
+        height: 40,
+      });
+      const corruptEls = [dragged, normalA, normalB, nanRect, infRect];
+      const corruptMap = arrayToMap(corruptEls);
+
+      SnapCache.destroy();
+      expect(() =>
+        SnapCache.cacheSnapData(corruptEls, [dragged], appState, corruptMap),
+      ).not.toThrow();
+      expect(SnapCache.getVisibleGaps()).toEqual(
+        getVisibleGaps(corruptEls, [dragged], appState, corruptMap),
+      );
+      SnapCache.destroy();
+    });
+
+    it("preserves exact parity for getVisibleAndNonSelectedElements, getMaximumGroups, isElementInGroup, and getElementsInGroup", async () => {
+      const {
+        getVisibleAndNonSelectedElements,
+        getMaximumGroups,
+        isElementInGroup,
+        getElementsInGroup,
+      } = await import("@excalidraw/element");
+
+      const visibleA = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        groupIds: ["g1"],
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const labelA = newTextElement({
+        x: 30,
+        y: 30,
+        text: "A",
+        width: 20,
+        height: 20,
+        containerId: visibleA.id,
+        groupIds: ["g1"],
+      });
+      visibleA.boundElements = [{ id: labelA.id, type: "text" }];
+
+      const visibleB = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 20,
+        width: 50,
+        height: 40,
+        groupIds: ["g2", "g1"],
+      });
+      const visibleSolo = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 20,
+        width: 50,
+        height: 40,
+      });
+      const offscreen = newElement({
+        type: "rectangle",
+        x: 5000,
+        y: 5000,
+        width: 50,
+        height: 40,
+        groupIds: ["g1"],
+      });
+
+      const all = [visibleA, labelA, visibleB, visibleSolo, offscreen];
+      const map = arrayToMap(all);
+      const appState = createAppState({
+        width: 800,
+        height: 600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+      });
+
+      // 0 selected, 1 selected (single-ID fast path), >1 selected (Set path)
+      expect(
+        getVisibleAndNonSelectedElements(all, [], appState, map).map(
+          (el) => el.id,
+        ),
+      ).toEqual([visibleA.id, labelA.id, visibleB.id, visibleSolo.id]);
+      expect(
+        getVisibleAndNonSelectedElements(all, [visibleSolo], appState, map).map(
+          (el) => el.id,
+        ),
+      ).toEqual([visibleA.id, labelA.id, visibleB.id]);
+      expect(
+        getVisibleAndNonSelectedElements(
+          all,
+          [visibleA, visibleSolo],
+          appState,
+          map,
+        ).map((el) => el.id),
+      ).toEqual([labelA.id, visibleB.id]);
+
+      // getMaximumGroups preserves Map insertion order & boundText-before-container order
+      const maxGroups = getMaximumGroups(
+        [visibleA, visibleSolo, visibleB],
+        map,
+      );
+      expect(maxGroups.map((g) => g.map((el) => el.id))).toEqual([
+        [labelA.id, visibleA.id, visibleB.id],
+        [visibleSolo.id],
+      ]);
+
+      // isElementInGroup & getElementsInGroup for 0, 1, and >1 groupIds on Array & Map
+      expect(isElementInGroup(visibleSolo, "g1")).toBe(false);
+      expect(isElementInGroup(visibleA, "g1")).toBe(true);
+      expect(isElementInGroup(visibleA, "g2")).toBe(false);
+      expect(isElementInGroup(visibleB, "g1")).toBe(true);
+      expect(isElementInGroup(visibleB, "g2")).toBe(true);
+      expect(getElementsInGroup(all, "g1").map((el) => el.id)).toEqual([
+        visibleA.id,
+        labelA.id,
+        visibleB.id,
+        offscreen.id,
+      ]);
+      expect(getElementsInGroup(map, "g2").map((el) => el.id)).toEqual([
+        visibleB.id,
+      ]);
+    });
+  });
 });

@@ -1,4 +1,8 @@
-import { isShallowEqual, type Bounds } from "@excalidraw/common";
+import {
+  isShallowEqual,
+  viewportCoordsToSceneCoords,
+  type Bounds,
+} from "@excalidraw/common";
 
 import type {
   AppState,
@@ -103,20 +107,73 @@ export const getVisibleAndNonSelectedElements = <
   appState: AppState,
   elementsMap: ElementsMap,
 ) => {
-  const selectedElementsSet = new Set(
-    selectedElements.map((element) => element.id),
-  );
-  return elements.filter((element) => {
-    const isVisible = isElementInViewport(
-      element,
-      appState.width,
-      appState.height,
-      appState,
-      elementsMap,
-    );
+  const len = elements.length;
+  if (len === 0) {
+    return [];
+  }
 
-    return !selectedElementsSet.has(element.id) && isVisible;
-  });
+  const topLeftSceneCoords = viewportCoordsToSceneCoords(
+    {
+      clientX: appState.offsetLeft,
+      clientY: appState.offsetTop,
+    },
+    appState,
+  );
+  const bottomRightSceneCoords = viewportCoordsToSceneCoords(
+    {
+      clientX: appState.offsetLeft + appState.width,
+      clientY: appState.offsetTop + appState.height,
+    },
+    appState,
+  );
+  const viewportSceneBounds: Bounds = [
+    topLeftSceneCoords.x,
+    topLeftSceneCoords.y,
+    bottomRightSceneCoords.x,
+    bottomRightSceneCoords.y,
+  ];
+
+  const selectedCount = selectedElements.length;
+  const singleSelectedId = selectedCount === 1 ? selectedElements[0].id : null;
+  let selectedElementsSet: Set<string> | null = null;
+  if (selectedCount > 1) {
+    selectedElementsSet = new Set<string>();
+    for (let i = 0; i < selectedCount; i++) {
+      selectedElementsSet.add(selectedElements[i].id);
+    }
+  }
+
+  const result: T[] = [];
+  const width = appState.width;
+  const height = appState.height;
+  for (let i = 0; i < len; i++) {
+    const element = elements[i];
+    if (singleSelectedId !== null) {
+      if (element.id === singleSelectedId) {
+        continue;
+      }
+    } else if (
+      selectedElementsSet !== null &&
+      selectedElementsSet.has(element.id)
+    ) {
+      continue;
+    }
+
+    if (
+      isElementInViewport(
+        element,
+        width,
+        height,
+        appState,
+        elementsMap,
+        viewportSceneBounds,
+      )
+    ) {
+      result.push(element);
+    }
+  }
+
+  return result;
 };
 
 // FIXME move this into the editor instance to keep utility methods stateless

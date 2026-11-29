@@ -137,8 +137,20 @@ export const editGroupForSelectedElement = (
   };
 };
 
-export const isElementInGroup = (element: ExcalidrawElement, groupId: string) =>
-  element.groupIds.includes(groupId);
+export const isElementInGroup = (
+  element: ExcalidrawElement,
+  groupId: string,
+) => {
+  const groupIds = element.groupIds;
+  const len = groupIds.length;
+  if (len === 0) {
+    return false;
+  }
+  if (len === 1) {
+    return groupIds[0] === groupId;
+  }
+  return groupIds.includes(groupId);
+};
 
 export const getElementsInGroup = <
   P extends NonDeletedExcalidrawElement | ExcalidrawElement,
@@ -149,6 +161,15 @@ export const getElementsInGroup = <
   groupId: string,
 ): P[] => {
   const elementsInGroup: P[] = [];
+  if (Array.isArray(elements)) {
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      if (isElementInGroup(element, groupId)) {
+        elementsInGroup.push(element as P);
+      }
+    }
+    return elementsInGroup;
+  }
   for (const element of elements.values()) {
     if (isElementInGroup(element, groupId)) {
       elementsInGroup.push(element as P);
@@ -189,22 +210,32 @@ export const getMaximumGroups = <
   elements: T[],
   elementsMap: ElementsMap,
 ): T[][] => {
-  const groups: Map<String, T[]> = new Map<String, T[]>();
-  elements.forEach((element: T) => {
+  const groups = new Map<string, T[]>();
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const groupIds = element.groupIds;
     const groupId =
-      element.groupIds.length === 0
-        ? element.id
-        : element.groupIds[element.groupIds.length - 1];
-
-    const currentGroupMembers = groups.get(groupId) || [];
+      groupIds.length === 0 ? element.id : groupIds[groupIds.length - 1];
 
     // Include bound text if present when grouping
-    const boundTextElement = getBoundTextElement(element, elementsMap);
-    if (boundTextElement) {
-      currentGroupMembers.push(boundTextElement as T);
+    const boundTextElement =
+      element.boundElements && element.boundElements.length > 0
+        ? getBoundTextElement(element, elementsMap)
+        : null;
+
+    const currentGroupMembers = groups.get(groupId);
+    if (currentGroupMembers) {
+      if (boundTextElement) {
+        currentGroupMembers.push(boundTextElement as T);
+      }
+      currentGroupMembers.push(element);
+    } else {
+      groups.set(
+        groupId,
+        boundTextElement ? [boundTextElement as T, element] : [element],
+      );
     }
-    groups.set(groupId, [...currentGroupMembers, element]);
-  });
+  }
 
   return Array.from(groups.values());
 };

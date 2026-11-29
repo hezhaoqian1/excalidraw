@@ -353,9 +353,6 @@ import {
   isActiveToolNonLinearSnappable,
   snapNewElement,
   isSnappingEnabled,
-  getVisibleGaps,
-  getReferenceSnapPoints,
-  getReferenceSnapPointsAndVisibleGaps,
   SnapCache,
   isGridModeEnabled,
 } from "../snapping";
@@ -10109,15 +10106,14 @@ class App extends React.Component<AppProps, AppState> {
         app: this,
         selectedElements,
       }) &&
-      (recomputeAnyways || !SnapCache.getReferenceSnapPoints())
+      (recomputeAnyways || !SnapCache.hasReferenceSnapPoints())
     ) {
-      SnapCache.setReferenceSnapPoints(
-        getReferenceSnapPoints(
-          this.scene.getNonDeletedElements(),
-          selectedElements,
-          this.state,
-          this.scene.getNonDeletedElementsMap(),
-        ),
+      SnapCache.cacheSnapData(
+        this.scene.getNonDeletedElements(),
+        selectedElements,
+        this.state,
+        this.scene.getNonDeletedElementsMap(),
+        { points: true, gaps: false },
       );
     }
   }
@@ -10133,15 +10129,14 @@ class App extends React.Component<AppProps, AppState> {
         app: this,
         selectedElements,
       }) &&
-      (recomputeAnyways || !SnapCache.getVisibleGaps())
+      (recomputeAnyways || !SnapCache.hasVisibleGaps())
     ) {
-      SnapCache.setVisibleGaps(
-        getVisibleGaps(
-          this.scene.getNonDeletedElements(),
-          selectedElements,
-          this.state,
-          this.scene.getNonDeletedElementsMap(),
-        ),
+      SnapCache.cacheSnapData(
+        this.scene.getNonDeletedElements(),
+        selectedElements,
+        this.state,
+        this.scene.getNonDeletedElementsMap(),
+        { points: false, gaps: true },
       );
     }
   }
@@ -10161,36 +10156,16 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    const needsGaps = recomputeAnyways || !SnapCache.getVisibleGaps();
-    const needsPoints = recomputeAnyways || !SnapCache.getReferenceSnapPoints();
+    const needsGaps = recomputeAnyways || !SnapCache.hasVisibleGaps();
+    const needsPoints = recomputeAnyways || !SnapCache.hasReferenceSnapPoints();
 
-    if (needsGaps && needsPoints) {
-      const { referenceSnapPoints, visibleGaps } =
-        getReferenceSnapPointsAndVisibleGaps(
-          this.scene.getNonDeletedElements(),
-          selectedElements,
-          this.state,
-          this.scene.getNonDeletedElementsMap(),
-        );
-      SnapCache.setVisibleGaps(visibleGaps);
-      SnapCache.setReferenceSnapPoints(referenceSnapPoints);
-    } else if (needsGaps) {
-      SnapCache.setVisibleGaps(
-        getVisibleGaps(
-          this.scene.getNonDeletedElements(),
-          selectedElements,
-          this.state,
-          this.scene.getNonDeletedElementsMap(),
-        ),
-      );
-    } else if (needsPoints) {
-      SnapCache.setReferenceSnapPoints(
-        getReferenceSnapPoints(
-          this.scene.getNonDeletedElements(),
-          selectedElements,
-          this.state,
-          this.scene.getNonDeletedElementsMap(),
-        ),
+    if (needsGaps || needsPoints) {
+      SnapCache.cacheSnapData(
+        this.scene.getNonDeletedElements(),
+        selectedElements,
+        this.state,
+        this.scene.getNonDeletedElementsMap(),
+        { points: needsPoints, gaps: needsGaps },
       );
     }
   }

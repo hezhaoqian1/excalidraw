@@ -162,13 +162,14 @@ export const areSnapLinesEqual = (
 
 type SortedAxisPoints = {
   coords: Float64Array;
-  points: GlobalPoint[];
+  points: GlobalPoint[] | null;
+  otherCoords: Float64Array | null;
   origIndices: Int32Array;
 };
 
 type GapIntervalIndex = {
   count: number;
-  gaps: Gap[];
+  gaps: Gap[] | null;
   origIndices: Int32Array;
   overlapStarts: Float64Array;
   /** `startBounds[0]` (horizontal) or `startBounds[1]` (vertical) */
@@ -182,6 +183,13 @@ type GapIntervalIndex = {
   leafOffset: number;
   /** Implicit binary max-segment tree over `overlap[1]` (size = `2 * leafOffset`) */
   maxOverlapEndTree: Float64Array;
+  /** Direct SoA fields used for lazy `Gap` materialization when `gaps === null` */
+  startGroupIndices: Int32Array | null;
+  endGroupIndices: Int32Array | null;
+  groupMinX: Float64Array | null;
+  groupMinY: Float64Array | null;
+  groupMaxX: Float64Array | null;
+  groupMaxY: Float64Array | null;
 };
 
 type VisibleGaps = {
@@ -189,27 +197,310 @@ type VisibleGaps = {
   horizontalGaps: Gap[];
 };
 
+const IS_LITTLE_ENDIAN = (() => {
+  const buf = new ArrayBuffer(4);
+  new Uint32Array(buf)[0] = 0x01020304;
+  return new Uint8Array(buf)[0] === 0x04;
+})();
+
+const EMPTY_INT32_ARRAY = new Int32Array(0);
+const SINGLE_ZERO_INT32_ARRAY = new Int32Array([0]);
+const EMPTY_FLOAT64_ARRAY = new Float64Array(0);
+
+// Reusable scratch buffers for synchronous Float64 LSD radix sort & SoA gap
+// collection (capped at 65536 to prevent permanent high-water memory retention).
+const RADIX_SCRATCH_MAX = 65536;
+const RADIX_COUNTS = new Uint32Array(8 * 256);
+let radixEncodedScratch = new Uint32Array(0);
+let radixIdxScratchA = new Int32Array(0);
+let radixIdxScratchB = new Int32Array(0);
+
+const GAP_SCRATCH_MAX = 65536;
+let gapTmpStartScratch: Int32Array = new Int32Array(0);
+let gapTmpEndScratch: Int32Array = new Int32Array(0);
+let gapTmpOvStartScratch: Float64Array = new Float64Array(0);
+let gapTmpOvEndScratch: Float64Array = new Float64Array(0);
+
 // Reusable stacks for synchronous iterative segment-tree queries (peak sp is
 // log2(leafOffset) + 1 <= 31 up to 2^30 leaves, well within 64).
 const GAP_QUERY_STACK_NODE = new Int32Array(64);
 const GAP_QUERY_STACK_START = new Int32Array(64);
 const GAP_QUERY_STACK_END = new Int32Array(64);
 
+const sortIndicesFallback = (keys: Float64Array, count: number): Int32Array => {
+  const order = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    order[i] = i;
+  }
+  order.sort((a, b) => keys[a] - keys[b]);
+  const out = new Int32Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = order[i];
+  }
+  return out;
+};
+
+/**
+ * Strictly stable sort of indices `0..count-1` by `keys[i]`.
+ *
+ * Uses IEEE-754 Herf bit-flip + 8-pass LSD radix sort (skipping constant bytes)
+ * on little-endian hosts for `count > 64` when all keys are finite, normalizing
+ * `-0` to `+0` to preserve exact `keys[a] - keys[b] || a - b` stability.
+ *
+ * NOTE: The returned `Int32Array` may alias module scratch storage and must be
+ * consumed synchronously without retaining references across calls.
+ */
+const radixSortFloat64Indices = (
+  keys: Float64Array,
+  count: number,
+): Int32Array => {
+  if (count <= 0) {
+    return EMPTY_INT32_ARRAY;
+  }
+  if (count === 1) {
+    return SINGLE_ZERO_INT32_ARRAY;
+  }
+
+  if (count <= 64) {
+    const out = new Int32Array(count);
+    for (let i = 0; i < count; i++) {
+      if (!Number.isFinite(keys[i])) {
+        return sortIndicesFallback(keys, count);
+      }
+      out[i] = i;
+    }
+    for (let i = 1; i < count; i++) {
+      const cur = out[i];
+      const curKey = keys[cur];
+      let j = i - 1;
+      while (j >= 0 && keys[out[j]] > curKey) {
+        out[j + 1] = out[j];
+        j--;
+      }
+      out[j + 1] = cur;
+    }
+    return out;
+  }
+
+  if (!IS_LITTLE_ENDIAN) {
+    return sortIndicesFallback(keys, count);
+  }
+
+  let encodedU32: Uint32Array;
+  let idxBufA: Int32Array;
+  let idxBufB: Int32Array;
+  if (count <= RADIX_SCRATCH_MAX) {
+    if (radixIdxScratchA.length < count) {
+      let nextCap = radixIdxScratchA.length || 256;
+      while (nextCap < count) {
+        nextCap <<= 1;
+      }
+      if (nextCap > RADIX_SCRATCH_MAX) {
+        nextCap = RADIX_SCRATCH_MAX;
+      }
+      radixEncodedScratch = new Uint32Array(nextCap * 2);
+      radixIdxScratchA = new Int32Array(nextCap);
+      radixIdxScratchB = new Int32Array(nextCap);
+    }
+    encodedU32 = radixEncodedScratch;
+    idxBufA = radixIdxScratchA;
+    idxBufB = radixIdxScratchB;
+  } else {
+    encodedU32 = new Uint32Array(count * 2);
+    idxBufA = new Int32Array(count);
+    idxBufB = new Int32Array(count);
+  }
+
+  const rawU32 = new Uint32Array(keys.buffer, keys.byteOffset, count * 2);
+  const counts = RADIX_COUNTS;
+  counts.fill(0);
+
+  for (let i = 0; i < count; i++) {
+    const w = i * 2;
+    const lo = rawU32[w];
+    let hi = rawU32[w + 1];
+    if ((hi & 0x7ff00000) === 0x7ff00000) {
+      return sortIndicesFallback(keys, count);
+    }
+    // Normalize -0.0 -> +0.0 so -0 and +0 preserve original index stability
+    if (hi === 0x80000000 && lo === 0) {
+      hi = 0;
+    }
+    let encLo: number;
+    let encHi: number;
+    if ((hi & 0x80000000) !== 0) {
+      encLo = ~lo >>> 0;
+      encHi = ~hi >>> 0;
+    } else {
+      encLo = lo;
+      encHi = (hi ^ 0x80000000) >>> 0;
+    }
+    encodedU32[w] = encLo;
+    encodedU32[w + 1] = encHi;
+
+    counts[encLo & 0xff]++;
+    counts[256 + ((encLo >>> 8) & 0xff)]++;
+    counts[512 + ((encLo >>> 16) & 0xff)]++;
+    counts[768 + (encLo >>> 24)]++;
+    counts[1024 + (encHi & 0xff)]++;
+    counts[1280 + ((encHi >>> 8) & 0xff)]++;
+    counts[1536 + ((encHi >>> 16) & 0xff)]++;
+    counts[1792 + (encHi >>> 24)]++;
+  }
+
+  let src = idxBufA;
+  let dst = idxBufB;
+  let hasSorted = false;
+
+  for (let pass = 0; pass < 8; pass++) {
+    const base = pass << 8;
+    const wordOffset = pass < 4 ? 0 : 1;
+    const shift = (pass & 3) << 3;
+    const firstByte = (encodedU32[wordOffset] >>> shift) & 0xff;
+    if (counts[base + firstByte] === count) {
+      continue;
+    }
+
+    let sum = 0;
+    for (let b = 0; b < 256; b++) {
+      const c = counts[base + b];
+      counts[base + b] = sum;
+      sum += c;
+    }
+
+    if (!hasSorted) {
+      for (let i = 0; i < count; i++) {
+        const byte = (encodedU32[i * 2 + wordOffset] >>> shift) & 0xff;
+        dst[counts[base + byte]++] = i;
+      }
+      hasSorted = true;
+    } else {
+      for (let i = 0; i < count; i++) {
+        const idx = src[i];
+        const byte = (encodedU32[idx * 2 + wordOffset] >>> shift) & 0xff;
+        dst[counts[base + byte]++] = idx;
+      }
+    }
+
+    const tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+
+  if (!hasSorted) {
+    for (let i = 0; i < count; i++) {
+      src[i] = i;
+    }
+  }
+
+  return src;
+};
+
+const upperBoundFloat64Range = (
+  coords: Float64Array,
+  lo: number,
+  hi: number,
+  target: number,
+): number => {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (coords[mid] <= target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+};
+
+const materializeGap = (
+  gapIndex: GapIntervalIndex,
+  k: number,
+  axis: 0 | 1,
+): Gap => {
+  if (gapIndex.gaps !== null) {
+    return gapIndex.gaps[k];
+  }
+  const sIdx = gapIndex.startGroupIndices![k];
+  const eIdx = gapIndex.endGroupIndices![k];
+  const gMinX = gapIndex.groupMinX!;
+  const gMinY = gapIndex.groupMinY!;
+  const gMaxX = gapIndex.groupMaxX!;
+  const gMaxY = gapIndex.groupMaxY!;
+
+  const sMinX = gMinX[sIdx];
+  const sMinY = gMinY[sIdx];
+  const sMaxX = gMaxX[sIdx];
+  const sMaxY = gMaxY[sIdx];
+
+  const eMinX = gMinX[eIdx];
+  const eMinY = gMinY[eIdx];
+  const eMaxX = gMaxX[eIdx];
+  const eMaxY = gMaxY[eIdx];
+
+  const startBounds: Bounds = [sMinX, sMinY, sMaxX, sMaxY];
+  const endBounds: Bounds = [eMinX, eMinY, eMaxX, eMaxY];
+  const overlap = rangeInclusive(
+    gapIndex.overlapStarts[k],
+    gapIndex.maxOverlapEndTree[gapIndex.leafOffset + k],
+  );
+
+  if (axis === 0) {
+    return {
+      startBounds,
+      endBounds,
+      startSide: [pointFrom(sMaxX, sMinY), pointFrom(sMaxX, sMaxY)],
+      endSide: [pointFrom(eMinX, eMinY), pointFrom(eMinX, eMaxY)],
+      overlap,
+      length: gapIndex.lengths[k],
+    };
+  }
+
+  return {
+    startBounds,
+    endBounds,
+    startSide: [pointFrom(sMinX, sMaxY), pointFrom(sMaxX, sMaxY)],
+    endSide: [pointFrom(eMinX, eMinY), pointFrom(eMaxX, eMinY)],
+    overlap,
+    length: gapIndex.lengths[k],
+  };
+};
+
+const materializeVisibleGapsFromIndex = (
+  gapIndex: GapIntervalIndex,
+  axis: 0 | 1,
+): Gap[] => {
+  const count = gapIndex.count;
+  if (count === 0) {
+    return [];
+  }
+  const result = new Array<Gap>(count);
+  const origIndices = gapIndex.origIndices;
+  for (let k = 0; k < count; k++) {
+    result[origIndices[k]] = materializeGap(gapIndex, k, axis);
+  }
+  return result;
+};
+
 const buildGapIntervalIndex = (
   gaps: readonly Gap[],
   axis: 0 | 1,
 ): GapIntervalIndex => {
   const len = gaps.length;
-  const order: number[] = [];
+  const validOrigIdx = new Int32Array(len);
+  const validOverlapStarts = new Float64Array(len);
+  let validLen = 0;
   for (let i = 0; i < len; i++) {
     const gap = gaps[i];
-    if (Number.isFinite(gap.overlap[0]) && Number.isFinite(gap.overlap[1])) {
-      order.push(i);
+    const ovStart = gap.overlap[0];
+    if (Number.isFinite(ovStart) && Number.isFinite(gap.overlap[1])) {
+      validOrigIdx[validLen] = i;
+      validOverlapStarts[validLen] = ovStart;
+      validLen++;
     }
   }
-  order.sort((a, b) => gaps[a].overlap[0] - gaps[b].overlap[0] || a - b);
+  const order = radixSortFloat64Indices(validOverlapStarts, validLen);
 
-  const validLen = order.length;
   const sortedGaps = new Array<Gap>(validLen);
   const origIndices = new Int32Array(validLen);
   const overlapStarts = new Float64Array(validLen);
@@ -226,7 +517,8 @@ const buildGapIntervalIndex = (
   maxOverlapEndTree.fill(-Infinity);
 
   for (let i = 0; i < validLen; i++) {
-    const origIdx = order[i];
+    const validPos = order[i];
+    const origIdx = validOrigIdx[validPos];
     const gap = gaps[origIdx];
     const end = gap.overlap[1];
     sortedGaps[i] = gap;
@@ -256,6 +548,12 @@ const buildGapIntervalIndex = (
     lengths,
     leafOffset,
     maxOverlapEndTree,
+    startGroupIndices: null,
+    endGroupIndices: null,
+    groupMinX: null,
+    groupMinY: null,
+    groupMaxX: null,
+    groupMaxY: null,
   };
 };
 
@@ -292,33 +590,359 @@ const buildSortedAxisPoints = (
   axis: 0 | 1,
 ): SortedAxisPoints => {
   const len = snapPoints.length;
-  const order: number[] = [];
+  const validOrigIdx = new Int32Array(len);
+  const validCoords = new Float64Array(len);
+  let validLen = 0;
   for (let i = 0; i < len; i++) {
-    if (Number.isFinite(snapPoints[i][axis])) {
-      order.push(i);
+    const coord = snapPoints[i][axis];
+    if (Number.isFinite(coord)) {
+      validOrigIdx[validLen] = i;
+      validCoords[validLen] = coord;
+      validLen++;
     }
   }
-  order.sort((a, b) => snapPoints[a][axis] - snapPoints[b][axis] || a - b);
+  const order = radixSortFloat64Indices(validCoords, validLen);
 
-  const validLen = order.length;
   const coords = new Float64Array(validLen);
   const points = new Array<GlobalPoint>(validLen);
   const origIndices = new Int32Array(validLen);
   for (let i = 0; i < validLen; i++) {
-    const origIdx = order[i];
+    const validPos = order[i];
+    const origIdx = validOrigIdx[validPos];
     const pt = snapPoints[origIdx];
     coords[i] = pt[axis];
     points[i] = pt;
     origIndices[i] = origIdx;
   }
 
-  return { coords, points, origIndices };
+  return { coords, points, otherCoords: null, origIndices };
+};
+
+const buildSortedAxisPointsFromSoA = (
+  rawX: Float64Array,
+  rawY: Float64Array,
+  pointCount: number,
+  axis: 0 | 1,
+): SortedAxisPoints => {
+  if (pointCount === 0) {
+    return {
+      coords: EMPTY_FLOAT64_ARRAY,
+      points: null,
+      otherCoords: EMPTY_FLOAT64_ARRAY,
+      origIndices: EMPTY_INT32_ARRAY,
+    };
+  }
+
+  const primary = axis === 0 ? rawX : rawY;
+  const secondary = axis === 0 ? rawY : rawX;
+
+  let allFinite = true;
+  for (let i = 0; i < pointCount; i++) {
+    if (!Number.isFinite(primary[i])) {
+      allFinite = false;
+      break;
+    }
+  }
+
+  if (allFinite) {
+    const order = radixSortFloat64Indices(primary, pointCount);
+    const coords = new Float64Array(pointCount);
+    const otherCoords = new Float64Array(pointCount);
+    const origIndices = new Int32Array(pointCount);
+    for (let i = 0; i < pointCount; i++) {
+      const origIdx = order[i];
+      coords[i] = primary[origIdx];
+      otherCoords[i] = secondary[origIdx];
+      origIndices[i] = origIdx;
+    }
+    return { coords, points: null, otherCoords, origIndices };
+  }
+
+  const validOrigIdx = new Int32Array(pointCount);
+  const validPrimary = new Float64Array(pointCount);
+  let validLen = 0;
+  for (let i = 0; i < pointCount; i++) {
+    const c = primary[i];
+    if (Number.isFinite(c)) {
+      validOrigIdx[validLen] = i;
+      validPrimary[validLen] = c;
+      validLen++;
+    }
+  }
+  const order = radixSortFloat64Indices(validPrimary, validLen);
+  const coords = new Float64Array(validLen);
+  const otherCoords = new Float64Array(validLen);
+  const origIndices = new Int32Array(validLen);
+  for (let i = 0; i < validLen; i++) {
+    const origIdx = validOrigIdx[order[i]];
+    coords[i] = primary[origIdx];
+    otherCoords[i] = secondary[origIdx];
+    origIndices[i] = origIdx;
+  }
+  return { coords, points: null, otherCoords, origIndices };
+};
+
+const buildDirectSoAGapIndexForAxis = (
+  gMinX: Float64Array,
+  gMinY: Float64Array,
+  gMaxX: Float64Array,
+  gMaxY: Float64Array,
+  groupCount: number,
+  axis: 0 | 1,
+): GapIntervalIndex => {
+  let cap = Math.min(
+    Math.max(groupCount * 4, 256),
+    VISIBLE_GAPS_LIMIT_PER_AXIS,
+  );
+  let tmpStart: Int32Array;
+  let tmpEnd: Int32Array;
+  let tmpOvStart: Float64Array;
+  let tmpOvEnd: Float64Array;
+
+  if (cap <= GAP_SCRATCH_MAX) {
+    if (gapTmpStartScratch.length < cap) {
+      let nextCap = gapTmpStartScratch.length || 256;
+      while (nextCap < cap) {
+        nextCap <<= 1;
+      }
+      if (nextCap > GAP_SCRATCH_MAX) {
+        nextCap = GAP_SCRATCH_MAX;
+      }
+      gapTmpStartScratch = new Int32Array(nextCap);
+      gapTmpEndScratch = new Int32Array(nextCap);
+      gapTmpOvStartScratch = new Float64Array(nextCap);
+      gapTmpOvEndScratch = new Float64Array(nextCap);
+    }
+    tmpStart = gapTmpStartScratch;
+    tmpEnd = gapTmpEndScratch;
+    tmpOvStart = gapTmpOvStartScratch;
+    tmpOvEnd = gapTmpOvEndScratch;
+    cap = tmpStart.length;
+  } else {
+    tmpStart = new Int32Array(cap);
+    tmpEnd = new Int32Array(cap);
+    tmpOvStart = new Float64Array(cap);
+    tmpOvEnd = new Float64Array(cap);
+  }
+
+  let gapCount = 0;
+  let c = 0;
+
+  if (axis === 0) {
+    for (let i = 0; i < groupCount; i++) {
+      const remaining = VISIBLE_GAPS_LIMIT_PER_AXIS - c;
+      if (remaining <= 0) {
+        break;
+      }
+      const nextI = i + 1;
+      const jEnd =
+        nextI + remaining < groupCount ? nextI + remaining : groupCount;
+      c += jEnd - nextI;
+
+      const startMaxX = gMaxX[i];
+      const jStart = upperBoundFloat64Range(gMinX, nextI, jEnd, startMaxX);
+      if (jStart >= jEnd) {
+        continue;
+      }
+
+      const startMinY = gMinY[i];
+      const startMaxY = gMaxY[i];
+
+      for (let j = jStart; j < jEnd; j++) {
+        const endMinY = gMinY[j];
+        const endMaxY = gMaxY[j];
+        if (startMinY <= endMaxY && endMinY <= startMaxY) {
+          if (gapCount === cap) {
+            const nextCap = Math.min(cap * 2, VISIBLE_GAPS_LIMIT_PER_AXIS);
+            const nextStart = new Int32Array(nextCap);
+            const nextEnd = new Int32Array(nextCap);
+            const nextOvStart = new Float64Array(nextCap);
+            const nextOvEnd = new Float64Array(nextCap);
+            nextStart.set(tmpStart);
+            nextEnd.set(tmpEnd);
+            nextOvStart.set(tmpOvStart);
+            nextOvEnd.set(tmpOvEnd);
+            tmpStart = nextStart;
+            tmpEnd = nextEnd;
+            tmpOvStart = nextOvStart;
+            tmpOvEnd = nextOvEnd;
+            cap = nextCap;
+            if (nextCap <= GAP_SCRATCH_MAX) {
+              gapTmpStartScratch = tmpStart;
+              gapTmpEndScratch = tmpEnd;
+              gapTmpOvStartScratch = tmpOvStart;
+              gapTmpOvEndScratch = tmpOvEnd;
+            }
+          }
+          tmpStart[gapCount] = i;
+          tmpEnd[gapCount] = j;
+          tmpOvStart[gapCount] = startMinY >= endMinY ? startMinY : endMinY;
+          tmpOvEnd[gapCount] = startMaxY <= endMaxY ? startMaxY : endMaxY;
+          gapCount++;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < groupCount; i++) {
+      const remaining = VISIBLE_GAPS_LIMIT_PER_AXIS - c;
+      if (remaining <= 0) {
+        break;
+      }
+      const nextI = i + 1;
+      const jEnd =
+        nextI + remaining < groupCount ? nextI + remaining : groupCount;
+      c += jEnd - nextI;
+
+      const startMaxY = gMaxY[i];
+      const jStart = upperBoundFloat64Range(gMinY, nextI, jEnd, startMaxY);
+      if (jStart >= jEnd) {
+        continue;
+      }
+
+      const startMinX = gMinX[i];
+      const startMaxX = gMaxX[i];
+
+      for (let j = jStart; j < jEnd; j++) {
+        const endMinX = gMinX[j];
+        const endMaxX = gMaxX[j];
+        if (startMinX <= endMaxX && endMinX <= startMaxX) {
+          if (gapCount === cap) {
+            const nextCap = Math.min(cap * 2, VISIBLE_GAPS_LIMIT_PER_AXIS);
+            const nextStart = new Int32Array(nextCap);
+            const nextEnd = new Int32Array(nextCap);
+            const nextOvStart = new Float64Array(nextCap);
+            const nextOvEnd = new Float64Array(nextCap);
+            nextStart.set(tmpStart);
+            nextEnd.set(tmpEnd);
+            nextOvStart.set(tmpOvStart);
+            nextOvEnd.set(tmpOvEnd);
+            tmpStart = nextStart;
+            tmpEnd = nextEnd;
+            tmpOvStart = nextOvStart;
+            tmpOvEnd = nextOvEnd;
+            cap = nextCap;
+            if (nextCap <= GAP_SCRATCH_MAX) {
+              gapTmpStartScratch = tmpStart;
+              gapTmpEndScratch = tmpEnd;
+              gapTmpOvStartScratch = tmpOvStart;
+              gapTmpOvEndScratch = tmpOvEnd;
+            }
+          }
+          tmpStart[gapCount] = i;
+          tmpEnd[gapCount] = j;
+          tmpOvStart[gapCount] = startMinX >= endMinX ? startMinX : endMinX;
+          tmpOvEnd[gapCount] = startMaxX <= endMaxX ? startMaxX : endMaxX;
+          gapCount++;
+        }
+      }
+    }
+  }
+
+  let leafOffset = 1;
+  while (leafOffset < gapCount && leafOffset < 0x40000000) {
+    leafOffset <<= 1;
+  }
+  const maxOverlapEndTree = new Float64Array(leafOffset * 2);
+  maxOverlapEndTree.fill(-Infinity);
+
+  if (gapCount === 0) {
+    return {
+      count: 0,
+      gaps: null,
+      origIndices: EMPTY_INT32_ARRAY,
+      overlapStarts: EMPTY_FLOAT64_ARRAY,
+      startMins: EMPTY_FLOAT64_ARRAY,
+      startSideCoords: EMPTY_FLOAT64_ARRAY,
+      endMaxs: EMPTY_FLOAT64_ARRAY,
+      lengths: EMPTY_FLOAT64_ARRAY,
+      leafOffset,
+      maxOverlapEndTree,
+      startGroupIndices: EMPTY_INT32_ARRAY,
+      endGroupIndices: EMPTY_INT32_ARRAY,
+      groupMinX: gMinX,
+      groupMinY: gMinY,
+      groupMaxX: gMaxX,
+      groupMaxY: gMaxY,
+    };
+  }
+
+  const order = radixSortFloat64Indices(tmpOvStart, gapCount);
+  const origIndices = new Int32Array(gapCount);
+  const overlapStarts = new Float64Array(gapCount);
+  const startMins = new Float64Array(gapCount);
+  const startSideCoords = new Float64Array(gapCount);
+  const endMaxs = new Float64Array(gapCount);
+  const lengths = new Float64Array(gapCount);
+  const startGroupIndices = new Int32Array(gapCount);
+  const endGroupIndices = new Int32Array(gapCount);
+
+  if (axis === 0) {
+    for (let k = 0; k < gapCount; k++) {
+      const origIdx = order[k];
+      const sIdx = tmpStart[origIdx];
+      const eIdx = tmpEnd[origIdx];
+      const sMaxX = gMaxX[sIdx];
+      origIndices[k] = origIdx;
+      overlapStarts[k] = tmpOvStart[origIdx];
+      startMins[k] = gMinX[sIdx];
+      startSideCoords[k] = sMaxX;
+      endMaxs[k] = gMaxX[eIdx];
+      lengths[k] = gMinX[eIdx] - sMaxX;
+      startGroupIndices[k] = sIdx;
+      endGroupIndices[k] = eIdx;
+      maxOverlapEndTree[leafOffset + k] = tmpOvEnd[origIdx];
+    }
+  } else {
+    for (let k = 0; k < gapCount; k++) {
+      const origIdx = order[k];
+      const sIdx = tmpStart[origIdx];
+      const eIdx = tmpEnd[origIdx];
+      const sMaxY = gMaxY[sIdx];
+      origIndices[k] = origIdx;
+      overlapStarts[k] = tmpOvStart[origIdx];
+      startMins[k] = gMinY[sIdx];
+      startSideCoords[k] = sMaxY;
+      endMaxs[k] = gMaxY[eIdx];
+      lengths[k] = gMinY[eIdx] - sMaxY;
+      startGroupIndices[k] = sIdx;
+      endGroupIndices[k] = eIdx;
+      maxOverlapEndTree[leafOffset + k] = tmpOvEnd[origIdx];
+    }
+  }
+
+  for (let i = leafOffset - 1; i >= 1; i--) {
+    const left = maxOverlapEndTree[i << 1];
+    const right = maxOverlapEndTree[(i << 1) | 1];
+    maxOverlapEndTree[i] = left >= right ? left : right;
+  }
+
+  return {
+    count: gapCount,
+    gaps: null,
+    origIndices,
+    overlapStarts,
+    startMins,
+    startSideCoords,
+    endMaxs,
+    lengths,
+    leafOffset,
+    maxOverlapEndTree,
+    startGroupIndices,
+    endGroupIndices,
+    groupMinX: gMinX,
+    groupMinY: gMinY,
+    groupMaxX: gMaxX,
+    groupMaxY: gMaxY,
+  };
 };
 
 // -----------------------------------------------------------------------------
 
 export class SnapCache {
   private static referenceSnapPoints: GlobalPoint[] | null = null;
+  private static rawReferencePointsX: Float64Array | null = null;
+  private static rawReferencePointsY: Float64Array | null = null;
+  private static rawReferencePointsCount = 0;
   private static sortedPointsByX: SortedAxisPoints | null = null;
   private static sortedPointsByY: SortedAxisPoints | null = null;
 
@@ -328,6 +952,9 @@ export class SnapCache {
 
   public static setReferenceSnapPoints = (snapPoints: GlobalPoint[] | null) => {
     SnapCache.referenceSnapPoints = snapPoints;
+    SnapCache.rawReferencePointsX = null;
+    SnapCache.rawReferencePointsY = null;
+    SnapCache.rawReferencePointsCount = 0;
     if (snapPoints) {
       SnapCache.sortedPointsByX = buildSortedAxisPoints(snapPoints, 0);
       SnapCache.sortedPointsByY = buildSortedAxisPoints(snapPoints, 1);
@@ -337,8 +964,29 @@ export class SnapCache {
     }
   };
 
+  public static hasReferenceSnapPoints = () => {
+    return (
+      SnapCache.referenceSnapPoints !== null ||
+      SnapCache.sortedPointsByX !== null
+    );
+  };
+
   public static getReferenceSnapPoints = () => {
-    return SnapCache.referenceSnapPoints;
+    if (SnapCache.referenceSnapPoints !== null) {
+      return SnapCache.referenceSnapPoints;
+    }
+    const rx = SnapCache.rawReferencePointsX;
+    const ry = SnapCache.rawReferencePointsY;
+    if (rx !== null && ry !== null) {
+      const count = SnapCache.rawReferencePointsCount;
+      const pts = new Array<GlobalPoint>(count);
+      for (let i = 0; i < count; i++) {
+        pts[i] = pointFrom<GlobalPoint>(rx[i], ry[i]);
+      }
+      SnapCache.referenceSnapPoints = pts;
+      return pts;
+    }
+    return null;
   };
 
   public static getSortedPointsByX = () => {
@@ -363,8 +1011,36 @@ export class SnapCache {
     }
   };
 
+  public static hasVisibleGaps = () => {
+    return (
+      SnapCache.visibleGaps !== null ||
+      (SnapCache.horizontalGapIndex !== null &&
+        SnapCache.verticalGapIndex !== null)
+    );
+  };
+
   public static getVisibleGaps = () => {
-    return SnapCache.visibleGaps;
+    if (SnapCache.visibleGaps !== null) {
+      return SnapCache.visibleGaps;
+    }
+    if (
+      SnapCache.horizontalGapIndex !== null &&
+      SnapCache.verticalGapIndex !== null
+    ) {
+      const visibleGaps: VisibleGaps = {
+        horizontalGaps: materializeVisibleGapsFromIndex(
+          SnapCache.horizontalGapIndex,
+          0,
+        ),
+        verticalGaps: materializeVisibleGapsFromIndex(
+          SnapCache.verticalGapIndex,
+          1,
+        ),
+      };
+      SnapCache.visibleGaps = visibleGaps;
+      return visibleGaps;
+    }
+    return null;
   };
 
   public static getHorizontalGapIndex = () => {
@@ -375,8 +1051,322 @@ export class SnapCache {
     return SnapCache.verticalGapIndex;
   };
 
+  public static cacheSnapData = (
+    elements: readonly NonDeletedExcalidrawElement[],
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+    appState: AppState,
+    elementsMap: ElementsMap,
+    {
+      points = true,
+      gaps = true,
+    }: {
+      points?: boolean;
+      gaps?: boolean;
+    } = {},
+  ) => {
+    if (!points && !gaps) {
+      return;
+    }
+
+    const referenceGroups = getReferenceGroups(
+      elements,
+      selectedElements,
+      appState,
+      elementsMap,
+    );
+    const groupCount = referenceGroups.length;
+
+    const rawMinX = gaps ? new Float64Array(groupCount) : null;
+    const rawMinY = gaps ? new Float64Array(groupCount) : null;
+    const rawMaxX = gaps ? new Float64Array(groupCount) : null;
+    const rawMaxY = gaps ? new Float64Array(groupCount) : null;
+    let allBoundsFinite = true;
+
+    const rawPtsX = points ? new Float64Array(groupCount * 5) : null;
+    const rawPtsY = points ? new Float64Array(groupCount * 5) : null;
+    let ptCount = 0;
+
+    for (let g = 0; g < groupCount; g++) {
+      const group = referenceGroups[g];
+      const groupLen = group.length;
+
+      if (groupLen === 1) {
+        const el = group[0];
+
+        if (gaps) {
+          const b = getElementBounds(el, elementsMap);
+          const r0 = round(b[0]);
+          const r1 = round(b[1]);
+          const r2 = round(b[2]);
+          const r3 = round(b[3]);
+          rawMinX![g] = r0;
+          rawMinY![g] = r1;
+          rawMaxX![g] = r2;
+          rawMaxY![g] = r3;
+          if (
+            !(
+              Number.isFinite(r0) &&
+              Number.isFinite(r1) &&
+              Number.isFinite(r2) &&
+              Number.isFinite(r3)
+            )
+          ) {
+            allBoundsFinite = false;
+          }
+        }
+
+        if (points) {
+          const type = el.type;
+          let x1: number;
+          let y1: number;
+          let x2: number;
+          let y2: number;
+          let cx: number;
+          let cy: number;
+
+          if (type === "freedraw") {
+            const pts = el.points;
+            const ptsLen = pts.length;
+            if (ptsLen === 0) {
+              x1 = el.x;
+              y1 = el.y;
+              x2 = el.x;
+              y2 = el.y;
+            } else {
+              let minX = Infinity;
+              let minY = Infinity;
+              let maxX = -Infinity;
+              let maxY = -Infinity;
+              for (let k = 0; k < ptsLen; k++) {
+                const pt = pts[k];
+                const px = pt[0];
+                const py = pt[1];
+                minX = Math.min(minX, px);
+                minY = Math.min(minY, py);
+                maxX = Math.max(maxX, px);
+                maxY = Math.max(maxY, py);
+              }
+              x1 = minX + el.x;
+              y1 = minY + el.y;
+              x2 = maxX + el.x;
+              y2 = maxY + el.y;
+            }
+            cx = (x1 + x2) / 2;
+            cy = (y1 + y2) / 2;
+          } else if (
+            type === "line" ||
+            type === "arrow" ||
+            (type === "text" && el.containerId !== null)
+          ) {
+            const abs = getElementAbsoluteCoords(el, elementsMap);
+            x1 = abs[0];
+            y1 = abs[1];
+            x2 = abs[2];
+            y2 = abs[3];
+            cx = abs[4];
+            cy = abs[5];
+          } else {
+            x1 = el.x;
+            y1 = el.y;
+            x2 = el.x + el.width;
+            y2 = el.y + el.height;
+            cx = el.x + el.width / 2;
+            cy = el.y + el.height / 2;
+          }
+
+          let p0x: number;
+          let p0y: number;
+          let p1x: number;
+          let p1y: number;
+          let p2x: number;
+          let p2y: number;
+          let p3x: number;
+          let p3y: number;
+
+          if (type === "diamond" || type === "ellipse") {
+            const halfWidth = (x2 - x1) / 2;
+            const halfHeight = (y2 - y1) / 2;
+            p0x = x1;
+            p0y = y1 + halfHeight;
+            p1x = x1 + halfWidth;
+            p1y = y1;
+            p2x = x2;
+            p2y = y1 + halfHeight;
+            p3x = x1 + halfWidth;
+            p3y = y2;
+          } else {
+            p0x = x1;
+            p0y = y1;
+            p1x = x2;
+            p1y = y1;
+            p2x = x1;
+            p2y = y2;
+            p3x = x2;
+            p3y = y2;
+          }
+
+          const angle = el.angle;
+          if (angle) {
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            const d0x = p0x - cx;
+            const d0y = p0y - cy;
+            const d1x = p1x - cx;
+            const d1y = p1y - cy;
+            const d2x = p2x - cx;
+            const d2y = p2y - cy;
+            const d3x = p3x - cx;
+            const d3y = p3y - cy;
+
+            rawPtsX![ptCount] = round(d0x * cos - d0y * sin + cx);
+            rawPtsY![ptCount] = round(d0x * sin + d0y * cos + cy);
+            rawPtsX![ptCount + 1] = round(d1x * cos - d1y * sin + cx);
+            rawPtsY![ptCount + 1] = round(d1x * sin + d1y * cos + cy);
+            rawPtsX![ptCount + 2] = round(d2x * cos - d2y * sin + cx);
+            rawPtsY![ptCount + 2] = round(d2x * sin + d2y * cos + cy);
+            rawPtsX![ptCount + 3] = round(d3x * cos - d3y * sin + cx);
+            rawPtsY![ptCount + 3] = round(d3x * sin + d3y * cos + cy);
+          } else {
+            rawPtsX![ptCount] = round(p0x);
+            rawPtsY![ptCount] = round(p0y);
+            rawPtsX![ptCount + 1] = round(p1x);
+            rawPtsY![ptCount + 1] = round(p1y);
+            rawPtsX![ptCount + 2] = round(p2x);
+            rawPtsY![ptCount + 2] = round(p2y);
+            rawPtsX![ptCount + 3] = round(p3x);
+            rawPtsY![ptCount + 3] = round(p3y);
+          }
+          rawPtsX![ptCount + 4] = round(cx);
+          rawPtsY![ptCount + 4] = round(cy);
+          ptCount += 5;
+        }
+      } else if (groupLen > 1) {
+        const b = getCommonBounds(group, elementsMap);
+        const minX = b[0];
+        const minY = b[1];
+        const maxX = b[2];
+        const maxY = b[3];
+        const rMinX = round(minX);
+        const rMinY = round(minY);
+        const rMaxX = round(maxX);
+        const rMaxY = round(maxY);
+
+        if (gaps) {
+          rawMinX![g] = rMinX;
+          rawMinY![g] = rMinY;
+          rawMaxX![g] = rMaxX;
+          rawMaxY![g] = rMaxY;
+          if (
+            !(
+              Number.isFinite(rMinX) &&
+              Number.isFinite(rMinY) &&
+              Number.isFinite(rMaxX) &&
+              Number.isFinite(rMaxY)
+            )
+          ) {
+            allBoundsFinite = false;
+          }
+        }
+
+        if (points) {
+          rawPtsX![ptCount] = rMinX;
+          rawPtsY![ptCount] = rMinY;
+          rawPtsX![ptCount + 1] = rMaxX;
+          rawPtsY![ptCount + 1] = rMinY;
+          rawPtsX![ptCount + 2] = rMinX;
+          rawPtsY![ptCount + 2] = rMaxY;
+          rawPtsX![ptCount + 3] = rMaxX;
+          rawPtsY![ptCount + 3] = rMaxY;
+          rawPtsX![ptCount + 4] = round(minX + (maxX - minX) / 2);
+          rawPtsY![ptCount + 4] = round(minY + (maxY - minY) / 2);
+          ptCount += 5;
+        }
+      } else {
+        allBoundsFinite = false;
+      }
+    }
+
+    if (points) {
+      SnapCache.referenceSnapPoints = null;
+      SnapCache.rawReferencePointsX = rawPtsX;
+      SnapCache.rawReferencePointsY = rawPtsY;
+      SnapCache.rawReferencePointsCount = ptCount;
+      SnapCache.sortedPointsByX = buildSortedAxisPointsFromSoA(
+        rawPtsX!,
+        rawPtsY!,
+        ptCount,
+        0,
+      );
+      SnapCache.sortedPointsByY = buildSortedAxisPointsFromSoA(
+        rawPtsX!,
+        rawPtsY!,
+        ptCount,
+        1,
+      );
+    }
+
+    if (gaps) {
+      if (!allBoundsFinite) {
+        SnapCache.setVisibleGaps(
+          computeVisibleGapsFromGroups(referenceGroups, elementsMap),
+        );
+      } else {
+        SnapCache.visibleGaps = null;
+
+        // Sort horizontally by minX (preserving original group order on ties)
+        const hOrder = radixSortFloat64Indices(rawMinX!, groupCount);
+        const hMinX = new Float64Array(groupCount);
+        const hMinY = new Float64Array(groupCount);
+        const hMaxX = new Float64Array(groupCount);
+        const hMaxY = new Float64Array(groupCount);
+        for (let i = 0; i < groupCount; i++) {
+          const srcIdx = hOrder[i];
+          hMinX[i] = rawMinX![srcIdx];
+          hMinY[i] = rawMinY![srcIdx];
+          hMaxX[i] = rawMaxX![srcIdx];
+          hMaxY[i] = rawMaxY![srcIdx];
+        }
+
+        // Sort vertically by minY starting from horizontallySorted order
+        // (matches in-place `referenceBounds.sort(x)` -> `.sort(y)` tie-breaks)
+        const vOrder = radixSortFloat64Indices(hMinY, groupCount);
+        const vMinX = new Float64Array(groupCount);
+        const vMinY = new Float64Array(groupCount);
+        const vMaxX = new Float64Array(groupCount);
+        const vMaxY = new Float64Array(groupCount);
+        for (let i = 0; i < groupCount; i++) {
+          const srcIdx = vOrder[i];
+          vMinX[i] = hMinX[srcIdx];
+          vMinY[i] = hMinY[srcIdx];
+          vMaxX[i] = hMaxX[srcIdx];
+          vMaxY[i] = hMaxY[srcIdx];
+        }
+
+        SnapCache.horizontalGapIndex = buildDirectSoAGapIndexForAxis(
+          hMinX,
+          hMinY,
+          hMaxX,
+          hMaxY,
+          groupCount,
+          0,
+        );
+        SnapCache.verticalGapIndex = buildDirectSoAGapIndexForAxis(
+          vMinX,
+          vMinY,
+          vMaxX,
+          vMaxY,
+          groupCount,
+          1,
+        );
+      }
+    }
+  };
+
   public static destroy = () => {
     SnapCache.referenceSnapPoints = null;
+    SnapCache.rawReferencePointsX = null;
+    SnapCache.rawReferencePointsY = null;
+    SnapCache.rawReferencePointsCount = 0;
     SnapCache.sortedPointsByX = null;
     SnapCache.sortedPointsByY = null;
     SnapCache.visibleGaps = null;
@@ -619,10 +1609,15 @@ const getReferenceGroups = (
     appState,
     elementsMap,
   );
-  return getMaximumGroups(referenceElements, elementsMap).filter(
-    (elementsGroup) =>
-      !(elementsGroup.length === 1 && isBoundToContainer(elementsGroup[0])),
-  );
+  const maxGroups = getMaximumGroups(referenceElements, elementsMap);
+  const filtered: NonDeletedExcalidrawElement[][] = [];
+  for (let i = 0; i < maxGroups.length; i++) {
+    const elementsGroup = maxGroups[i];
+    if (!(elementsGroup.length === 1 && isBoundToContainer(elementsGroup[0]))) {
+      filtered.push(elementsGroup);
+    }
+  }
+  return filtered;
 };
 
 const computeVisibleGapsFromGroups = (
@@ -631,13 +1626,25 @@ const computeVisibleGapsFromGroups = (
 ): VisibleGaps => {
   const groupCount = referenceGroups.length;
   const referenceBounds: Bounds[] = new Array(groupCount);
+  let allMinXFinite = true;
+  let allMinYFinite = true;
   for (let i = 0; i < groupCount; i++) {
     const group = referenceGroups[i];
     const b =
       group.length === 1
         ? getElementBounds(group[0], elementsMap)
         : getCommonBounds(group, elementsMap);
-    referenceBounds[i] = [round(b[0]), round(b[1]), round(b[2]), round(b[3])];
+    const r0 = round(b[0]);
+    const r1 = round(b[1]);
+    const r2 = round(b[2]);
+    const r3 = round(b[3]);
+    if (!Number.isFinite(r0)) {
+      allMinXFinite = false;
+    }
+    if (!Number.isFinite(r1)) {
+      allMinYFinite = false;
+    }
+    referenceBounds[i] = [r0, r1, r2, r3];
   }
 
   const horizontallySorted = referenceBounds.sort((a, b) => a[0] - b[0]);
@@ -649,46 +1656,109 @@ const computeVisibleGapsFromGroups = (
 
   let c = 0;
 
-  horizontal: for (let i = 0; i < horizontallySorted.length; i++) {
+  for (let i = 0; i < groupCount; i++) {
+    const remaining = VISIBLE_GAPS_LIMIT_PER_AXIS - c;
+    if (remaining <= 0) {
+      break;
+    }
+    const nextI = i + 1;
+    const jEnd =
+      nextI + remaining < groupCount ? nextI + remaining : groupCount;
+    c += jEnd - nextI;
+
     const startBounds = horizontallySorted[i];
     const startMinY = startBounds[1];
     const startMaxX = startBounds[2];
     const startMaxY = startBounds[3];
     let startSide: [GlobalPoint, GlobalPoint] | null = null;
 
-    for (let j = i + 1; j < horizontallySorted.length; j++) {
-      if (++c > VISIBLE_GAPS_LIMIT_PER_AXIS) {
-        break horizontal;
+    if (allMinXFinite) {
+      if (Number.isNaN(startMaxX)) {
+        continue;
+      }
+      let lo = nextI;
+      let hi = jEnd;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (horizontallySorted[mid][0] <= startMaxX) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
       }
 
-      const endBounds = horizontallySorted[j];
-      const endMinX = endBounds[0];
-      const endMinY = endBounds[1];
-      const endMaxY = endBounds[3];
+      for (let j = lo; j < jEnd; j++) {
+        const endBounds = horizontallySorted[j];
+        const endMinY = endBounds[1];
+        const endMaxY = endBounds[3];
 
-      if (startMaxX < endMinX && startMinY <= endMaxY && endMinY <= startMaxY) {
-        if (!startSide) {
-          startSide = [
-            pointFrom(startMaxX, startMinY),
-            pointFrom(startMaxX, startMaxY),
-          ];
+        if (startMinY <= endMaxY && endMinY <= startMaxY) {
+          const endMinX = endBounds[0];
+          if (!startSide) {
+            startSide = [
+              pointFrom(startMaxX, startMinY),
+              pointFrom(startMaxX, startMaxY),
+            ];
+          }
+          let endSide = hEndSides[j];
+          if (!endSide) {
+            endSide = [
+              pointFrom(endMinX, endMinY),
+              pointFrom(endMinX, endMaxY),
+            ];
+            hEndSides[j] = endSide;
+          }
+          horizontalGaps.push({
+            startBounds,
+            endBounds,
+            startSide,
+            endSide,
+            length: endMinX - startMaxX,
+            overlap: rangeInclusive(
+              startMinY >= endMinY ? startMinY : endMinY,
+              startMaxY <= endMaxY ? startMaxY : endMaxY,
+            ),
+          });
         }
-        let endSide = hEndSides[j];
-        if (!endSide) {
-          endSide = [pointFrom(endMinX, endMinY), pointFrom(endMinX, endMaxY)];
-          hEndSides[j] = endSide;
+      }
+    } else {
+      for (let j = nextI; j < jEnd; j++) {
+        const endBounds = horizontallySorted[j];
+        const endMinX = endBounds[0];
+        const endMinY = endBounds[1];
+        const endMaxY = endBounds[3];
+
+        if (
+          startMaxX < endMinX &&
+          startMinY <= endMaxY &&
+          endMinY <= startMaxY
+        ) {
+          if (!startSide) {
+            startSide = [
+              pointFrom(startMaxX, startMinY),
+              pointFrom(startMaxX, startMaxY),
+            ];
+          }
+          let endSide = hEndSides[j];
+          if (!endSide) {
+            endSide = [
+              pointFrom(endMinX, endMinY),
+              pointFrom(endMinX, endMaxY),
+            ];
+            hEndSides[j] = endSide;
+          }
+          horizontalGaps.push({
+            startBounds,
+            endBounds,
+            startSide,
+            endSide,
+            length: endMinX - startMaxX,
+            overlap: rangeInclusive(
+              startMinY >= endMinY ? startMinY : endMinY,
+              startMaxY <= endMaxY ? startMaxY : endMaxY,
+            ),
+          });
         }
-        horizontalGaps.push({
-          startBounds,
-          endBounds,
-          startSide,
-          endSide,
-          length: endMinX - startMaxX,
-          overlap: rangeInclusive(
-            startMinY >= endMinY ? startMinY : endMinY,
-            startMaxY <= endMaxY ? startMaxY : endMaxY,
-          ),
-        });
       }
     }
   }
@@ -702,46 +1772,109 @@ const computeVisibleGapsFromGroups = (
 
   c = 0;
 
-  vertical: for (let i = 0; i < verticallySorted.length; i++) {
+  for (let i = 0; i < groupCount; i++) {
+    const remaining = VISIBLE_GAPS_LIMIT_PER_AXIS - c;
+    if (remaining <= 0) {
+      break;
+    }
+    const nextI = i + 1;
+    const jEnd =
+      nextI + remaining < groupCount ? nextI + remaining : groupCount;
+    c += jEnd - nextI;
+
     const startBounds = verticallySorted[i];
     const startMinX = startBounds[0];
     const startMaxX = startBounds[2];
     const startMaxY = startBounds[3];
     let startSide: [GlobalPoint, GlobalPoint] | null = null;
 
-    for (let j = i + 1; j < verticallySorted.length; j++) {
-      if (++c > VISIBLE_GAPS_LIMIT_PER_AXIS) {
-        break vertical;
+    if (allMinYFinite) {
+      if (Number.isNaN(startMaxY)) {
+        continue;
+      }
+      let lo = nextI;
+      let hi = jEnd;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (verticallySorted[mid][1] <= startMaxY) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
       }
 
-      const endBounds = verticallySorted[j];
-      const endMinX = endBounds[0];
-      const endMinY = endBounds[1];
-      const endMaxX = endBounds[2];
+      for (let j = lo; j < jEnd; j++) {
+        const endBounds = verticallySorted[j];
+        const endMinX = endBounds[0];
+        const endMaxX = endBounds[2];
 
-      if (startMaxY < endMinY && startMinX <= endMaxX && endMinX <= startMaxX) {
-        if (!startSide) {
-          startSide = [
-            pointFrom(startMinX, startMaxY),
-            pointFrom(startMaxX, startMaxY),
-          ];
+        if (startMinX <= endMaxX && endMinX <= startMaxX) {
+          const endMinY = endBounds[1];
+          if (!startSide) {
+            startSide = [
+              pointFrom(startMinX, startMaxY),
+              pointFrom(startMaxX, startMaxY),
+            ];
+          }
+          let endSide = vEndSides[j];
+          if (!endSide) {
+            endSide = [
+              pointFrom(endMinX, endMinY),
+              pointFrom(endMaxX, endMinY),
+            ];
+            vEndSides[j] = endSide;
+          }
+          verticalGaps.push({
+            startBounds,
+            endBounds,
+            startSide,
+            endSide,
+            length: endMinY - startMaxY,
+            overlap: rangeInclusive(
+              startMinX >= endMinX ? startMinX : endMinX,
+              startMaxX <= endMaxX ? startMaxX : endMaxX,
+            ),
+          });
         }
-        let endSide = vEndSides[j];
-        if (!endSide) {
-          endSide = [pointFrom(endMinX, endMinY), pointFrom(endMaxX, endMinY)];
-          vEndSides[j] = endSide;
+      }
+    } else {
+      for (let j = nextI; j < jEnd; j++) {
+        const endBounds = verticallySorted[j];
+        const endMinX = endBounds[0];
+        const endMinY = endBounds[1];
+        const endMaxX = endBounds[2];
+
+        if (
+          startMaxY < endMinY &&
+          startMinX <= endMaxX &&
+          endMinX <= startMaxX
+        ) {
+          if (!startSide) {
+            startSide = [
+              pointFrom(startMinX, startMaxY),
+              pointFrom(startMaxX, startMaxY),
+            ];
+          }
+          let endSide = vEndSides[j];
+          if (!endSide) {
+            endSide = [
+              pointFrom(endMinX, endMinY),
+              pointFrom(endMaxX, endMinY),
+            ];
+            vEndSides[j] = endSide;
+          }
+          verticalGaps.push({
+            startBounds,
+            endBounds,
+            startSide,
+            endSide,
+            length: endMinY - startMaxY,
+            overlap: rangeInclusive(
+              startMinX >= endMinX ? startMinX : endMinX,
+              startMaxX <= endMaxX ? startMaxX : endMaxX,
+            ),
+          });
         }
-        verticalGaps.push({
-          startBounds,
-          endBounds,
-          startSide,
-          endSide,
-          length: endMinY - startMaxY,
-          overlap: rangeInclusive(
-            startMinX >= endMinX ? startMinX : endMinX,
-            startMaxX <= endMaxX ? startMaxX : endMaxX,
-          ),
-        });
       }
     }
   }
@@ -992,7 +2125,6 @@ const collectHorizontalGapSnaps = (
 ) => {
   const {
     count,
-    gaps,
     origIndices,
     overlapStarts,
     startMins,
@@ -1015,7 +2147,12 @@ const collectHorizontalGapSnaps = (
   const prevMinBound = prevMin + POINT_SEARCH_EPS;
   let bestAbs = prevMin;
   let bestBound = prevMinBound;
-  const bestSnaps: { snap: GapSnap; index: number }[] = [];
+  const bestSnaps: {
+    k: number;
+    direction: "center_horizontal" | "side_right" | "side_left";
+    offset: number;
+    index: number;
+  }[] = [];
   const selectionWidth = maxX - minX;
   let needsExactOrder = false;
 
@@ -1099,12 +2236,9 @@ const collectHorizontalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "center_horizontal",
-          gap: gaps[k],
-          offset: centerOffset,
-        },
+        k,
+        direction: "center_horizontal",
+        offset: centerOffset,
         index: origIndices[k],
       });
       continue;
@@ -1121,12 +2255,9 @@ const collectHorizontalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "side_right",
-          gap: gaps[k],
-          offset: sideOffsetRight,
-        },
+        k,
+        direction: "side_right",
+        offset: sideOffsetRight,
         index: origIndices[k],
       });
       continue;
@@ -1143,12 +2274,9 @@ const collectHorizontalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "side_left",
-          gap: gaps[k],
-          offset: sideOffsetLeft,
-        },
+        k,
+        direction: "side_left",
+        offset: sideOffsetLeft,
         index: origIndices[k],
       });
     }
@@ -1159,7 +2287,7 @@ const collectHorizontalGapSnaps = (
     overlapping.sort((a, b) => origIndices[a] - origIndices[b]);
     for (let i = 0; i < overlapping.length; i++) {
       evaluateHorizontalGapLinear(
-        gaps[overlapping[i]],
+        materializeGap(gapIndex, overlapping[i], 0),
         minX,
         maxX,
         centerX,
@@ -1184,7 +2312,13 @@ const collectHorizontalGapSnaps = (
   }
 
   for (let i = 0; i < bestSnaps.length; i++) {
-    nearestSnapsX.push(bestSnaps[i].snap);
+    const entry = bestSnaps[i];
+    nearestSnapsX.push({
+      type: "gap",
+      direction: entry.direction,
+      gap: materializeGap(gapIndex, entry.k, 0),
+      offset: entry.offset,
+    });
   }
 };
 
@@ -1200,7 +2334,6 @@ const collectVerticalGapSnaps = (
 ) => {
   const {
     count,
-    gaps,
     origIndices,
     overlapStarts,
     startMins,
@@ -1223,7 +2356,12 @@ const collectVerticalGapSnaps = (
   const prevMinBound = prevMin + POINT_SEARCH_EPS;
   let bestAbs = prevMin;
   let bestBound = prevMinBound;
-  const bestSnaps: { snap: GapSnap; index: number }[] = [];
+  const bestSnaps: {
+    k: number;
+    direction: "center_vertical" | "side_top" | "side_bottom";
+    offset: number;
+    index: number;
+  }[] = [];
   const selectionHeight = maxY - minY;
   let needsExactOrder = false;
 
@@ -1307,12 +2445,9 @@ const collectVerticalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "center_vertical",
-          gap: gaps[k],
-          offset: centerOffset,
-        },
+        k,
+        direction: "center_vertical",
+        offset: centerOffset,
         index: origIndices[k],
       });
       continue;
@@ -1329,12 +2464,9 @@ const collectVerticalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "side_top",
-          gap: gaps[k],
-          offset: sideOffsetTop,
-        },
+        k,
+        direction: "side_top",
+        offset: sideOffsetTop,
         index: origIndices[k],
       });
       continue;
@@ -1351,12 +2483,9 @@ const collectVerticalGapSnaps = (
         bestBound = bestAbs + POINT_SEARCH_EPS;
       }
       bestSnaps.push({
-        snap: {
-          type: "gap",
-          direction: "side_bottom",
-          gap: gaps[k],
-          offset: sideOffsetBottom,
-        },
+        k,
+        direction: "side_bottom",
+        offset: sideOffsetBottom,
         index: origIndices[k],
       });
     }
@@ -1367,7 +2496,7 @@ const collectVerticalGapSnaps = (
     overlapping.sort((a, b) => origIndices[a] - origIndices[b]);
     for (let i = 0; i < overlapping.length; i++) {
       evaluateVerticalGapLinear(
-        gaps[overlapping[i]],
+        materializeGap(gapIndex, overlapping[i], 1),
         minY,
         maxY,
         centerY,
@@ -1392,7 +2521,13 @@ const collectVerticalGapSnaps = (
   }
 
   for (let i = 0; i < bestSnaps.length; i++) {
-    nearestSnapsY.push(bestSnaps[i].snap);
+    const entry = bestSnaps[i];
+    nearestSnapsY.push({
+      type: "gap",
+      direction: entry.direction,
+      gap: materializeGap(gapIndex, entry.k, 1),
+      offset: entry.offset,
+    });
   }
 };
 
@@ -1471,7 +2606,7 @@ const collectAxisPointSnaps = (
   nearestSnaps: Snaps,
   minOffset: Vector2D,
 ) => {
-  const { coords, points, origIndices } = sortedReferencePoints;
+  const { coords, points, otherCoords, origIndices } = sortedReferencePoints;
   const refLen = coords.length;
   if (refLen === 0) {
     return;
@@ -1546,9 +2681,16 @@ const collectAxisPointSnaps = (
     }
 
     if (matchPositions.length === 1) {
+      const pos = matchPositions[0];
+      const refPoint =
+        points !== null
+          ? points[pos]
+          : axis === 0
+          ? pointFrom<GlobalPoint>(coords[pos], otherCoords![pos])
+          : pointFrom<GlobalPoint>(otherCoords![pos], coords[pos]);
       nearestSnaps.push({
         type: "point",
-        points: [thisSnapPoint, points[matchPositions[0]]],
+        points: [thisSnapPoint, refPoint],
         offset: matchOffsets[0],
       });
     } else {
@@ -1562,9 +2704,16 @@ const collectAxisPointSnaps = (
       );
       for (let i = 0; i < order.length; i++) {
         const idx = order[i];
+        const pos = matchPositions[idx];
+        const refPoint =
+          points !== null
+            ? points[pos]
+            : axis === 0
+            ? pointFrom<GlobalPoint>(coords[pos], otherCoords![pos])
+            : pointFrom<GlobalPoint>(otherCoords![pos], coords[pos]);
         nearestSnaps.push({
           type: "point",
-          points: [thisSnapPoint, points[matchPositions[idx]]],
+          points: [thisSnapPoint, refPoint],
           offset: matchOffsets[idx],
         });
       }
