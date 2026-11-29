@@ -147,8 +147,9 @@ const getContiguousFrameRangeElements = (
 };
 
 /**
- * Moves the arrow element above any bindable elements it intersects with or
- * hovers over.
+ * Moves the arrow element (and its bound text, if any) above any bindable
+ * element it intersects with or hovers over, keeping target bound-text pairs
+ * and frame ranges contiguous and synchronizing moved fractional indices.
  */
 export const moveArrowAboveBindable = (
   point: GlobalPoint,
@@ -162,28 +163,119 @@ export const moveArrowAboveBindable = (
     return elements;
   }
 
-  const boundTextElement = getBoundTextElement(hoveredElement, elementsMap);
+  // Reorder against the authoritative scene array (including tombstones) so
+  // `scene.replaceAllElements` never drops deleted elements needed by Undo/Collab.
+  const sceneElements = scene.getElementsIncludingDeleted();
+  const baseElements =
+    sceneElements.length >= elements.length &&
+    sceneElements.some((el) => el.id === arrow.id)
+      ? sceneElements
+      : elements;
+
+  const arrowBoundText = getBoundTextElement(arrow, elementsMap);
   const containerElement = isTextElement(hoveredElement)
     ? getContainerElement(hoveredElement, elementsMap)
     : null;
 
-  const bindableIds = [
-    hoveredElement.id,
-    boundTextElement?.id,
-    containerElement?.id,
-  ].filter((id): id is NonDeletedExcalidrawElement["id"] => !!id);
-  const bindableIdx = elements.findIndex((el) => bindableIds.includes(el.id));
-  const arrowIdx = elements.findIndex((el) => el.id === arrow.id);
-
-  if (arrowIdx !== -1 && bindableIdx !== -1 && arrowIdx < bindableIdx) {
-    const updatedElements = Array.from(elements);
-    const arrow = updatedElements.splice(arrowIdx, 1)[0];
-    updatedElements.splice(bindableIdx, 0, arrow);
-
-    scene.replaceAllElements(updatedElements);
+  if (
+    hoveredElement.id === arrow.id ||
+    hoveredElement.id === arrowBoundText?.id ||
+    containerElement?.id === arrow.id
+  ) {
+    return baseElements;
   }
 
-  return elements;
+  const boundTextElement = getBoundTextElement(hoveredElement, elementsMap);
+
+  const bindableIds = new Set<NonDeletedExcalidrawElement["id"]>(
+    [hoveredElement.id, boundTextElement?.id, containerElement?.id].filter(
+      (id): id is NonDeletedExcalidrawElement["id"] => !!id,
+    ),
+  );
+
+  let targetIdx = findLastIndex(baseElements, (el) => bindableIds.has(el.id));
+  const arrowIdx = baseElements.findIndex((el) => el.id === arrow.id);
+
+  if (arrowIdx === -1 || targetIdx === -1) {
+    return baseElements;
+  }
+
+  const targetFrameId =
+    hoveredElement.frameId ||
+    containerElement?.frameId ||
+    (isFrameLikeElement(hoveredElement) ? hoveredElement.id : null);
+
+  // Never rip a framed arrow out of its own frame's contiguous z-range (an arrow
+  // with one endpoint still inside its frame keeps `frameId` after pointerup).
+  if (arrow.frameId && arrow.frameId !== targetFrameId) {
+    return baseElements;
+  }
+
+  if (targetFrameId) {
+    if (arrow.frameId !== targetFrameId) {
+      const frameEndIdx = findLastIndex(baseElements, (el) =>
+        isOfTargetFrame(el, targetFrameId),
+      );
+      if (frameEndIdx !== -1) {
+        targetIdx = Math.max(targetIdx, frameEndIdx);
+        const frameEndBoundText = getBoundTextElement(
+          baseElements[frameEndIdx],
+          elementsMap,
+        );
+        if (frameEndBoundText) {
+          const frameEndBoundTextIdx = baseElements.findIndex(
+            (el) => el.id === frameEndBoundText.id,
+          );
+          if (frameEndBoundTextIdx !== -1) {
+            targetIdx = Math.max(targetIdx, frameEndBoundTextIdx);
+          }
+        }
+      }
+    } else if (
+      isFrameLikeElement(hoveredElement) &&
+      hoveredElement.id === arrow.frameId
+    ) {
+      return baseElements;
+    }
+  }
+
+  if (arrowIdx >= targetIdx) {
+    return baseElements;
+  }
+
+  const arrowTextIdx = arrowBoundText
+    ? baseElements.findIndex((el) => el.id === arrowBoundText.id)
+    : -1;
+
+  const movedElements: OrderedExcalidrawElement[] = [baseElements[arrowIdx]];
+  const removedIndices = new Set<number>([arrowIdx]);
+  if (arrowTextIdx !== -1 && arrowTextIdx !== arrowIdx) {
+    movedElements.push(baseElements[arrowTextIdx]);
+    removedIndices.add(arrowTextIdx);
+  }
+
+  const updatedElements: OrderedExcalidrawElement[] = [];
+  let insertIdx = 0;
+  for (let i = 0; i < baseElements.length; i++) {
+    if (!removedIndices.has(i)) {
+      updatedElements.push(baseElements[i]);
+    }
+    if (i === targetIdx) {
+      insertIdx = updatedElements.length;
+    }
+  }
+  updatedElements.splice(insertIdx, 0, ...movedElements);
+
+  if (!hasSameElementIds(baseElements, updatedElements)) {
+    return baseElements;
+  }
+
+  const movedElementsMap = arrayToMap(movedElements);
+  const syncedElements = syncMovedIndices(updatedElements, movedElementsMap);
+
+  scene.replaceAllElements(syncedElements);
+
+  return syncedElements;
 };
 
 /**

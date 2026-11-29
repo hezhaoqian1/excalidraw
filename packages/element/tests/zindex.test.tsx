@@ -1,4 +1,5 @@
 import { reseed } from "@excalidraw/common";
+import { pointFrom } from "@excalidraw/math";
 
 import {
   actionSendBackward,
@@ -22,10 +23,15 @@ import { selectGroupsForSelectedElements } from "@excalidraw/excalidraw/componen
 
 import type { AppState } from "@excalidraw/excalidraw/types";
 
+import { validateFractionalIndices } from "../src/fractionalIndex";
+import { moveArrowAboveBindable } from "../src/zindex";
+
 import type {
+  ExcalidrawArrowElement,
   ExcalidrawElement,
   ExcalidrawFrameElement,
   ExcalidrawSelectionElement,
+  NonDeletedExcalidrawElement,
 } from "../src/types";
 
 unmountComponent();
@@ -1694,5 +1700,253 @@ describe("z-index reordering with inconsistent group-editing state", () => {
       appState: { editingGroupId: "g1" },
       operations: [[actionBringToFront, ["A", "C", "X", "Y", "R"]]],
     });
+  });
+});
+
+describe("moveArrowAboveBindable", () => {
+  beforeEach(async () => {
+    await render(<Excalidraw />);
+  });
+
+  it("moves arrow and its bound text atomically past target container + bound text, syncing only moved indices and returning updated elements", () => {
+    populateElements([
+      { id: "arrow", type: "arrow" },
+      { id: "arrowText", type: "text", containerId: "arrow" },
+      { id: "rect", type: "rectangle" },
+      { id: "rectText", type: "text", containerId: "rect" },
+      { id: "tail", type: "rectangle" },
+    ]);
+
+    const scene = h.app.scene;
+    const before = scene.getElementsIncludingDeleted();
+    const arrow = scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement;
+    const rect = scene.getNonDeletedElement(
+      "rect",
+    ) as NonDeletedExcalidrawElement;
+    const rectVersionBefore = rect.version;
+    const rectIndexBefore = rect.index;
+    const rectTextBefore = scene.getNonDeletedElement("rectText")!;
+    const rectTextVersionBefore = rectTextBefore.version;
+    const rectTextIndexBefore = rectTextBefore.index;
+    const tailBefore = scene.getNonDeletedElement("tail")!;
+    const tailVersionBefore = tailBefore.version;
+    const tailIndexBefore = tailBefore.index;
+
+    let returned: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returned = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        arrow,
+        before,
+        scene.getNonDeletedElementsMap(),
+        scene,
+        rect,
+      );
+    });
+
+    const expectedOrder = ["rect", "rectText", "arrow", "arrowText", "tail"];
+    expect(returned.map((el) => el.id)).toEqual(expectedOrder);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedOrder,
+    );
+
+    expect(() =>
+      validateFractionalIndices(scene.getElementsIncludingDeleted(), {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      }),
+    ).not.toThrow();
+
+    // Unrelated elements must keep their exact version and fractional index.
+    expect(scene.getNonDeletedElement("rect")!.version).toBe(rectVersionBefore);
+    expect(scene.getNonDeletedElement("rect")!.index).toBe(rectIndexBefore);
+    expect(scene.getNonDeletedElement("rectText")!.version).toBe(
+      rectTextVersionBefore,
+    );
+    expect(scene.getNonDeletedElement("rectText")!.index).toBe(
+      rectTextIndexBefore,
+    );
+    expect(scene.getNonDeletedElement("tail")!.version).toBe(tailVersionBefore);
+    expect(scene.getNonDeletedElement("tail")!.index).toBe(tailIndexBefore);
+  });
+
+  it("jumps past the entire contiguous frame range when arrow is outside the frame, and stays inside the frame when arrow is a sibling child", () => {
+    // 1. Arrow outside frame F1 hovering child F1_1 -> must NOT wedge inside F1
+    populateElements([
+      { id: "arrow", type: "arrow" },
+      { id: "arrowText", type: "text", containerId: "arrow" },
+      { id: "F1_1", type: "rectangle", frameId: "F1" },
+      { id: "F1_1_text", type: "text", containerId: "F1_1", frameId: "F1" },
+      { id: "F1_2", type: "rectangle", frameId: "F1" },
+      { id: "F1", type: "frame" },
+      { id: "outside", type: "rectangle" },
+    ]);
+
+    const scene = h.app.scene;
+    let returnedOutside: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returnedOutside = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getElementsIncludingDeleted(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("F1_1")!,
+      );
+    });
+
+    const expectedOutside = [
+      "F1_1",
+      "F1_1_text",
+      "F1_2",
+      "F1",
+      "arrow",
+      "arrowText",
+      "outside",
+    ];
+    expect(returnedOutside.map((el) => el.id)).toEqual(expectedOutside);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedOutside,
+    );
+    expect(() =>
+      validateFractionalIndices(scene.getElementsIncludingDeleted(), {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      }),
+    ).not.toThrow();
+
+    // 2. Arrow inside frame F1 hovering sibling F1_1 -> stays inside F1 right above F1_1_text
+    populateElements([
+      { id: "arrow", type: "arrow", frameId: "F1" },
+      { id: "arrowText", type: "text", containerId: "arrow", frameId: "F1" },
+      { id: "F1_1", type: "rectangle", frameId: "F1" },
+      { id: "F1_1_text", type: "text", containerId: "F1_1", frameId: "F1" },
+      { id: "F1_2", type: "rectangle", frameId: "F1" },
+      { id: "F1", type: "frame" },
+    ]);
+
+    let returnedInside: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returnedInside = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getElementsIncludingDeleted(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("F1_1")!,
+      );
+    });
+
+    const expectedInside = [
+      "F1_1",
+      "F1_1_text",
+      "arrow",
+      "arrowText",
+      "F1_2",
+      "F1",
+    ];
+    expect(returnedInside.map((el) => el.id)).toEqual(expectedInside);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedInside,
+    );
+
+    // 3. Arrow inside F1 hovering its own containing frame F1 -> no-op (never kicked past F1)
+    let returnedSelfFrame: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returnedSelfFrame = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getElementsIncludingDeleted(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("F1")!,
+      );
+    });
+    expect(returnedSelfFrame.map((el) => el.id)).toEqual(expectedInside);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedInside,
+    );
+
+    // 4. Arrow inside F1 hovering an outside element OR an element in another frame F2 ->
+    //    must NOT rip arrow out of F1's contiguous range (which would trap outside / F2 inside F1).
+    populateElements([
+      { id: "arrow", type: "arrow", frameId: "F1" },
+      { id: "arrowText", type: "text", containerId: "arrow", frameId: "F1" },
+      { id: "F1_1", type: "rectangle", frameId: "F1" },
+      { id: "F1", type: "frame" },
+      { id: "outside", type: "rectangle" },
+      { id: "F2_1", type: "rectangle", frameId: "F2" },
+      { id: "F2", type: "frame" },
+    ]);
+
+    const expectedCrossFrame = [
+      "arrow",
+      "arrowText",
+      "F1_1",
+      "F1",
+      "outside",
+      "F2_1",
+      "F2",
+    ];
+    let returnedCrossOutside: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returnedCrossOutside = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getElementsIncludingDeleted(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("outside")!,
+      );
+    });
+    expect(returnedCrossOutside.map((el) => el.id)).toEqual(expectedCrossFrame);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedCrossFrame,
+    );
+
+    let returnedCrossFrame: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returnedCrossFrame = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getElementsIncludingDeleted(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("F2_1")!,
+      );
+    });
+    expect(returnedCrossFrame.map((el) => el.id)).toEqual(expectedCrossFrame);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expectedCrossFrame,
+    );
+  });
+
+  it("preserves deleted tombstones in the scene even when called with non-deleted elements", () => {
+    populateElements([
+      { id: "tombstone", type: "rectangle", isDeleted: true },
+      { id: "arrow", type: "arrow" },
+      { id: "rect", type: "rectangle" },
+      { id: "rectText", type: "text", containerId: "rect" },
+    ]);
+
+    const scene = h.app.scene;
+    let returned: ReturnType<typeof moveArrowAboveBindable> = [];
+    act(() => {
+      returned = moveArrowAboveBindable(
+        pointFrom(100, 100),
+        scene.getNonDeletedElement("arrow") as ExcalidrawArrowElement,
+        scene.getNonDeletedElements(),
+        scene.getNonDeletedElementsMap(),
+        scene,
+        scene.getNonDeletedElement("rect")!,
+      );
+    });
+
+    const expected = ["tombstone", "rect", "rectText", "arrow"];
+    expect(returned.map((el) => el.id)).toEqual(expected);
+    expect(scene.getElementsIncludingDeleted().map((el) => el.id)).toEqual(
+      expected,
+    );
+    expect(scene.getElement("tombstone")?.isDeleted).toBe(true);
   });
 });
