@@ -1,7 +1,13 @@
 import React from "react";
+import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
 
-import { DEFAULT_FONT_FAMILY, arrayToMap } from "@excalidraw/common";
+import {
+  DEFAULT_FONT_FAMILY,
+  THEME,
+  arrayToMap,
+  toBrandedType,
+} from "@excalidraw/common";
 import {
   LinearElementEditor,
   Scene,
@@ -28,10 +34,13 @@ import {
   newIframeElement,
   newLinearElement,
   newTextElement,
+  renderElement,
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
+
+import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
 import type { Mutable } from "@excalidraw/common/utility-types";
 
@@ -84,6 +93,10 @@ import {
   waitFor,
 } from "../test-utils";
 
+import type {
+  RenderableElementsMap,
+  StaticCanvasRenderConfig,
+} from "../../scene/types";
 import type { Action } from "../../actions/types";
 import type {
   AppClassProperties,
@@ -3763,6 +3776,831 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           elementsMap: map2,
         }),
       ).toBe(false);
+    });
+  });
+
+  describe("Drag Shot 3: multi-slab split-retaining drag backdrop cache & null-safe getTransform", () => {
+    const createInstrumentedDragRenderHarness = async (
+      canvasWidth = 1000,
+      canvasHeight = 800,
+    ) => {
+      await render(
+        React.createElement(Excalidraw, { handleKeyboardGlobally: true }),
+      );
+      const ownerDocument = GlobalTestState.canvas.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView!;
+      const mainCanvas = ownerDocument.createElement("canvas");
+      mainCanvas.width = canvasWidth;
+      mainCanvas.height = canvasHeight;
+
+      const slabCanvases: HTMLCanvasElement[] = [];
+      const slabDrawCounts = new Map<HTMLCanvasElement, number>();
+      let recordingSlabs = false;
+
+      type CompositeEvent =
+        | { kind: "slab"; slabIndex: number }
+        | { kind: "live-draw" };
+      const compositeLog: CompositeEvent[] = [];
+
+      const instrumentSlabCanvas = (c: HTMLCanvasElement) => {
+        const ctx = c.getContext("2d")!;
+        const origDrawImage = ctx.drawImage.bind(ctx);
+        ctx.drawImage = ((...args: Parameters<typeof ctx.drawImage>) => {
+          slabDrawCounts.set(c, (slabDrawCounts.get(c) ?? 0) + 1);
+          return origDrawImage(...args);
+        }) as typeof ctx.drawImage;
+      };
+
+      const mainCtx = mainCanvas.getContext("2d")!;
+      const origMainDrawImage = mainCtx.drawImage.bind(mainCtx);
+      mainCtx.drawImage = ((...args: Parameters<typeof mainCtx.drawImage>) => {
+        const src = args[0] as HTMLCanvasElement;
+        const slabIdx = slabCanvases.indexOf(src);
+        if (slabIdx !== -1) {
+          compositeLog.push({ kind: "slab", slabIndex: slabIdx });
+        } else {
+          compositeLog.push({ kind: "live-draw" });
+        }
+        return origMainDrawImage(...args);
+      }) as typeof mainCtx.drawImage;
+
+      const renderEnvironment: RenderEnvironment = {
+        document: ownerDocument,
+        createCanvas: () => {
+          const c = ownerDocument.createElement("canvas");
+          if (recordingSlabs) {
+            slabCanvases.push(c);
+            slabDrawCounts.set(c, 0);
+            instrumentSlabCanvas(c);
+          }
+          return c;
+        },
+        createImage: () => new ownerWindow.Image(),
+      };
+
+      const rc = rough.canvas(mainCanvas);
+      const makeRenderConfig = (): StaticCanvasRenderConfig => ({
+        canvasBackgroundColor: "#ffffff",
+        imageCache: new Map(),
+        renderGrid: true,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+        scale: 1,
+        renderEnvironment,
+      });
+
+      const resetStepCounters = () => {
+        compositeLog.length = 0;
+        for (const c of slabCanvases) {
+          slabDrawCounts.set(c, 0);
+        }
+      };
+
+      const totalSlabBakeDraws = () => {
+        let sum = 0;
+        for (const count of slabDrawCounts.values()) {
+          sum += count;
+        }
+        return sum;
+      };
+
+      return {
+        ownerDocument,
+        mainCanvas,
+        rc,
+        renderEnvironment,
+        slabCanvases,
+        slabDrawCounts,
+        compositeLog,
+        makeRenderConfig,
+        startRecordingSlabs: () => {
+          recordingSlabs = true;
+        },
+        resetStepCounters,
+        totalSlabBakeDraws,
+      };
+    };
+
+    it("pre-splits overlay at frame insertion boundary so entering and leaving a frame re-bakes 0 static elements", async () => {
+      const harness = await createInstrumentedDragRenderHarness(1000, 800);
+      const {
+        mainCanvas,
+        rc,
+        slabCanvases,
+        compositeLog,
+        makeRenderConfig,
+        startRecordingSlabs,
+        resetStepCounters,
+        totalSlabBakeDraws,
+      } = harness;
+
+      const frame0 = newFrameElement({
+        x: 100,
+        y: 100,
+        width: 300,
+        height: 250,
+        name: "Target Frame",
+      });
+      const existingChild = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 120,
+        width: 40,
+        height: 30,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+        frameId: frame0.id,
+      });
+
+      const draggedGroup: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] =
+        [];
+      for (let i = 0; i < 10; i++) {
+        draggedGroup.push(
+          newElement({
+            type: "rectangle",
+            x: 20 + i * 12,
+            y: 20,
+            width: 30,
+            height: 20,
+            backgroundColor: "#ffd8a8",
+            fillStyle: "solid",
+            groupIds: ["drag-grp"],
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>,
+        );
+      }
+
+      // 55 static elements after draggedGroup, with the last 10 belonging to frame0
+      // so frame0's insertion boundary sits at index 67 (leaving 55 below + 130 above)
+      const midStatic: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 55; i++) {
+        midStatic.push(
+          newElement({
+            type: "rectangle",
+            x: 130 + (i % 10) * 20,
+            y: 150 + Math.floor(i / 10) * 20,
+            width: 24,
+            height: 18,
+            backgroundColor: "#b2f2bb",
+            fillStyle: "solid",
+            frameId: i >= 45 ? frame0.id : null,
+          }),
+        );
+      }
+
+      const upperTail: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 130; i++) {
+        upperTail.push(
+          newElement({
+            type: "rectangle",
+            x: 450 + (i % 13) * 30,
+            y: 50 + Math.floor(i / 13) * 30,
+            width: 22,
+            height: 18,
+            backgroundColor: "#d0bfff",
+            fillStyle: "solid",
+          }),
+        );
+      }
+
+      const baseOrder: NonDeletedExcalidrawElement[] = [
+        frame0,
+        existingChild,
+        ...draggedGroup,
+        ...midStatic,
+        ...upperTail,
+      ];
+      // Reordered visibleElements produced by Renderer.sortSelectedElementsIntoHighlightedFrame
+      // when draggedGroup enters frame0 (placed immediately after midStatic's frame0 children)
+      const inFrameOrder: NonDeletedExcalidrawElement[] = [
+        frame0,
+        existingChild,
+        ...midStatic,
+        ...draggedGroup,
+        ...upperTail,
+      ];
+
+      const allElementsMap = new Scene(baseOrder).getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allElementsMap);
+      const selectedElementIds = Object.fromEntries(
+        draggedGroup.map((el) => [el.id, true as const]),
+      );
+      const renderConfig = makeRenderConfig();
+
+      // Warm per-element bitmap caches outside drag so subsequent canvas creations are slabs only
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: baseOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: false,
+        }),
+        renderConfig,
+      });
+
+      startRecordingSlabs();
+
+      // Step 1 (initial drag, frameToHighlight = null): bakes 3 slabs [0..2), [12..67), [67..197)
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: baseOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+          frameToHighlight: null,
+        }),
+        renderConfig,
+      });
+
+      expect(slabCanvases.length).toBe(3);
+      expect(totalSlabBakeDraws()).toBeGreaterThanOrEqual(185);
+      // Composite order: Slab 0 -> 10 live dragged -> Slab 1 -> Slab 2
+      expect(compositeLog[0]).toEqual({ kind: "slab", slabIndex: 0 });
+      expect(compositeLog[compositeLog.length - 2]).toEqual({
+        kind: "slab",
+        slabIndex: 1,
+      });
+      expect(compositeLog[compositeLog.length - 1]).toEqual({
+        kind: "slab",
+        slabIndex: 2,
+      });
+      expect(compositeLog.filter((e) => e.kind === "live-draw").length).toBe(
+        10,
+      );
+
+      // Step 2 (steady drag move): 0 new slabs, 0 re-bakes
+      for (const el of draggedGroup) {
+        el.x += 25;
+        el.version += 1;
+      }
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: baseOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+          frameToHighlight: null,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(3);
+      expect(totalSlabBakeDraws()).toBe(0);
+
+      // Step 3 (Step 13 frame crossing: draggedGroup jumps after midStatic!):
+      // Must reuse ALL 3 slabs with 0 re-bakes and composite: Slab 0 -> Slab 1 -> 10 live -> Slab 2!
+      for (const el of draggedGroup) {
+        el.x += 120;
+        el.y += 120;
+        el.version += 1;
+      }
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: inFrameOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+          frameToHighlight: frame0,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(3);
+      expect(totalSlabBakeDraws()).toBe(0);
+      expect(compositeLog[0]).toEqual({ kind: "slab", slabIndex: 0 });
+      expect(compositeLog[1]).toEqual({ kind: "slab", slabIndex: 1 });
+      expect(compositeLog[compositeLog.length - 1]).toEqual({
+        kind: "slab",
+        slabIndex: 2,
+      });
+      expect(compositeLog.filter((e) => e.kind === "live-draw").length).toBe(
+        10,
+      );
+
+      // Step 4 (dragging back out of frame): still 0 re-bakes, restores Slab 0 -> live -> Slab 1 -> Slab 2!
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: baseOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+          frameToHighlight: null,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(3);
+      expect(totalSlabBakeDraws()).toBe(0);
+      expect(compositeLog[0]).toEqual({ kind: "slab", slabIndex: 0 });
+      expect(compositeLog[compositeLog.length - 2]).toEqual({
+        kind: "slab",
+        slabIndex: 1,
+      });
+      expect(compositeLog[compositeLog.length - 1]).toEqual({
+        kind: "slab",
+        slabIndex: 2,
+      });
+      expect(compositeLog.filter((e) => e.kind === "live-draw").length).toBe(
+        10,
+      );
+
+      // Step 5 (drag end): clears and zero-sizes all slab backing stores
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: baseOrder,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: false,
+        }),
+        renderConfig,
+      });
+      for (const c of slabCanvases) {
+        expect(c.width).toBe(0);
+        expect(c.height).toBe(0);
+      }
+    });
+
+    it("caches the middle static slab between a dragged shape and its high-z bound arrow without cache collapse", async () => {
+      const harness = await createInstrumentedDragRenderHarness(1000, 800);
+      const {
+        mainCanvas,
+        rc,
+        slabCanvases,
+        slabDrawCounts,
+        compositeLog,
+        makeRenderConfig,
+        startRecordingSlabs,
+        resetStepCounters,
+        totalSlabBakeDraws,
+      } = harness;
+
+      const prefix: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 3; i++) {
+        prefix.push(
+          newElement({
+            type: "rectangle",
+            x: 10 + i * 30,
+            y: 10,
+            width: 24,
+            height: 24,
+            backgroundColor: "#eee",
+            fillStyle: "solid",
+          }),
+        );
+      }
+
+      const arrowId = "high-z-bound-arrow";
+      const shapeA = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 80,
+        width: 60,
+        height: 40,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+        boundElements: [{ id: arrowId, type: "arrow" }],
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      // 188 static shapes sitting strictly between shapeA (idx 3) and bound arrowB (idx 192)
+      const middleStatic: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] =
+        [];
+      for (let i = 0; i < 188; i++) {
+        middleStatic.push(
+          newElement({
+            type: "rectangle",
+            x: 150 + (i % 16) * 40,
+            y: 50 + Math.floor(i / 16) * 40,
+            width: 24,
+            height: 20,
+            backgroundColor: "#ffec99",
+            fillStyle: "solid",
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>,
+        );
+      }
+
+      const arrowB = newArrowElement({
+        type: "arrow",
+        x: 110,
+        y: 100,
+        width: 120,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 40)],
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrowB.id = arrowId;
+      arrowB.startBinding = {
+        elementId: shapeA.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      };
+
+      // 7 tiny static tail elements (< 48 -> rendered live, 0 extra slab canvas)
+      const tail: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 7; i++) {
+        tail.push(
+          newElement({
+            type: "rectangle",
+            x: 800 + i * 25,
+            y: 700,
+            width: 20,
+            height: 20,
+            backgroundColor: "#ffc9c9",
+            fillStyle: "solid",
+          }),
+        );
+      }
+
+      const sceneElements: NonDeletedExcalidrawElement[] = [
+        ...prefix,
+        shapeA,
+        ...middleStatic,
+        arrowB,
+        ...tail,
+      ];
+      const allElementsMap = new Scene(
+        sceneElements,
+      ).getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allElementsMap);
+      const selectedElementIds = { [shapeA.id]: true as const };
+      const renderConfig = makeRenderConfig();
+
+      // Warm per-element bitmap caches
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: false,
+        }),
+        renderConfig,
+      });
+
+      startRecordingSlabs();
+
+      // Frame 1: caches Slab 0 ([0..3)) and Slab 1 ([4..192), 188 els); draws shapeA + arrowB + 7 tail live
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(2);
+      expect(slabDrawCounts.get(slabCanvases[0])).toBe(3);
+      expect(slabDrawCounts.get(slabCanvases[1])).toBe(188);
+      // Composite order: Slab 0 -> shapeA (1 live) -> Slab 1 -> arrowB + 7 tail (8 live)
+      expect(compositeLog[0]).toEqual({ kind: "slab", slabIndex: 0 });
+      expect(compositeLog[1]).toEqual({ kind: "live-draw" });
+      expect(compositeLog[2]).toEqual({ kind: "slab", slabIndex: 1 });
+      expect(compositeLog.filter((e) => e.kind === "live-draw").length).toBe(9);
+
+      // Frame 2: moving shapeA & bound arrowB produces 0 slab re-bakes
+      shapeA.x += 15;
+      shapeA.version += 1;
+      arrowB.x += 15;
+      arrowB.version += 1;
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(2);
+      expect(totalSlabBakeDraws()).toBe(0);
+
+      // Frame 3: mutating 1 element inside Slab 1 re-bakes ONLY Slab 1 (Slab 0 stays untouched)
+      middleStatic[50].version += 1;
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 1000,
+          height: 800,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+        }),
+        renderConfig,
+      });
+      expect(slabCanvases.length).toBe(2);
+      expect(slabDrawCounts.get(slabCanvases[0])).toBe(0);
+      expect(slabDrawCounts.get(slabCanvases[1])).toBe(188);
+
+      StaticScene.cancelStaticSceneThrottle(mainCanvas);
+      for (const c of slabCanvases) {
+        expect(c.width).toBe(0);
+        expect(c.height).toBe(0);
+      }
+    });
+
+    it("handles dynamic index 0, caps slabs at 2 on >8M px canvases, and releases canvases cleanly", async () => {
+      // 3000 x 3000 = 9,000,000 px (> DRAG_BACKDROP_LARGE_CANVAS_AREA = 8,388,608)
+      const harness = await createInstrumentedDragRenderHarness(3000, 3000);
+      const {
+        mainCanvas,
+        rc,
+        slabCanvases,
+        makeRenderConfig,
+        startRecordingSlabs,
+        resetStepCounters,
+        totalSlabBakeDraws,
+      } = harness;
+
+      const dynFirst = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      const frame = newFrameElement({
+        x: 400,
+        y: 400,
+        width: 200,
+        height: 200,
+        name: "Big Frame",
+      });
+
+      const rest: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < 140; i++) {
+        rest.push(
+          newElement({
+            type: "rectangle",
+            x: 100 + (i % 14) * 50,
+            y: 100 + Math.floor(i / 14) * 50,
+            width: 30,
+            height: 25,
+            backgroundColor: "#b2f2bb",
+            fillStyle: "solid",
+            frameId: i === 60 ? frame.id : null,
+          }),
+        );
+      }
+
+      const sceneElements: NonDeletedExcalidrawElement[] = [
+        dynFirst,
+        frame,
+        ...rest,
+      ];
+      const allElementsMap = new Scene(
+        sceneElements,
+      ).getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allElementsMap);
+      const selectedElementIds = { [dynFirst.id]: true as const };
+      const renderConfig = makeRenderConfig();
+
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 3000,
+          height: 3000,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: false,
+        }),
+        renderConfig,
+      });
+
+      startRecordingSlabs();
+
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 3000,
+          height: 3000,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+        }),
+        renderConfig,
+      });
+
+      // Strictly capped at maxSlabs = 2 on >8M px canvas
+      expect(slabCanvases.length).toBe(2);
+      expect(harness.slabDrawCounts.get(slabCanvases[0])).toBe(0);
+      expect(harness.slabDrawCounts.get(slabCanvases[1])).toBe(140);
+      expect(harness.compositeLog).toEqual([
+        { kind: "slab", slabIndex: 0 },
+        { kind: "live-draw" },
+        { kind: "slab", slabIndex: 1 },
+      ]);
+
+      // Frame 2: full cache hit (0 re-bakes)
+      dynFirst.x += 10;
+      dynFirst.version += 1;
+      resetStepCounters();
+      StaticScene.renderStaticScene({
+        canvas: mainCanvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: sceneElements,
+        scale: 1,
+        appState: createAppState({
+          width: 3000,
+          height: 3000,
+          selectedElementIds,
+          selectedElementsAreBeingDragged: true,
+        }),
+        renderConfig,
+      });
+      expect(totalSlabBakeDraws()).toBe(0);
+
+      StaticScene.cancelStaticSceneThrottle(mainCanvas);
+      for (const c of slabCanvases) {
+        expect(c.width).toBe(0);
+        expect(c.height).toBe(0);
+      }
+    });
+
+    it("renderElement fast path handles contexts where getTransform is missing or returns undefined without throwing", async () => {
+      await render(
+        React.createElement(Excalidraw, { handleKeyboardGlobally: true }),
+      );
+      const ownerDocument = GlobalTestState.canvas.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView!;
+      const canvas = ownerDocument.createElement("canvas");
+      canvas.width = 400;
+      canvas.height = 300;
+      const rc = rough.canvas(canvas);
+
+      const rect = newElement({
+        type: "rectangle",
+        x: 40,
+        y: 50,
+        width: 100,
+        height: 60,
+        angle: 0 as Radians,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+      });
+      const allElementsMap = new Scene([rect]).getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allElementsMap);
+      const renderConfig: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+        scale: 1,
+        renderEnvironment: {
+          document: ownerDocument,
+          createCanvas: () => ownerDocument.createElement("canvas"),
+          createImage: () => new ownerWindow.Image(),
+        },
+      };
+      const appState = createAppState({ width: 400, height: 300 });
+
+      const ctx = canvas.getContext("2d")!;
+      const drawSpy = vi.spyOn(ctx, "drawImage");
+
+      // Case 1: getTransform returns undefined
+      const origGetTransform = ctx.getTransform;
+      ctx.getTransform = (() =>
+        undefined) as unknown as typeof ctx.getTransform;
+      try {
+        expect(() =>
+          renderElement(
+            rect,
+            elementsMap,
+            allElementsMap,
+            rc,
+            ctx,
+            renderConfig,
+            appState,
+          ),
+        ).not.toThrow();
+        expect(drawSpy).toHaveBeenCalled();
+
+        // Case 2: getTransform property itself is undefined
+        drawSpy.mockClear();
+        (ctx as { getTransform?: typeof ctx.getTransform }).getTransform =
+          undefined;
+        expect(() =>
+          renderElement(
+            rect,
+            elementsMap,
+            allElementsMap,
+            rc,
+            ctx,
+            renderConfig,
+            appState,
+          ),
+        ).not.toThrow();
+        expect(drawSpy).toHaveBeenCalled();
+
+        // Case 3: scale=2 + rotated element exercises fallback getTransform?.() path
+        drawSpy.mockClear();
+        const rotatedRect = newElement({
+          type: "rectangle",
+          x: 40,
+          y: 50,
+          width: 100,
+          height: 60,
+          angle: (Math.PI / 4) as Radians,
+          backgroundColor: "#a5d8ff",
+          fillStyle: "solid",
+        });
+        const rotAllMap = new Scene([rotatedRect]).getNonDeletedElementsMap();
+        const rotElementsMap = toBrandedType<RenderableElementsMap>(rotAllMap);
+        expect(() =>
+          renderElement(
+            rotatedRect,
+            rotElementsMap,
+            rotAllMap,
+            rc,
+            ctx,
+            { ...renderConfig, scale: 2 },
+            appState,
+          ),
+        ).not.toThrow();
+        expect(drawSpy).toHaveBeenCalled();
+      } finally {
+        ctx.getTransform = origGetTransform;
+        drawSpy.mockRestore();
+      }
     });
   });
 });

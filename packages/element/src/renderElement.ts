@@ -844,70 +844,73 @@ const drawElementFromCanvas = (
     hasValidDpr
   ) {
     if (shouldSnap) {
-      const {
-        a: baseA,
-        b: baseB,
-        c: baseC,
-        d: baseD,
-        e: baseE,
-        f: baseF,
-      } = context.getTransform();
-      const invDpr = devicePixelRatio === 1 ? 1 : 1 / devicePixelRatio;
-      const a = baseA * invDpr;
-      const b = baseB * invDpr;
-      const c = baseC * invDpr;
-      const d = baseD * invDpr;
+      const transform = context.getTransform?.();
+      if (transform) {
+        const {
+          a: baseA,
+          b: baseB,
+          c: baseC,
+          d: baseD,
+          e: baseE,
+          f: baseF,
+        } = transform;
+        const invDpr = devicePixelRatio === 1 ? 1 : 1 / devicePixelRatio;
+        const a = baseA * invDpr;
+        const b = baseB * invDpr;
+        const c = baseC * invDpr;
+        const d = baseD * invDpr;
 
-      const container = isTextElement(element)
-        ? getContainerElement(element, allElementsMap)
-        : null;
-      // A bound label shares its unrotated container's offset and anchor.
-      // Other bitmaps anchor to themselves.
-      const anchor = container && !container.angle ? container : element;
-      let snappedE: number;
-      let snappedF: number;
-      if (anchor === element) {
-        const anchorX =
-          (x1 + positionOffset.x + appState.scrollX) * devicePixelRatio -
-          padding;
-        const anchorY =
-          (y1 + positionOffset.y + appState.scrollY) * devicePixelRatio -
-          padding;
-        snappedE = Math.round(a * anchorX + c * anchorY + baseE);
-        snappedF = Math.round(b * anchorX + d * anchorY + baseF);
-      } else {
-        const anchorCoords = getElementAbsoluteCoords(anchor, allElementsMap);
-        const anchorSceneX = anchorCoords[0];
-        const anchorSceneY = anchorCoords[1];
-        const anchorPadding = getCanvasPadding(anchor);
-        const anchorX =
-          (anchorSceneX + positionOffset.x + appState.scrollX) *
-            devicePixelRatio -
-          anchorPadding;
-        const anchorY =
-          (anchorSceneY + positionOffset.y + appState.scrollY) *
-            devicePixelRatio -
-          anchorPadding;
-        // Form the relative vector before introducing the scroll translation.
-        const dx =
-          (x1 - anchorSceneX) * devicePixelRatio + anchorPadding - padding;
-        const dy =
-          (y1 - anchorSceneY) * devicePixelRatio + anchorPadding - padding;
-        snappedE =
-          Math.round(a * anchorX + c * anchorY + baseE) +
-          Math.round(a * dx + c * dy + SNAP_TIE_BIAS);
-        snappedF =
-          Math.round(b * anchorX + d * anchorY + baseF) +
-          Math.round(b * dx + d * dy + SNAP_TIE_BIAS);
-      }
+        const container = isTextElement(element)
+          ? getContainerElement(element, allElementsMap)
+          : null;
+        // A bound label shares its unrotated container's offset and anchor.
+        // Other bitmaps anchor to themselves.
+        const anchor = container && !container.angle ? container : element;
+        let snappedE: number;
+        let snappedF: number;
+        if (anchor === element) {
+          const anchorX =
+            (x1 + positionOffset.x + appState.scrollX) * devicePixelRatio -
+            padding;
+          const anchorY =
+            (y1 + positionOffset.y + appState.scrollY) * devicePixelRatio -
+            padding;
+          snappedE = Math.round(a * anchorX + c * anchorY + baseE);
+          snappedF = Math.round(b * anchorX + d * anchorY + baseF);
+        } else {
+          const anchorCoords = getElementAbsoluteCoords(anchor, allElementsMap);
+          const anchorSceneX = anchorCoords[0];
+          const anchorSceneY = anchorCoords[1];
+          const anchorPadding = getCanvasPadding(anchor);
+          const anchorX =
+            (anchorSceneX + positionOffset.x + appState.scrollX) *
+              devicePixelRatio -
+            anchorPadding;
+          const anchorY =
+            (anchorSceneY + positionOffset.y + appState.scrollY) *
+              devicePixelRatio -
+            anchorPadding;
+          // Form the relative vector before introducing the scroll translation.
+          const dx =
+            (x1 - anchorSceneX) * devicePixelRatio + anchorPadding - padding;
+          const dy =
+            (y1 - anchorSceneY) * devicePixelRatio + anchorPadding - padding;
+          snappedE =
+            Math.round(a * anchorX + c * anchorY + baseE) +
+            Math.round(a * dx + c * dy + SNAP_TIE_BIAS);
+          snappedF =
+            Math.round(b * anchorX + d * anchorY + baseF) +
+            Math.round(b * dx + d * dy + SNAP_TIE_BIAS);
+        }
 
-      context.setTransform(a, b, c, d, snappedE, snappedF);
-      try {
-        context.drawImage(canvas, 0, 0, drawWidth, drawHeight);
-      } finally {
-        context.setTransform(baseA, baseB, baseC, baseD, baseE, baseF);
+        context.setTransform(a, b, c, d, snappedE, snappedF);
+        try {
+          context.drawImage(canvas, 0, 0, drawWidth, drawHeight);
+        } finally {
+          context.setTransform(baseA, baseB, baseC, baseD, baseE, baseF);
+        }
+        return;
       }
-      return;
     }
 
     if (devicePixelRatio === 1) {
@@ -992,7 +995,7 @@ const drawElementFromCanvas = (
     let drawY =
       (y1 + positionOffset.y + appState.scrollY) * devicePixelRatio - padding;
 
-    const transform = shouldSnap ? context.getTransform() : null;
+    const transform = shouldSnap ? context.getTransform?.() : null;
 
     if (transform) {
       // blit the cached bitmap on whole device pixels. Nearest-neighbor at a

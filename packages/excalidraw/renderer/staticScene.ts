@@ -16,6 +16,7 @@ import {
   isElementLink,
   isEmbeddableElement,
   isFrameClippable,
+  isFrameLikeElement,
   isIframeLikeElement,
   isImageElement,
   isInitializedImageElement,
@@ -333,6 +334,10 @@ const renderLinkIcon = (
 };
 const DRAG_BACKDROP_MIN_VISIBLE_ELEMENTS = 100;
 const DRAG_BACKDROP_MIN_STATIC_ELEMENTS = 50;
+const DRAG_BACKDROP_MIN_SLAB_ELEMENTS = 48;
+const DRAG_BACKDROP_MAX_TINY_LIVE_SPLIT = 24;
+const DRAG_BACKDROP_MAX_SLABS = 4;
+const DRAG_BACKDROP_LARGE_CANVAS_AREA = 8_388_608;
 const DRAG_BACKDROP_MAX_CANVAS_AREA = 16_777_216;
 const OPAQUE_HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
 
@@ -381,12 +386,16 @@ type DragBackdropSliceItemSignature = {
   linkImgStatus: LinkImgStatus | undefined;
 };
 
+type DragBackdropSlab = {
+  /** True only for the single bottom-most slab containing background + grid. */
+  hasBackground: boolean;
+  canvas: HTMLCanvasElement;
+  signature: DragBackdropSliceItemSignature[];
+};
+
 type DragStaticBackdropCacheEntry = {
   scalars: DragStaticBackdropScalars;
-  underlayCanvas: HTMLCanvasElement;
-  underlaySignature: DragBackdropSliceItemSignature[];
-  overlayCanvas: HTMLCanvasElement | null;
-  overlaySignature: DragBackdropSliceItemSignature[] | null;
+  slabs: DragBackdropSlab[];
 };
 
 const dragStaticBackdropCache = new WeakMap<
@@ -399,11 +408,9 @@ const clearDragStaticBackdropCache = (canvas: HTMLCanvasElement) => {
   if (!entry) {
     return;
   }
-  entry.underlayCanvas.width = 0;
-  entry.underlayCanvas.height = 0;
-  if (entry.overlayCanvas) {
-    entry.overlayCanvas.width = 0;
-    entry.overlayCanvas.height = 0;
+  for (let i = 0; i < entry.slabs.length; i++) {
+    entry.slabs[i].canvas.width = 0;
+    entry.slabs[i].canvas.height = 0;
   }
   dragStaticBackdropCache.delete(canvas);
 };
@@ -660,6 +667,181 @@ const buildSliceSignature = (
   return signature;
 };
 
+const collectFrameInsertionBoundaries = (
+  paintable: readonly NonDeletedExcalidrawElement[],
+  isDynamicFlags: Uint8Array,
+  elementsMap: ElementsMap,
+): number[] => {
+  const boundaryByFrameId = new Map<string, number>();
+  for (let i = 0; i < paintable.length; i++) {
+    if (isDynamicFlags[i]) {
+      continue;
+    }
+    const el = paintable[i];
+    if (isFrameLikeElement(el) && !el.locked) {
+      boundaryByFrameId.set(el.id, i);
+    } else if (el.frameId !== null) {
+      const frame = elementsMap.get(el.frameId);
+      if (frame && isFrameLikeElement(frame) && !frame.locked) {
+        boundaryByFrameId.set(el.frameId, i + 1);
+      }
+    }
+  }
+  if (boundaryByFrameId.size === 0) {
+    return [];
+  }
+  return Array.from(new Set(boundaryByFrameId.values())).sort((a, b) => a - b);
+};
+
+type DragPlanPiece =
+  | {
+      kind: "reused-slab";
+      slab: DragBackdropSlab;
+      startIdx: number;
+      endIdx: number;
+    }
+  | {
+      kind: "uncovered";
+      hasBackground: boolean;
+      startIdx: number;
+      endIdx: number;
+    }
+  | {
+      kind: "live";
+      startIdx: number;
+      endIdx: number;
+    };
+
+type DragRenderStep =
+  | {
+      kind: "reused-slab";
+      slab: DragBackdropSlab;
+      startIdx: number;
+      endIdx: number;
+    }
+  | {
+      kind: "bake-slab";
+      hasBackground: boolean;
+      startIdx: number;
+      endIdx: number;
+      bakedSlab?: DragBackdropSlab;
+    }
+  | {
+      kind: "live";
+      startIdx: number;
+      endIdx: number;
+    };
+
+const splitSpanAtFrameBoundaries = (
+  span: { hasBackground: boolean; startIdx: number; endIdx: number },
+  frameBoundaries: readonly number[],
+  extraSplitsBudget: { remaining: number },
+  depth = 0,
+): Array<{ hasBackground: boolean; startIdx: number; endIdx: number }> => {
+  const { hasBackground, startIdx: s, endIdx: e } = span;
+  const length = e - s;
+  if (
+    frameBoundaries.length === 0 ||
+    length < DRAG_BACKDROP_MIN_SLAB_ELEMENTS ||
+    depth >= 2
+  ) {
+    return [span];
+  }
+
+  // Prefer the highest interior frame boundary leaving a cacheable upper tail
+  // (>= DRAG_BACKDROP_MIN_SLAB_ELEMENTS) with zero interior frame boundaries
+  // above it, so entering ANY lower frame never invalidates the upper slab.
+  let chosenBoundary = -1;
+  let consumesExtraSplit = false;
+  for (let i = frameBoundaries.length - 1; i >= 0; i--) {
+    const b = frameBoundaries[i];
+    if (b <= s || b >= e) {
+      continue;
+    }
+    const leftLen = b - s;
+    const rightLen = e - b;
+    if (rightLen < DRAG_BACKDROP_MIN_SLAB_ELEMENTS) {
+      continue;
+    }
+    if (hasBackground) {
+      if (extraSplitsBudget.remaining > 0) {
+        chosenBoundary = b;
+        consumesExtraSplit = true;
+        break;
+      }
+    } else if (leftLen <= DRAG_BACKDROP_MAX_TINY_LIVE_SPLIT) {
+      // Zero extra slab slot: tiny prefix stays live, large tail is cached.
+      chosenBoundary = b;
+      consumesExtraSplit = false;
+      break;
+    } else if (
+      leftLen >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
+      extraSplitsBudget.remaining > 0
+    ) {
+      chosenBoundary = b;
+      consumesExtraSplit = true;
+      break;
+    }
+  }
+
+  // Fallback: all frame boundaries sit near the top of the span — split at the
+  // lowest boundary that leaves a cacheable bottom slab and a tiny live tail.
+  if (chosenBoundary === -1) {
+    for (let i = 0; i < frameBoundaries.length; i++) {
+      const b = frameBoundaries[i];
+      if (b <= s || b >= e) {
+        continue;
+      }
+      const leftLen = b - s;
+      const rightLen = e - b;
+      if (
+        leftLen >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
+        rightLen <= DRAG_BACKDROP_MAX_TINY_LIVE_SPLIT
+      ) {
+        chosenBoundary = b;
+        consumesExtraSplit = false;
+        break;
+      }
+    }
+  }
+
+  if (chosenBoundary === -1) {
+    return [span];
+  }
+
+  if (consumesExtraSplit) {
+    extraSplitsBudget.remaining--;
+  }
+
+  const leftSpan = {
+    hasBackground,
+    startIdx: s,
+    endIdx: chosenBoundary,
+  };
+  const rightSpan = {
+    hasBackground: false,
+    startIdx: chosenBoundary,
+    endIdx: e,
+  };
+
+  if (
+    extraSplitsBudget.remaining > 0 &&
+    leftSpan.endIdx - leftSpan.startIdx >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS * 2
+  ) {
+    return [
+      ...splitSpanAtFrameBoundaries(
+        leftSpan,
+        frameBoundaries,
+        extraSplitsBudget,
+        depth + 1,
+      ),
+      rightSpan,
+    ];
+  }
+
+  return [leftSpan, rightSpan];
+};
+
 const _renderStaticScene = ({
   canvas,
   rc,
@@ -751,7 +933,9 @@ const _renderStaticScene = ({
     inFrameGroupsMap: Map<string, boolean>,
   ) => {
     try {
-      const boundTextElement = getBoundTextElement(element, elementsMap);
+      const boundTextElement = element.boundElements?.length
+        ? getBoundTextElement(element, elementsMap)
+        : null;
 
       const renderState = getRenderState(element);
       const didClip = clipElementToFrame(
@@ -789,7 +973,7 @@ const _renderStaticScene = ({
         }
       }
 
-      if (!isExporting && renderLinks) {
+      if (!isExporting && renderLinks && element.link) {
         renderLinkIcon(
           element,
           targetContext,
@@ -932,8 +1116,9 @@ const _renderStaticScene = ({
 
     const paintable: NonDeletedExcalidrawElement[] = [];
     const iframeElements: NonDeletedExcalidrawElement[] = [];
-    let firstDynIdx = -1;
-    let lastDynIdx = -1;
+    const isDynamicFlags = new Uint8Array(visibleElements.length);
+    let totalDynamicCount = 0;
+    let hasSelectedFrame = false;
     let dynamicContainerIds: Set<string> | null = null;
     let selectedGroupIds: Set<string> | null = null;
 
@@ -967,6 +1152,13 @@ const _renderStaticScene = ({
       let isDynamic = false;
       if (isDirectlyMoving(element)) {
         isDynamic = true;
+        if (
+          isFrameLikeElement(element) ||
+          (element.frameId !== null &&
+            appState.selectedElementIds[element.frameId])
+        ) {
+          hasSelectedFrame = true;
+        }
         selectedGroupIds = addElementGroupIds(selectedGroupIds, element);
       } else if (dynamicContainerIds?.has(element.id)) {
         isDynamic = true;
@@ -1002,54 +1194,28 @@ const _renderStaticScene = ({
       }
 
       if (isDynamic) {
-        if (firstDynIdx === -1) {
-          firstDynIdx = paintIdx;
-        }
-        lastDynIdx = paintIdx;
+        isDynamicFlags[paintIdx] = 1;
+        totalDynamicCount++;
       }
     }
 
     if (dynamicContainerIds) {
       for (let i = 0; i < paintable.length; i++) {
+        if (isDynamicFlags[i]) {
+          continue;
+        }
         const element = paintable[i];
         if (dynamicContainerIds.has(element.id)) {
+          isDynamicFlags[i] = 1;
+          totalDynamicCount++;
           selectedGroupIds = addElementGroupIds(selectedGroupIds, element);
-          if (firstDynIdx === -1 || i < firstDynIdx) {
-            firstDynIdx = i;
-          }
-          if (i > lastDynIdx) {
-            lastDynIdx = i;
-          }
         }
       }
     }
 
     const paintableLength = paintable.length;
-    const underlayEnd = firstDynIdx === -1 ? paintableLength : firstDynIdx;
-    const middleStart = firstDynIdx === -1 ? paintableLength : firstDynIdx;
-    const middleEnd = firstDynIdx === -1 ? paintableLength : lastDynIdx + 1;
-    const overlayStart = middleEnd;
-    const underlayCount = underlayEnd;
-    const overlayCount = paintableLength - overlayStart;
-    const cachedStaticCount = underlayCount + overlayCount;
-
-    if (
-      cachedStaticCount < DRAG_BACKDROP_MIN_STATIC_ELEMENTS ||
-      hasUnsupportedStaticSliceElement(
-        paintable,
-        0,
-        underlayEnd,
-        selectedGroupIds,
-        renderConfig.imageCache,
-      ) ||
-      hasUnsupportedStaticSliceElement(
-        paintable,
-        overlayStart,
-        paintableLength,
-        selectedGroupIds,
-        renderConfig.imageCache,
-      )
-    ) {
+    const totalStaticCount = paintableLength - totalDynamicCount;
+    if (totalStaticCount < DRAG_BACKDROP_MIN_STATIC_ELEMENTS) {
       clearDragStaticBackdropCache(canvas);
       return false;
     }
@@ -1097,197 +1263,546 @@ const _renderStaticScene = ({
         ? cachedEntry
         : undefined;
 
-    const underlayValid =
-      validCachedEntry !== undefined &&
-      isSliceSignatureValid(
-        validCachedEntry.underlaySignature,
-        paintable,
-        0,
-        underlayEnd,
-        elementsMap,
-        allElementsMap,
-        renderConfig,
-        renderLinks,
-        renderEnvironment,
-      );
+    const maxSlabs =
+      canvas.width * canvas.height > DRAG_BACKDROP_LARGE_CANVAS_AREA
+        ? 2
+        : DRAG_BACKDROP_MAX_SLABS;
 
-    const overlayValid =
-      validCachedEntry !== undefined &&
-      overlayCount > 0 &&
-      validCachedEntry.overlayCanvas !== null &&
-      validCachedEntry.overlaySignature !== null &&
-      isSliceSignatureValid(
-        validCachedEntry.overlaySignature,
-        paintable,
-        overlayStart,
-        paintableLength,
-        elementsMap,
-        allElementsMap,
-        renderConfig,
-        renderLinks,
-        renderEnvironment,
-      );
-
-    let underlayCanvas = cachedEntry?.underlayCanvas ?? null;
-    let underlaySignature =
-      underlayValid && validCachedEntry
-        ? validCachedEntry.underlaySignature
-        : null;
-    let overlayCanvas = cachedEntry?.overlayCanvas ?? null;
-    let overlaySignature =
-      overlayValid && validCachedEntry
-        ? validCachedEntry.overlaySignature
-        : null;
-
-    let createdUnderlayCanvas: HTMLCanvasElement | null = null;
-    let createdOverlayCanvas: HTMLCanvasElement | null = null;
-
-    const releaseUncommittedCanvases = () => {
-      if (createdUnderlayCanvas) {
-        createdUnderlayCanvas.width = 0;
-        createdUnderlayCanvas.height = 0;
+    // Stage 1: Partition `paintable` into alternating static and dynamic runs.
+    // Run 0 is always a static prefix starting at 0 (possibly empty `[0, 0)`)
+    // that anchors the single `hasBackground: true` slab.
+    const rawRuns: Array<{
+      isDynamic: boolean;
+      startIdx: number;
+      endIdx: number;
+    }> = [];
+    if (paintableLength === 0 || isDynamicFlags[0]) {
+      rawRuns.push({ isDynamic: false, startIdx: 0, endIdx: 0 });
+    }
+    let runStart = 0;
+    while (runStart < paintableLength) {
+      const runIsDynamic = isDynamicFlags[runStart] === 1;
+      let runEnd = runStart + 1;
+      while (
+        runEnd < paintableLength &&
+        (isDynamicFlags[runEnd] === 1) === runIsDynamic
+      ) {
+        runEnd++;
       }
-      if (createdOverlayCanvas) {
-        createdOverlayCanvas.width = 0;
-        createdOverlayCanvas.height = 0;
+      rawRuns.push({
+        isDynamic: runIsDynamic,
+        startIdx: runStart,
+        endIdx: runEnd,
+      });
+      runStart = runEnd;
+    }
+
+    // Stage 2: Match valid cached slabs against static runs first so frame
+    // crossings and z-span shifts reuse existing offscreen canvases with zero
+    // re-bake whenever possible.
+    const cachedSlabs = validCachedEntry ? validCachedEntry.slabs : [];
+    const reusedSlabFlags = new Array<boolean>(cachedSlabs.length).fill(false);
+
+    let bgSlabIdx = -1;
+    const overlaySlabIndices: number[] = [];
+    for (let i = 0; i < cachedSlabs.length; i++) {
+      if (cachedSlabs[i].hasBackground) {
+        bgSlabIdx = i;
+      } else if (cachedSlabs[i].signature.length > 0) {
+        overlaySlabIndices.push(i);
+      }
+    }
+
+    const tryMatchOverlaySlabAt = (pos: number, rangeEnd: number): number => {
+      const firstEl = paintable[pos];
+      for (let k = 0; k < overlaySlabIndices.length; k++) {
+        const slabIdx = overlaySlabIndices[k];
+        if (reusedSlabFlags[slabIdx]) {
+          continue;
+        }
+        const slab = cachedSlabs[slabIdx];
+        const len = slab.signature.length;
+        if (
+          pos + len <= rangeEnd &&
+          slab.signature[0].element === firstEl &&
+          slab.signature[len - 1].element === paintable[pos + len - 1] &&
+          !hasUnsupportedStaticSliceElement(
+            paintable,
+            pos,
+            pos + len,
+            selectedGroupIds,
+            renderConfig.imageCache,
+          ) &&
+          isSliceSignatureValid(
+            slab.signature,
+            paintable,
+            pos,
+            pos + len,
+            elementsMap,
+            allElementsMap,
+            renderConfig,
+            renderLinks,
+            renderEnvironment,
+          )
+        ) {
+          reusedSlabFlags[slabIdx] = true;
+          return slabIdx;
+        }
+      }
+      return -1;
+    };
+
+    const pieces: DragPlanPiece[] = [];
+    let reusedCount = 0;
+    let hasRemainingOverlayToMatch = overlaySlabIndices.length > 0;
+
+    const appendMatchedOverlayRange = (
+      rangeStart: number,
+      rangeEnd: number,
+      firstUncoveredHasBackground: boolean,
+    ) => {
+      let pos = rangeStart;
+      let pendingBg = firstUncoveredHasBackground;
+      while (pos < rangeEnd) {
+        let matchedIdx = -1;
+        let matchPos = -1;
+
+        if (hasRemainingOverlayToMatch) {
+          let anyLeft = false;
+          for (let k = 0; k < overlaySlabIndices.length; k++) {
+            if (!reusedSlabFlags[overlaySlabIndices[k]]) {
+              anyLeft = true;
+              break;
+            }
+          }
+          if (!anyLeft) {
+            hasRemainingOverlayToMatch = false;
+          }
+        }
+
+        if (hasRemainingOverlayToMatch) {
+          matchedIdx = tryMatchOverlaySlabAt(pos, rangeEnd);
+          if (matchedIdx !== -1) {
+            matchPos = pos;
+          } else {
+            for (let scan = pos + 1; scan < rangeEnd; scan++) {
+              const found = tryMatchOverlaySlabAt(scan, rangeEnd);
+              if (found !== -1) {
+                matchedIdx = found;
+                matchPos = scan;
+                break;
+              }
+            }
+          }
+        }
+
+        if (matchedIdx !== -1) {
+          if (matchPos > pos || pendingBg) {
+            pieces.push({
+              kind: "uncovered",
+              hasBackground: pendingBg,
+              startIdx: pos,
+              endIdx: matchPos,
+            });
+            pendingBg = false;
+          }
+          const slab = cachedSlabs[matchedIdx];
+          pieces.push({
+            kind: "reused-slab",
+            slab,
+            startIdx: matchPos,
+            endIdx: matchPos + slab.signature.length,
+          });
+          reusedCount++;
+          pos = matchPos + slab.signature.length;
+        } else {
+          pieces.push({
+            kind: "uncovered",
+            hasBackground: pendingBg,
+            startIdx: pos,
+            endIdx: rangeEnd,
+          });
+          pendingBg = false;
+          pos = rangeEnd;
+        }
+      }
+
+      if (pendingBg) {
+        pieces.push({
+          kind: "uncovered",
+          hasBackground: true,
+          startIdx: rangeStart,
+          endIdx: rangeStart,
+        });
+      }
+    };
+
+    for (let r = 0; r < rawRuns.length; r++) {
+      const run = rawRuns[r];
+      if (run.isDynamic) {
+        pieces.push({
+          kind: "live",
+          startIdx: run.startIdx,
+          endIdx: run.endIdx,
+        });
+        continue;
+      }
+
+      if (r === 0) {
+        let reusedBg = false;
+        if (bgSlabIdx !== -1) {
+          const bgSlab = cachedSlabs[bgSlabIdx];
+          const bgLen = bgSlab.signature.length;
+          // On tight 4K slab budgets (`maxSlabs <= 2`), avoid retaining an
+          // empty `[0, 0)` background slab when Run 0 now has a large static
+          // prefix with no matching overlay slab starting at 0.
+          const skipEmptyBgOnTightBudget =
+            bgLen === 0 &&
+            run.endIdx >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
+            maxSlabs <= 2 &&
+            !overlaySlabIndices.some((idx) => {
+              if (reusedSlabFlags[idx]) {
+                return false;
+              }
+              const sig = cachedSlabs[idx].signature;
+              return (
+                sig.length <= run.endIdx &&
+                sig[0].element === paintable[0] &&
+                sig[sig.length - 1].element === paintable[sig.length - 1]
+              );
+            });
+
+          if (
+            !skipEmptyBgOnTightBudget &&
+            bgLen <= run.endIdx &&
+            !hasUnsupportedStaticSliceElement(
+              paintable,
+              0,
+              bgLen,
+              selectedGroupIds,
+              renderConfig.imageCache,
+            ) &&
+            isSliceSignatureValid(
+              bgSlab.signature,
+              paintable,
+              0,
+              bgLen,
+              elementsMap,
+              allElementsMap,
+              renderConfig,
+              renderLinks,
+              renderEnvironment,
+            )
+          ) {
+            reusedSlabFlags[bgSlabIdx] = true;
+            reusedCount++;
+            reusedBg = true;
+            pieces.push({
+              kind: "reused-slab",
+              slab: bgSlab,
+              startIdx: 0,
+              endIdx: bgLen,
+            });
+            if (bgLen < run.endIdx) {
+              appendMatchedOverlayRange(bgLen, run.endIdx, false);
+            }
+          }
+        }
+        if (!reusedBg) {
+          appendMatchedOverlayRange(0, run.endIdx, true);
+        }
+      } else {
+        appendMatchedOverlayRange(run.startIdx, run.endIdx, false);
+      }
+    }
+
+    // Stage 3: Pre-split large uncovered static spans at unlocked visible frame
+    // insertion boundaries, then allocate remaining slab budget to the largest
+    // safe static spans.
+    let needBgBake = 0;
+    let largeUncoveredOverlayCount = 0;
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i];
+      if (piece.kind !== "uncovered") {
+        continue;
+      }
+      if (piece.hasBackground) {
+        needBgBake = 1;
+      } else if (
+        piece.endIdx - piece.startIdx >=
+        DRAG_BACKDROP_MIN_SLAB_ELEMENTS
+      ) {
+        largeUncoveredOverlayCount++;
+      }
+    }
+
+    const spareOverlaySlots = Math.max(0, maxSlabs - reusedCount - needBgBake);
+    const frameBoundaries =
+      !hasSelectedFrame && appState.frameRendering.enabled
+        ? collectFrameInsertionBoundaries(
+            paintable,
+            isDynamicFlags,
+            elementsMap,
+          )
+        : [];
+    const extraSplitsBudget = {
+      remaining: Math.max(0, spareOverlaySlots - largeUncoveredOverlayCount),
+    };
+
+    const expandedPieces: DragPlanPiece[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i];
+      if (piece.kind !== "uncovered") {
+        expandedPieces.push(piece);
+        continue;
+      }
+      const splitSpans =
+        frameBoundaries.length > 0
+          ? splitSpanAtFrameBoundaries(
+              piece,
+              frameBoundaries,
+              extraSplitsBudget,
+            )
+          : [piece];
+      for (let s = 0; s < splitSpans.length; s++) {
+        expandedPieces.push({
+          kind: "uncovered",
+          hasBackground: splitSpans[s].hasBackground,
+          startIdx: splitSpans[s].startIdx,
+          endIdx: splitSpans[s].endIdx,
+        });
+      }
+    }
+
+    // Select up to `spareOverlaySlots` largest safe non-background spans to
+    // bake as cached slabs; keep unsupported or smaller spans live.
+    const overlayCandidates: Array<{ pieceIdx: number; length: number }> = [];
+    for (let i = 0; i < expandedPieces.length; i++) {
+      const piece = expandedPieces[i];
+      if (piece.kind !== "uncovered" || piece.hasBackground) {
+        continue;
+      }
+      const len = piece.endIdx - piece.startIdx;
+      if (
+        len >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
+        !hasUnsupportedStaticSliceElement(
+          paintable,
+          piece.startIdx,
+          piece.endIdx,
+          selectedGroupIds,
+          renderConfig.imageCache,
+        )
+      ) {
+        overlayCandidates.push({ pieceIdx: i, length: len });
+      }
+    }
+    overlayCandidates.sort((a, b) => b.length - a.length);
+    const bakeOverlayPieceIndices = new Set<number>();
+    const overlayBakeLimit = Math.min(
+      spareOverlaySlots,
+      overlayCandidates.length,
+    );
+    for (let i = 0; i < overlayBakeLimit; i++) {
+      bakeOverlayPieceIndices.add(overlayCandidates[i].pieceIdx);
+    }
+
+    const steps: DragRenderStep[] = [];
+    let totalCachedStaticElements = 0;
+    let bakeCount = 0;
+    for (let i = 0; i < expandedPieces.length; i++) {
+      const piece = expandedPieces[i];
+      if (piece.kind === "reused-slab") {
+        steps.push(piece);
+        totalCachedStaticElements += piece.endIdx - piece.startIdx;
+      } else if (piece.kind === "live") {
+        steps.push(piece);
+      } else if (piece.hasBackground) {
+        if (
+          piece.endIdx > piece.startIdx &&
+          hasUnsupportedStaticSliceElement(
+            paintable,
+            piece.startIdx,
+            piece.endIdx,
+            selectedGroupIds,
+            renderConfig.imageCache,
+          )
+        ) {
+          // Keep background + grid cached in `[0, 0)` and render the
+          // unsupported leading static slice live.
+          steps.push({
+            kind: "bake-slab",
+            hasBackground: true,
+            startIdx: 0,
+            endIdx: 0,
+          });
+          bakeCount++;
+          steps.push({
+            kind: "live",
+            startIdx: piece.startIdx,
+            endIdx: piece.endIdx,
+          });
+        } else {
+          steps.push({
+            kind: "bake-slab",
+            hasBackground: true,
+            startIdx: piece.startIdx,
+            endIdx: piece.endIdx,
+          });
+          bakeCount++;
+          totalCachedStaticElements += piece.endIdx - piece.startIdx;
+        }
+      } else if (bakeOverlayPieceIndices.has(i)) {
+        steps.push({
+          kind: "bake-slab",
+          hasBackground: false,
+          startIdx: piece.startIdx,
+          endIdx: piece.endIdx,
+        });
+        bakeCount++;
+        totalCachedStaticElements += piece.endIdx - piece.startIdx;
+      } else if (piece.endIdx > piece.startIdx) {
+        steps.push({
+          kind: "live",
+          startIdx: piece.startIdx,
+          endIdx: piece.endIdx,
+        });
+      }
+    }
+
+    if (totalCachedStaticElements < DRAG_BACKDROP_MIN_STATIC_ELEMENTS) {
+      clearDragStaticBackdropCache(canvas);
+      return false;
+    }
+
+    // Stage 4: Bake only uncached slabs, recycling any unused canvases from
+    // `cachedEntry` and releasing surplus backing stores immediately.
+    const unusedCanvases: HTMLCanvasElement[] = [];
+    if (cachedEntry) {
+      for (let i = 0; i < cachedEntry.slabs.length; i++) {
+        if (!validCachedEntry || !reusedSlabFlags[i]) {
+          unusedCanvases.push(cachedEntry.slabs[i].canvas);
+        }
+      }
+    }
+
+    const newlyCreatedCanvases: HTMLCanvasElement[] = [];
+    const releaseUncommittedCanvases = () => {
+      for (let i = 0; i < newlyCreatedCanvases.length; i++) {
+        newlyCreatedCanvases[i].width = 0;
+        newlyCreatedCanvases[i].height = 0;
       }
       clearDragStaticBackdropCache(canvas);
     };
 
     const isFullCacheHit =
       validCachedEntry !== undefined &&
-      underlayValid &&
-      (overlayCount === 0
-        ? validCachedEntry.overlayCanvas === null
-        : overlayValid);
+      bakeCount === 0 &&
+      unusedCanvases.length === 0;
 
     if (!isFullCacheHit) {
       try {
-        if (!underlayValid) {
-          if (!underlayCanvas) {
-            underlayCanvas = renderEnvironment.createCanvas();
-            createdUnderlayCanvas = underlayCanvas;
+        const nextSlabs: DragBackdropSlab[] = [];
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          if (step.kind === "reused-slab") {
+            nextSlabs.push(step.slab);
+            continue;
+          }
+          if (step.kind !== "bake-slab") {
+            continue;
+          }
+
+          let slabCanvas = unusedCanvases.pop();
+          if (!slabCanvas) {
+            slabCanvas = renderEnvironment.createCanvas();
+            newlyCreatedCanvases.push(slabCanvas);
           }
           if (
-            underlayCanvas.width !== canvas.width ||
-            underlayCanvas.height !== canvas.height
+            slabCanvas.width !== canvas.width ||
+            slabCanvas.height !== canvas.height
           ) {
-            underlayCanvas.width = canvas.width;
-            underlayCanvas.height = canvas.height;
+            slabCanvas.width = canvas.width;
+            slabCanvas.height = canvas.height;
           }
-          const underlayContext = underlayCanvas.getContext("2d");
-          if (!underlayContext) {
+          const slabContext = slabCanvas.getContext("2d");
+          if (!slabContext) {
             releaseUncommittedCanvases();
             return false;
           }
-          underlayContext.setTransform(1, 0, 0, 1, 0, 0);
-          underlayContext.globalAlpha = 1;
-          underlayContext.globalCompositeOperation = "source-over";
-          underlayContext.imageSmoothingEnabled = true;
-          bootstrapCanvas({
-            canvas: underlayCanvas,
-            scale,
-            normalizedWidth,
-            normalizedHeight,
-            theme: appState.theme,
-            isExporting: false,
-            viewBackgroundColor: appState.viewBackgroundColor,
-          });
-          underlayContext.scale(appState.zoom.value, appState.zoom.value);
-          if (renderGrid) {
-            strokeGrid(
-              underlayContext,
-              appState.gridSize,
-              appState.gridStep,
-              appState.scrollX,
-              appState.scrollY,
-              appState.zoom,
-              renderConfig.theme,
-              normalizedWidth / appState.zoom.value,
-              normalizedHeight / appState.zoom.value,
+          slabContext.setTransform(1, 0, 0, 1, 0, 0);
+          slabContext.globalAlpha = 1;
+          slabContext.globalCompositeOperation = "source-over";
+          slabContext.imageSmoothingEnabled = true;
+
+          if (step.hasBackground) {
+            bootstrapCanvas({
+              canvas: slabCanvas,
               scale,
+              normalizedWidth,
+              normalizedHeight,
+              theme: appState.theme,
+              isExporting: false,
+              viewBackgroundColor: appState.viewBackgroundColor,
+            });
+            slabContext.scale(appState.zoom.value, appState.zoom.value);
+            if (renderGrid) {
+              strokeGrid(
+                slabContext,
+                appState.gridSize,
+                appState.gridStep,
+                appState.scrollX,
+                appState.scrollY,
+                appState.zoom,
+                renderConfig.theme,
+                normalizedWidth / appState.zoom.value,
+                normalizedHeight / appState.zoom.value,
+                scale,
+              );
+            }
+          } else {
+            slabContext.clearRect(0, 0, canvas.width, canvas.height);
+            slabContext.scale(scale, scale);
+            slabContext.scale(appState.zoom.value, appState.zoom.value);
+          }
+
+          if (step.endIdx > step.startIdx) {
+            renderPaintableSlice(
+              slabContext,
+              paintable,
+              step.startIdx,
+              step.endIdx,
+              new Map<string, boolean>(),
             );
           }
-          renderPaintableSlice(
-            underlayContext,
+
+          const signature = buildSliceSignature(
             paintable,
-            0,
-            underlayEnd,
-            new Map<string, boolean>(),
-          );
-          underlaySignature = buildSliceSignature(
-            paintable,
-            0,
-            underlayEnd,
+            step.startIdx,
+            step.endIdx,
             elementsMap,
             allElementsMap,
             renderConfig,
             renderLinks,
             renderEnvironment,
           );
+
+          const bakedSlab: DragBackdropSlab = {
+            hasBackground: step.hasBackground,
+            canvas: slabCanvas,
+            signature,
+          };
+          step.bakedSlab = bakedSlab;
+          nextSlabs.push(bakedSlab);
         }
 
-        if (overlayCount === 0) {
-          if (overlayCanvas) {
-            overlayCanvas.width = 0;
-            overlayCanvas.height = 0;
-            overlayCanvas = null;
-          }
-          overlaySignature = null;
-        } else if (!overlayValid) {
-          if (!overlayCanvas) {
-            overlayCanvas = renderEnvironment.createCanvas();
-            createdOverlayCanvas = overlayCanvas;
-          }
-          if (
-            overlayCanvas.width !== canvas.width ||
-            overlayCanvas.height !== canvas.height
-          ) {
-            overlayCanvas.width = canvas.width;
-            overlayCanvas.height = canvas.height;
-          }
-          const overlayContext = overlayCanvas.getContext("2d");
-          if (!overlayContext) {
-            releaseUncommittedCanvases();
-            return false;
-          }
-          overlayContext.setTransform(1, 0, 0, 1, 0, 0);
-          overlayContext.globalAlpha = 1;
-          overlayContext.globalCompositeOperation = "source-over";
-          overlayContext.imageSmoothingEnabled = true;
-          overlayContext.clearRect(0, 0, canvas.width, canvas.height);
-          overlayContext.scale(scale, scale);
-          overlayContext.scale(appState.zoom.value, appState.zoom.value);
-          renderPaintableSlice(
-            overlayContext,
-            paintable,
-            overlayStart,
-            paintableLength,
-            new Map<string, boolean>(),
-          );
-          overlaySignature = buildSliceSignature(
-            paintable,
-            overlayStart,
-            paintableLength,
-            elementsMap,
-            allElementsMap,
-            renderConfig,
-            renderLinks,
-            renderEnvironment,
-          );
-        }
-
-        if (!underlayCanvas || !underlaySignature) {
-          releaseUncommittedCanvases();
-          return false;
+        for (let i = 0; i < unusedCanvases.length; i++) {
+          unusedCanvases[i].width = 0;
+          unusedCanvases[i].height = 0;
         }
 
         dragStaticBackdropCache.set(canvas, {
           scalars: nextScalars,
-          underlayCanvas,
-          underlaySignature,
-          overlayCanvas,
-          overlaySignature,
+          slabs: nextSlabs,
         });
       } catch (error) {
         releaseUncommittedCanvases();
@@ -1295,11 +1810,8 @@ const _renderStaticScene = ({
       }
     }
 
-    if (!underlayCanvas) {
-      clearDragStaticBackdropCache(canvas);
-      return false;
-    }
-
+    // Stage 5: Composite slabs and live slices onto the main canvas in exact
+    // ascending z-order.
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.globalAlpha = 1;
     context.globalCompositeOperation = "source-over";
@@ -1311,41 +1823,52 @@ const _renderStaticScene = ({
       context.clearRect(0, 0, canvas.width, canvas.height);
     }
 
-    const prevImageSmoothingUnderlay = context.imageSmoothingEnabled;
-    context.imageSmoothingEnabled = false;
-    try {
-      context.drawImage(underlayCanvas, 0, 0);
-    } finally {
-      context.imageSmoothingEnabled = prevImageSmoothingUnderlay;
-    }
+    const liveInFrameGroupsMap = new Map<string, boolean>();
+    let isTransformScaled = false;
 
-    context.scale(scale, scale);
-    context.scale(appState.zoom.value, appState.zoom.value);
-
-    const middleInFrameGroupsMap = new Map<string, boolean>();
-    renderPaintableSlice(
-      context,
-      paintable,
-      middleStart,
-      middleEnd,
-      middleInFrameGroupsMap,
-    );
-
-    if (overlayCount > 0 && overlayCanvas) {
-      context.setTransform(1, 0, 0, 1, 0, 0);
-      const prevImageSmoothingOverlay = context.imageSmoothingEnabled;
-      context.imageSmoothingEnabled = false;
-      try {
-        context.drawImage(overlayCanvas, 0, 0);
-      } finally {
-        context.imageSmoothingEnabled = prevImageSmoothingOverlay;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (step.kind === "live") {
+        if (!isTransformScaled) {
+          context.scale(scale, scale);
+          context.scale(appState.zoom.value, appState.zoom.value);
+          isTransformScaled = true;
+        }
+        renderPaintableSlice(
+          context,
+          paintable,
+          step.startIdx,
+          step.endIdx,
+          liveInFrameGroupsMap,
+        );
+      } else {
+        const slab = step.kind === "reused-slab" ? step.slab : step.bakedSlab;
+        if (!slab) {
+          clearDragStaticBackdropCache(canvas);
+          return false;
+        }
+        if (isTransformScaled) {
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          isTransformScaled = false;
+        }
+        const prevImageSmoothing = context.imageSmoothingEnabled;
+        context.imageSmoothingEnabled = false;
+        try {
+          context.drawImage(slab.canvas, 0, 0);
+        } finally {
+          context.imageSmoothingEnabled = prevImageSmoothing;
+        }
       }
-      context.scale(scale, scale);
-      context.scale(appState.zoom.value, appState.zoom.value);
     }
 
     // render embeddables on top
-    renderIframeElements(context, iframeElements, middleInFrameGroupsMap);
+    if (iframeElements.length > 0) {
+      if (!isTransformScaled) {
+        context.scale(scale, scale);
+        context.scale(appState.zoom.value, appState.zoom.value);
+      }
+      renderIframeElements(context, iframeElements, liveInFrameGroupsMap);
+    }
 
     return true;
   };
