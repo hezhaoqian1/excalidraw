@@ -1,6 +1,7 @@
 import rough from "roughjs/bin/rough";
 
 import {
+  BOUND_TEXT_PADDING,
   ROUNDNESS,
   THEME,
   arrayToMap,
@@ -16,6 +17,7 @@ import type {
 } from "@excalidraw/excalidraw/scene/types";
 
 import type {
+  ElementRenderOverrides,
   NormalizedZoomValue,
   StaticCanvasAppState,
 } from "@excalidraw/excalidraw/types";
@@ -24,6 +26,7 @@ import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import { Scene } from "../../src/Scene";
 import { BindableElement, updateBoundElements } from "../../src/binding";
+import { getElementAbsoluteCoords } from "../../src/bounds";
 import { isPointInElement } from "../../src/collision";
 import { ElementsDelta } from "../../src/delta";
 import { updateElbowArrowPoints } from "../../src/elbowArrow";
@@ -34,8 +37,10 @@ import {
   newArrowElement,
   newElement,
   newFrameElement,
+  newTextElement,
 } from "../../src/newElement";
 import { elementWithCanvasCache, renderElement } from "../../src/renderElement";
+import { getRenderEnvironment } from "../../src/renderEnvironment";
 import { resizeSingleElement } from "../../src/resizeElements";
 import { ShapeCache } from "../../src/shape";
 import { isArrowElement, isElbowArrow } from "../../src/typeChecks";
@@ -51,6 +56,7 @@ import type {
   ExcalidrawEllipseElement,
   ExcalidrawFrameElement,
   ExcalidrawRectangleElement,
+  ExcalidrawTextElement,
   FixedSegment,
   NonDeleted,
   Ordered,
@@ -1146,6 +1152,659 @@ describe("Round 4: Render Cache, Binding Undo/Redo Symmetry & Analytical Collisi
       const cachedAt20 = renderChild();
       expect(cachedAt20).toBe(cachedAt100);
       expect(cachedAt20?.canvas).toBe(cachedAt100?.canvas);
+    });
+
+    it("exports curved bound arrows with identical translation & CTM as unbound arrows and axis-aligned label hole (unrotated, rotated, scaled, and offset)", () => {
+      type Matrix2D = {
+        a: number;
+        b: number;
+        c: number;
+        d: number;
+        e: number;
+        f: number;
+      };
+
+      type RectRecord = {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        transform: Matrix2D;
+      };
+
+      type ClipRecord = {
+        fillRule: CanvasFillRule | undefined;
+        transform: Matrix2D;
+      };
+
+      type BezierRecord = {
+        cp1x: number;
+        cp1y: number;
+        cp2x: number;
+        cp2y: number;
+        x: number;
+        y: number;
+      };
+
+      type ExportCase = {
+        points: readonly LocalPoint[];
+        width: number;
+        height: number;
+        angle: Radians;
+        scrollX: number;
+        scrollY: number;
+        labelPosition: number | null;
+        exportScale: number;
+        renderOffset: Readonly<{ x: number; y: number }> | null;
+      };
+
+      const applyMatrix = (
+        m: Matrix2D,
+        x: number,
+        y: number,
+      ): [number, number] => [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+
+      const captureExportRender = (
+        arrow: NonDeleted<ExcalidrawArrowElement>,
+        boundText: NonDeleted<ExcalidrawTextElement> | null,
+        appState: StaticCanvasAppState,
+        exportScale: number,
+        renderOffset: Readonly<{ x: number; y: number }> | null,
+      ) => {
+        const elements: NonDeleted<ExcalidrawElement>[] = boundText
+          ? [arrow, boundText]
+          : [arrow];
+        const scene = new Scene(syncInvalidIndices(elements));
+        const allMap = scene.getNonDeletedElementsMap();
+        const renderableMap = toBrandedType<RenderableElementsMap>(
+          new Map(allMap),
+        );
+        const elementRenderOverrides: ElementRenderOverrides | undefined =
+          renderOffset
+            ? new Map([[arrow.id, { offset: renderOffset }]])
+            : undefined;
+        const renderConfig: StaticCanvasRenderConfig = {
+          ...createStaticRenderConfig(),
+          scale: exportScale,
+          isExporting: true,
+          elementRenderOverrides,
+        };
+
+        const canvas = getRenderEnvironment().createCanvas();
+        canvas.width = 1000 * exportScale;
+        canvas.height = 800 * exportScale;
+        const ctx = canvas.getContext("2d")!;
+        const rc = rough.canvas(canvas);
+
+        if (exportScale !== 1) {
+          ctx.scale(exportScale, exportScale);
+        }
+
+        const translateCalls: [number, number][] = [];
+        const strokeMatrices: Matrix2D[] = [];
+        const rectCalls: RectRecord[] = [];
+        const clipCalls: ClipRecord[] = [];
+        const moveCalls: [number, number][] = [];
+        const bezierCalls: BezierRecord[] = [];
+        const labelFillMatrices: Matrix2D[] = [];
+
+        const snapshotMatrix = (): Matrix2D => {
+          const m = ctx.getTransform();
+          return { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f };
+        };
+
+        let recordingArrow = true;
+
+        const originalTranslate = ctx.translate.bind(ctx);
+        ctx.translate = (x: number, y: number): void => {
+          if (recordingArrow) {
+            translateCalls.push([x, y]);
+          }
+          originalTranslate(x, y);
+        };
+
+        const originalRect = ctx.rect.bind(ctx);
+        ctx.rect = (x: number, y: number, w: number, h: number): void => {
+          if (recordingArrow) {
+            rectCalls.push({
+              x,
+              y,
+              width: w,
+              height: h,
+              transform: snapshotMatrix(),
+            });
+          }
+          originalRect(x, y, w, h);
+        };
+
+        const originalClip = ctx.clip.bind(ctx);
+        ctx.clip = (
+          pathOrRule?: Path2D | CanvasFillRule,
+          fillRule?: CanvasFillRule,
+        ): void => {
+          const transform = snapshotMatrix();
+          if (pathOrRule === undefined) {
+            if (recordingArrow) {
+              clipCalls.push({ fillRule: undefined, transform });
+            }
+            originalClip();
+          } else if (typeof pathOrRule === "string") {
+            if (recordingArrow) {
+              clipCalls.push({ fillRule: pathOrRule, transform });
+            }
+            originalClip(pathOrRule);
+          } else {
+            if (recordingArrow) {
+              clipCalls.push({ fillRule, transform });
+            }
+            if (fillRule !== undefined) {
+              originalClip(pathOrRule, fillRule);
+            } else {
+              originalClip(pathOrRule);
+            }
+          }
+        };
+
+        const originalMoveTo = ctx.moveTo.bind(ctx);
+        ctx.moveTo = (x: number, y: number): void => {
+          if (recordingArrow) {
+            moveCalls.push([x, y]);
+          }
+          originalMoveTo(x, y);
+        };
+
+        const originalBezierCurveTo = ctx.bezierCurveTo.bind(ctx);
+        ctx.bezierCurveTo = (
+          cp1x: number,
+          cp1y: number,
+          cp2x: number,
+          cp2y: number,
+          x: number,
+          y: number,
+        ): void => {
+          if (recordingArrow) {
+            bezierCalls.push({ cp1x, cp1y, cp2x, cp2y, x, y });
+          }
+          originalBezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y);
+        };
+
+        const originalStroke = ctx.stroke.bind(ctx);
+        ctx.stroke = (path?: Path2D): void => {
+          if (recordingArrow) {
+            strokeMatrices.push(snapshotMatrix());
+          }
+          if (path !== undefined) {
+            originalStroke(path);
+          } else {
+            originalStroke();
+          }
+        };
+
+        const originalFillText = ctx.fillText.bind(ctx);
+        ctx.fillText = (
+          text: string,
+          x: number,
+          y: number,
+          maxWidth?: number,
+        ): void => {
+          if (!recordingArrow) {
+            labelFillMatrices.push(snapshotMatrix());
+          }
+          if (maxWidth !== undefined) {
+            originalFillText(text, x, y, maxWidth);
+          } else {
+            originalFillText(text, x, y);
+          }
+        };
+
+        renderElement(
+          arrow,
+          renderableMap,
+          allMap,
+          rc,
+          ctx,
+          renderConfig,
+          appState,
+        );
+
+        recordingArrow = false;
+        if (boundText) {
+          renderElement(
+            boundText,
+            renderableMap,
+            allMap,
+            rc,
+            ctx,
+            renderConfig,
+            appState,
+          );
+        }
+
+        return {
+          allMap,
+          translateCalls,
+          strokeMatrices,
+          rectCalls,
+          clipCalls,
+          moveCalls,
+          bezierCalls,
+          labelFillMatrices,
+        };
+      };
+
+      const cases: readonly ExportCase[] = [
+        // Unrotated U-curve (spline overshoots both width & height)
+        {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(200, 0),
+            pointFrom<LocalPoint>(200, 100),
+            pointFrom<LocalPoint>(0, 100),
+          ],
+          width: 200,
+          height: 100,
+          angle: 0 as Radians,
+          scrollX: 37,
+          scrollY: -23,
+          labelPosition: null,
+          exportScale: 1,
+          renderOffset: null,
+        },
+        // Rotated U-curve (non-zero angle + spline overshoot)
+        {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(200, 0),
+            pointFrom<LocalPoint>(200, 100),
+            pointFrom<LocalPoint>(0, 100),
+          ],
+          width: 200,
+          height: 100,
+          angle: (Math.PI / 5) as Radians,
+          scrollX: 37,
+          scrollY: -23,
+          labelPosition: null,
+          exportScale: 1,
+          renderOffset: null,
+        },
+        // Rotated left-opening U-curve (x1 < element.x and y1 < element.y)
+        {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(-200, 0),
+            pointFrom<LocalPoint>(-200, 100),
+            pointFrom<LocalPoint>(0, 100),
+          ],
+          width: 200,
+          height: 100,
+          angle: (-Math.PI / 6) as Radians,
+          scrollX: -15,
+          scrollY: 42,
+          labelPosition: null,
+          exportScale: 1,
+          renderOffset: null,
+        },
+        // Rotated U-curve with dragged labelPosition, 2x exportScale, & offset
+        {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(200, 0),
+            pointFrom<LocalPoint>(200, 100),
+            pointFrom<LocalPoint>(0, 100),
+          ],
+          width: 200,
+          height: 100,
+          angle: (Math.PI / 4) as Radians,
+          scrollX: 19,
+          scrollY: -11,
+          labelPosition: 0.25,
+          exportScale: 2,
+          renderOffset: { x: 13, y: -9 },
+        },
+      ];
+
+      for (let i = 0; i < cases.length; i++) {
+        const testCase = cases[i];
+        const boundArrowId = `export-bound-arrow-${i}`;
+        const plainArrowId = `export-unbound-arrow-${i}`;
+        const labelId = `export-bound-label-${i}`;
+        const scale = testCase.exportScale;
+        const offsetX = testCase.renderOffset?.x ?? 0;
+        const offsetY = testCase.renderOffset?.y ?? 0;
+
+        const sharedOpts = {
+          type: "arrow" as const,
+          x: 120,
+          y: 80,
+          width: testCase.width,
+          height: testCase.height,
+          angle: testCase.angle,
+          points: testCase.points,
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          roughness: 0,
+          startArrowhead: null,
+          endArrowhead: "arrow" as const,
+          elbowed: false as const,
+          seed: 750 + i,
+          version: 1,
+          versionNonce: 750 + i,
+          created: 1,
+        };
+
+        const boundArrow = newArrowElement({
+          ...sharedOpts,
+          boundElements: [{ id: labelId, type: "text" }],
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        boundArrow.id = boundArrowId;
+
+        const plainArrow = newArrowElement({
+          ...sharedOpts,
+          boundElements: null,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        plainArrow.id = plainArrowId;
+
+        const label = newTextElement({
+          x: 220,
+          y: 130,
+          text: "curve label",
+          containerId: boundArrowId,
+          labelPosition: testCase.labelPosition,
+          seed: 780 + i,
+          version: 1,
+          versionNonce: 780 + i,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        label.id = labelId;
+
+        const appState: StaticCanvasAppState = {
+          ...createStaticRenderAppState(),
+          scrollX: testCase.scrollX,
+          scrollY: testCase.scrollY,
+          exportScale: scale,
+        };
+
+        const boundRender = captureExportRender(
+          boundArrow,
+          label,
+          appState,
+          scale,
+          testCase.renderOffset,
+        );
+        const unboundRender = captureExportRender(
+          plainArrow,
+          null,
+          appState,
+          scale,
+          testCase.renderOffset,
+        );
+
+        // Precondition: prove spline bounds strictly exceed element.width and
+        // element.height (the exact condition where overwriting shiftX/shiftY
+        // with element.width/height shifted strokes by +12.5px / +7.41px).
+        const [x1, y1, x2, y2] = getElementAbsoluteCoords(
+          boundArrow,
+          boundRender.allMap,
+        );
+        expect(x2 - x1).toBeGreaterThan(boundArrow.width + 10);
+        expect(y2 - y1).toBeGreaterThan(boundArrow.height + 5);
+
+        const expectedCenterX = (x1 + x2) / 2;
+        const expectedCenterY = (y1 + y2) / 2;
+        const expectedCx = expectedCenterX + appState.scrollX;
+        const expectedCy = expectedCenterY + appState.scrollY;
+        const expectedShiftX = (x2 - x1) / 2 - (boundArrow.x - x1);
+        const expectedShiftY = (y2 - y1) / 2 - (boundArrow.y - y1);
+
+        // 1. Bound and unbound paths must apply the exact same translations:
+        //    optional [offsetX, offsetY], [cx, cy], then [-shiftX, -shiftY].
+        const expectedTranslates: [number, number][] = testCase.renderOffset
+          ? [
+              [offsetX, offsetY],
+              [expectedCx, expectedCy],
+              [-expectedShiftX, -expectedShiftY],
+            ]
+          : [
+              [expectedCx, expectedCy],
+              [-expectedShiftX, -expectedShiftY],
+            ];
+        expect(boundRender.translateCalls).toHaveLength(
+          expectedTranslates.length,
+        );
+        expect(unboundRender.translateCalls).toHaveLength(
+          expectedTranslates.length,
+        );
+        for (let t = 0; t < expectedTranslates.length; t++) {
+          expect(boundRender.translateCalls[t][0]).toBeCloseTo(
+            expectedTranslates[t][0],
+            10,
+          );
+          expect(boundRender.translateCalls[t][1]).toBeCloseTo(
+            expectedTranslates[t][1],
+            10,
+          );
+          expect(boundRender.translateCalls[t][0]).toBeCloseTo(
+            unboundRender.translateCalls[t][0],
+            10,
+          );
+          expect(boundRender.translateCalls[t][1]).toBeCloseTo(
+            unboundRender.translateCalls[t][1],
+            10,
+          );
+        }
+
+        // 2. Final CTM before every stroke() must match between bound and
+        //    unbound arrows and map local (0, 0) onto the exact rotated start.
+        expect(boundRender.strokeMatrices.length).toBeGreaterThan(0);
+        expect(boundRender.strokeMatrices).toHaveLength(
+          unboundRender.strokeMatrices.length,
+        );
+
+        const expectedStart = pointRotateRads(
+          pointFrom<GlobalPoint>(boundArrow.x, boundArrow.y),
+          pointFrom<GlobalPoint>(expectedCenterX, expectedCenterY),
+          testCase.angle,
+        );
+        const expectedCos = Math.cos(testCase.angle) * scale;
+        const expectedSin = Math.sin(testCase.angle) * scale;
+        const expectedE =
+          (expectedStart[0] + appState.scrollX + offsetX) * scale;
+        const expectedF =
+          (expectedStart[1] + appState.scrollY + offsetY) * scale;
+
+        for (let s = 0; s < boundRender.strokeMatrices.length; s++) {
+          const boundM = boundRender.strokeMatrices[s];
+          const unboundM = unboundRender.strokeMatrices[s];
+
+          expect(boundM.a).toBeCloseTo(unboundM.a, 10);
+          expect(boundM.b).toBeCloseTo(unboundM.b, 10);
+          expect(boundM.c).toBeCloseTo(unboundM.c, 10);
+          expect(boundM.d).toBeCloseTo(unboundM.d, 10);
+          expect(boundM.e).toBeCloseTo(unboundM.e, 10);
+          expect(boundM.f).toBeCloseTo(unboundM.f, 10);
+
+          expect(boundM.a).toBeCloseTo(expectedCos, 10);
+          expect(boundM.b).toBeCloseTo(expectedSin, 10);
+          expect(boundM.c).toBeCloseTo(-expectedSin, 10);
+          expect(boundM.d).toBeCloseTo(expectedCos, 10);
+          expect(boundM.e).toBeCloseTo(expectedE, 10);
+          expect(boundM.f).toBeCloseTo(expectedF, 10);
+        }
+
+        // 3. Actual drawn start/end curve vertices must land on exact global
+        //    binding endpoints with 0 drift.
+        expect(boundRender.moveCalls.length).toBeGreaterThan(0);
+        expect(boundRender.bezierCalls.length).toBeGreaterThanOrEqual(3);
+        const firstM = boundRender.strokeMatrices[0];
+        const [drawnStartX, drawnStartY] = applyMatrix(
+          firstM,
+          boundRender.moveCalls[0][0],
+          boundRender.moveCalls[0][1],
+        );
+        const [drawnEndX, drawnEndY] = applyMatrix(
+          firstM,
+          boundRender.bezierCalls[2].x,
+          boundRender.bezierCalls[2].y,
+        );
+        const globalStart = LinearElementEditor.getPointGlobalCoordinates(
+          boundArrow,
+          boundArrow.points[0],
+          boundRender.allMap,
+        );
+        const globalEnd = LinearElementEditor.getPointGlobalCoordinates(
+          boundArrow,
+          boundArrow.points[3],
+          boundRender.allMap,
+        );
+        expect(drawnStartX).toBeCloseTo(
+          (globalStart[0] + appState.scrollX + offsetX) * scale,
+          10,
+        );
+        expect(drawnStartY).toBeCloseTo(
+          (globalStart[1] + appState.scrollY + offsetY) * scale,
+          10,
+        );
+        expect(drawnEndX).toBeCloseTo(
+          (globalEnd[0] + appState.scrollX + offsetX) * scale,
+          10,
+        );
+        expect(drawnEndY).toBeCloseTo(
+          (globalEnd[1] + appState.scrollY + offsetY) * scale,
+          10,
+        );
+
+        // 4. Even-odd clip hole must stay axis-aligned in scene space
+        //    (before rotate(element.angle)), outer clip must enclose both the
+        //    rotated arrow bounds and the hole, and the hole must align with
+        //    both the rendered curve and the exported bound label.
+        expect(boundRender.clipCalls).toHaveLength(1);
+        expect(boundRender.clipCalls[0].fillRule).toBe("evenodd");
+        const clipTransform = boundRender.clipCalls[0].transform;
+        expect(clipTransform.a).toBeCloseTo(scale, 10);
+        expect(clipTransform.b).toBeCloseTo(0, 10);
+        expect(clipTransform.c).toBeCloseTo(0, 10);
+        expect(clipTransform.d).toBeCloseTo(scale, 10);
+        expect(clipTransform.e).toBeCloseTo((expectedCx + offsetX) * scale, 10);
+        expect(clipTransform.f).toBeCloseTo((expectedCy + offsetY) * scale, 10);
+
+        expect(boundRender.rectCalls).toHaveLength(2);
+        const [outerRect, holeRect] = boundRender.rectCalls;
+        const [, , , , boundTextCx, boundTextCy] = getElementAbsoluteCoords(
+          label,
+          boundRender.allMap,
+        );
+        const pad = BOUND_TEXT_PADDING;
+        const holeCanvasX =
+          holeRect.transform.a * holeRect.x + holeRect.transform.e;
+        const holeCanvasY =
+          holeRect.transform.d * holeRect.y + holeRect.transform.f;
+        const holeCanvasW = holeRect.transform.a * holeRect.width;
+        const holeCanvasH = holeRect.transform.d * holeRect.height;
+        const holeOriginX = boundTextCx - label.width / 2 - pad;
+        const holeOriginY = boundTextCy - label.height / 2 - pad;
+        const expectedHoleX =
+          (holeOriginX + appState.scrollX + offsetX) * scale;
+        const expectedHoleY =
+          (holeOriginY + appState.scrollY + offsetY) * scale;
+        expect(holeCanvasX).toBeCloseTo(expectedHoleX, 10);
+        expect(holeCanvasY).toBeCloseTo(expectedHoleY, 10);
+        expect(holeCanvasW).toBeCloseTo((label.width + pad * 2) * scale, 10);
+        expect(holeCanvasH).toBeCloseTo((label.height + pad * 2) * scale, 10);
+
+        // Outer even-odd rect must be centered at (0, 0) in clip space and
+        // strictly enclose all 4 rotated arrow bbox corners and the hole rect.
+        expect(outerRect.width).toBeCloseTo(outerRect.height, 10);
+        expect(outerRect.x).toBeCloseTo(-outerRect.width / 2, 10);
+        expect(outerRect.y).toBeCloseTo(-outerRect.height / 2, 10);
+        const outerMinX =
+          outerRect.transform.a * outerRect.x + outerRect.transform.e;
+        const outerMinY =
+          outerRect.transform.d * outerRect.y + outerRect.transform.f;
+        const outerMaxX = outerMinX + outerRect.transform.a * outerRect.width;
+        const outerMaxY = outerMinY + outerRect.transform.d * outerRect.height;
+        const corners: readonly [number, number][] = [
+          [x1, y1],
+          [x2, y1],
+          [x2, y2],
+          [x1, y2],
+        ];
+        for (const [cornerX, cornerY] of corners) {
+          const rotated = pointRotateRads(
+            pointFrom<GlobalPoint>(cornerX, cornerY),
+            pointFrom<GlobalPoint>(expectedCenterX, expectedCenterY),
+            testCase.angle,
+          );
+          const rx = (rotated[0] + appState.scrollX + offsetX) * scale;
+          const ry = (rotated[1] + appState.scrollY + offsetY) * scale;
+          expect(rx).toBeGreaterThan(outerMinX);
+          expect(rx).toBeLessThan(outerMaxX);
+          expect(ry).toBeGreaterThan(outerMinY);
+          expect(ry).toBeLessThan(outerMaxY);
+        }
+        expect(holeCanvasX).toBeGreaterThan(outerMinX);
+        expect(holeCanvasX + holeCanvasW).toBeLessThan(outerMaxX);
+        expect(holeCanvasY).toBeGreaterThan(outerMinY);
+        expect(holeCanvasY + holeCanvasH).toBeLessThan(outerMaxY);
+
+        const holeCenterX = holeCanvasX + holeCanvasW / 2;
+        const holeCenterY = holeCanvasY + holeCanvasH / 2;
+        if (testCase.labelPosition === null) {
+          // Derive curve midpoint directly from the rendered middle Bezier op
+          // (no hardcoded control-point assumptions).
+          const seg0 = boundRender.bezierCalls[0];
+          const seg1 = boundRender.bezierCalls[1];
+          const midLocalX =
+            (seg0.x + 3 * seg1.cp1x + 3 * seg1.cp2x + seg1.x) / 8;
+          const midLocalY =
+            (seg0.y + 3 * seg1.cp1y + 3 * seg1.cp2y + seg1.y) / 8;
+          const [strokeMidX, strokeMidY] = applyMatrix(
+            firstM,
+            midLocalX,
+            midLocalY,
+          );
+          expect(Math.abs(strokeMidX - holeCenterX)).toBeLessThan(0.05 * scale);
+          expect(Math.abs(strokeMidY - holeCenterY)).toBeLessThan(0.05 * scale);
+        } else {
+          const pathPoint = LinearElementEditor.getPointAtPathParameter(
+            boundArrow,
+            testCase.labelPosition,
+            boundRender.allMap,
+          );
+          expect(pathPoint).not.toBeNull();
+          const defaultMid = LinearElementEditor.getBoundTextElementCenter(
+            boundArrow,
+            boundRender.allMap,
+          );
+          expect(
+            Math.hypot(
+              pathPoint![0] - defaultMid[0],
+              pathPoint![1] - defaultMid[1],
+            ),
+          ).toBeGreaterThan(10);
+          expect(holeCenterX).toBeCloseTo(
+            (pathPoint![0] + appState.scrollX + offsetX) * scale,
+            10,
+          );
+          expect(holeCenterY).toBeCloseTo(
+            (pathPoint![1] + appState.scrollY + offsetY) * scale,
+            10,
+          );
+        }
+
+        // 5. Exported bound text element itself must render centered inside the
+        //    arrow's clip hole with exact BOUND_TEXT_PADDING inset.
+        expect(boundRender.labelFillMatrices).toHaveLength(1);
+        const labelM = boundRender.labelFillMatrices[0];
+        expect(labelM.a).toBeCloseTo(scale, 10);
+        expect(labelM.b).toBeCloseTo(0, 10);
+        expect(labelM.c).toBeCloseTo(0, 10);
+        expect(labelM.d).toBeCloseTo(scale, 10);
+        expect(labelM.e).toBeCloseTo(holeCanvasX + pad * scale, 10);
+        expect(labelM.f).toBeCloseTo(holeCanvasY + pad * scale, 10);
+
+        // Unbound arrow must NOT cut any clip hole
+        expect(unboundRender.clipCalls).toHaveLength(0);
+        expect(unboundRender.rectCalls).toHaveLength(0);
+      }
     });
   });
 

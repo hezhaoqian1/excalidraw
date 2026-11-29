@@ -1313,9 +1313,6 @@ const drawElement = (
             // the arrow's own strokes out of the label rect (even-odd clip)
             // so that elements rendered beneath the arrow keep showing through
             // the gap.
-            shiftX = element.width / 2 - (element.x - x1);
-            shiftY = element.height / 2 - (element.y - y1);
-
             const [, , , , boundTextCx, boundTextCy] = getElementAbsoluteCoords(
               boundTextElement,
               elementsMap,
