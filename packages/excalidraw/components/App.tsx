@@ -3704,6 +3704,8 @@ class App extends React.Component<AppProps, AppState> {
     this.clearDirectSnapLines();
     this.clearDirectFrameToHighlight();
     this.clearDirectElementsToHighlight();
+    this.lassoTrail.endPath();
+    this.eraserTrail.endPath();
     this.setState((prevState) => ({
       contextMenu: null,
       // keep the main menu open when entering view mode, since that's where
@@ -10742,8 +10744,9 @@ class App extends React.Component<AppProps, AppState> {
         originSnapOffset: null,
       }));
 
-      // just in case, tool changes mid drag, always clean up
+      // just in case, tool changes mid drag or pointer cancels before move, always clean up
       this.lassoTrail.endPath();
+      this.eraserTrail.endPath();
 
       SnapCache.setReferenceSnapPoints(null);
       SnapCache.setVisibleGaps(null);
@@ -10896,6 +10899,13 @@ class App extends React.Component<AppProps, AppState> {
           // set selectedLinearElement to null if there is more than one element selected since we don't want to show linear element handles
           if (selectedELements.length > 1) {
             this.setState({ selectedLinearElement: null });
+          } else if (this.state.selectedLinearElement.isDragging) {
+            this.setState({
+              selectedLinearElement: {
+                ...this.state.selectedLinearElement,
+                isDragging: false,
+              },
+            });
           }
         } else if (this.state.selectedLinearElement.isDragging) {
           this.setState({

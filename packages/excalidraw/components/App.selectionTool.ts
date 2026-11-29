@@ -255,6 +255,7 @@ export class AppSelectionTool {
         }
 
         if (
+          !pointerDownState.hit.element &&
           hitElementMightBeLocked &&
           hitElementMightBeLocked.locked &&
           !unlockedHitElements.some(

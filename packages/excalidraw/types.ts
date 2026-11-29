@@ -1281,6 +1281,8 @@ export type AppClassProperties = {
   dismissLinearEditor: App["dismissLinearEditor"];
   flowchart: App["flowchart"];
   drawShape: App["drawShape"];
+  lassoTrail: App["lassoTrail"];
+  eraserTrail: App["eraserTrail"];
   arrowText: App["arrowText"];
   text: App["text"];
   textTool: App["textTool"];

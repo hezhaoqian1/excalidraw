@@ -1,3 +1,6 @@
+import React from "react";
+import { vi } from "vitest";
+
 import {
   ARROW_TYPE,
   DEFAULT_FONT_FAMILY,
@@ -16,8 +19,10 @@ import {
   computeContainerDimensionForBoundText,
   dragSelectedElements,
   getBoundTextElement,
+  getCommonBounds,
   getNextSingleWidthAndHeightFromPointer,
   getTextElementWithAccuratePosition,
+  getTransformHandlesFromCoords,
   isArrowElement,
   isBindableElement,
   isBoundToContainer,
@@ -65,12 +70,27 @@ import type {
 } from "@excalidraw/element/types";
 import type { LocalPoint, Radians } from "@excalidraw/math";
 
+import { Excalidraw } from "../../index";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import {
+  createRedoAction,
+  createUndoAction,
+} from "../../actions/actionHistory";
 import { actionChangeArrowType } from "../../actions/actionProperties";
 import { getDefaultAppState } from "../../appState";
 import { serializeAsJSON } from "../../data/json";
 import { restoreAppState, restoreElements } from "../../data/restore";
 import { History, HistoryDelta } from "../../history";
+import { API } from "../helpers/api";
+import { Keyboard, Pointer, UI } from "../helpers/ui";
+import {
+  GlobalTestState,
+  act,
+  mockBoundingClientRect,
+  render,
+  restoreOriginalGetBoundingClientRect,
+  waitFor,
+} from "../test-utils";
 
 import type { ActionResult } from "../../actions/types";
 import type App from "../../components/App";
@@ -4237,5 +4257,630 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
       );
       expect(failedSequences).toBe(0);
     }, 180_000);
+  });
+
+  describe("Mid-gesture Undo/Redo guards (actionHistory.tsx)", () => {
+    it("blocks both undo and redo during isResizing, isRotating, isCropping, linear drag/focus drag, lasso trail, and eraser trail while permitting idle crop/linear/lasso/eraser history", () => {
+      const rect1 = newElement({
+        type: "rectangle",
+        x: 40,
+        y: 40,
+        width: 100,
+        height: 60,
+        seed: 7101,
+        version: 1,
+        versionNonce: 7101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect1.id = "guard-rect-1";
+
+      const arrow1 = newArrowElement({
+        type: "arrow",
+        x: 160,
+        y: 70,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        elbowed: false,
+        seed: 7102,
+        version: 1,
+        versionNonce: 7102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow1.id = "guard-arrow-1";
+
+      const rectMoved = newElementWith(rect1, { x: 240, y: 180 });
+      const prevElements = syncInvalidIndices([rect1, arrow1]);
+      const nextElements = syncInvalidIndices([rectMoved, arrow1]);
+      const nextMap = arrayToMap(nextElements) as SceneElementsMap;
+      const baseState = createAppState();
+
+      const makeHistoryWithUndoAndRedo = () => {
+        const scene = new Scene(prevElements);
+        let state = baseState;
+        const { appForStore } = createMockAppPair(
+          scene,
+          () => state,
+          (next) => {
+            state = next;
+          },
+        );
+        const store = new Store(appForStore);
+        const history = new History(store);
+        store.onDurableIncrementEmitter.on((inc) => history.record(inc.delta));
+        store.scheduleAction(CaptureUpdateAction.NEVER);
+        store.commit(scene.getElementsMapIncludingDeleted(), state);
+        history.clear();
+        scene.replaceAllElements(nextElements);
+        store.scheduleAction(CaptureUpdateAction.IMMEDIATELY);
+        store.commit(scene.getElementsMapIncludingDeleted(), state);
+        return history;
+      };
+
+      const makeMockApp = (opts?: {
+        lassoActive?: boolean;
+        eraserActive?: boolean;
+      }): AppClassProperties =>
+        ({
+          flowchart: { isCreatingChart: false },
+          drawShape: { hasPendingGesture: () => false },
+          lassoTrail: { hasCurrentTrail: Boolean(opts?.lassoActive) },
+          eraserTrail: { hasCurrentTrail: Boolean(opts?.eraserActive) },
+          renderEnvironment: undefined,
+        } as unknown as AppClassProperties);
+
+      const idleLinearEditor = new LinearElementEditor(arrow1, nextMap, true);
+      const draggingLinearEditor: LinearElementEditor = {
+        ...idleLinearEditor,
+        isDragging: true,
+      };
+      const focusStartLinearEditor: LinearElementEditor = {
+        ...idleLinearEditor,
+        isDragging: false,
+        draggedFocusPointBinding: "start",
+      };
+      const focusEndLinearEditor: LinearElementEditor = {
+        ...idleLinearEditor,
+        isDragging: false,
+        draggedFocusPointBinding: "end",
+      };
+
+      const blockedCases: readonly {
+        name: string;
+        statePatch: Partial<AppState>;
+        appOpts?: { lassoActive?: boolean; eraserActive?: boolean };
+      }[] = [
+        {
+          name: "multi-select resize (isResizing: true, resizingElement: null)",
+          statePatch: { isResizing: true, resizingElement: null },
+        },
+        {
+          name: "multi-select rotate (isRotating: true, resizingElement: null)",
+          statePatch: { isRotating: true, resizingElement: null },
+        },
+        {
+          name: "active crop drag (isCropping: true, resizingElement: null)",
+          statePatch: {
+            croppingElementId: rect1.id,
+            isCropping: true,
+            resizingElement: null,
+          },
+        },
+        {
+          name: "linear element drag (selectedLinearElement.isDragging: true)",
+          statePatch: { selectedLinearElement: draggingLinearEditor },
+        },
+        {
+          name: "arrow start focus-point drag",
+          statePatch: { selectedLinearElement: focusStartLinearEditor },
+        },
+        {
+          name: "arrow end focus-point drag",
+          statePatch: { selectedLinearElement: focusEndLinearEditor },
+        },
+        {
+          name: "active lasso trail (selectionElement: null)",
+          statePatch: {
+            activeTool: {
+              type: "lasso",
+              customType: null,
+              lastActiveTool: null,
+              locked: false,
+              fromSelection: false,
+            },
+            selectionElement: null,
+          },
+          appOpts: { lassoActive: true },
+        },
+        {
+          name: "active eraser trail",
+          statePatch: {
+            activeTool: {
+              type: "eraser",
+              customType: null,
+              lastActiveTool: null,
+              locked: false,
+              fromSelection: false,
+            },
+          },
+          appOpts: { eraserActive: true },
+        },
+      ];
+
+      for (const tc of blockedCases) {
+        const history = makeHistoryWithUndoAndRedo();
+        const undoSpy = vi.spyOn(history, "undo");
+        const redoSpy = vi.spyOn(history, "redo");
+        const undoAction = createUndoAction(history);
+        const redoAction = createRedoAction(history);
+        const app = makeMockApp(tc.appOpts);
+        const state: AppState = { ...baseState, ...tc.statePatch };
+
+        const undoRes = undoAction.perform(nextElements, state, null, app);
+        expect(undoSpy).not.toHaveBeenCalled();
+        expect(undoRes).toEqual({
+          captureUpdate: CaptureUpdateAction.EVENTUALLY,
+        });
+
+        const redoRes = redoAction.perform(prevElements, state, null, app);
+        expect(redoSpy).not.toHaveBeenCalled();
+        expect(redoRes).toEqual({
+          captureUpdate: CaptureUpdateAction.EVENTUALLY,
+        });
+      }
+
+      // Positive controls: idle crop editor, idle linear edit mode, idle lasso/eraser tool
+      // MUST still execute undo & redo cleanly.
+      const allowedCases: readonly Partial<AppState>[] = [
+        { croppingElementId: rect1.id, isCropping: false },
+        { selectedLinearElement: idleLinearEditor },
+        {
+          activeTool: {
+            type: "lasso",
+            customType: null,
+            lastActiveTool: null,
+            locked: false,
+            fromSelection: false,
+          },
+        },
+        {
+          activeTool: {
+            type: "eraser",
+            customType: null,
+            lastActiveTool: null,
+            locked: false,
+            fromSelection: false,
+          },
+        },
+      ];
+
+      for (const statePatch of allowedCases) {
+        const history = makeHistoryWithUndoAndRedo();
+        const undoAction = createUndoAction(history);
+        const redoAction = createRedoAction(history);
+        const app = makeMockApp();
+        const state: AppState = { ...baseState, ...statePatch };
+
+        const undoRes = undoAction.perform(nextElements, state, null, app);
+        expect(
+          undoRes && "elements" in undoRes && undoRes.elements,
+        ).toBeTruthy();
+        expect(
+          undoRes && "captureUpdate" in undoRes && undoRes.captureUpdate,
+        ).toBe(CaptureUpdateAction.NEVER);
+        const undoneElements = (
+          undoRes && "elements" in undoRes && undoRes.elements
+            ? undoRes.elements
+            : []
+        ) as readonly Ordered<ExcalidrawElement>[];
+        expect(undoneElements.find((el) => el.id === rect1.id)?.x).toBe(40);
+
+        const redoRes = redoAction.perform(undoneElements, state, null, app);
+        expect(
+          redoRes && "elements" in redoRes && redoRes.elements,
+        ).toBeTruthy();
+        expect(
+          redoRes && "captureUpdate" in redoRes && redoRes.captureUpdate,
+        ).toBe(CaptureUpdateAction.NEVER);
+        const redoneElements =
+          redoRes && "elements" in redoRes && redoRes.elements
+            ? redoRes.elements
+            : [];
+        expect(redoneElements.find((el) => el.id === rect1.id)?.x).toBe(240);
+      }
+    });
+
+    it("blocks Ctrl+Z/Ctrl+Shift+Z mid-gesture during real Lasso drag, multi-select resize/rotate, and Eraser drag in <Excalidraw />, then allows undo/redo after pointerup", async () => {
+      mockBoundingClientRect({
+        width: 1000,
+        height: 800,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const ownerWindow =
+          GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(1000);
+          expect(h.state.height).toBe(800);
+        });
+
+        const rectA = UI.createElement("rectangle", {
+          x: 100,
+          y: 120,
+          width: 100,
+          height: 80,
+        });
+        const rectB = UI.createElement("rectangle", {
+          x: 280,
+          y: 120,
+          width: 100,
+          height: 80,
+        });
+
+        const nonDeletedCount = () =>
+          h.elements.filter((el) => !el.isDeleted).length;
+        expect(nonDeletedCount()).toBe(2);
+
+        const mouse = new Pointer("mouse");
+
+        // 1. Active Lasso drag (selectionElement is null, lassoTrail.hasCurrentTrail is true)
+        expect(h.state.selectedElementIds[rectB.id]).toBe(true);
+        act(() => {
+          h.app.setActiveTool({ type: "lasso" });
+        });
+        expect(h.state.activeTool.type).toBe("lasso");
+        mouse.downAt(40, 40);
+        mouse.moveTo(220, 220);
+        expect(h.state.selectionElement).toBeNull();
+        expect(h.app.lassoTrail.hasCurrentTrail).toBe(true);
+        expect(h.state.selectedElementIds[rectB.id]).toBeUndefined();
+
+        Keyboard.undo();
+        expect(nonDeletedCount()).toBe(2);
+        expect(h.state.selectedElementIds[rectB.id]).toBeUndefined();
+
+        mouse.upAt(220, 220);
+        expect(h.app.lassoTrail.hasCurrentTrail).toBe(false);
+
+        // After lasso pointerup, undo/redo works cleanly again (reverts lasso deselection,
+        // then reverts rectB creation, then redoes rectB creation)
+        Keyboard.undo();
+        if (nonDeletedCount() === 2) {
+          expect(h.state.selectedElementIds[rectB.id]).toBe(true);
+          Keyboard.undo();
+        }
+        expect(nonDeletedCount()).toBe(1);
+        Keyboard.redo();
+        expect(nonDeletedCount()).toBe(2);
+
+        // 2. Multi-select resize (isResizing === true, resizingElement === null)
+        act(() => {
+          h.app.setActiveTool({ type: "selection" });
+        });
+        const liveA = h.scene
+          .getNonDeletedElements()
+          .find((el) => el.id === rectA.id)!;
+        const liveB = h.scene
+          .getNonDeletedElements()
+          .find((el) => el.id === rectB.id)!;
+        API.setSelectedElements([liveA, liveB]);
+
+        const [bx1, by1, bx2, by2] = getCommonBounds([liveA, liveB]);
+        const multiHandles = getTransformHandlesFromCoords(
+          [bx1, by1, bx2, by2, (bx1 + bx2) / 2, (by1 + by2) / 2],
+          0 as Radians,
+          h.state.zoom,
+          "mouse",
+        );
+        const se = multiHandles.se!;
+        const seX = se[0] + se[2] / 2;
+        const seY = se[1] + se[3] / 2;
+
+        mouse.downAt(seX, seY);
+        mouse.moveTo(seX + 60, seY + 40);
+        expect(h.state.isResizing).toBe(true);
+        expect(h.state.resizingElement).toBeNull();
+
+        const widthMidResize = h.elements.find(
+          (el) => el.id === rectA.id,
+        )!.width;
+        expect(widthMidResize).toBeGreaterThan(100);
+
+        Keyboard.undo();
+        expect(h.state.isResizing).toBe(true);
+        expect(h.elements.find((el) => el.id === rectA.id)!.width).toBe(
+          widthMidResize,
+        );
+
+        mouse.upAt(seX + 60, seY + 40);
+        expect(h.state.isResizing).toBe(false);
+
+        Keyboard.undo();
+        expect(h.elements.find((el) => el.id === rectA.id)!.width).toBeCloseTo(
+          100,
+          4,
+        );
+
+        // 3. Multi-select rotation (isRotating === true, resizingElement === null)
+        const liveA2 = h.scene
+          .getNonDeletedElements()
+          .find((el) => el.id === rectA.id)!;
+        const liveB2 = h.scene
+          .getNonDeletedElements()
+          .find((el) => el.id === rectB.id)!;
+        API.setSelectedElements([liveA2, liveB2]);
+        const [rx1, ry1, rx2, ry2] = getCommonBounds([liveA2, liveB2]);
+        const rotHandles = getTransformHandlesFromCoords(
+          [rx1, ry1, rx2, ry2, (rx1 + rx2) / 2, (ry1 + ry2) / 2],
+          0 as Radians,
+          h.state.zoom,
+          "mouse",
+        );
+        const rot = rotHandles.rotation!;
+        const rotX = rot[0] + rot[2] / 2;
+        const rotY = rot[1] + rot[3] / 2;
+
+        mouse.downAt(rotX, rotY);
+        mouse.moveTo(rotX + 120, rotY + 120);
+        expect(h.state.isRotating).toBe(true);
+        expect(h.state.resizingElement).toBeNull();
+
+        const angleMidRotate = h.elements.find(
+          (el) => el.id === rectA.id,
+        )!.angle;
+        expect(angleMidRotate).not.toBe(0);
+
+        Keyboard.undo();
+        expect(h.state.isRotating).toBe(true);
+        expect(h.elements.find((el) => el.id === rectA.id)!.angle).toBe(
+          angleMidRotate,
+        );
+
+        mouse.upAt(rotX + 120, rotY + 120);
+        expect(h.state.isRotating).toBe(false);
+
+        Keyboard.undo();
+        expect(h.elements.find((el) => el.id === rectA.id)!.angle).toBeCloseTo(
+          0,
+          4,
+        );
+
+        // 4. Active Eraser drag (eraserTrail.hasCurrentTrail === true)
+        act(() => {
+          h.app.setActiveTool({ type: "eraser" });
+        });
+        expect(h.state.activeTool.type).toBe("eraser");
+        mouse.downAt(50, 50);
+        mouse.moveTo(60, 60);
+        expect(h.app.eraserTrail.hasCurrentTrail).toBe(true);
+
+        Keyboard.undo();
+        expect(nonDeletedCount()).toBe(2);
+
+        mouse.upAt(60, 60);
+        expect(h.app.eraserTrail.hasCurrentTrail).toBe(false);
+
+        // 5. Blocker #2 regression: dragging a selected arrow handle over a locked
+        //    background shape with Shift must clear selectedLinearElement.isDragging on pointerup
+        act(() => {
+          h.app.setActiveTool({ type: "selection" });
+        });
+        const lockedBg = UI.createElement("rectangle", {
+          x: 450,
+          y: 350,
+          width: 300,
+          height: 200,
+        });
+        const liveLocked = h.scene
+          .getNonDeletedElements()
+          .find((el) => el.id === lockedBg.id)!;
+        act(() => {
+          h.scene.mutateElement(liveLocked, {
+            locked: true,
+            backgroundColor: "#cccccc",
+          });
+        });
+        const arrowOverLocked = UI.createElement("arrow", {
+          x: 420,
+          y: 440,
+          width: 120,
+          height: 0,
+        });
+        const liveArrow = h.scene
+          .getNonDeletedElements()
+          .find(
+            (el) => el.id === arrowOverLocked.id,
+          ) as NonDeleted<ExcalidrawArrowElement>;
+        API.setSelectedElements([liveArrow]);
+        // Enter linear edit mode on the selected arrow so handle click hits its endpoint over lockedBg
+        act(() => {
+          h.app.setState({
+            selectedLinearElement: new LinearElementEditor(
+              liveArrow,
+              h.scene.getNonDeletedElementsMap(),
+              true,
+            ),
+          });
+        });
+
+        const endHandleX = liveArrow.x + liveArrow.points[1][0];
+        const endHandleY = liveArrow.y + liveArrow.points[1][1];
+        // 9.5px past the endpoint: outside the arrow stroke hit threshold (8.5px),
+        // inside the endpoint handle radius (11px), directly over filled lockedBg.
+        const clickX = endHandleX + 9.5;
+        const clickY = endHandleY;
+        const origEndX = liveArrow.points[1][0];
+
+        expect(
+          h.app
+            .getElementsAtPosition(clickX, clickY, {
+              includeLockedElements: true,
+            })
+            .map((el) => el.id),
+        ).toEqual([lockedBg.id]);
+
+        Keyboard.withModifierKeys({ shift: true }, () => {
+          mouse.downAt(clickX, clickY);
+          mouse.moveTo(clickX + 60, clickY);
+          expect(h.state.selectedLinearElement?.isDragging).toBe(true);
+          const midDragEndX = (
+            h.scene
+              .getNonDeletedElements()
+              .find(
+                (el) => el.id === arrowOverLocked.id,
+              ) as ExcalidrawArrowElement
+          ).points[1][0];
+          expect(midDragEndX).toBeGreaterThan(origEndX + 20);
+
+          // Mid-drag Undo MUST be blocked
+          Keyboard.undo();
+          expect(
+            (
+              h.scene
+                .getNonDeletedElements()
+                .find(
+                  (el) => el.id === arrowOverLocked.id,
+                ) as ExcalidrawArrowElement
+            ).points[1][0],
+          ).toBe(midDragEndX);
+
+          mouse.upAt(clickX + 60, clickY);
+        });
+
+        // After pointerup over locked element, isDragging MUST be cleared (never permanently stuck!)
+        expect(h.state.selectedLinearElement?.isDragging ?? false).toBe(false);
+        Keyboard.undo();
+        expect(
+          (
+            h.scene
+              .getNonDeletedElements()
+              .find(
+                (el) => el.id === arrowOverLocked.id,
+              ) as ExcalidrawArrowElement
+          ).points[1][0],
+        ).toBeCloseTo(origEndX, 4);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
+
+    it("clears eraserTrail.hasCurrentTrail on pointercancel before any pointermove/pointerup so Undo/Redo never locks up", async () => {
+      mockBoundingClientRect({
+        width: 800,
+        height: 600,
+        x: 0,
+        left: 0,
+        y: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+      });
+
+      try {
+        await render(
+          React.createElement(Excalidraw, {
+            handleKeyboardGlobally: true,
+          }),
+        );
+
+        const canvas = GlobalTestState.interactiveCanvas;
+        const ownerWindow = canvas.ownerDocument.defaultView!;
+        const { h } = ownerWindow;
+
+        await waitFor(() => {
+          expect(h.state.width).toBe(800);
+          expect(h.state.height).toBe(600);
+        });
+
+        // Create a rect via API + history commit without moving/releasing pointer on canvas
+        const rect = UI.createElement("rectangle", {
+          x: 100,
+          y: 100,
+          width: 80,
+          height: 60,
+        });
+        expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(1);
+
+        // Simulate fresh session where lastPointerUpEvent & lastPointerMoveEvent are null
+        const appInternal = h.app as unknown as {
+          lastPointerUpEvent: PointerEvent | null;
+          lastPointerMoveEvent: PointerEvent | null;
+        };
+        appInternal.lastPointerUpEvent = null;
+        appInternal.lastPointerMoveEvent = null;
+
+        act(() => {
+          h.app.setActiveTool({ type: "eraser" });
+        });
+
+        // pointerdown starts eraserTrail; immediate pointercancel (no pointermove/pointerup)
+        act(() => {
+          canvas.dispatchEvent(
+            new ownerWindow.PointerEvent("pointerdown", {
+              bubbles: true,
+              cancelable: true,
+              clientX: 40,
+              clientY: 40,
+              pointerId: 1,
+              pointerType: "mouse",
+              buttons: 1,
+            }),
+          );
+        });
+        expect(h.app.eraserTrail.hasCurrentTrail).toBe(true);
+
+        // Mid-eraser Undo MUST be blocked
+        Keyboard.undo();
+        expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(1);
+
+        act(() => {
+          canvas.dispatchEvent(
+            new ownerWindow.PointerEvent("pointercancel", {
+              bubbles: true,
+              cancelable: true,
+              clientX: 40,
+              clientY: 40,
+              pointerId: 1,
+              pointerType: "mouse",
+            }),
+          );
+        });
+
+        // eraserTrail MUST be cleared even though pointerEnd was null -> Undo works!
+        // (First undo reverts the eraser tool's deselection of rect; second undo reverts rect creation.)
+        expect(h.app.eraserTrail.hasCurrentTrail).toBe(false);
+        Keyboard.undo();
+        if (
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id)
+            .length === 1
+        ) {
+          expect(h.state.selectedElementIds[rect.id]).toBe(true);
+          Keyboard.undo();
+        }
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(0);
+        Keyboard.redo();
+        expect(
+          h.elements.filter((el) => !el.isDeleted && el.id === rect.id),
+        ).toHaveLength(1);
+      } finally {
+        restoreOriginalGetBoundingClientRect();
+      }
+    });
   });
 });
