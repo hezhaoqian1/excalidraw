@@ -73,7 +73,10 @@ import {
 import { getContainingFrame } from "./frame";
 import { getCornerRadius } from "./utils";
 
-import { ShapeCache } from "./shape";
+import {
+  ShapeCache,
+  doesElementShapeDependOnCanvasBackgroundColor,
+} from "./shape";
 import {
   getStickyNoteFooter,
   getStickyNotePathCommands,
@@ -209,6 +212,7 @@ export interface ExcalidrawElementWithCanvas {
   element: ExcalidrawElement | ExcalidrawTextElement;
   canvas: HTMLCanvasElement;
   theme: AppState["theme"];
+  canvasBackgroundColor: StaticCanvasRenderConfig["canvasBackgroundColor"];
   scale: number;
   /** backing-store scale the bitmap was rasterized at, see StaticCanvasRenderConfig["scale"] */
   deviceScale: number;
@@ -331,6 +335,7 @@ const generateElementCanvas = (
     element,
     canvas,
     theme: appState.theme,
+    canvasBackgroundColor: renderConfig.canvasBackgroundColor,
     scale,
     deviceScale: renderConfig.scale,
     environment,
@@ -740,11 +745,17 @@ const generateElementWithCanvas = (
     prevElementWithCanvas &&
     prevElementWithCanvas.zoomValue !== zoom.value &&
     !appState?.shouldCacheIgnoreZoom;
+  const shouldRegenerateBecauseBackground =
+    prevElementWithCanvas &&
+    doesElementShapeDependOnCanvasBackgroundColor(element) &&
+    prevElementWithCanvas.canvasBackgroundColor !==
+      renderConfig.canvasBackgroundColor;
   const imageCrop = isImageElement(element) ? element.crop : null;
 
   if (
     !prevElementWithCanvas ||
     shouldRegenerateBecauseZoom ||
+    shouldRegenerateBecauseBackground ||
     prevElementWithCanvas.theme !== appState.theme ||
     prevElementWithCanvas.deviceScale !== renderConfig.scale ||
     prevElementWithCanvas.environment !== renderEnvironment ||

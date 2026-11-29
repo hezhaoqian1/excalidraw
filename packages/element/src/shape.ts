@@ -84,11 +84,34 @@ import type {
 import type { Drawable, Options } from "roughjs/bin/core";
 import type { Point as RoughPoint } from "roughjs/bin/geometry";
 
+const isOutlineArrowhead = (arrowhead: Arrowhead | null | undefined): boolean =>
+  arrowhead === "circle_outline" ||
+  arrowhead === "triangle_outline" ||
+  arrowhead === "diamond_outline" ||
+  arrowhead === "cardinality_zero_or_one" ||
+  arrowhead === "cardinality_zero_or_many";
+
+/**
+ * Returns true iff the element's cached rough shape and bitmap depend on
+ * `canvasBackgroundColor` (currently outline/cardinality-zero arrowheads that
+ * mask the arrow shaft with the canvas background fill).
+ */
+export const doesElementShapeDependOnCanvasBackgroundColor = (
+  element: ExcalidrawElement,
+): boolean =>
+  element.type === "arrow" &&
+  (isOutlineArrowhead(element.startArrowhead) ||
+    isOutlineArrowhead(element.endArrowhead));
+
 export class ShapeCache {
   private static rg = new RoughGenerator();
   private static cache = new WeakMap<
     ExcalidrawElement,
-    { shape: ElementShape; theme: AppState["theme"] }
+    {
+      shape: ElementShape;
+      theme: AppState["theme"];
+      canvasBackgroundColor: AppState["viewBackgroundColor"];
+    }
   >();
 
   /**
@@ -98,9 +121,16 @@ export class ShapeCache {
   public static get = <T extends ExcalidrawElement>(
     element: T,
     theme: AppState["theme"] | null,
+    canvasBackgroundColor: AppState["viewBackgroundColor"] | null = null,
   ) => {
     const cached = ShapeCache.cache.get(element);
-    if (cached && (theme === null || cached.theme === theme)) {
+    if (
+      cached &&
+      (theme === null || cached.theme === theme) &&
+      (canvasBackgroundColor === null ||
+        !doesElementShapeDependOnCanvasBackgroundColor(element) ||
+        cached.canvasBackgroundColor === canvasBackgroundColor)
+    ) {
       return cached.shape as T["type"] extends keyof ElementShapes
         ? ElementShapes[T["type"]] | undefined
         : ElementShape | undefined;
@@ -135,7 +165,11 @@ export class ShapeCache {
     // when exporting, always regenerated to guarantee the latest shape
     const cachedShape = renderConfig?.isExporting
       ? undefined
-      : ShapeCache.get(element, renderConfig ? renderConfig.theme : null);
+      : ShapeCache.get(
+          element,
+          renderConfig ? renderConfig.theme : null,
+          renderConfig ? renderConfig.canvasBackgroundColor : null,
+        );
 
     // `null` indicates no rc shape applicable for this element type,
     // but it's considered a valid cache value (= do not regenerate)
@@ -143,14 +177,20 @@ export class ShapeCache {
       return cachedShape;
     }
 
-    elementWithCanvasCache.delete(element);
+    if (!renderConfig?.isExporting) {
+      elementWithCanvasCache.delete(element);
+    }
+
+    const effectiveCanvasBackgroundColor = renderConfig
+      ? renderConfig.canvasBackgroundColor
+      : COLOR_PALETTE.white;
 
     const shape = _generateElementShape(
       element,
       ShapeCache.rg,
       renderConfig || {
         isExporting: false,
-        canvasBackgroundColor: COLOR_PALETTE.white,
+        canvasBackgroundColor: effectiveCanvasBackgroundColor,
         embedsValidationStatus: null,
         theme: THEME.LIGHT,
       },
@@ -162,6 +202,7 @@ export class ShapeCache {
       ShapeCache.cache.set(element, {
         shape,
         theme: renderConfig?.theme || THEME.LIGHT,
+        canvasBackgroundColor: effectiveCanvasBackgroundColor,
       });
     }
 

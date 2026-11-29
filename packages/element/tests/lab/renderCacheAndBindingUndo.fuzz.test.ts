@@ -1806,6 +1806,247 @@ describe("Round 4: Render Cache, Binding Undo/Redo Symmetry & Analytical Collisi
         expect(unboundRender.rectCalls).toHaveLength(0);
       }
     });
+
+    it("invalidates ShapeCache and elementWithCanvasCache on canvasBackgroundColor changes/undo only for outline & cardinality-zero arrowheads (matching export)", () => {
+      ShapeCache.destroy();
+      const env = getRenderEnvironment();
+      const sceneCanvas = env.createCanvas();
+      sceneCanvas.width = 1000;
+      sceneCanvas.height = 800;
+      const ctx = sceneCanvas.getContext("2d")!;
+      const rc = rough.canvas(sceneCanvas);
+
+      const outlineArrowheads = [
+        "circle_outline",
+        "triangle_outline",
+        "diamond_outline",
+        "cardinality_zero_or_one",
+        "cardinality_zero_or_many",
+      ] as const;
+
+      const makeArrow = (
+        id: string,
+        startArrowhead: ExcalidrawArrowElement["startArrowhead"],
+        endArrowhead: ExcalidrawArrowElement["endArrowhead"],
+        y: number,
+      ) => {
+        const arrow = newArrowElement({
+          type: "arrow",
+          x: 50,
+          y,
+          width: 140,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+          startArrowhead,
+          endArrowhead,
+          elbowed: false,
+          seed: 950 + y,
+          version: 1,
+          versionNonce: 950 + y,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = id;
+        return arrow;
+      };
+
+      const endOutlineArrows = outlineArrowheads.map((head, idx) =>
+        makeArrow(`end-${head}`, null, head, 60 + idx * 40),
+      );
+      const startOutlineArrow = makeArrow(
+        "start-circle-outline",
+        "circle_outline",
+        null,
+        300,
+      );
+      const solidArrow = makeArrow("solid-arrow", "circle", "arrow", 360);
+      const plainRect = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 420,
+        width: 120,
+        height: 60,
+        seed: 999,
+        version: 1,
+        versionNonce: 999,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      plainRect.id = "plain-rect-bg-invariant";
+
+      const allElements = [
+        ...endOutlineArrows,
+        startOutlineArrow,
+        solidArrow,
+        plainRect,
+      ];
+      const scene = new Scene(syncInvalidIndices(allElements));
+      const allMap = scene.getNonDeletedElementsMap();
+      const renderableMap = toBrandedType<RenderableElementsMap>(
+        new Map(allMap),
+      );
+
+      const getArrowheadFills = (
+        shapes: readonly { options?: { fill?: string } }[],
+      ) =>
+        shapes
+          .slice(1)
+          .map((s) => s.options?.fill)
+          .filter((f): f is string => Boolean(f));
+
+      const renderAll = (
+        canvasBackgroundColor: string,
+        theme: StaticCanvasAppState["theme"] = THEME.LIGHT,
+      ) => {
+        const appState: StaticCanvasAppState = {
+          ...createStaticRenderAppState(),
+          theme,
+          viewBackgroundColor: canvasBackgroundColor,
+        };
+        const renderConfig: StaticCanvasRenderConfig = {
+          ...createStaticRenderConfig(),
+          theme,
+          canvasBackgroundColor,
+          renderEnvironment: env,
+        };
+        for (const el of allElements) {
+          renderElement(
+            el,
+            renderableMap,
+            allMap,
+            rc,
+            ctx,
+            renderConfig,
+            appState,
+          );
+        }
+        return renderConfig;
+      };
+
+      // 1. Pre-warming geometry with renderConfig=null (defaults to #ffffff) MUST NOT
+      //    poison subsequent live canvas rendering on a #123456 background.
+      for (const arrow of [...endOutlineArrows, startOutlineArrow]) {
+        ShapeCache.generateElementShape(arrow, null);
+      }
+
+      const cfgA = renderAll("#123456");
+
+      for (const arrow of [...endOutlineArrows, startOutlineArrow]) {
+        const liveShapes = ShapeCache.get(arrow, THEME.LIGHT, "#123456");
+        const liveCanvas = elementWithCanvasCache.get(arrow);
+        expect(liveShapes).toBeDefined();
+        expect(liveCanvas).toBeDefined();
+        const exportShapes = ShapeCache.generateElementShape(arrow, {
+          ...cfgA,
+          isExporting: true,
+        });
+        expect(getArrowheadFills(liveShapes!)).toEqual(
+          getArrowheadFills(exportShapes),
+        );
+        expect(getArrowheadFills(liveShapes!)).toContain("#123456");
+
+        // Exporting (isExporting: true) & geometry lookup (renderConfig: null)
+        // MUST preserve both ShapeCache and elementWithCanvasCache for live canvas!
+        expect(ShapeCache.get(arrow, null)).toBe(liveShapes);
+        expect(ShapeCache.generateElementShape(arrow, null)).toBe(liveShapes);
+        expect(elementWithCanvasCache.get(arrow)).toBe(liveCanvas);
+        expect(elementWithCanvasCache.get(arrow)?.canvasBackgroundColor).toBe(
+          "#123456",
+        );
+      }
+
+      const solidCanvasBefore = elementWithCanvasCache.get(solidArrow);
+      const solidShapeBefore = ShapeCache.get(
+        solidArrow,
+        THEME.LIGHT,
+        "#123456",
+      );
+      const rectCanvasBefore = elementWithCanvasCache.get(plainRect);
+      const rectShapeBefore = ShapeCache.get(plainRect, THEME.LIGHT, "#123456");
+      const outlineCanvasesA = new Map(
+        [...endOutlineArrows, startOutlineArrow].map((el) => [
+          el.id,
+          elementWithCanvasCache.get(el),
+        ]),
+      );
+
+      // 2. Change canvasBackgroundColor to #ffe8cc -> outline arrowheads MUST regenerate
+      //    both ShapeCache & elementWithCanvasCache; solid arrow & rect MUST reuse caches!
+      const cfgB = renderAll("#ffe8cc");
+
+      for (const arrow of [...endOutlineArrows, startOutlineArrow]) {
+        const cachedCanvasB = elementWithCanvasCache.get(arrow);
+        expect(cachedCanvasB).toBeDefined();
+        expect(cachedCanvasB).not.toBe(outlineCanvasesA.get(arrow.id));
+        expect(cachedCanvasB!.canvasBackgroundColor).toBe("#ffe8cc");
+
+        const liveShapesB = ShapeCache.get(arrow, THEME.LIGHT, "#ffe8cc");
+        expect(liveShapesB).toBeDefined();
+        const exportShapesB = ShapeCache.generateElementShape(arrow, {
+          ...cfgB,
+          isExporting: true,
+        });
+        expect(getArrowheadFills(liveShapesB!)).toEqual(
+          getArrowheadFills(exportShapesB),
+        );
+        expect(getArrowheadFills(liveShapesB!)).toContain("#ffe8cc");
+      }
+
+      expect(elementWithCanvasCache.get(solidArrow)).toBe(solidCanvasBefore);
+      expect(ShapeCache.get(solidArrow, THEME.LIGHT, "#ffe8cc")).toBe(
+        solidShapeBefore,
+      );
+      expect(elementWithCanvasCache.get(plainRect)).toBe(rectCanvasBefore);
+      expect(ShapeCache.get(plainRect, THEME.LIGHT, "#ffe8cc")).toBe(
+        rectShapeBefore,
+      );
+
+      // 3. Undo viewBackgroundColor back to #123456 -> live canvas & export MUST re-align
+      renderAll("#123456");
+      for (const arrow of [...endOutlineArrows, startOutlineArrow]) {
+        const liveShapesUndo = ShapeCache.get(arrow, THEME.LIGHT, "#123456");
+        expect(liveShapesUndo).toBeDefined();
+        expect(getArrowheadFills(liveShapesUndo!)).toContain("#123456");
+        expect(elementWithCanvasCache.get(arrow)?.canvasBackgroundColor).toBe(
+          "#123456",
+        );
+      }
+
+      // 4. Dark mode background color change also invalidates outline arrowheads cleanly
+      const cfgDark1 = renderAll("#ffffff", THEME.DARK);
+      const darkShape1 = ShapeCache.get(
+        endOutlineArrows[0],
+        THEME.DARK,
+        "#ffffff",
+      );
+      const darkCanvas1 = elementWithCanvasCache.get(endOutlineArrows[0]);
+      const cfgDark2 = renderAll("#ffe8cc", THEME.DARK);
+      const darkShape2 = ShapeCache.get(
+        endOutlineArrows[0],
+        THEME.DARK,
+        "#ffe8cc",
+      );
+      const darkCanvas2 = elementWithCanvasCache.get(endOutlineArrows[0]);
+
+      expect(darkShape2).not.toBe(darkShape1);
+      expect(darkCanvas2).not.toBe(darkCanvas1);
+      expect(getArrowheadFills(darkShape1!)).toEqual(
+        getArrowheadFills(
+          ShapeCache.generateElementShape(endOutlineArrows[0], {
+            ...cfgDark1,
+            isExporting: true,
+          }),
+        ),
+      );
+      expect(getArrowheadFills(darkShape2!)).toEqual(
+        getArrowheadFills(
+          ShapeCache.generateElementShape(endOutlineArrows[0], {
+            ...cfgDark2,
+            isExporting: true,
+          }),
+        ),
+      );
+
+      ShapeCache.destroy();
+    });
   });
 
   describe("3. isPointInElement Analytical Fast-Path Fuzz Oracle (collision.ts)", () => {
