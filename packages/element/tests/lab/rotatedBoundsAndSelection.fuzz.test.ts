@@ -9,6 +9,7 @@ import type { Mutable } from "@excalidraw/common/utility-types";
 import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import { Scene } from "../../src/Scene";
+import { updateBoundArrow } from "../../src/binding";
 import {
   elementCenterPoint,
   elementsOverlappingBBox,
@@ -25,11 +26,14 @@ import { mutateElement } from "../../src/mutateElement";
 import {
   newArrowElement,
   newElement,
+  newFrameElement,
   newLinearElement,
   newTextElement,
 } from "../../src/newElement";
+import { getRenderEnvironment } from "../../src/renderEnvironment";
 import { transformElements } from "../../src/resizeElements";
 import { ShapeCache } from "../../src/shape";
+import { isArrowElement } from "../../src/typeChecks";
 
 import type { Drawable, Op } from "roughjs/bin/core";
 
@@ -38,9 +42,12 @@ import type {
   ElementsMap,
   ExcalidrawArrowElement,
   ExcalidrawDiamondElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawEllipseElement,
+  ExcalidrawFrameElement,
   ExcalidrawLinearElement,
   ExcalidrawRectangleElement,
+  ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
   FontFamilyValues,
   NonDeleted,
@@ -1244,6 +1251,602 @@ describe("PR-1B: Rotated Bounds, Selection, Arrowheads & mutateElement Fuzz Suit
 
       mutateElement(rect, elementsMap, { frameId: "frame-meta-1" });
       expect(ShapeCache.get(rect, null)).toBe(cachedRectShape);
+    });
+  });
+
+  describe("rotateMultipleElements 2-pass bound-arrow routing & batched triggerUpdate contract", () => {
+    const createOriginalElementsMap = (scene: Scene) =>
+      new Map(
+        scene.getNonDeletedElements().map((el) => [
+          el.id,
+          {
+            ...el,
+            ...(isArrowElement(el)
+              ? {
+                  points: el.points.map((pt) =>
+                    pointFrom<LocalPoint>(pt[0], pt[1]),
+                  ),
+                }
+              : {}),
+          },
+        ]),
+      );
+
+    it("keeps selected elbow arrows attached identically across all z-orderings and unbinds unselected targets before routing", () => {
+      const env = getRenderEnvironment();
+
+      const runWithOrder = (order: readonly ("elbow" | "boxA" | "boxB")[]) => {
+        const boxA = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 100,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "rot-sel-elbow", type: "arrow" }],
+          seed: 5101,
+          version: 1,
+          versionNonce: 5101,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxA.id = "rot-sel-box-a";
+
+        const boxB = newElement({
+          type: "rectangle",
+          x: 320,
+          y: 100,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "rot-sel-elbow", type: "arrow" }],
+          seed: 5102,
+          version: 1,
+          versionNonce: 5102,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxB.id = "rot-sel-box-b";
+
+        const elbow = newArrowElement({
+          type: "arrow",
+          x: 100,
+          y: 140,
+          width: 220,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+          boundElements: [{ id: "rot-sel-elbow-label", type: "text" }],
+          elbowed: true,
+          seed: 5103,
+          version: 1,
+          versionNonce: 5103,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+        elbow.id = "rot-sel-elbow";
+        elbow.startBinding = {
+          elementId: boxA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        elbow.endBinding = {
+          elementId: boxB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const elbowLabel = newTextElement({
+          x: 180,
+          y: 130,
+          text: "SelectedElbowLabel",
+          originalText: "SelectedElbowLabel",
+          containerId: elbow.id,
+          seed: 5104,
+          version: 1,
+          versionNonce: 5104,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        elbowLabel.id = "rot-sel-elbow-label";
+
+        const byKey = { elbow, boxA, boxB };
+        const selected = order.map((k) => byKey[k]);
+        const scene = new Scene(syncInvalidIndices([...selected, elbowLabel]));
+        const origMap = createOriginalElementsMap(scene);
+        const [minX, minY, maxX, maxY] = getCommonBounds(selected, origMap);
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        const targetAngle = Math.PI / 2;
+        const pointerX = cx + Math.sin(targetAngle) * 200;
+        const pointerY = cy - Math.cos(targetAngle) * 200;
+
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+        transformElements(
+          origMap,
+          "rotation",
+          selected,
+          scene,
+          false,
+          false,
+          false,
+          pointerX,
+          pointerY,
+          cx,
+          cy,
+          env,
+        );
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+
+        const map = scene.getNonDeletedElementsMap();
+        const startGlobal =
+          LinearElementEditor.getPointAtIndexGlobalCoordinates(elbow, 0, map);
+        const endGlobal = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          elbow,
+          -1,
+          map,
+        );
+        const [ax1, ay1, ax2, ay2] = getElementBounds(boxA, map);
+        const [bx1, by1, bx2, by2] = getElementBounds(boxB, map);
+
+        // Both endpoints must stay attached near rotated boxA & boxB (not left at old y=140!)
+        expect(elbow.angle).toBe(0);
+        expect(startGlobal[0]).toBeGreaterThanOrEqual(ax1 - 20);
+        expect(startGlobal[0]).toBeLessThanOrEqual(ax2 + 20);
+        expect(startGlobal[1]).toBeGreaterThanOrEqual(ay1 - 20);
+        expect(startGlobal[1]).toBeLessThanOrEqual(ay2 + 20);
+        expect(endGlobal[0]).toBeGreaterThanOrEqual(bx1 - 20);
+        expect(endGlobal[0]).toBeLessThanOrEqual(bx2 + 20);
+        expect(endGlobal[1]).toBeGreaterThanOrEqual(by1 - 20);
+        expect(endGlobal[1]).toBeLessThanOrEqual(by2 + 20);
+
+        return {
+          x: elbow.x,
+          y: elbow.y,
+          points: elbow.points.map((p) => [p[0], p[1]]),
+          boxA: [boxA.x, boxA.y, boxA.angle],
+          boxB: [boxB.x, boxB.y, boxB.angle],
+        };
+      };
+
+      const orderElbowFirst = runWithOrder(["elbow", "boxA", "boxB"]);
+      const orderElbowMiddle = runWithOrder(["boxA", "elbow", "boxB"]);
+      const orderElbowLast = runWithOrder(["boxA", "boxB", "elbow"]);
+
+      expect(orderElbowFirst).toEqual(orderElbowLast);
+      expect(orderElbowMiddle).toEqual(orderElbowLast);
+
+      // Selected elbow arrow bound to boxA (selected) & boxC (UNSELECTED):
+      // Pass 1 must unbind boxC & rotate boxA before Pass 2 routes the elbow arrow.
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 100,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "rot-half-elbow", type: "arrow" }],
+        seed: 5111,
+        version: 1,
+        versionNonce: 5111,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxA.id = "rot-half-box-a";
+
+      const boxC = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 100,
+        width: 100,
+        height: 80,
+        boundElements: [{ id: "rot-half-elbow", type: "arrow" }],
+        seed: 5112,
+        version: 1,
+        versionNonce: 5112,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxC.id = "rot-half-box-c";
+
+      const halfElbow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 140,
+        width: 220,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+        elbowed: true,
+        seed: 5113,
+        version: 1,
+        versionNonce: 5113,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      halfElbow.id = "rot-half-elbow";
+      halfElbow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      halfElbow.endBinding = {
+        elementId: boxC.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const halfScene = new Scene(syncInvalidIndices([halfElbow, boxA, boxC]));
+      const halfOrig = createOriginalElementsMap(halfScene);
+      const halfTriggerSpy = vi.spyOn(halfScene, "triggerUpdate");
+      transformElements(
+        halfOrig,
+        "rotation",
+        [halfElbow, boxA],
+        halfScene,
+        false,
+        false,
+        false,
+        360,
+        140,
+        160,
+        140,
+        env,
+      );
+
+      expect(halfTriggerSpy).toHaveBeenCalledTimes(1);
+      expect(halfElbow.startBinding?.elementId).toBe(boxA.id);
+      expect(halfElbow.endBinding).toBeNull();
+      expect(boxC.boundElements).toEqual([]);
+      const halfMap = halfScene.getNonDeletedElementsMap();
+      const halfStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        halfElbow,
+        0,
+        halfMap,
+      );
+      const [hax1, hay1, hax2, hay2] = getElementBounds(boxA, halfMap);
+      expect(halfStart[0]).toBeGreaterThanOrEqual(hax1 - 20);
+      expect(halfStart[0]).toBeLessThanOrEqual(hax2 + 20);
+      expect(halfStart[1]).toBeGreaterThanOrEqual(hay1 - 20);
+      expect(halfStart[1]).toBeLessThanOrEqual(hay2 + 20);
+    });
+
+    it("batches multi-select rotation into a single scene.triggerUpdate(), deduplicates unselected shared bound arrows, exposes zero torn observer state, and matches 2-pass oracle", () => {
+      const env = getRenderEnvironment();
+
+      const buildFixture = () => {
+        const boxA = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 100,
+          width: 100,
+          height: 80,
+          boundElements: [
+            { id: "rot-box-a-label", type: "text" },
+            { id: "rot-shared-simple", type: "arrow" },
+            { id: "rot-shared-elbow", type: "arrow" },
+          ],
+          seed: 5201,
+          version: 1,
+          versionNonce: 5201,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxA.id = "rot-box-a";
+
+        const boxALabel = newTextElement({
+          x: 20,
+          y: 128,
+          text: "Node A",
+          originalText: "Node A",
+          containerId: boxA.id,
+          seed: 5202,
+          version: 1,
+          versionNonce: 5202,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        boxALabel.id = "rot-box-a-label";
+
+        const boxB = newElement({
+          type: "rectangle",
+          x: 300,
+          y: 260,
+          width: 100,
+          height: 80,
+          boundElements: [
+            { id: "rot-shared-simple", type: "arrow" },
+            { id: "rot-shared-elbow", type: "arrow" },
+          ],
+          seed: 5203,
+          version: 1,
+          versionNonce: 5203,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxB.id = "rot-box-b";
+
+        const outsideAnchor = newElement({
+          type: "rectangle",
+          x: 640,
+          y: 120,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "rot-unbound-arrow", type: "arrow" }],
+          seed: 5204,
+          version: 1,
+          versionNonce: 5204,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        outsideAnchor.id = "rot-outside-anchor";
+
+        const sharedSimple = newArrowElement({
+          type: "arrow",
+          x: 100,
+          y: 140,
+          width: 200,
+          height: 160,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(200, 160),
+          ],
+          boundElements: [{ id: "rot-shared-simple-label", type: "text" }],
+          elbowed: false,
+          seed: 5205,
+          version: 1,
+          versionNonce: 5205,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        sharedSimple.id = "rot-shared-simple";
+        sharedSimple.startBinding = {
+          elementId: boxA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        sharedSimple.endBinding = {
+          elementId: boxB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const sharedSimpleLabel = newTextElement({
+          x: 180,
+          y: 210,
+          text: "SharedLink",
+          originalText: "SharedLink",
+          containerId: sharedSimple.id,
+          seed: 5206,
+          version: 1,
+          versionNonce: 5206,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        sharedSimpleLabel.id = "rot-shared-simple-label";
+
+        const sharedElbow = newArrowElement({
+          type: "arrow",
+          x: 100,
+          y: 140,
+          width: 200,
+          height: 160,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(90, 0),
+            pointFrom<LocalPoint>(90, 160),
+            pointFrom<LocalPoint>(200, 160),
+          ],
+          fixedSegments: [
+            {
+              index: 2,
+              start: pointFrom<LocalPoint>(90, 0),
+              end: pointFrom<LocalPoint>(90, 160),
+            },
+          ],
+          elbowed: true,
+          seed: 5207,
+          version: 1,
+          versionNonce: 5207,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+        sharedElbow.id = "rot-shared-elbow";
+        sharedElbow.startBinding = {
+          elementId: boxA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        sharedElbow.endBinding = {
+          elementId: boxB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const unboundArrow = newArrowElement({
+          type: "arrow",
+          x: 420,
+          y: 160,
+          width: 220,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+          elbowed: false,
+          seed: 5208,
+          version: 1,
+          versionNonce: 5208,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        unboundArrow.id = "rot-unbound-arrow";
+        unboundArrow.endBinding = {
+          elementId: outsideAnchor.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const scene = new Scene(
+          syncInvalidIndices([
+            boxA,
+            boxALabel,
+            boxB,
+            outsideAnchor,
+            sharedSimple,
+            sharedSimpleLabel,
+            sharedElbow,
+            unboundArrow,
+          ]),
+        );
+        return {
+          scene,
+          boxA,
+          boxALabel,
+          boxB,
+          outsideAnchor,
+          sharedSimple,
+          sharedSimpleLabel,
+          sharedElbow,
+          unboundArrow,
+        };
+      };
+
+      const snapshot = (scene: Scene) =>
+        scene.getNonDeletedElements().map((el) => ({
+          id: el.id,
+          x: el.x,
+          y: el.y,
+          angle: el.angle,
+          width: el.width,
+          height: el.height,
+          points: isArrowElement(el)
+            ? el.points.map((pt) => [pt[0], pt[1]])
+            : null,
+          startBinding: isArrowElement(el) ? el.startBinding : null,
+          endBinding: isArrowElement(el) ? el.endBinding : null,
+          boundElements: el.boundElements
+            ? el.boundElements.map((b) => ({ id: b.id, type: b.type }))
+            : null,
+        }));
+
+      const batched = buildFixture();
+      const oracle = buildFixture();
+      const origBatched = createOriginalElementsMap(batched.scene);
+      const selectedBatched = [
+        batched.boxA,
+        batched.boxB,
+        batched.unboundArrow,
+      ];
+      const [minX, minY, maxX, maxY] = getCommonBounds(
+        selectedBatched,
+        origBatched,
+      );
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const targetAngle = Math.PI / 2;
+      const pointerX = cx + Math.sin(targetAngle) * 200;
+      const pointerY = cy - Math.cos(targetAngle) * 200;
+
+      const prevNonce = batched.scene.getSceneNonce();
+      const simplePrevVersion = batched.sharedSimple.version;
+      const elbowPrevVersion = batched.sharedElbow.version;
+
+      const triggerSpy = vi.spyOn(batched.scene, "triggerUpdate");
+      const observerSnapshots: ReturnType<typeof snapshot>[] = [];
+      const unsubscribe = batched.scene.onUpdate(() => {
+        observerSnapshots.push(snapshot(batched.scene));
+      });
+
+      try {
+        transformElements(
+          origBatched,
+          "rotation",
+          selectedBatched,
+          batched.scene,
+          false,
+          false,
+          false,
+          pointerX,
+          pointerY,
+          cx,
+          cy,
+          env,
+        );
+      } finally {
+        unsubscribe();
+      }
+
+      // Single batched triggerUpdate + atomic observer snapshot
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      expect(observerSnapshots).toHaveLength(1);
+      expect(batched.scene.getSceneNonce()).not.toBe(prevNonce);
+      const finalSnapshot = snapshot(batched.scene);
+      expect(observerSnapshots[0]).toEqual(finalSnapshot);
+
+      // Unselected shared arrows updated ONCE (deduplicated across boxA & boxB)
+      expect(batched.sharedSimple.version).toBe(simplePrevVersion + 1);
+      expect(batched.sharedElbow.version).toBe(elbowPrevVersion + 1);
+      expect(batched.unboundArrow.endBinding).toBeNull();
+      expect(batched.outsideAnchor.boundElements).toEqual([]);
+
+      // Oracle: rotate boxA, boxB, boxALabel, unboundArrow to exact same angles/coords,
+      // then update sharedSimple & sharedElbow ONCE against FINAL rotated boxA & boxB.
+      oracle.scene.mutateElement(oracle.boxA, {
+        x: batched.boxA.x,
+        y: batched.boxA.y,
+        angle: batched.boxA.angle,
+      });
+      oracle.scene.mutateElement(oracle.boxALabel, {
+        x: batched.boxALabel.x,
+        y: batched.boxALabel.y,
+        angle: batched.boxALabel.angle,
+      });
+      oracle.scene.mutateElement(oracle.boxB, {
+        x: batched.boxB.x,
+        y: batched.boxB.y,
+        angle: batched.boxB.angle,
+      });
+      oracle.scene.mutateElement(oracle.unboundArrow, {
+        x: batched.unboundArrow.x,
+        y: batched.unboundArrow.y,
+        angle: batched.unboundArrow.angle,
+        endBinding: null,
+      });
+      oracle.scene.mutateElement(oracle.outsideAnchor, { boundElements: [] });
+
+      const oracleMap = oracle.scene.getNonDeletedElementsMap();
+      updateBoundArrow(oracle.sharedSimple, oracle.scene, oracleMap, env);
+      updateBoundArrow(oracle.sharedElbow, oracle.scene, oracleMap, env);
+
+      expect(finalSnapshot).toEqual(snapshot(oracle.scene));
+    });
+
+    it("suppresses scene.triggerUpdate() when rotating a frame-only multi-selection", () => {
+      const frame1 = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 150,
+        name: "F1",
+        seed: 5301,
+        version: 1,
+        versionNonce: 5301,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame1.id = "rot-noop-f1";
+      const frame2 = newFrameElement({
+        x: 260,
+        y: 0,
+        width: 200,
+        height: 150,
+        name: "F2",
+        seed: 5302,
+        version: 1,
+        versionNonce: 5302,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame2.id = "rot-noop-f2";
+
+      const scene = new Scene(syncInvalidIndices([frame1, frame2]));
+      const orig = createOriginalElementsMap(scene);
+      const prevNonce = scene.getSceneNonce();
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+      transformElements(
+        orig,
+        "rotation",
+        [frame1, frame2],
+        scene,
+        false,
+        false,
+        false,
+        400,
+        300,
+        230,
+        75,
+      );
+
+      expect(triggerSpy).toHaveBeenCalledTimes(0);
+      expect(scene.getSceneNonce()).toBe(prevNonce);
     });
   });
 });

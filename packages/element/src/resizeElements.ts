@@ -471,68 +471,199 @@ const rotateMultipleElements = (
     NonDeletedExcalidrawElement
   >(elements.map((element) => [element.id, element]));
 
+  const nonArrowRotatedElements: NonDeletedExcalidrawElement[] = [];
+  const selectedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
+  let didMutate = false;
+
+  // Pass 1: rotate all non-frame, non-elbow elements (and their bound text)
+  // and unbind any selected arrows whose targets are outside the selection.
   for (const element of elements) {
-    if (!isFrameLikeElement(element)) {
-      const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
-      const cx = (x1 + x2) / 2;
-      const cy = (y1 + y2) / 2;
-      const origAngle =
-        originalElements.get(element.id)?.angle ?? element.angle;
-      const [rotatedCX, rotatedCY] = pointRotateRads(
-        pointFrom(cx, cy),
-        pointFrom(centerX, centerY),
-        (centerAngle + origAngle - element.angle) as Radians,
-      );
+    if (isFrameLikeElement(element)) {
+      continue;
+    }
 
-      const updates = isElbowArrow(element)
-        ? {
-            // Needed to re-route the arrow
-            points: getArrowLocalFixedPoints(element, elementsMap),
-          }
-        : {
-            x: element.x + (rotatedCX - cx),
-            y: element.y + (rotatedCY - cy),
-            angle: normalizeRadians((centerAngle + origAngle) as Radians),
-          };
-
-      scene.mutateElement(element, updates);
-
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elements,
-        renderEnvironment,
-      });
-
-      if (isBindingElement(element)) {
-        if (element.startBinding) {
-          if (!rotatedElementsMap.has(element.startBinding.elementId)) {
-            unbindBindingElement(element, "start", scene);
-          }
-        }
-        if (element.endBinding) {
-          if (!rotatedElementsMap.has(element.endBinding.elementId)) {
-            unbindBindingElement(element, "end", scene);
-          }
+    if (isElbowArrow(element)) {
+      if (
+        element.startBinding &&
+        !rotatedElementsMap.has(element.startBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "start", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
         }
       }
+      if (
+        element.endBinding &&
+        !rotatedElementsMap.has(element.endBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "end", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
+        }
+      }
+      selectedElbowArrows.push(element);
+      continue;
+    }
 
+    const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    const origAngle = originalElements.get(element.id)?.angle ?? element.angle;
+    const [rotatedCX, rotatedCY] = pointRotateRads(
+      pointFrom(cx, cy),
+      pointFrom(centerX, centerY),
+      (centerAngle + origAngle - element.angle) as Radians,
+    );
+
+    const prevVersion = element.version;
+    scene.mutateElement(
+      element,
+      {
+        x: element.x + (rotatedCX - cx),
+        y: element.y + (rotatedCY - cy),
+        angle: normalizeRadians((centerAngle + origAngle) as Radians),
+      },
+      { informMutation: false, isDragging: false },
+    );
+    if (
+      scene.getElement(element.id) !== null &&
+      element.version !== prevVersion
+    ) {
+      didMutate = true;
+    }
+
+    if (isBindingElement(element)) {
+      if (
+        element.startBinding &&
+        !rotatedElementsMap.has(element.startBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "start", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
+        }
+      }
+      if (
+        element.endBinding &&
+        !rotatedElementsMap.has(element.endBinding.elementId)
+      ) {
+        const unboundId = unbindBindingElement(element, "end", scene, {
+          informMutation: false,
+        });
+        if (
+          unboundId !== null &&
+          (scene.getElement(element.id) !== null ||
+            scene.getElement(unboundId) !== null)
+        ) {
+          didMutate = true;
+        }
+      }
+    }
+
+    if (!isArrowElement(element)) {
       const boundText = getBoundTextElement(element, elementsMap);
-      if (boundText && !isArrowElement(element)) {
+      if (boundText) {
         const { x, y } = computeBoundTextPosition(
           element,
           boundText,
           elementsMap,
         );
+        const prevTextVersion = boundText.version;
+        scene.mutateElement(
+          boundText,
+          {
+            x,
+            y,
+            angle: normalizeRadians((centerAngle + origAngle) as Radians),
+          },
+          { informMutation: false, isDragging: false },
+        );
+        if (
+          scene.getElement(boundText.id) !== null &&
+          boundText.version !== prevTextVersion
+        ) {
+          didMutate = true;
+        }
+      }
+      nonArrowRotatedElements.push(element);
+    }
+  }
 
-        scene.mutateElement(boundText, {
-          x,
-          y,
-          angle: normalizeRadians((centerAngle + origAngle) as Radians),
-        });
+  // Pass 2: re-route selected elbow arrows and unselected bound arrows now
+  // that every rotated element has settled its final Pass 1 coordinates.
+  for (const elbowArrow of selectedElbowArrows) {
+    const prevVersion = elbowArrow.version;
+    scene.mutateElement(
+      elbowArrow,
+      {
+        // Needed to re-route the arrow against final rotated endpoints
+        points: getArrowLocalFixedPoints(elbowArrow, elementsMap),
+      },
+      { informMutation: false, isDragging: false },
+    );
+    if (
+      scene.getElement(elbowArrow.id) !== null &&
+      elbowArrow.version !== prevVersion
+    ) {
+      didMutate = true;
+    }
+
+    const boundText = getBoundTextElement(elbowArrow, elementsMap);
+    if (boundText && !boundText.isDeleted) {
+      const prevTextVersion = boundText.version;
+      handleBindTextResize(
+        elbowArrow,
+        scene,
+        false,
+        false,
+        false,
+        false,
+        renderEnvironment,
+        false,
+      );
+      if (
+        scene.getElement(boundText.id) !== null &&
+        boundText.version !== prevTextVersion
+      ) {
+        didMutate = true;
       }
     }
   }
 
-  scene.triggerUpdate();
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (const element of nonArrowRotatedElements) {
+    if (
+      updateBoundElements(element, scene, {
+        simultaneouslyUpdated: elements,
+        renderEnvironment,
+        informMutation: false,
+        updatedArrowIds,
+      })
+    ) {
+      didMutate = true;
+    }
+  }
+
+  if (didMutate) {
+    scene.triggerUpdate();
+  }
 };
 
 export const getResizeOffsetXY = (
