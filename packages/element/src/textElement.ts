@@ -56,8 +56,13 @@ export const redrawTextBoundingBox = (
   container: ExcalidrawElement | null,
   scene: Scene,
   renderEnvironment?: RenderEnvironment,
+  options?: {
+    informMutation?: boolean;
+    elementsMap?: ElementsMap;
+  },
 ) => {
-  const elementsMap = scene.getNonDeletedElementsMap();
+  const informMutation = options?.informMutation ?? true;
+  const elementsMap = options?.elementsMap ?? scene.getNonDeletedElementsMap();
 
   if (container && isStickyNoteElement(container)) {
     // the sticky fit owns both halves (label + note geometry). `textElement`
@@ -66,6 +71,7 @@ export const redrawTextBoundingBox = (
     updateStickyNoteLayout(container, scene, {
       text: textElement,
       renderEnvironment,
+      informMutation,
     });
     return;
   }
@@ -131,7 +137,11 @@ export const redrawTextBoundingBox = (
         metrics.height,
         container.type,
       );
-      scene.mutateElement(container, { height: nextHeight });
+      scene.mutateElement(
+        container,
+        { height: nextHeight },
+        { informMutation, isDragging: false, elementsMap },
+      );
       updateOriginalContainerCache(container.id, nextHeight);
     }
 
@@ -140,7 +150,11 @@ export const redrawTextBoundingBox = (
         metrics.width,
         container.type,
       );
-      scene.mutateElement(container, { width: nextWidth });
+      scene.mutateElement(
+        container,
+        { width: nextWidth },
+        { informMutation, isDragging: false, elementsMap },
+      );
     }
 
     const updatedTextElement = {
@@ -158,7 +172,11 @@ export const redrawTextBoundingBox = (
     boundTextUpdates.y = y;
   }
 
-  scene.mutateElement(textElement, boundTextUpdates);
+  scene.mutateElement(textElement, boundTextUpdates, {
+    informMutation,
+    isDragging: false,
+    elementsMap,
+  });
 };
 
 export const handleBindTextResize = (
@@ -170,6 +188,7 @@ export const handleBindTextResize = (
   flipByY = false,
   renderEnvironment?: RenderEnvironment,
   informMutation = true,
+  elementsMap?: ElementsMap,
 ) => {
   if (isStickyNoteElement(container)) {
     // resize callers pass their intents to `updateStickyNoteLayout` directly
@@ -181,13 +200,13 @@ export const handleBindTextResize = (
     });
     return;
   }
-  const elementsMap = scene.getNonDeletedElementsMap();
+  const resolvedElementsMap = elementsMap ?? scene.getNonDeletedElementsMap();
   const boundTextElementId = getBoundTextElementId(container);
   if (!boundTextElementId) {
     return;
   }
   resetOriginalContainerCache(container.id);
-  const textElement = getBoundTextElement(container, elementsMap);
+  const textElement = getBoundTextElement(container, resolvedElementsMap);
   if (textElement && textElement.text) {
     if (!container) {
       return;
@@ -248,7 +267,7 @@ export const handleBindTextResize = (
               : "top",
           ),
         },
-        { informMutation, isDragging: false },
+        { informMutation, isDragging: false, elementsMap: resolvedElementsMap },
       );
     }
 
@@ -260,7 +279,7 @@ export const handleBindTextResize = (
       scene.mutateElement(
         container,
         { width: containerWidth },
-        { informMutation, isDragging: false },
+        { informMutation, isDragging: false, elementsMap: resolvedElementsMap },
       );
     }
 
@@ -271,14 +290,14 @@ export const handleBindTextResize = (
         width: nextWidth,
         height: nextHeight,
       },
-      { informMutation, isDragging: false },
+      { informMutation, isDragging: false, elementsMap: resolvedElementsMap },
     );
 
     if (!isArrowElement(container)) {
       scene.mutateElement(
         textElement,
-        computeBoundTextPosition(container, textElement, elementsMap),
-        { informMutation, isDragging: false },
+        computeBoundTextPosition(container, textElement, resolvedElementsMap),
+        { informMutation, isDragging: false, elementsMap: resolvedElementsMap },
       );
     }
   }

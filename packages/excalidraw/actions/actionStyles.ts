@@ -6,6 +6,7 @@ import {
   KEYS,
   getLineHeight,
   arrayToMap,
+  toBrandedType,
 } from "@excalidraw/common";
 
 import { newElementWith, syncStickyNoteInk } from "@excalidraw/element";
@@ -15,6 +16,7 @@ import {
   hasBoundTextElement,
   canApplyRoundnessTypeToElement,
   getDefaultRoundnessTypeForElement,
+  isBindableElement,
   isFrameLikeElement,
   isArrowElement,
   isElbowArrow,
@@ -33,12 +35,18 @@ import {
 
 import {
   getBoundTextElement,
+  getBoundTextElementId,
   redrawTextBoundingBox,
 } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
-import type { ExcalidrawTextElement } from "@excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  ExcalidrawTextContainer,
+  ExcalidrawTextElement,
+  NonDeletedSceneElementsMap,
+} from "@excalidraw/element/types";
 
 import { paintIcon } from "../components/icons";
 
@@ -97,153 +105,341 @@ export const actionPasteStyles = register({
     const selectedElements = getSelectedElements(elements, appState, {
       includeBoundTextElement: true,
     });
-    const selectedElementIds = selectedElements.map((element) => element.id);
+    const selectedElementIdSet = new Set(
+      selectedElements.map((element) => element.id),
+    );
     const elementsMap = arrayToMap(elements);
     // whether the copied text was a sticky label is decided by the copied
     // snapshot — its container may be gone from the live scene by now
     const copiedElementsMap = arrayToMap(
       (elementsCopied as unknown[]).filter(isExcalidrawElement),
     );
-    const nextElements = relayoutStickyNotes(
-      // a restyled note and its label end up with one ink — the label's,
-      // when the copied styles carry two colors
-      syncStickyNoteInk(
-        elements.map((element) => {
-          if (selectedElementIds.includes(element.id)) {
-            let elementStylesToCopyFrom = pastedElement;
-            if (isTextElement(element) && element.containerId) {
-              elementStylesToCopyFrom = boundTextElement;
-            }
-            if (!elementStylesToCopyFrom) {
-              return element;
-            }
-            let newElement = newElementWith(element, {
-              backgroundColor: elementStylesToCopyFrom?.backgroundColor,
-              strokeWidth: elementStylesToCopyFrom?.strokeWidth,
-              strokeColor: elementStylesToCopyFrom?.strokeColor,
-              strokeStyle: elementStylesToCopyFrom?.strokeStyle,
-              fillStyle: elementStylesToCopyFrom?.fillStyle,
-              opacity: elementStylesToCopyFrom?.opacity,
-              roughness: elementStylesToCopyFrom?.roughness,
-              roundness: elementStylesToCopyFrom.roundness
-                ? canApplyRoundnessTypeToElement(
-                    elementStylesToCopyFrom.roundness.type,
-                    element,
-                  )
-                  ? elementStylesToCopyFrom.roundness
-                  : getDefaultRoundnessTypeForElement(element)
-                : null,
-            });
 
-            if (isTextElement(newElement)) {
-              const sourceText =
-                elementStylesToCopyFrom as ExcalidrawTextElement;
-              const fontSize =
-                (isTextElement(elementStylesToCopyFrom)
-                  ? getBaseFontSize(elementStylesToCopyFrom, copiedElementsMap)
-                  : sourceText.fontSize) || DEFAULT_FONT_SIZE;
-              const fontFamily = sourceText.fontFamily || DEFAULT_FONT_FAMILY;
-              let container = null;
-              const containerId = newElement.containerId;
-              if (containerId) {
-                container =
-                  selectedElements.find(
-                    (element) => element.id === containerId,
-                  ) || null;
-              }
-              const newTextElement = newElementWith(newElement, {
-                ...getBaseFontSizeUpdate(newElement, fontSize, elementsMap),
-                fontFamily,
-                textAlign: sourceText.textAlign || DEFAULT_TEXT_ALIGN,
-                lineHeight: sourceText.lineHeight || getLineHeight(fontFamily),
-              });
-              newElement = newTextElement;
+    const restyledNonStickyTextIds = new Set<ExcalidrawElement["id"]>();
+    const arrowheadsRestyledIds = new Set<ExcalidrawElement["id"]>();
 
-              if (isStickyNoteBoundText(newTextElement, elementsMap)) {
-                // the copied stroke may be transparent; a note's label never is
-                newElement = newElementWith(
-                  newTextElement,
-                  getColorUpdate(
-                    newTextElement,
-                    "strokeColor",
-                    newTextElement.strokeColor,
-                    elementsMap,
-                  ),
-                );
-              } else {
-                // sticky labels are laid out together with their (possibly
-                // also restyled) note in the post-pass below
-                redrawTextBoundingBox(
-                  newTextElement,
-                  container,
-                  app.scene,
-                  app.renderEnvironment,
-                );
-              }
-            }
-
-            if (
-              newElement.type === "arrow" &&
-              isArrowElement(elementStylesToCopyFrom)
-            ) {
-              newElement = newElementWith(newElement, {
-                startArrowhead: elementStylesToCopyFrom.startArrowhead,
-                endArrowhead: elementStylesToCopyFrom.endArrowhead,
-              });
-              if (isElbowArrow(newElement)) {
-                newElement = newElementWith(
-                  newElement,
-                  updateElbowArrowRoute(
-                    newElement,
-                    app.scene.getNonDeletedElementsMap(),
-                  ),
-                );
-              }
-            }
-
-            if (isFrameLikeElement(element)) {
-              newElement = newElementWith(newElement, {
-                roundness: null,
-                backgroundColor: "transparent",
-              });
-            }
-
-            if (isStickyNoteElement(newElement)) {
-              newElement = normalizeStickyNote(newElement);
-            }
-
-            return newElement;
-          }
+    // Pass 1: apply style properties onto cloned selected elements (without
+    // redrawing bound text or routing elbow arrows against stale scene bounds).
+    const styledElements = syncStickyNoteInk(
+      elements.map((element) => {
+        if (!selectedElementIdSet.has(element.id)) {
           return element;
-        }),
-        elementsMap,
-      ),
-      new Set(selectedElementIds),
+        }
+        let elementStylesToCopyFrom = pastedElement;
+        if (isTextElement(element) && element.containerId) {
+          elementStylesToCopyFrom = boundTextElement;
+        }
+        if (!elementStylesToCopyFrom) {
+          return element;
+        }
+        let newElement = newElementWith(element, {
+          backgroundColor: elementStylesToCopyFrom?.backgroundColor,
+          strokeWidth: elementStylesToCopyFrom?.strokeWidth,
+          strokeColor: elementStylesToCopyFrom?.strokeColor,
+          strokeStyle: elementStylesToCopyFrom?.strokeStyle,
+          fillStyle: elementStylesToCopyFrom?.fillStyle,
+          opacity: elementStylesToCopyFrom?.opacity,
+          roughness: elementStylesToCopyFrom?.roughness,
+          roundness: elementStylesToCopyFrom.roundness
+            ? canApplyRoundnessTypeToElement(
+                elementStylesToCopyFrom.roundness.type,
+                element,
+              )
+              ? elementStylesToCopyFrom.roundness
+              : getDefaultRoundnessTypeForElement(element)
+            : null,
+        });
+
+        if (isTextElement(newElement)) {
+          const sourceText = elementStylesToCopyFrom as ExcalidrawTextElement;
+          const fontSize =
+            (isTextElement(elementStylesToCopyFrom)
+              ? getBaseFontSize(elementStylesToCopyFrom, copiedElementsMap)
+              : sourceText.fontSize) || DEFAULT_FONT_SIZE;
+          const fontFamily = sourceText.fontFamily || DEFAULT_FONT_FAMILY;
+          const newTextElement = newElementWith(newElement, {
+            ...getBaseFontSizeUpdate(newElement, fontSize, elementsMap),
+            fontFamily,
+            textAlign: sourceText.textAlign || DEFAULT_TEXT_ALIGN,
+            lineHeight: sourceText.lineHeight || getLineHeight(fontFamily),
+          });
+          newElement = newTextElement;
+
+          if (isStickyNoteBoundText(newTextElement, elementsMap)) {
+            // the copied stroke may be transparent; a note's label never is
+            newElement = newElementWith(
+              newTextElement,
+              getColorUpdate(
+                newTextElement,
+                "strokeColor",
+                newTextElement.strokeColor,
+                elementsMap,
+              ),
+            );
+          } else {
+            restyledNonStickyTextIds.add(newTextElement.id);
+          }
+        }
+
+        if (
+          newElement.type === "arrow" &&
+          isArrowElement(elementStylesToCopyFrom)
+        ) {
+          newElement = newElementWith(newElement, {
+            startArrowhead: elementStylesToCopyFrom.startArrowhead,
+            endArrowhead: elementStylesToCopyFrom.endArrowhead,
+          });
+          if (isElbowArrow(newElement)) {
+            arrowheadsRestyledIds.add(newElement.id);
+          }
+        }
+
+        if (isFrameLikeElement(element)) {
+          newElement = newElementWith(newElement, {
+            roundness: null,
+            backgroundColor: "transparent",
+          });
+        }
+
+        if (isStickyNoteElement(newElement)) {
+          newElement = normalizeStickyNote(newElement);
+        }
+
+        return newElement;
+      }),
+      elementsMap,
+    );
+
+    // Pass 2: redraw non-sticky restyled text elements against cloned containers
+    // in `pass2Elements` so container growth is preserved (not discarded onto
+    // stale pre-clone scene objects).
+    const pass2Elements = [...styledElements];
+    const pass2IndexById = new Map<ExcalidrawElement["id"], number>();
+    const pass2NonDeletedElementsMap =
+      toBrandedType<NonDeletedSceneElementsMap>(new Map());
+    for (let i = 0; i < pass2Elements.length; i++) {
+      const el = pass2Elements[i];
+      pass2IndexById.set(el.id, i);
+      if (isNonDeletedElement(el)) {
+        pass2NonDeletedElementsMap.set(el.id, el);
+      }
+    }
+
+    for (const textId of restyledNonStickyTextIds) {
+      const textIdx = pass2IndexById.get(textId);
+      if (textIdx === undefined) {
+        continue;
+      }
+      const existingText = pass2Elements[textIdx];
+      if (!isTextElement(existingText) || !isNonDeletedElement(existingText)) {
+        continue;
+      }
+      let textElement = existingText;
+      if (existingText === elementsMap.get(existingText.id)) {
+        const clonedText = { ...existingText };
+        pass2Elements[textIdx] = clonedText;
+        pass2NonDeletedElementsMap.set(clonedText.id, clonedText);
+        textElement = clonedText;
+      }
+
+      let container: ExcalidrawTextContainer | null = null;
+      if (textElement.containerId) {
+        const containerIdx = pass2IndexById.get(textElement.containerId);
+        if (containerIdx !== undefined) {
+          const existingContainer = pass2Elements[containerIdx];
+          let resolvedContainer = existingContainer;
+          if (
+            existingContainer === elementsMap.get(existingContainer.id) &&
+            isNonDeletedElement(existingContainer)
+          ) {
+            const clonedContainer = { ...existingContainer };
+            pass2Elements[containerIdx] = clonedContainer;
+            pass2NonDeletedElementsMap.set(clonedContainer.id, clonedContainer);
+            resolvedContainer = clonedContainer;
+          }
+          container = resolvedContainer as ExcalidrawTextContainer;
+        }
+      }
+
+      redrawTextBoundingBox(
+        textElement,
+        container,
+        app.scene,
+        app.renderEnvironment,
+        {
+          informMutation: false,
+          elementsMap: pass2NonDeletedElementsMap,
+        },
+      );
+    }
+
+    // Pass 3: relayout sticky notes and their labels together.
+    const relaidOutElements = relayoutStickyNotes(
+      pass2Elements,
+      selectedElementIdSet,
       {
         prevElementsMap: elementsMap,
         renderEnvironment: app.renderEnvironment,
       },
     );
 
-    // a restyled note may have grown or shrunk — arrows bound to it follow
-    for (const element of nextElements) {
-      const prev = elementsMap.get(element.id);
-      if (
-        isStickyNoteElement(element) &&
-        isNonDeletedElement(element) &&
-        prev &&
-        (prev.height !== element.height ||
-          prev.x !== element.x ||
-          prev.y !== element.y)
-      ) {
-        updateBoundElements(element, app.scene, {
-          renderEnvironment: app.renderEnvironment,
-        });
+    // Pass 4: route all affected bound arrows (both unselected and co-selected,
+    // simple and elbow) against the settled post-paste geometry.
+    const finalElements = [...relaidOutElements];
+    const finalElementsById = new Map<
+      ExcalidrawElement["id"],
+      ExcalidrawElement
+    >();
+    const finalIndexById = new Map<ExcalidrawElement["id"], number>();
+    const nonDeletedFinalElementsMap =
+      toBrandedType<NonDeletedSceneElementsMap>(new Map());
+
+    for (let i = 0; i < finalElements.length; i++) {
+      const el = finalElements[i];
+      finalElementsById.set(el.id, el);
+      finalIndexById.set(el.id, i);
+      if (isNonDeletedElement(el)) {
+        nonDeletedFinalElementsMap.set(el.id, el);
       }
     }
 
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    const arrowheadReroutedIds = new Set<ExcalidrawElement["id"]>();
+
+    for (let i = 0; i < finalElements.length; i++) {
+      const element = finalElements[i];
+      const prev = elementsMap.get(element.id);
+      if (
+        !isNonDeletedElement(element) ||
+        !isBindableElement(element) ||
+        !prev ||
+        (prev.width === element.width &&
+          prev.height === element.height &&
+          prev.x === element.x &&
+          prev.y === element.y)
+      ) {
+        continue;
+      }
+
+      // Shallow-clone any untouched bound arrows AND their bound text labels
+      // before routing so live pre-action scene objects are never mutated in place.
+      for (const binding of element.boundElements ?? []) {
+        if (binding.type !== "arrow" || updatedArrowIds.has(binding.id)) {
+          continue;
+        }
+        const arrowIdx = finalIndexById.get(binding.id);
+        if (arrowIdx === undefined) {
+          continue;
+        }
+        const existingArrow = finalElements[arrowIdx];
+        if (!isNonDeletedElement(existingArrow)) {
+          continue;
+        }
+        let arrow = existingArrow;
+        if (existingArrow === elementsMap.get(existingArrow.id)) {
+          const clonedArrow = { ...existingArrow };
+          finalElements[arrowIdx] = clonedArrow;
+          finalElementsById.set(clonedArrow.id, clonedArrow);
+          nonDeletedFinalElementsMap.set(clonedArrow.id, clonedArrow);
+          arrow = clonedArrow;
+        }
+        const boundTextId = getBoundTextElementId(arrow);
+        if (boundTextId) {
+          const labelIdx = finalIndexById.get(boundTextId);
+          if (labelIdx !== undefined) {
+            const existingLabel = finalElements[labelIdx];
+            if (
+              existingLabel === elementsMap.get(existingLabel.id) &&
+              isNonDeletedElement(existingLabel)
+            ) {
+              const clonedLabel = { ...existingLabel };
+              finalElements[labelIdx] = clonedLabel;
+              finalElementsById.set(clonedLabel.id, clonedLabel);
+              nonDeletedFinalElementsMap.set(clonedLabel.id, clonedLabel);
+            }
+          }
+        }
+      }
+
+      updateBoundElements(element, app.scene, {
+        changedElements: finalElementsById,
+        updatedArrowIds,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+    }
+
+    // Re-route any co-selected elbow arrows whose arrowheads changed (and that
+    // were not already routed in the bound-target pass above) against settled bounds.
+    for (const arrowId of arrowheadsRestyledIds) {
+      if (updatedArrowIds.has(arrowId)) {
+        continue;
+      }
+      const arrowIdx = finalIndexById.get(arrowId);
+      if (arrowIdx === undefined) {
+        continue;
+      }
+      const arrow = finalElements[arrowIdx];
+      if (!isNonDeletedElement(arrow) || !isElbowArrow(arrow)) {
+        continue;
+      }
+      const routed = newElementWith(
+        arrow,
+        updateElbowArrowRoute(arrow, nonDeletedFinalElementsMap),
+      );
+      finalElements[arrowIdx] = routed;
+      finalElementsById.set(routed.id, routed);
+      nonDeletedFinalElementsMap.set(routed.id, routed);
+      updatedArrowIds.add(routed.id);
+      arrowheadReroutedIds.add(routed.id);
+    }
+
+    // Sync co-selected bound text labels (and labels on arrowhead-rerouted
+    // elbow arrows) so their wrapped dimensions and positions match settled routes.
+    for (const arrowId of updatedArrowIds) {
+      const arrowIdx = finalIndexById.get(arrowId);
+      if (arrowIdx === undefined) {
+        continue;
+      }
+      const arrow = finalElements[arrowIdx];
+      if (!isNonDeletedElement(arrow) || !isArrowElement(arrow)) {
+        continue;
+      }
+      const boundTextId = getBoundTextElementId(arrow);
+      if (
+        !boundTextId ||
+        (!selectedElementIdSet.has(boundTextId) &&
+          !arrowheadReroutedIds.has(arrowId))
+      ) {
+        continue;
+      }
+      const labelIdx = finalIndexById.get(boundTextId);
+      if (labelIdx === undefined) {
+        continue;
+      }
+      const existingLabel = finalElements[labelIdx];
+      if (
+        !isTextElement(existingLabel) ||
+        !isNonDeletedElement(existingLabel)
+      ) {
+        continue;
+      }
+      let label = existingLabel;
+      if (existingLabel === elementsMap.get(existingLabel.id)) {
+        const clonedLabel = { ...existingLabel };
+        finalElements[labelIdx] = clonedLabel;
+        finalElementsById.set(clonedLabel.id, clonedLabel);
+        nonDeletedFinalElementsMap.set(clonedLabel.id, clonedLabel);
+        label = clonedLabel;
+      }
+      redrawTextBoundingBox(label, arrow, app.scene, app.renderEnvironment, {
+        informMutation: false,
+        elementsMap: nonDeletedFinalElementsMap,
+      });
+    }
+
     return {
-      elements: nextElements,
+      elements: finalElements,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },

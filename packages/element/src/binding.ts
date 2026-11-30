@@ -1470,6 +1470,7 @@ export const updateBoundArrow = (
         !!startBindingElement &&
         startBindingElement?.id === endBindingElement?.id,
       informMutation,
+      sceneElementsMap: elementsMap,
     },
   );
 
@@ -1540,28 +1541,17 @@ const updateArrowLabel = (
   const boundText = getBoundTextElement(arrow, elementsMap);
   if (boundText && !boundText.isDeleted) {
     const prevVersion = boundText.version;
-    if (informMutation) {
-      handleBindTextResize(
-        arrow,
-        scene,
-        false,
-        false,
-        false,
-        false,
-        renderEnvironment,
-      );
-    } else {
-      handleBindTextResize(
-        arrow,
-        scene,
-        false,
-        false,
-        false,
-        false,
-        renderEnvironment,
-        false,
-      );
-    }
+    handleBindTextResize(
+      arrow,
+      scene,
+      false,
+      false,
+      false,
+      false,
+      renderEnvironment,
+      informMutation,
+      elementsMap,
+    );
     return (
       scene.getElement(boundText.id) !== null &&
       boundText.version !== prevVersion

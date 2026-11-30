@@ -31,6 +31,7 @@ import type {
   NonDeleted,
   ExcalidrawFrameLikeElement,
   ExcalidrawIframeLikeElement,
+  ElementsMap,
   ElementsMapOrArray,
   SceneElementsMap,
   NonDeletedSceneElementsMap,
@@ -449,12 +450,13 @@ export class Scene {
       isDragging: boolean;
       isBindingEnabled?: boolean;
       isMidpointSnappingEnabled?: boolean;
+      elementsMap?: ElementsMap;
     } = {
       informMutation: true,
       isDragging: false,
     },
   ) {
-    const elementsMap = this.getNonDeletedElementsMap();
+    const elementsMap = options.elementsMap ?? this.getNonDeletedElementsMap();
 
     const { version: prevVersion } = element;
     const { version: nextVersion } = mutateElement(

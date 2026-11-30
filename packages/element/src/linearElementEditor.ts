@@ -1762,6 +1762,7 @@ export class LinearElementEditor {
       isMidpointSnappingEnabled?: boolean;
       moveMidPointsWithElement?: boolean;
       informMutation?: boolean;
+      sceneElementsMap?: ElementsMap;
     },
   ) {
     const { points } = element;
@@ -1834,6 +1835,7 @@ export class LinearElementEditor {
         isBindingEnabled: options?.isBindingEnabled,
         isMidpointSnappingEnabled: options?.isMidpointSnappingEnabled,
         informMutation: options?.informMutation,
+        sceneElementsMap: options?.sceneElementsMap,
       },
     );
   }
@@ -1947,7 +1949,7 @@ export class LinearElementEditor {
     options?: {
       isDragging?: boolean;
       zoom?: AppState["zoom"];
-      sceneElementsMap?: NonDeletedSceneElementsMap;
+      sceneElementsMap?: ElementsMap;
       isBindingEnabled?: boolean;
       isMidpointSnappingEnabled?: boolean;
       informMutation?: boolean;
@@ -1974,6 +1976,7 @@ export class LinearElementEditor {
         isDragging: options?.isDragging ?? false,
         isBindingEnabled: options?.isBindingEnabled,
         isMidpointSnappingEnabled: options?.isMidpointSnappingEnabled,
+        elementsMap: options?.sceneElementsMap,
       });
     } else {
       // TODO do we need to get precise coords here just to calc centers?
