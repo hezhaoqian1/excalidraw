@@ -25,6 +25,7 @@ import type { Mutable } from "@excalidraw/common/utility-types";
 import {
   getArrowLocalFixedPoints,
   unbindBindingElement,
+  updateBoundArrow,
   updateBoundElements,
 } from "./binding";
 import {
@@ -1950,6 +1951,25 @@ export const resizeMultipleElements = (
       if (
         scene.getElement(element.id) !== null &&
         element.version !== prevVersion
+      ) {
+        didMutate = true;
+      }
+
+      // `updateElbowArrowPoints` short-circuits when both `points` and
+      // `fixedSegments` are provided (preserving scaled fixed segments). Snap
+      // any still-bound endpoints onto Pass 1's settled target outlines (e.g.
+      // sticky notes / text-expanded containers & constant binding gaps).
+      if (
+        update.fixedSegments &&
+        (element.startBinding || element.endBinding) &&
+        updateBoundArrow(
+          element,
+          scene,
+          scene.getNonDeletedElementsMap(),
+          renderEnvironment,
+          false,
+          false,
+        )
       ) {
         didMutate = true;
       }

@@ -2567,5 +2567,149 @@ describe("PR-1C: Zero-Dim Resize, Binding/Heading, Elbow Arrow & Undo/Redo Harde
       );
       expect(triggerSpy).not.toHaveBeenCalled();
     });
+
+    it("routes selected fixed-segment elbow arrows onto Pass-1 text-expanded/clamped target outlines (R-3)", () => {
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 120,
+        strokeWidth: 2,
+        roundness: null,
+        seed: 701,
+        version: 1,
+        versionNonce: 701,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxA.id = "r3-box-a";
+
+      const boxAText = newTextElement({
+        x: 10,
+        y: 10,
+        width: 80,
+        height: 100,
+        text: "One\nTwo\nThree\nFour\nFive\nSix",
+        fontSize: 16,
+        containerId: boxA.id,
+        seed: 702,
+        version: 1,
+        versionNonce: 702,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      boxAText.id = "r3-box-a-text";
+
+      const boxB = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 260,
+        width: 100,
+        height: 100,
+        strokeWidth: 2,
+        roundness: null,
+        seed: 703,
+        version: 1,
+        versionNonce: 703,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      boxB.id = "r3-box-b";
+
+      const elbow = newArrowElement({
+        type: "arrow",
+        elbowed: true,
+        x: 50,
+        y: 126,
+        width: 260,
+        height: 128,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(0, 64),
+          pointFrom<LocalPoint>(260, 64),
+          pointFrom<LocalPoint>(260, 128),
+        ],
+        fixedSegments: [
+          {
+            index: 2,
+            start: pointFrom<LocalPoint>(0, 64),
+            end: pointFrom<LocalPoint>(260, 64),
+          },
+        ],
+        seed: 704,
+        version: 1,
+        versionNonce: 704,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbow.id = "r3-elbow";
+      elbow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      };
+      elbow.endBinding = {
+        elementId: boxB.id,
+        fixedPoint: [0.5, 0],
+        mode: "orbit",
+      };
+
+      boxA.boundElements = [
+        { id: boxAText.id, type: "text" },
+        { id: elbow.id, type: "arrow" },
+      ];
+      boxB.boundElements = [{ id: elbow.id, type: "arrow" }];
+
+      const scene = new Scene(
+        syncInvalidIndices([elbow, boxA, boxAText, boxB]),
+      );
+      scene.mutateElement(
+        elbow,
+        updateElbowArrowPoints(elbow, scene.getNonDeletedElementsMap(), {
+          points: elbow.points,
+          fixedSegments: elbow.fixedSegments,
+        }),
+      );
+
+      const originalElementsMap = new Map(
+        scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+      ) as ElementsMap;
+
+      const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+      // Shrink vertically so boxA's bound text forces boxA.height taller than the scaled height
+      resizeMultipleElements(
+        [elbow, boxA, boxB],
+        scene.getNonDeletedElementsMap(),
+        "s",
+        scene,
+        originalElementsMap,
+        {
+          nextWidth: 360,
+          nextHeight: 140,
+          shouldMaintainAspectRatio: false,
+        },
+      );
+
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
+      // boxA must have been expanded/clamped by its bound text past raw scaled height (~46px)
+      expect(boxA.height).toBeGreaterThan(100);
+
+      const elementsMap = scene.getNonDeletedElementsMap();
+      const startGlobal = pointFrom<GlobalPoint>(
+        elbow.x + elbow.points[0][0],
+        elbow.y + elbow.points[0][1],
+      );
+      const endPt = elbow.points[elbow.points.length - 1];
+      const endGlobal = pointFrom<GlobalPoint>(
+        elbow.x + endPt[0],
+        elbow.y + endPt[1],
+      );
+
+      expect(
+        distanceToElement(boxA, elementsMap, startGlobal),
+      ).toBeLessThanOrEqual(getBindingGap(boxA) + 2);
+      expect(
+        distanceToElement(boxB, elementsMap, endGlobal),
+      ).toBeLessThanOrEqual(getBindingGap(boxB) + 2);
+      expect(elbow.fixedSegments?.length).toBeGreaterThan(0);
+    });
   });
 });
