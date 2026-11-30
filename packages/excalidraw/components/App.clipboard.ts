@@ -812,17 +812,18 @@ export class AppClipboard {
     }
     const [inPlace, inOtherFrame] = next.reduce(
       (acc: [ExcalidrawTextElement[], ExcalidrawTextElement[]], element) => {
-        acc[
-          element.frameId === null || element.frameId === first.frameId ? 0 : 1
-        ].push(element);
+        acc[element.frameId === first.frameId ? 0 : 1].push(element);
         return acc;
       },
       [[], []],
     );
-    this.app.scene.insertElementsAtIndex(
-      inPlace,
-      this.app.scene.getElementIndex(first.id),
-    );
+    if (inPlace.length > 0) {
+      const firstIndex = this.app.scene.getElementIndex(first.id);
+      this.app.scene.insertElementsAtIndex(
+        inPlace,
+        firstIndex >= 0 ? firstIndex : null,
+      );
+    }
     this.app.insertNewElements(inOtherFrame);
     this.app.store.scheduleCapture();
     this.app.setState({

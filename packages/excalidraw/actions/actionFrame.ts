@@ -11,6 +11,7 @@ import {
 } from "@excalidraw/element";
 import {
   addElementsToFrame,
+  getBoundTextElement,
   getElementsInNewFrame,
   removeAllElementsFromFrame,
 } from "@excalidraw/element";
@@ -303,11 +304,93 @@ export const wrapInFrame = (
   }
 
   // the frame takes the place of its lowest child, so that it stays below
-  // the elements on top of it
+  // the elements on top of it — without wedging inside any remaining live
+  // frame's contiguous child block or between a container and its bound text
   const sceneElements = app.scene.getElementsIncludingDeleted();
-  const frameIndex = sceneElements.findIndex((element) =>
-    children.has(element),
-  );
+  const movedChildIds = new Set<ExcalidrawElement["id"]>();
+  for (const child of children) {
+    if (isFrameLikeElement(child)) {
+      continue;
+    }
+    movedChildIds.add(child.id);
+    const boundText = getBoundTextElement(child, elementsMap);
+    if (boundText && !boundText.isDeleted) {
+      movedChildIds.add(boundText.id);
+    }
+  }
+
+  const liveFrameIds = new Set<ExcalidrawElement["id"]>();
+  for (const element of sceneElements) {
+    if (!element.isDeleted && isFrameLikeElement(element)) {
+      liveFrameIds.add(element.id);
+    }
+  }
+
+  const frameRanges = new Map<
+    ExcalidrawElement["id"],
+    { start: number; end: number }
+  >();
+  for (let i = 0; i < sceneElements.length; i++) {
+    const element = sceneElements[i];
+    if (element.isDeleted || movedChildIds.has(element.id)) {
+      continue;
+    }
+    const ownerFrameId = liveFrameIds.has(element.id)
+      ? element.id
+      : element.frameId && liveFrameIds.has(element.frameId)
+      ? element.frameId
+      : null;
+    if (!ownerFrameId) {
+      continue;
+    }
+    const range = frameRanges.get(ownerFrameId);
+    if (!range) {
+      frameRanges.set(ownerFrameId, { start: i, end: i });
+    } else {
+      range.end = i;
+    }
+  }
+
+  let frameIndex = sceneElements.findIndex((element) => children.has(element));
+  if (frameIndex === -1) {
+    frameIndex = sceneElements.length;
+  }
+
+  let advanced = true;
+  while (advanced) {
+    advanced = false;
+    for (const range of frameRanges.values()) {
+      if (range.start < frameIndex && range.end >= frameIndex) {
+        frameIndex = range.end + 1;
+        advanced = true;
+      }
+    }
+    while (frameIndex > 0 && frameIndex < sceneElements.length) {
+      const curr = sceneElements[frameIndex];
+      if (
+        curr.isDeleted ||
+        movedChildIds.has(curr.id) ||
+        !isBoundToContainer(curr)
+      ) {
+        break;
+      }
+      let prevIdx = frameIndex - 1;
+      while (
+        prevIdx >= 0 &&
+        (sceneElements[prevIdx].isDeleted ||
+          movedChildIds.has(sceneElements[prevIdx].id))
+      ) {
+        prevIdx--;
+      }
+      if (prevIdx >= 0 && curr.containerId === sceneElements[prevIdx].id) {
+        frameIndex++;
+        advanced = true;
+      } else {
+        break;
+      }
+    }
+  }
+
   const nextElements = addElementsToFrame(
     syncMovedIndices(
       [

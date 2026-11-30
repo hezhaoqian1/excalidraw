@@ -3,6 +3,7 @@ import {
   Excalidraw,
 } from "@excalidraw/excalidraw";
 import { actionGroup } from "@excalidraw/excalidraw/actions";
+import { actionWrapSelectionInFrame } from "@excalidraw/excalidraw/actions/actionFrame";
 import { arrayToMap, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { pointFrom } from "@excalidraw/math";
 
@@ -2127,5 +2128,153 @@ describe("grouping elements with frames (actionGroup z-order & contiguity)", () 
       "F2_1",
       "F2",
     ]);
+  });
+
+  it("wrapInFrame on a subset of an outer frame's children does not wedge the new frame inside the outer frame's contiguous block (#67)", () => {
+    // 1. Subset with middle child (and bound text!) inside outer frame F1, with topRect above F1
+    const c1 = API.createElement({
+      type: "rectangle",
+      id: "C1",
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: "F1",
+    });
+    const c2 = API.createElement({
+      type: "rectangle",
+      id: "C2",
+      x: 120,
+      y: 20,
+      width: 80,
+      height: 40,
+      frameId: "F1",
+      boundElements: [{ id: "T2", type: "text" }],
+    });
+    const t2 = API.createElement({
+      type: "text",
+      id: "T2",
+      x: 130,
+      y: 28,
+      width: 60,
+      height: 25,
+      text: "mid",
+      containerId: "C2",
+      frameId: "F1",
+    });
+    const c3 = API.createElement({
+      type: "rectangle",
+      id: "C3",
+      x: 240,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: "F1",
+    });
+    const f1 = API.createElement({
+      type: "frame",
+      id: "F1",
+      x: 0,
+      y: 0,
+      width: 340,
+      height: 120,
+    });
+    const topRect = API.createElement({
+      type: "rectangle",
+      id: "TOP",
+      x: 420,
+      y: 20,
+      width: 60,
+      height: 40,
+    });
+
+    API.setElements([c1, c2, t2, c3, f1, topRect]);
+    API.setSelectedElements([c2]);
+
+    API.executeAction(actionWrapSelectionInFrame);
+
+    const ordered = h.app.scene.getElementsIncludingDeleted();
+    const newFrame = ordered.find(
+      (el) => el.type === "frame" && el.id !== "F1",
+    )!;
+    expect(newFrame).toBeDefined();
+    expect(ordered.map((el) => el.id)).toEqual([
+      "C1",
+      "C3",
+      "F1",
+      "C2",
+      "T2",
+      newFrame.id,
+      "TOP",
+    ]);
+    expect(h.app.scene.getElement("C2")?.frameId).toBe(newFrame.id);
+    expect(h.app.scene.getElement("T2")?.frameId).toBe(newFrame.id);
+    expect(h.app.scene.getElement("C1")?.frameId).toBe("F1");
+    expect(h.app.scene.getElement("C3")?.frameId).toBe("F1");
+    expect(() =>
+      validateFractionalIndices(ordered, {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      }),
+    ).not.toThrow();
+
+    // 2. Deleted frame tombstone with orphaned frameId does NOT push the new frame past ABOVE
+    const orphan = API.createElement({
+      type: "rectangle",
+      id: "ORPHAN",
+      x: 0,
+      y: 200,
+      width: 50,
+      height: 40,
+      frameId: "DEL_F",
+    });
+    const sel = API.createElement({
+      type: "rectangle",
+      id: "SEL",
+      x: 120,
+      y: 200,
+      width: 50,
+      height: 40,
+    });
+    const above = API.createElement({
+      type: "rectangle",
+      id: "ABOVE",
+      x: 240,
+      y: 200,
+      width: 50,
+      height: 40,
+    });
+    const delFrame = API.createElement({
+      type: "frame",
+      id: "DEL_F",
+      x: -20,
+      y: 180,
+      width: 300,
+      height: 100,
+      isDeleted: true,
+    });
+    API.setElements([orphan, sel, above, delFrame]);
+    API.setSelectedElements([sel]);
+
+    API.executeAction(actionWrapSelectionInFrame);
+
+    const ordered2 = h.app.scene.getElementsIncludingDeleted();
+    const newFrame2 = ordered2.find(
+      (el) => el.type === "frame" && el.id !== "DEL_F",
+    )!;
+    expect(newFrame2).toBeDefined();
+    expect(ordered2.map((el) => el.id)).toEqual([
+      "ORPHAN",
+      "SEL",
+      newFrame2.id,
+      "ABOVE",
+      "DEL_F",
+    ]);
+    expect(() =>
+      validateFractionalIndices(ordered2, {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      }),
+    ).not.toThrow();
   });
 });

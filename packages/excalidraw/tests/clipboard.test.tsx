@@ -323,6 +323,73 @@ describe("paste multiline text", () => {
     ]);
   });
 
+  it("should place an unframed split line outside the frame's contiguous block instead of wedging it inside (#67)", async () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "split-frame",
+      x: 200,
+      y: 240,
+      width: 200,
+      height: 120,
+    });
+    const leadingChild = API.createElement({
+      type: "rectangle",
+      id: "split-leading",
+      x: 210,
+      y: 250,
+      width: 30,
+      height: 20,
+      frameId: frame.id,
+    });
+    const trailingChild = API.createElement({
+      type: "rectangle",
+      id: "split-trailing",
+      x: 350,
+      y: 250,
+      width: 30,
+      height: 20,
+      frameId: frame.id,
+    });
+    API.setElements([leadingChild, trailingChild, frame]);
+    h.app.viewport.lastPosition.x = 300;
+    h.app.viewport.lastPosition.y = 300;
+
+    // Paste lands inside frame; move pasted between leadingChild and trailingChild before splitting
+    const { pasted, texts } = await pasteAndSplit("a\nb\nc\nd", (el) => {
+      API.setElements([leadingChild, el, trailingChild, frame]);
+    });
+
+    expect(pasted.frameId).toBe(frame.id);
+    expect(texts.map((text) => text.frameId)).toEqual([
+      frame.id,
+      frame.id,
+      frame.id,
+      null,
+    ]);
+
+    const liveElements = h.elements.filter((el) => !el.isDeleted);
+    const frameIdx = liveElements.findIndex((el) => el.id === frame.id);
+    const unframedLine = texts[3];
+    const unframedIdx = liveElements.findIndex(
+      (el) => el.id === unframedLine.id,
+    );
+
+    // Every live element belonging to split-frame must form one contiguous block before frame,
+    // and the unframed split line MUST sit strictly after frame (not wedged inside!).
+    expect(unframedIdx).toBeGreaterThan(frameIdx);
+    const blockBeforeFrame = liveElements.slice(0, frameIdx);
+    expect(blockBeforeFrame.every((el) => el.frameId === frame.id)).toBe(true);
+    expect(liveElements.map((el) => el.id)).toEqual([
+      leadingChild.id,
+      texts[0].id,
+      texts[1].id,
+      texts[2].id,
+      trailingChild.id,
+      frame.id,
+      unframedLine.id,
+    ]);
+  });
+
   it("should put the split lines in the text's place in the layer order, and let go of arrows bound to it", async () => {
     const rectangle = API.createElement({ type: "rectangle" });
     const arrow = API.createElement({ type: "arrow" });
