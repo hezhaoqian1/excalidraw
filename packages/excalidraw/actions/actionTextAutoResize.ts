@@ -1,7 +1,8 @@
-import { getFontString, KEYS, matchKey } from "@excalidraw/common";
+import { arrayToMap, getFontString, KEYS, matchKey } from "@excalidraw/common";
 import { pointFrom, pointRotateRads } from "@excalidraw/math";
 
 import {
+  getBoundTextElementId,
   getElementBounds,
   getTextAnchorRatios,
   isBoundToContainer,
@@ -160,21 +161,78 @@ export const actionTextAutoResize = register({
         .map((text) => [text.id, toggleTextAutoResize(text, autoResize, app)]),
     );
 
-    // the anchor only pins one point of the box, so any other arrow bound to
-    // a text still has to be re-routed to its new geometry. The scene holds
-    // the texts as they were, hence handing the new ones over explicitly.
+    const prevElementsMap = arrayToMap(elements);
+    const nextElements = elements.map(
+      (element) => toggled.get(element.id) ?? element,
+    );
+    const nextElementsById = new Map<
+      ExcalidrawElement["id"],
+      ExcalidrawElement
+    >();
+    const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+    for (let i = 0; i < nextElements.length; i++) {
+      const el = nextElements[i];
+      nextElementsById.set(el.id, el);
+      nextIndexById.set(el.id, i);
+    }
+
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+
+    // The anchor only pins one point of the box, so every arrow bound to any
+    // toggled text must be re-routed once against all settled text geometries
+    // without mutating live pre-action scene arrows or labels in place.
     for (const text of toggled.values()) {
-      if (isNonDeletedElement(text)) {
-        updateBoundElements(text, app.scene, {
-          changedElements: new Map([[text.id, text]]),
-          renderEnvironment: app.renderEnvironment,
-        });
+      if (!isNonDeletedElement(text)) {
+        continue;
       }
+
+      for (const binding of text.boundElements ?? []) {
+        if (binding.type !== "arrow" || updatedArrowIds.has(binding.id)) {
+          continue;
+        }
+        const arrowIdx = nextIndexById.get(binding.id);
+        if (arrowIdx === undefined) {
+          continue;
+        }
+        const existingArrow = nextElements[arrowIdx];
+        if (!isNonDeletedElement(existingArrow)) {
+          continue;
+        }
+        let arrow = existingArrow;
+        if (existingArrow === prevElementsMap.get(existingArrow.id)) {
+          const clonedArrow = { ...existingArrow };
+          nextElements[arrowIdx] = clonedArrow;
+          nextElementsById.set(clonedArrow.id, clonedArrow);
+          arrow = clonedArrow;
+        }
+        const boundTextId = getBoundTextElementId(arrow);
+        if (boundTextId) {
+          const labelIdx = nextIndexById.get(boundTextId);
+          if (labelIdx !== undefined) {
+            const existingLabel = nextElements[labelIdx];
+            if (
+              existingLabel === prevElementsMap.get(existingLabel.id) &&
+              isNonDeletedElement(existingLabel)
+            ) {
+              const clonedLabel = { ...existingLabel };
+              nextElements[labelIdx] = clonedLabel;
+              nextElementsById.set(clonedLabel.id, clonedLabel);
+            }
+          }
+        }
+      }
+
+      updateBoundElements(text, app.scene, {
+        changedElements: nextElementsById,
+        updatedArrowIds,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
     }
 
     return {
       appState,
-      elements: elements.map((element) => toggled.get(element.id) ?? element),
+      elements: nextElements,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },

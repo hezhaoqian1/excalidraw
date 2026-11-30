@@ -33,6 +33,7 @@ import {
   getNonDeletedElements,
   isNonDeletedElement,
   syncStickyNoteInk,
+  updateStickyNoteLayout,
 } from "@excalidraw/element";
 
 import {
@@ -49,6 +50,7 @@ import { getArrowheadForPicker } from "@excalidraw/element";
 
 import {
   getBoundTextElement,
+  getBoundTextElementId,
   getBaseFontSize,
   getBaseFontSizeUpdate,
   redrawTextBoundingBox,
@@ -279,25 +281,181 @@ export const getFormValue = function <T extends Primitive>(
   return ret;
 };
 
+const routeBoundArrowsForChangedBindables = (
+  prevElementsMap: ElementsMap,
+  nextElements: ExcalidrawElement[],
+  candidateBindableIds: ReadonlySet<ExcalidrawElement["id"]>,
+  app: AppClassProperties,
+  restyledTextIds?: ReadonlySet<ExcalidrawElement["id"]>,
+) => {
+  if (!candidateBindableIds.size) {
+    return;
+  }
+
+  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+  for (let i = 0; i < nextElements.length; i++) {
+    nextIndexById.set(nextElements[i].id, i);
+  }
+
+  const resizedBindables: NonDeletedExcalidrawElement[] = [];
+  for (const id of candidateBindableIds) {
+    const idx = nextIndexById.get(id);
+    if (idx === undefined) {
+      continue;
+    }
+    const el = nextElements[idx];
+    const prev = prevElementsMap.get(id);
+    if (
+      !isNonDeletedElement(el) ||
+      !isBindableElement(el) ||
+      !el.boundElements?.some((b) => b.type === "arrow") ||
+      (prev &&
+        prev.x === el.x &&
+        prev.y === el.y &&
+        prev.width === el.width &&
+        prev.height === el.height)
+    ) {
+      continue;
+    }
+    resizedBindables.push(el);
+  }
+
+  if (!resizedBindables.length) {
+    return;
+  }
+
+  const nextElementsById = new Map<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  >();
+  const nonDeletedNextElementsMap = new Map<
+    ExcalidrawElement["id"],
+    NonDeletedExcalidrawElement
+  >();
+  for (let i = 0; i < nextElements.length; i++) {
+    const el = nextElements[i];
+    nextElementsById.set(el.id, el);
+    if (isNonDeletedElement(el)) {
+      nonDeletedNextElementsMap.set(el.id, el);
+    }
+  }
+
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+
+  for (const bindable of resizedBindables) {
+    // Shallow-clone any untouched bound arrows AND their bound text labels
+    // before routing so live pre-action scene objects are never mutated in place.
+    for (const binding of bindable.boundElements ?? []) {
+      if (binding.type !== "arrow" || updatedArrowIds.has(binding.id)) {
+        continue;
+      }
+      const arrowIdx = nextIndexById.get(binding.id);
+      if (arrowIdx === undefined) {
+        continue;
+      }
+      const existingArrow = nextElements[arrowIdx];
+      if (!isNonDeletedElement(existingArrow)) {
+        continue;
+      }
+      let arrow = existingArrow;
+      if (existingArrow === prevElementsMap.get(existingArrow.id)) {
+        const clonedArrow = { ...existingArrow };
+        nextElements[arrowIdx] = clonedArrow;
+        nextElementsById.set(clonedArrow.id, clonedArrow);
+        nonDeletedNextElementsMap.set(clonedArrow.id, clonedArrow);
+        arrow = clonedArrow;
+      }
+      const boundTextId = getBoundTextElementId(arrow);
+      if (boundTextId) {
+        const labelIdx = nextIndexById.get(boundTextId);
+        if (labelIdx !== undefined) {
+          const existingLabel = nextElements[labelIdx];
+          if (
+            existingLabel === prevElementsMap.get(existingLabel.id) &&
+            isNonDeletedElement(existingLabel)
+          ) {
+            const clonedLabel = { ...existingLabel };
+            nextElements[labelIdx] = clonedLabel;
+            nextElementsById.set(clonedLabel.id, clonedLabel);
+            nonDeletedNextElementsMap.set(clonedLabel.id, clonedLabel);
+          }
+        }
+      }
+    }
+
+    updateBoundElements(bindable, app.scene, {
+      changedElements: nextElementsById,
+      updatedArrowIds,
+      renderEnvironment: app.renderEnvironment,
+      informMutation: false,
+    });
+  }
+
+  if (restyledTextIds?.size) {
+    for (const arrowId of updatedArrowIds) {
+      const arrowIdx = nextIndexById.get(arrowId);
+      if (arrowIdx === undefined) {
+        continue;
+      }
+      const arrow = nextElements[arrowIdx];
+      if (!isNonDeletedElement(arrow) || !isArrowElement(arrow)) {
+        continue;
+      }
+      const boundTextId = getBoundTextElementId(arrow);
+      if (!boundTextId || !restyledTextIds.has(boundTextId)) {
+        continue;
+      }
+      const labelIdx = nextIndexById.get(boundTextId);
+      if (labelIdx === undefined) {
+        continue;
+      }
+      const existingLabel = nextElements[labelIdx];
+      if (
+        !isTextElement(existingLabel) ||
+        !isNonDeletedElement(existingLabel)
+      ) {
+        continue;
+      }
+      let label = existingLabel;
+      if (existingLabel === prevElementsMap.get(existingLabel.id)) {
+        const clonedLabel = { ...existingLabel };
+        nextElements[labelIdx] = clonedLabel;
+        nextElementsById.set(clonedLabel.id, clonedLabel);
+        nonDeletedNextElementsMap.set(clonedLabel.id, clonedLabel);
+        label = clonedLabel;
+      }
+      redrawTextBoundingBox(label, arrow, app.scene, app.renderEnvironment, {
+        informMutation: false,
+        elementsMap: nonDeletedNextElementsMap,
+      });
+    }
+  }
+};
+
 const offsetElementAfterFontResize = (
   prevElement: ExcalidrawTextElement,
   nextElement: ExcalidrawTextElement,
   scene: Scene,
+  elementsMap?: ElementsMap,
 ) => {
   if (isBoundToContainer(nextElement) || !nextElement.autoResize) {
     return nextElement;
   }
-  return scene.mutateElement(nextElement, {
-    x:
-      prevElement.textAlign === "left"
-        ? prevElement.x
-        : prevElement.x +
-          (prevElement.width - nextElement.width) /
-            (prevElement.textAlign === "center" ? 2 : 1),
-    // centering vertically is non-standard, but for Excalidraw I think
-    // it makes sense
-    y: prevElement.y + (prevElement.height - nextElement.height) / 2,
-  });
+  return scene.mutateElement(
+    nextElement,
+    {
+      x:
+        prevElement.textAlign === "left"
+          ? prevElement.x
+          : prevElement.x +
+            (prevElement.width - nextElement.width) /
+              (prevElement.textAlign === "center" ? 2 : 1),
+      // centering vertically is non-standard, but for Excalidraw I think
+      // it makes sense
+      y: prevElement.y + (prevElement.height - nextElement.height) / 2,
+    },
+    { informMutation: false, isDragging: false, elementsMap },
+  );
 };
 
 const changeFontSize = (
@@ -309,53 +467,124 @@ const changeFontSize = (
 ) => {
   const newFontSizes = new Set<number>();
   const elementsMap = app.scene.getNonDeletedElementsMap();
+  const prevElementsMap = arrayToMap(elements);
+  const changedTextIds = new Set<ExcalidrawElement["id"]>();
 
-  const updatedElements = changeProperty(
-    elements,
-    appState,
-    (oldElement) => {
-      if (isTextElement(oldElement)) {
-        const newFontSize = getNewFontSize(oldElement);
-        newFontSizes.add(newFontSize);
-        const container = app.scene.getContainerElement(oldElement);
+  // Pass 1: apply fontSize updates onto cloned target text elements (selected,
+  // bound text of selected containers, and active `editingTextElement`).
+  const nextElements = [
+    ...changeProperty(
+      elements,
+      appState,
+      (oldElement) => {
+        if (isTextElement(oldElement)) {
+          const newFontSize = getNewFontSize(oldElement);
+          newFontSizes.add(newFontSize);
+          changedTextIds.add(oldElement.id);
+          return newElementWith(
+            oldElement,
+            getBaseFontSizeUpdate(oldElement, newFontSize, elementsMap),
+          );
+        }
+        return oldElement;
+      },
+      true,
+    ),
+  ];
 
-        let newElement: ExcalidrawTextElement = newElementWith(
-          oldElement,
-          getBaseFontSizeUpdate(oldElement, newFontSize, elementsMap),
-        );
-        redrawTextBoundingBox(
-          newElement,
-          container,
-          app.scene,
-          app.renderEnvironment,
-        );
+  // Pass 2: redraw text & cloned containers without mutating live scene objects
+  // or firing premature mid-action scene.triggerUpdate() notifications.
+  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+  const nextNonDeletedElementsMap = new Map<
+    ExcalidrawElement["id"],
+    NonDeletedExcalidrawElement
+  >();
+  for (let i = 0; i < nextElements.length; i++) {
+    const el = nextElements[i];
+    nextIndexById.set(el.id, i);
+    if (isNonDeletedElement(el)) {
+      nextNonDeletedElementsMap.set(el.id, el);
+    }
+  }
 
-        newElement = offsetElementAfterFontResize(
-          oldElement,
-          newElement,
-          app.scene,
-        );
+  const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
 
-        return newElement;
+  for (const textId of changedTextIds) {
+    const textIdx = nextIndexById.get(textId);
+    const oldElement = prevElementsMap.get(textId);
+    if (textIdx === undefined || !oldElement || !isTextElement(oldElement)) {
+      continue;
+    }
+    const existingText = nextElements[textIdx];
+    if (!isTextElement(existingText) || !isNonDeletedElement(existingText)) {
+      continue;
+    }
+    let textElement = existingText;
+    if (existingText === prevElementsMap.get(existingText.id)) {
+      const clonedText = { ...existingText };
+      nextElements[textIdx] = clonedText;
+      nextNonDeletedElementsMap.set(clonedText.id, clonedText);
+      textElement = clonedText;
+    }
+
+    let container: NonDeletedExcalidrawElement | null = null;
+    if (textElement.containerId) {
+      const containerIdx = nextIndexById.get(textElement.containerId);
+      if (containerIdx !== undefined) {
+        const existingContainer = nextElements[containerIdx];
+        if (isNonDeletedElement(existingContainer)) {
+          let resolvedContainer = existingContainer;
+          if (existingContainer === prevElementsMap.get(existingContainer.id)) {
+            const clonedContainer = { ...existingContainer };
+            nextElements[containerIdx] = clonedContainer;
+            nextNonDeletedElementsMap.set(clonedContainer.id, clonedContainer);
+            resolvedContainer = clonedContainer;
+          }
+          container = resolvedContainer;
+        }
       }
-      return oldElement;
-    },
-    true,
+    }
+
+    if (container && isStickyNoteElement(container)) {
+      updateStickyNoteLayout(container, app.scene, {
+        text: textElement,
+        bindings: false,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+    } else {
+      redrawTextBoundingBox(
+        textElement,
+        container,
+        app.scene,
+        app.renderEnvironment,
+        {
+          informMutation: false,
+          elementsMap: nextNonDeletedElementsMap,
+        },
+      );
+      offsetElementAfterFontResize(
+        oldElement,
+        textElement,
+        app.scene,
+        nextNonDeletedElementsMap,
+      );
+    }
+
+    candidateBindableIds.add(container ? container.id : textElement.id);
+  }
+
+  // Pass 3: re-route all bound simple & elbow arrows against settled bounds.
+  routeBoundArrowsForChangedBindables(
+    prevElementsMap,
+    nextElements,
+    candidateBindableIds,
+    app,
+    changedTextIds,
   );
 
-  // Update arrow elements after text elements have been updated
-  getSelectedElements(elements, appState, {
-    includeBoundTextElement: true,
-  }).forEach((element) => {
-    if (isTextElement(element)) {
-      updateBoundElements(element, app.scene, {
-        renderEnvironment: app.renderEnvironment,
-      });
-    }
-  });
-
   return {
-    elements: updatedElements,
+    elements: nextElements,
     appState: {
       ...appState,
       // update state only if we've set all select text elements to
@@ -1206,6 +1435,35 @@ type ChangeFontFamilyData = Partial<
   resetContainers?: true;
 };
 
+const restoreCachedElementProps = (
+  element: NonDeletedExcalidrawElement,
+  cachedElement: ExcalidrawElement,
+): NonDeletedExcalidrawElement => {
+  const {
+    id: _id,
+    version: _version,
+    versionNonce: _versionNonce,
+    updated: _updated,
+    created: _created,
+    index: _index,
+    boundElements: _boundElements,
+    isDeleted: _isDeleted,
+    frameId: _frameId,
+    groupIds: _groupIds,
+    locked: _locked,
+    link: _link,
+    customData: _customData,
+    ...restorableProps
+  } = cachedElement;
+  const restored = newElementWith(
+    element,
+    restorableProps as ElementUpdate<NonDeletedExcalidrawElement>,
+  );
+  return isStickyNoteElement(restored)
+    ? normalizeStickyNote(restored)
+    : restored;
+};
+
 export const actionChangeFontFamily = register<{
   currentItemFontFamily: any;
   currentHoveredFontFamily: any;
@@ -1218,22 +1476,24 @@ export const actionChangeFontFamily = register<{
       value as ChangeFontFamilyData;
 
     if (resetAll) {
-      const nextElements = changeProperty(
-        elements,
-        appState,
-        (element) => {
-          const cachedElement = cachedElements?.get(element.id);
-          if (cachedElement) {
-            const newElement = newElementWith(element, {
-              ...cachedElement,
-            } as ElementUpdate<NonDeletedExcalidrawElement>);
+      const prevElementsMap = arrayToMap(elements);
+      const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
+      const nextElements = elements.map((element) => {
+        const cachedElement = cachedElements?.get(element.id);
+        if (cachedElement && isNonDeletedElement(element)) {
+          const normalized = restoreCachedElementProps(element, cachedElement);
+          candidateBindableIds.add(normalized.id);
+          return normalized;
+        }
 
-            return newElement;
-          }
+        return element;
+      });
 
-          return element;
-        },
-        true,
+      routeBoundArrowsForChangedBindables(
+        prevElementsMap,
+        nextElements,
+        candidateBindableIds,
+        app,
       );
 
       return {
@@ -1297,11 +1557,13 @@ export const actionChangeFontFamily = register<{
     };
 
     if (nextFontFamily && !skipOnHoverRender) {
+      const prevElementsMap = arrayToMap(elements);
+      const changedTextIds = new Set<ExcalidrawElement["id"]>();
       const elementContainerMapping = new Map<
         ExcalidrawTextElement,
-        ExcalidrawElement | null
+        NonDeletedExcalidrawElement | null
       >();
-      let uniqueChars = new Set<string>();
+      const uniqueChars = new Set<string>();
       let skipFontFaceCheck = false;
 
       const fontsCache = Array.from(Fonts.loadedFontsCache.values());
@@ -1320,8 +1582,8 @@ export const actionChangeFontFamily = register<{
 
       // following causes re-render so make sure we changed the family
       // otherwise it could cause unexpected issues, such as preventing opening the popover when in wysiwyg
-      Object.assign(result, {
-        elements: changeProperty(
+      const nextElements = [
+        ...changeProperty(
           elements,
           appState,
           (oldElement) => {
@@ -1338,24 +1600,13 @@ export const actionChangeFontFamily = register<{
                 },
               );
 
-              const cachedContainer =
-                cachedElements?.get(oldElement.containerId || "") || {};
-
-              const container = app.scene.getContainerElement(oldElement);
-
-              if (resetContainers && container && cachedContainer) {
-                // reset the container back to it's cached version
-                app.scene.mutateElement(container, { ...cachedContainer });
-              }
-
               if (!skipFontFaceCheck) {
-                uniqueChars = new Set([
-                  ...uniqueChars,
-                  ...Array.from(newElement.originalText),
-                ]);
+                for (const char of Array.from(newElement.originalText)) {
+                  uniqueChars.add(char);
+                }
               }
 
-              elementContainerMapping.set(newElement, container);
+              changedTextIds.add(newElement.id);
 
               return newElement;
             }
@@ -1364,7 +1615,87 @@ export const actionChangeFontFamily = register<{
           },
           true,
         ),
-      });
+      ];
+
+      const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+      const nextNonDeletedElementsMap = new Map<
+        ExcalidrawElement["id"],
+        NonDeletedExcalidrawElement
+      >();
+      for (let i = 0; i < nextElements.length; i++) {
+        const el = nextElements[i];
+        nextIndexById.set(el.id, i);
+        if (isNonDeletedElement(el)) {
+          nextNonDeletedElementsMap.set(el.id, el);
+        }
+      }
+
+      const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
+
+      for (const textId of changedTextIds) {
+        const textIdx = nextIndexById.get(textId);
+        if (textIdx === undefined) {
+          continue;
+        }
+        const existingText = nextElements[textIdx];
+        if (
+          !isTextElement(existingText) ||
+          !isNonDeletedElement(existingText)
+        ) {
+          continue;
+        }
+        let textElement = existingText;
+        if (existingText === prevElementsMap.get(existingText.id)) {
+          const clonedText = { ...existingText };
+          nextElements[textIdx] = clonedText;
+          nextNonDeletedElementsMap.set(clonedText.id, clonedText);
+          textElement = clonedText;
+        }
+
+        let container: NonDeletedExcalidrawElement | null = null;
+        if (textElement.containerId) {
+          const containerIdx = nextIndexById.get(textElement.containerId);
+          if (containerIdx !== undefined) {
+            const existingContainer = nextElements[containerIdx];
+            if (isNonDeletedElement(existingContainer)) {
+              const cachedContainer = resetContainers
+                ? cachedElements?.get(existingContainer.id)
+                : undefined;
+              let resolvedContainer: NonDeletedExcalidrawElement =
+                existingContainer;
+              if (cachedContainer) {
+                let resetContainer = restoreCachedElementProps(
+                  existingContainer,
+                  cachedContainer,
+                );
+                if (resetContainer === prevElementsMap.get(resetContainer.id)) {
+                  resetContainer = { ...resetContainer };
+                }
+                nextElements[containerIdx] = resetContainer;
+                nextNonDeletedElementsMap.set(
+                  resetContainer.id,
+                  resetContainer,
+                );
+                resolvedContainer = resetContainer;
+              } else if (
+                existingContainer === prevElementsMap.get(existingContainer.id)
+              ) {
+                const clonedContainer = { ...existingContainer };
+                nextElements[containerIdx] = clonedContainer;
+                nextNonDeletedElementsMap.set(
+                  clonedContainer.id,
+                  clonedContainer,
+                );
+                resolvedContainer = clonedContainer;
+              }
+              container = resolvedContainer;
+            }
+          }
+        }
+
+        elementContainerMapping.set(textElement, container);
+        candidateBindableIds.add(container ? container.id : textElement.id);
+      }
 
       // size is irrelevant, but necessary
       const fontString = `10px ${getFontFamilyString({
@@ -1377,38 +1708,139 @@ export const actionChangeFontFamily = register<{
         // we either skip the check (have at least one font face loaded) or do the check and find out all the font faces have loaded
         for (const [element, container] of elementContainerMapping) {
           // trigger synchronous redraw
-          redrawTextBoundingBox(
-            element,
-            container,
-            app.scene,
-            app.renderEnvironment,
+          if (container && isStickyNoteElement(container)) {
+            updateStickyNoteLayout(container, app.scene, {
+              text: element,
+              bindings: false,
+              renderEnvironment: app.renderEnvironment,
+              informMutation: false,
+            });
+          } else {
+            redrawTextBoundingBox(
+              element,
+              container,
+              app.scene,
+              app.renderEnvironment,
+              {
+                informMutation: false,
+                elementsMap: nextNonDeletedElementsMap,
+              },
+            );
+          }
+        }
+
+        routeBoundArrowsForChangedBindables(
+          prevElementsMap,
+          nextElements,
+          candidateBindableIds,
+          app,
+          changedTextIds,
+        );
+      } else {
+        // If `resetContainers` restored any container size before fonts finish
+        // loading, keep bound arrows synced immediately too.
+        if (resetContainers) {
+          routeBoundArrowsForChangedBindables(
+            prevElementsMap,
+            nextElements,
+            candidateBindableIds,
+            app,
           );
         }
-      } else {
+
         // otherwise try to load all font faces for the given chars and redraw elements once our font faces loaded
         ownerDocument.fonts.load(fontString, chars).then((fontFaces) => {
-          for (const [element, container] of elementContainerMapping) {
+          const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+          const resizedBindables: NonDeletedExcalidrawElement[] = [];
+          let didMutate = false;
+
+          for (const [element] of elementContainerMapping) {
             // use latest element state to ensure we don't have closure over an old instance in order to avoid possible race conditions (i.e. font faces load out-of-order while rapidly switching fonts)
             const latestElement = app.scene.getElement(element.id);
-            const latestContainer = container
-              ? app.scene.getElement(container.id)
+            if (
+              !latestElement ||
+              !isTextElement(latestElement) ||
+              !isNonDeletedElement(latestElement) ||
+              latestElement.fontFamily !== nextFontFamily
+            ) {
+              continue;
+            }
+            const latestContainer = latestElement.containerId
+              ? app.scene.getElement(latestElement.containerId)
               : null;
+            if (latestContainer && !isNonDeletedElement(latestContainer)) {
+              continue;
+            }
 
-            if (latestElement) {
-              // trigger async redraw
+            const prevTarget = latestContainer ?? latestElement;
+            const prevX = prevTarget.x;
+            const prevY = prevTarget.y;
+            const prevWidth = prevTarget.width;
+            const prevHeight = prevTarget.height;
+            const prevTextVersion = latestElement.version;
+            const prevContainerVersion = latestContainer?.version;
+
+            // trigger async redraw
+            if (latestContainer && isStickyNoteElement(latestContainer)) {
+              updateStickyNoteLayout(latestContainer, app.scene, {
+                text: latestElement,
+                bindings: false,
+                renderEnvironment: app.renderEnvironment,
+                informMutation: false,
+              });
+            } else {
               redrawTextBoundingBox(
-                latestElement as ExcalidrawTextElement,
+                latestElement,
                 latestContainer,
                 app.scene,
                 app.renderEnvironment,
+                { informMutation: false },
               );
+            }
+
+            if (
+              latestElement.version !== prevTextVersion ||
+              (latestContainer &&
+                latestContainer.version !== prevContainerVersion)
+            ) {
+              didMutate = true;
+            }
+
+            if (
+              isBindableElement(prevTarget) &&
+              (prevTarget.x !== prevX ||
+                prevTarget.y !== prevY ||
+                prevTarget.width !== prevWidth ||
+                prevTarget.height !== prevHeight)
+            ) {
+              resizedBindables.push(prevTarget);
+            }
+          }
+
+          for (const bindable of resizedBindables) {
+            if (
+              updateBoundElements(bindable, app.scene, {
+                updatedArrowIds,
+                renderEnvironment: app.renderEnvironment,
+                informMutation: false,
+              })
+            ) {
+              didMutate = true;
             }
           }
 
           // trigger update once we've mutated all the elements, which also updates our cache
+          const prevSceneNonce = app.scene.getSceneNonce();
           app.fonts.onLoaded(fontFaces);
+          if (didMutate && app.scene.getSceneNonce() === prevSceneNonce) {
+            app.scene.triggerUpdate();
+          }
         });
       }
+
+      Object.assign(result, {
+        elements: nextElements,
+      });
     }
 
     return result;
@@ -1541,19 +1973,30 @@ export const actionChangeFontFamily = register<{
               // still check type to be safe
               if (editingTextElement?.type === "text") {
                 // retrieve the latest version from the scene, as `editingTextElement` isn't mutated
-                const latesteditingTextElement = app.scene.getElement(
-                  editingTextElement.id,
-                );
+                const latestEditingTextElement =
+                  app.scene.getElement(editingTextElement.id) ||
+                  editingTextElement;
 
                 // inside the wysiwyg editor
                 cachedElementsRef.current.set(
                   editingTextElement.id,
-                  newElementWith(
-                    latesteditingTextElement || editingTextElement,
-                    {},
-                    true,
-                  ),
+                  newElementWith(latestEditingTextElement, {}, true),
                 );
+
+                if (
+                  isTextElement(latestEditingTextElement) &&
+                  latestEditingTextElement.containerId
+                ) {
+                  const container = app.scene.getContainerElement(
+                    latestEditingTextElement,
+                  );
+                  if (container) {
+                    cachedElementsRef.current.set(
+                      container.id,
+                      newElementWith(container, {}, true),
+                    );
+                  }
+                }
               } else {
                 const selectedElements = getSelectedElements(
                   elements,
@@ -1568,6 +2011,18 @@ export const actionChangeFontFamily = register<{
                     element.id,
                     newElementWith(element, {}, true),
                   );
+                  if (isTextElement(element) && element.containerId) {
+                    const container = app.scene.getContainerElement(element);
+                    if (
+                      container &&
+                      !cachedElementsRef.current.has(container.id)
+                    ) {
+                      cachedElementsRef.current.set(
+                        container.id,
+                        newElementWith(container, {}, true),
+                      );
+                    }
+                  }
                 }
               }
 
