@@ -6493,7 +6493,7 @@ class App extends React.Component<AppProps, AppState> {
         maybeHandleArrowPointlikeDrag({ app: this, event });
       }
 
-      if (isArrowKey(event.key)) {
+      if (isArrowKey(event.key) && !event[KEYS.CTRL_OR_CMD] && !event.altKey) {
         const selectedElements = this.scene.getSelectedElements({
           selectedElementIds: this.state.selectedElementIds,
           includeBoundTextElement: true,
@@ -6808,7 +6808,7 @@ class App extends React.Component<AppProps, AppState> {
 
       maybeHandleArrowPointlikeDrag({ app: this, event });
     }
-    if (isArrowKey(event.key)) {
+    if (isArrowKey(event.key) && !event[KEYS.CTRL_OR_CMD] && !event.altKey) {
       bindOrUnbindBindingElements(
         this.scene.getSelectedElements(this.state).filter(isArrowElement),
         this.scene,

@@ -2,6 +2,7 @@ import { vi } from "vitest";
 
 import { KEYS } from "@excalidraw/common";
 import {
+  CaptureUpdateAction,
   LinearElementEditor,
   alignElements,
   bindBindingElement,
@@ -1518,6 +1519,85 @@ describe("aligning", () => {
       expect(
         scene.getNonDeletedElement(stationary.id)?.boundElements ?? [],
       ).toEqual([]);
+    });
+
+    it("does not allow align shortcuts or actions to detach frames from their children or run on < 2 units (#75)", () => {
+      const { h } = window;
+      const frame = API.createElement({
+        type: "frame",
+        id: "align-frame-75",
+        x: 200,
+        y: 200,
+        width: 240,
+        height: 180,
+      });
+      const child = API.createElement({
+        type: "rectangle",
+        id: "align-child-75",
+        x: 230,
+        y: 230,
+        width: 80,
+        height: 60,
+        frameId: frame.id,
+      });
+      const external = API.createElement({
+        type: "rectangle",
+        id: "align-ext-75",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+      });
+
+      API.updateScene({
+        elements: [child, frame, external],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setSelectedElements([frame, external]);
+
+      const undoCountBefore = h.history.undoStack.length;
+      const frameVersionBefore = h.elements.find(
+        (el) => el.id === frame.id,
+      )!.version;
+
+      Keyboard.withModifierKeys({ ctrl: true, shift: true }, () => {
+        Keyboard.keyPress(KEYS.ARROW_LEFT);
+        Keyboard.keyPress(KEYS.ARROW_RIGHT);
+        Keyboard.keyPress(KEYS.ARROW_UP);
+        Keyboard.keyPress(KEYS.ARROW_DOWN);
+      });
+      API.executeAction(actionAlignLeft);
+      API.executeAction(actionAlignRight);
+      API.executeAction(actionAlignTop);
+      API.executeAction(actionAlignBottom);
+      API.executeAction(actionAlignVerticallyCentered);
+      API.executeAction(actionAlignHorizontallyCentered);
+
+      const liveFrame = h.elements.find((el) => el.id === frame.id)!;
+      const liveChild = h.elements.find((el) => el.id === child.id)!;
+      const liveExt = h.elements.find((el) => el.id === external.id)!;
+      expect({ x: liveFrame.x, y: liveFrame.y }).toEqual({ x: 200, y: 200 });
+      expect({
+        x: liveChild.x,
+        y: liveChild.y,
+        frameId: liveChild.frameId,
+      }).toEqual({
+        x: 230,
+        y: 230,
+        frameId: frame.id,
+      });
+      expect({ x: liveExt.x, y: liveExt.y }).toEqual({ x: 0, y: 0 });
+      expect(liveFrame.version).toBe(frameVersionBefore);
+      expect(h.history.undoStack.length).toBe(undoCountBefore);
+
+      // Single selected element (< 2 layout groups) must also be a no-op with no undo entry
+      API.setSelectedElements([external]);
+      const undoCountSingleBefore = h.history.undoStack.length;
+      Keyboard.withModifierKeys({ ctrl: true, shift: true }, () => {
+        Keyboard.keyPress(KEYS.ARROW_LEFT);
+      });
+      API.executeAction(actionAlignLeft);
+      expect(h.history.undoStack.length).toBe(undoCountSingleBefore);
     });
   });
 });

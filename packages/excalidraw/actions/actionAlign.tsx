@@ -85,6 +85,9 @@ export const actionAlignTop = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
@@ -94,8 +97,11 @@ export const actionAlignTop = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    event[KEYS.CTRL_OR_CMD] && event.shiftKey && event.key === KEYS.ARROW_UP,
+  keyTest: (event, appState, _elements, app) =>
+    event[KEYS.CTRL_OR_CMD] &&
+    event.shiftKey &&
+    event.key === KEYS.ARROW_UP &&
+    alignActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!alignActionsPredicate(appState, app)}
@@ -119,6 +125,9 @@ export const actionAlignBottom = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
@@ -128,8 +137,11 @@ export const actionAlignBottom = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    event[KEYS.CTRL_OR_CMD] && event.shiftKey && event.key === KEYS.ARROW_DOWN,
+  keyTest: (event, appState, _elements, app) =>
+    event[KEYS.CTRL_OR_CMD] &&
+    event.shiftKey &&
+    event.key === KEYS.ARROW_DOWN &&
+    alignActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!alignActionsPredicate(appState, app)}
@@ -153,6 +165,9 @@ export const actionAlignLeft = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
@@ -162,8 +177,11 @@ export const actionAlignLeft = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    event[KEYS.CTRL_OR_CMD] && event.shiftKey && event.key === KEYS.ARROW_LEFT,
+  keyTest: (event, appState, _elements, app) =>
+    event[KEYS.CTRL_OR_CMD] &&
+    event.shiftKey &&
+    event.key === KEYS.ARROW_LEFT &&
+    alignActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!alignActionsPredicate(appState, app)}
@@ -187,6 +205,9 @@ export const actionAlignRight = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
@@ -196,8 +217,11 @@ export const actionAlignRight = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event) =>
-    event[KEYS.CTRL_OR_CMD] && event.shiftKey && event.key === KEYS.ARROW_RIGHT,
+  keyTest: (event, appState, _elements, app) =>
+    event[KEYS.CTRL_OR_CMD] &&
+    event.shiftKey &&
+    event.key === KEYS.ARROW_RIGHT &&
+    alignActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       hidden={!alignActionsPredicate(appState, app)}
@@ -221,6 +245,9 @@ export const actionAlignVerticallyCentered = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
@@ -251,6 +278,9 @@ export const actionAlignHorizontallyCentered = register({
   predicate: (elements, appState, appProps, app) =>
     alignActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
+    if (!alignActionsPredicate(appState, app)) {
+      return false;
+    }
     return {
       appState,
       elements: alignSelectedElements(elements, appState, app, {
