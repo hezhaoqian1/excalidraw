@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 15:16 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 3 `#63`–`#66` LANDED)**
+> Updated: `2026-11-30 15:32 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · ALL Wave 3 `#63`–`#67` & Audit `#64b`–`#64d` LANDED)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#66`)
+## 1. Latest Landed Commits (`#20` -> `#67`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -104,8 +104,10 @@
 | `cfe95cd` (`#65` **`[P1]` Bound Text Actions — Re-Anchored Arrow Transfer, Unbind Restore & Wrap Container Routing**) | Added pure `reanchorTransferredBinding` in `binding.ts` stripping source-text gap overshoot (`clamp [0, 1]`) and projecting transferred elbow & simple (`inside`/`orbit`) anchors onto settled container outlines (diamond/ellipse/rounded-rect/wider rect, with radial outline fallback); upgraded `actionBoundText.tsx` (`bindTextToContainer` syncs `frameId`/`groupIds`, unbinds freestanding arrows incl. self-loops on arrow containers, filters stale `text.boundElements`, guards `!isArrowElement(container)` around `originalContainerHeight` cache, re-anchors after layout settles & routes bound arrows; `unbindTextFromContainer`/`actionUnbindText`/`App.wrap.ts` re-route simple & elbow arrows on non-sticky height restore with deduplicated `updatedArrowIds`; `wrapTextsInContainers` re-anchors & batch-routes shared arrows onto padded outer container outlines); added 6 TDD red-then-green tests in `binding.test.tsx` (`39/39`) | Local (6/6 incl. Blocker #1 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`350/350` PASS** incl. `binding.test.tsx` `39/39`, `wrap.test.tsx` `24/24`, `stickyNotes.test.tsx` `37/37`, `elbowAndBinding.fuzz.test.ts` `18/18`, `history.test.tsx` `70/70`, `textWysiwyg.test.tsx` `162/162`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 | `1d3be77` | Recorded `#65` (`cfe95cd`) bound text arrow transfer & re-anchoring fix in `HOURLY_BRIEF.md` | Local |
 | `771cc59` (`#66` **`[P1]` Alt-Drag Duplicate — Live `SnapCache` Rebuild, Full Immutable Mid-Drag Restoration & Deduplicated Bound-Arrow Routing**) | Fixed `App.duplicate.ts:duplicateDraggedSelection`: unconditionally invalidates `SnapCache.destroy()` and rebuilds `maybeCacheSnapData` after `flushSync` against live non-deleted duplicated elements (fixing multi-selection self-snapping AND stale pre-duplication `SnapCache` surviving `Ctrl+Alt` — closing `c1bb5ec7` Round 1 Blocker #1); immutably restores full linear/elbow geometry, validated `startBinding`/`endBinding`, `fixedSegments`, bound text labels, and symmetric external target `boundElements` across `origElementsMap` before `runOnDuplicate` (preserving live-scene immutability on host veto); snapshots live post-marker duplicates into `pointerDownState.originalElements`, pre-seeds `updatedArrowIds` for restored arrows whose targets still match origin, deduplicates post-reset `updateBoundElements` on live scene refs with single `scene.triggerUpdate()`; added 5 TDD red-then-green tests in `duplicate.test.tsx` (`79/79`) | Local (5/5 incl. Blocker #1 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`278/278` PASS** incl. `duplicate.test.tsx` `79/79`, `onDuplicate.test.tsx` `25/25`, `cullingAndSnapping.edge.test.ts` `47/47`, `binding.test.tsx` `39/39`, `elbowAndBinding.fuzz.test.ts` `18/18`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
+| `e30ee71` | Recorded `#66` (`771cc59`) Alt-drag duplicate restoration & `SnapCache` fix in `HOURLY_BRIEF.md` | Local |
+| `14ad9bf` (`#67` **`[P1]` Remaining Frame Contiguity — `actionFrame.ts:wrapInFrame` & `App.clipboard.ts:replaceTextElements`**) | Computed `movedChildIds` (containers + live bound text), tombstone-safe `liveFrameIds`, and remaining live `frameRanges` in `actionFrame.ts:wrapInFrame`, advancing `frameIndex` via a fixed-point loop past any straddling live frame block or live container/bound-text pair so wrapping a subset of an outer frame's children never splits the outer frame's z-order block; tightened `App.clipboard.ts:replaceTextElements` partition to `element.frameId === first.frameId` (with `inPlace.length > 0` and `firstIndex >= 0` guards) so unframed (`frameId: null`) split/merged text lines leaving a frame route via `insertNewElements` outside the frame's contiguous block; added TDD red-then-green tests in `frame.test.tsx` (`49/49`) & `clipboard.test.tsx` (`42/42`) | Local (2/2 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`208/208` PASS** incl. `frame.test.tsx` `49/49`, `clipboard.test.tsx` `42/42`, `wrap.test.tsx` `24/24`, `zindex.test.tsx` `23/23`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (97 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (99 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -160,7 +162,7 @@
 
 ## 3. Next Single-Shot Priorities (Wave 3 Adversarial Hunt post-`#62` by `d1c64878`, 1 Atomic Commit Each)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, AND Wave 3 `#63`–`#66`: **ALL CLOSED**.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, AND Wave 3 `#63`–`#67`: **100% CLOSED**.)*
 
-1. **`#67` `[P1]` Remaining Frame Contiguity (`actionFrame.ts:wrapInFrame`, `App.clipboard.ts:replaceTextElements`)**: Prevent `wrapInFrame` on a subset of an outer frame's children from wedging the new frame inside the outer frame's span, and route unframed (`frameId: null`) split/merged clipboard text out of `first.frameId`'s contiguous block (`element.frameId === first.frameId`).
-2. **Post-Wave-3 Full Monorepo Vitest + `:16573` Verification** & **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **Post-Wave-3 Full Monorepo Vitest + `:16573` Verification** (in progress right now) & **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+2. **Next Wave Planning (post-verification)**: Ready for either a Wave 4 read-only adversarial audit (Undo/Redo, bound arrows, z-order/frames, multiplayer/export) or deeper populated-Frame drag profiling (`FD1`, notifying user before any rendering-pipeline change).
