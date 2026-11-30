@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { pointFrom } from "@excalidraw/math";
 
 import {
@@ -9,6 +10,7 @@ import {
   getUpdatedTimestamp,
 } from "@excalidraw/common";
 
+import { CaptureUpdateAction } from "@excalidraw/element";
 import { Excalidraw, mutateElement } from "@excalidraw/excalidraw";
 
 import { actionDuplicateSelection } from "@excalidraw/excalidraw/actions";
@@ -26,22 +28,30 @@ import {
   fireEvent,
   getCloneByOrigId,
   render,
+  unmountComponent,
   waitFor,
 } from "@excalidraw/excalidraw/tests/test-utils";
 
-import type { LocalPoint } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
+import { getBindingGap, updateBoundElements } from "../src/binding";
+import { distanceToElement } from "../src/distance";
 import {
   deepCopyElement,
   duplicateElement,
   duplicateElements,
 } from "../src/duplicate";
+import { updateElbowArrowPoints } from "../src/elbowArrow";
 
 import { isBoundToContainer, isTextElement } from "../src/typeChecks";
 
 import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
+  FixedPointBinding,
   NonDeletedExcalidrawElement,
 } from "../src/types";
 
@@ -1293,5 +1303,576 @@ describe("alt-dragging the text being edited", () => {
       { id: getCloneByOrigId(arrow.id).id, points },
       { id: getCloneByOrigId(label.id).id },
     ]);
+  });
+});
+
+describe("alt-drag duplication with multi-selection and bound arrows (#66)", () => {
+  const getArrowEndGlobal = (
+    arrow: ExcalidrawArrowElement,
+    end: "start" | "end",
+  ): GlobalPoint => {
+    const pt =
+      end === "start" ? arrow.points[0] : arrow.points[arrow.points.length - 1];
+    return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+  };
+
+  beforeEach(async () => {
+    mouse.reset();
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+  });
+
+  it("caches live duplicated elements in SnapCache so multi-selection alt-drag snaps to stationary originals (#66)", () => {
+    const rectA = API.createElement({
+      type: "rectangle",
+      id: "snap-orig-a",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const rectB = API.createElement({
+      type: "rectangle",
+      id: "snap-orig-b",
+      x: 0,
+      y: 140,
+      width: 100,
+      height: 100,
+    });
+    API.setElements([rectA, rectB]);
+    API.setAppState({
+      objectsSnapModeEnabled: true,
+      gridModeEnabled: false,
+    });
+    API.setSelectedElements([rectA, rectB]);
+
+    // Hold Alt from drag start: Move 1 triggers duplicateDraggedSelection with
+    // +3px vertical drift; Move 2 must snap duplicates horizontally to y=0 / y=140
+    // of the stationary originals rather than snapping to themselves at y=3!
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.downAt(50, 50);
+      mouse.moveTo(250, 53);
+      mouse.moveTo(270, 53);
+      mouse.up();
+    });
+
+    const origA = h.app.scene.getNonDeletedElement("snap-orig-a")!;
+    const origB = h.app.scene.getNonDeletedElement("snap-orig-b")!;
+    const dupA = getCloneByOrigId("snap-orig-a");
+    const dupB = getCloneByOrigId("snap-orig-b");
+
+    expect(origA).toMatchObject({ x: 0, y: 0 });
+    expect(origB).toMatchObject({ x: 0, y: 140 });
+    expect(dupA.y).toBe(0);
+    expect(dupB.y).toBe(140);
+  });
+
+  it("invalidates stale pre-duplication SnapCache even when Ctrl suppresses snapping on the Alt-duplication move (#66)", () => {
+    const rectA = API.createElement({
+      type: "rectangle",
+      id: "ctrl-snap-a",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const rectB = API.createElement({
+      type: "rectangle",
+      id: "ctrl-snap-b",
+      x: 0,
+      y: 140,
+      width: 100,
+      height: 100,
+    });
+    API.setElements([rectA, rectB]);
+    API.setAppState({
+      objectsSnapModeEnabled: true,
+      gridModeEnabled: false,
+    });
+    API.setSelectedElements([rectA, rectB]);
+
+    // Move 1 without Alt/Ctrl populates SnapCache excluding [rectA, rectB]
+    mouse.downAt(50, 50);
+    mouse.moveTo(150, 53);
+
+    // Move 2 presses Ctrl+Alt: snapping is suppressed during duplicateDraggedSelection
+    Keyboard.withModifierKeys({ ctrl: true, alt: true }, () => {
+      mouse.moveTo(250, 53);
+    });
+
+    // Move 3 releases Ctrl: SnapCache MUST recompute against post-duplication scene
+    // so duplicates snap horizontally to stationary originals y=0 / y=140
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.moveTo(270, 53);
+      mouse.up();
+    });
+
+    const dupA = getCloneByOrigId("ctrl-snap-a");
+    const dupB = getCloneByOrigId("ctrl-snap-b");
+    expect(dupA.y).toBe(0);
+    expect(dupB.y).toBe(140);
+  });
+
+  it("mid-drag alt-duplication of multi-selected shape + bound arrow restores original bindings, geometry, label, and external target boundElements (#66)", () => {
+    const rectA = API.createElement({
+      type: "rectangle",
+      id: "md-rect-a",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "md-arrow-at", type: "arrow" }],
+    });
+    const rectT = API.createElement({
+      type: "rectangle",
+      id: "md-rect-t",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "md-arrow-at", type: "arrow" }],
+    });
+    const arrowAT = API.createElement({
+      type: "arrow",
+      id: "md-arrow-at",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startBinding: {
+        elementId: "md-rect-a",
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: {
+        elementId: "md-rect-t",
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+      boundElements: [{ id: "md-label-at", type: "text" }],
+    });
+    const labelAT = API.createElement({
+      type: "text",
+      id: "md-label-at",
+      containerId: "md-arrow-at",
+      x: 170,
+      y: 28,
+      width: 60,
+      height: 25,
+      text: "link",
+    });
+
+    API.updateScene({
+      elements: [rectA, rectT, arrowAT, labelAT],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setSelectedElements([rectA, arrowAT]);
+
+    // Drag WITHOUT Alt first so dragSelectedElements unbinds arrowAT from rectT
+    mouse.downAt(50, 40);
+    mouse.moveTo(50, 140);
+
+    const midArrow = h.app.scene.getNonDeletedElement(
+      "md-arrow-at",
+    ) as ExcalidrawArrowElement;
+    const midTarget = h.app.scene.getNonDeletedElement("md-rect-t")!;
+    expect(midArrow.endBinding).toBeNull();
+    expect(midTarget.boundElements ?? []).toEqual([]);
+
+    // Now press Alt mid-drag to fork duplicates and restore originals
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.moveTo(50, 200);
+      mouse.up();
+    });
+
+    const afterRectA = h.app.scene.getNonDeletedElement("md-rect-a")!;
+    const afterRectT = h.app.scene.getNonDeletedElement("md-rect-t")!;
+    const afterArrowAT = h.app.scene.getNonDeletedElement(
+      "md-arrow-at",
+    ) as ExcalidrawArrowElement;
+    const afterLabelAT = h.app.scene.getNonDeletedElement(
+      "md-label-at",
+    ) as ExcalidrawTextElement;
+    const dupRectA = getCloneByOrigId("md-rect-a");
+    const dupArrowAT = getCloneByOrigId(
+      "md-arrow-at",
+    ) as ExcalidrawArrowElement;
+
+    // Originals restored completely including external target symmetric back-link
+    expect(afterRectA).toMatchObject({ x: 0, y: 0 });
+    expect(afterArrowAT).toMatchObject({ x: 106, y: 40 });
+    expect(afterArrowAT.points).toEqual([
+      pointFrom<LocalPoint>(0, 0),
+      pointFrom<LocalPoint>(188, 0),
+    ]);
+    expect(afterArrowAT.startBinding?.elementId).toBe("md-rect-a");
+    expect(afterArrowAT.endBinding?.elementId).toBe("md-rect-t");
+    expect(afterRectT.boundElements).toEqual([
+      { id: "md-arrow-at", type: "arrow" },
+    ]);
+    expect(afterLabelAT).toMatchObject({ x: 170, y: 28, text: "link" });
+
+    // Duplicates cleanly dragged with internal binding preserved and external binding cleared
+    expect(dupRectA.y).toBe(160);
+    expect(dupArrowAT.startBinding?.elementId).toBe(dupRectA.id);
+    expect(dupArrowAT.endBinding).toBeNull();
+
+    // Undo removes duplicates and leaves originals cleanly bound
+    API.executeAction(h.app.actionManager.actions.undo);
+    const undoArrowAT = h.app.scene.getNonDeletedElement(
+      "md-arrow-at",
+    ) as ExcalidrawArrowElement;
+    const undoRectT = h.app.scene.getNonDeletedElement("md-rect-t")!;
+    expect(h.app.scene.getNonDeletedElement(dupRectA.id)).toBeNull();
+    expect(undoArrowAT.startBinding?.elementId).toBe("md-rect-a");
+    expect(undoArrowAT.endBinding?.elementId).toBe("md-rect-t");
+    expect(undoRectT.boundElements).toEqual([
+      { id: "md-arrow-at", type: "arrow" },
+    ]);
+  });
+
+  it("mid-drag alt-duplication of populated frame restores stretched cross-frame arrow + label and stays immutable on host veto (#66)", async () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "fr-1",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 160,
+    });
+    const innerRect = API.createElement({
+      type: "rectangle",
+      id: "fr-rect",
+      x: 20,
+      y: 40,
+      width: 80,
+      height: 60,
+      frameId: "fr-1",
+      boundElements: [{ id: "fr-elbow", type: "arrow" }],
+    });
+    const outerRect = API.createElement({
+      type: "rectangle",
+      id: "fr-outer",
+      x: 420,
+      y: 40,
+      width: 80,
+      height: 60,
+      boundElements: [{ id: "fr-elbow", type: "arrow" }],
+    });
+    const frameElbow = API.createElement({
+      type: "arrow",
+      id: "fr-elbow",
+      elbowed: true,
+      frameId: "fr-1",
+      x: 106,
+      y: 70,
+      width: 308,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(308, 0)],
+      startBinding: {
+        elementId: "fr-rect",
+        fixedPoint: [1.075, 0.5001],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: {
+        elementId: "fr-outer",
+        fixedPoint: [-0.075, 0.5001],
+        mode: "orbit",
+      } as FixedPointBinding,
+      boundElements: [{ id: "fr-label", type: "text" }],
+    });
+    const frameLabel = API.createElement({
+      type: "text",
+      id: "fr-label",
+      frameId: "fr-1",
+      containerId: "fr-elbow",
+      x: 200,
+      y: 55,
+      width: 120,
+      height: 25,
+      text: "cross frame label",
+    });
+
+    API.setElements([innerRect, frameElbow, frameLabel, frame, outerRect]);
+    act(() => {
+      const liveElbow = h.app.scene.getNonDeletedElement(
+        "fr-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      h.app.scene.mutateElement(
+        liveElbow,
+        updateElbowArrowPoints(
+          liveElbow,
+          h.app.scene.getNonDeletedElementsMap(),
+          { points: liveElbow.points },
+        ),
+      );
+    });
+
+    const beforeElbow = deepCopyElement(
+      h.app.scene.getNonDeletedElement(
+        "fr-elbow",
+      ) as ExcalidrawElbowArrowElement,
+    );
+    const beforeLabel = deepCopyElement(
+      h.app.scene.getNonDeletedElement("fr-label") as ExcalidrawTextElement,
+    );
+
+    API.setSelectedElements([h.app.scene.getNonDeletedElement("fr-1")!]);
+
+    // Drag frame WITHOUT Alt -> moveFrameArrows stretches frameElbow & re-wraps label
+    mouse.downAt(120, 10);
+    mouse.moveTo(260, 150);
+
+    const midElbow = h.app.scene.getNonDeletedElement(
+      "fr-elbow",
+    ) as ExcalidrawElbowArrowElement;
+    expect(midElbow.points).not.toEqual(beforeElbow.points);
+
+    // Press Alt mid-drag -> originals must restore exact pre-drag geometry & label
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.moveTo(300, 190);
+      mouse.up();
+    });
+
+    const afterElbow = h.app.scene.getNonDeletedElement(
+      "fr-elbow",
+    ) as ExcalidrawElbowArrowElement;
+    const afterLabel = h.app.scene.getNonDeletedElement(
+      "fr-label",
+    ) as ExcalidrawTextElement;
+
+    expect(afterElbow.x).toBeCloseTo(beforeElbow.x, 4);
+    expect(afterElbow.y).toBeCloseTo(beforeElbow.y, 4);
+    expect(afterElbow.points).toEqual(beforeElbow.points);
+    expect(afterElbow.startBinding?.elementId).toBe("fr-rect");
+    expect(afterElbow.endBinding?.elementId).toBe("fr-outer");
+    expect(afterLabel.text).toBe(beforeLabel.text);
+    expect(afterLabel.width).toBeCloseTo(beforeLabel.width, 4);
+    expect(afterLabel.height).toBeCloseTo(beforeLabel.height, 4);
+
+    // Part B: host onDuplicate veto must NOT mutate live scene originals or external targets
+    unmountComponent();
+    mouse.reset();
+    await render(
+      <Excalidraw handleKeyboardGlobally={true} onDuplicate={() => false} />,
+    );
+    const vRectA = API.createElement({
+      type: "rectangle",
+      id: "veto-rect-a",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "veto-arrow", type: "arrow" }],
+    });
+    const vRectT = API.createElement({
+      type: "rectangle",
+      id: "veto-rect-t",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "veto-arrow", type: "arrow" }],
+    });
+    const vArrow = API.createElement({
+      type: "arrow",
+      id: "veto-arrow",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startBinding: {
+        elementId: "veto-rect-a",
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: {
+        elementId: "veto-rect-t",
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+    });
+    API.setElements([vRectA, vRectT, vArrow]);
+    API.setSelectedElements([vRectA, vArrow]);
+
+    mouse.downAt(50, 40);
+    mouse.moveTo(50, 140);
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.moveTo(50, 200);
+      mouse.up();
+    });
+
+    const vetoAfterA = h.app.scene.getNonDeletedElement("veto-rect-a")!;
+    const vetoAfterArrow = h.app.scene.getNonDeletedElement(
+      "veto-arrow",
+    ) as ExcalidrawArrowElement;
+    const vetoAfterT = h.app.scene.getNonDeletedElement("veto-rect-t")!;
+
+    expect(h.elements.length).toBe(3);
+    expect(vetoAfterA.y).toBe(160);
+    expect(vetoAfterArrow.endBinding).toBeNull();
+    expect(vetoAfterT.boundElements ?? []).toEqual([]);
+  });
+
+  it("multi-selection alt-drag re-routes unselected shared & elbow arrows once against live post-reset originals with batched triggerUpdate (#66)", () => {
+    const rectA = API.createElement({
+      type: "rectangle",
+      id: "ms-rect-a",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [
+        { id: "ms-shared-arrow", type: "arrow" },
+        { id: "ms-ext-elbow", type: "arrow" },
+      ],
+    });
+    const rectB = API.createElement({
+      type: "rectangle",
+      id: "ms-rect-b",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "ms-shared-arrow", type: "arrow" }],
+    });
+    const rectT = API.createElement({
+      type: "rectangle",
+      id: "ms-rect-t",
+      x: 0,
+      y: 260,
+      width: 100,
+      height: 80,
+      boundElements: [{ id: "ms-ext-elbow", type: "arrow" }],
+    });
+    const sharedArrow = API.createElement({
+      type: "arrow",
+      id: "ms-shared-arrow",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startBinding: {
+        elementId: "ms-rect-a",
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: {
+        elementId: "ms-rect-b",
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+    });
+    const extElbow = API.createElement({
+      type: "arrow",
+      id: "ms-ext-elbow",
+      elbowed: true,
+      x: 50,
+      y: 86,
+      width: 0,
+      height: 168,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 168)],
+      startBinding: {
+        elementId: "ms-rect-a",
+        fixedPoint: [0.5001, 1.075],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: {
+        elementId: "ms-rect-t",
+        fixedPoint: [0.5001, -0.075],
+        mode: "orbit",
+      } as FixedPointBinding,
+    });
+
+    API.setElements([rectA, rectB, rectT, sharedArrow, extElbow]);
+    act(() => {
+      updateBoundElements(
+        h.app.scene.getNonDeletedElement("ms-rect-a")!,
+        h.app.scene,
+      );
+    });
+
+    // Multi-select rectA & rectB (arrows are NOT selected)
+    API.setSelectedElements([
+      h.app.scene.getNonDeletedElement("ms-rect-a")!,
+      h.app.scene.getNonDeletedElement("ms-rect-b")!,
+    ]);
+
+    // Drag WITHOUT Alt first so both unselected arrows follow dragged rects
+    mouse.downAt(50, 40);
+    mouse.moveTo(150, 140);
+
+    const triggerUpdateSpy = vi.spyOn(h.app.scene, "triggerUpdate");
+    const mutateSpy = vi.spyOn(h.app.scene, "mutateElement");
+    triggerUpdateSpy.mockClear();
+    mutateSpy.mockClear();
+
+    // Press Alt mid-drag: duplicateDraggedSelection resets rectA & rectB and
+    // must re-route ms-shared-arrow ONCE (not twice!) with a single triggerUpdate
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      mouse.moveTo(200, 180);
+    });
+
+    const sharedArrowMutations = mutateSpy.mock.calls.filter(
+      ([el]) => el.id === "ms-shared-arrow",
+    );
+    // 1 mutation from dragSelectedElements + at most 1 from post-reset updateBoundElements
+    expect(sharedArrowMutations.length).toBeLessThanOrEqual(2);
+    // 1 from dragSelectedElements + 1 from replaceAllElements + at most 1 from post-reset bound arrows
+    expect(triggerUpdateSpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    mouse.up();
+    triggerUpdateSpy.mockRestore();
+    mutateSpy.mockRestore();
+
+    const elementsMap = h.app.scene.getNonDeletedElementsMap();
+    const afterA = h.app.scene.getNonDeletedElement(
+      "ms-rect-a",
+    ) as ExcalidrawBindableElement;
+    const afterB = h.app.scene.getNonDeletedElement(
+      "ms-rect-b",
+    ) as ExcalidrawBindableElement;
+    const afterT = h.app.scene.getNonDeletedElement(
+      "ms-rect-t",
+    ) as ExcalidrawBindableElement;
+    const afterShared = h.app.scene.getNonDeletedElement(
+      "ms-shared-arrow",
+    ) as ExcalidrawArrowElement;
+    const afterElbow = h.app.scene.getNonDeletedElement(
+      "ms-ext-elbow",
+    ) as ExcalidrawElbowArrowElement;
+
+    expect(afterA).toMatchObject({ x: 0, y: 0 });
+    expect(afterB).toMatchObject({ x: 300, y: 0 });
+    expect(
+      distanceToElement(
+        afterA,
+        elementsMap,
+        getArrowEndGlobal(afterShared, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterA) + 2);
+    expect(
+      distanceToElement(
+        afterB,
+        elementsMap,
+        getArrowEndGlobal(afterShared, "end"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterB) + 2);
+    expect(
+      distanceToElement(
+        afterA,
+        elementsMap,
+        getArrowEndGlobal(afterElbow, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterA) + 2);
+    expect(
+      distanceToElement(
+        afterT,
+        elementsMap,
+        getArrowEndGlobal(afterElbow, "end"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterT) + 2);
   });
 });
