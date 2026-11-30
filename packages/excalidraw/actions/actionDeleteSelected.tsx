@@ -57,16 +57,26 @@ const deleteSelectedElements = (
 
   const processedElements = new Set<ExcalidrawElement["id"]>();
 
+  const isNonBoundElementDeleted = (el: ExcalidrawElement) => {
+    if (el.isDeleted) {
+      return false;
+    }
+    if (isChildOfDeletedFrame(el)) {
+      return withFrameChildren;
+    }
+    return !!appState.selectedElementIds[el.id];
+  };
+
   for (const frameId of withFrameChildren ? [] : framesToBeDeleted) {
     const frameChildren = getFrameChildren(elements, frameId);
     for (const el of frameChildren) {
-      if (processedElements.has(el.id)) {
+      if (el.isDeleted || processedElements.has(el.id)) {
         continue;
       }
 
       if (isBoundToContainer(el)) {
         const containerElement = getContainerElement(el, elementsMap);
-        if (containerElement) {
+        if (containerElement && !isNonBoundElementDeleted(containerElement)) {
           selectedElementIds[containerElement.id] = true;
         }
       } else {
@@ -79,43 +89,52 @@ const deleteSelectedElements = (
   let shouldSelectEditingGroup = true;
 
   const nextElements = elements.map((el) => {
-    if (
-      appState.selectedElementIds[el.id] ||
-      (withFrameChildren && isChildOfDeletedFrame(el))
-    ) {
-      const boundElement = isBoundToContainer(el)
-        ? getContainerElement(el, elementsMap)
-        : null;
+    if (el.isDeleted) {
+      return el;
+    }
 
-      if (!withFrameChildren && isChildOfDeletedFrame(el)) {
-        shouldSelectEditingGroup = false;
-        selectedElementIds[el.id] = true;
-        return el;
+    if (isBoundToContainer(el)) {
+      const containerElement = getContainerElement(el, elementsMap);
+
+      if (containerElement && isNonBoundElementDeleted(containerElement)) {
+        return newElementWith(el, { isDeleted: true });
       }
 
       if (
         !withFrameChildren &&
-        boundElement &&
-        isChildOfDeletedFrame(boundElement)
+        (isChildOfDeletedFrame(el) ||
+          (containerElement && isChildOfDeletedFrame(containerElement)))
       ) {
-        return el;
+        shouldSelectEditingGroup = false;
+        if (containerElement) {
+          selectedElementIds[containerElement.id] = true;
+        }
+        return isChildOfDeletedFrame(el)
+          ? newElementWith(el, { frameId: null })
+          : el;
       }
 
+      if (
+        appState.selectedElementIds[el.id] ||
+        (withFrameChildren && isChildOfDeletedFrame(el))
+      ) {
+        return newElementWith(el, { isDeleted: true });
+      }
+
+      return el;
+    }
+
+    if (isNonBoundElementDeleted(el)) {
       return newElementWith(el, { isDeleted: true });
     }
 
-    // if deleting a frame, remove the children from it and select them
+    // if deleting a frame without its children, remove the children from it and select them
     if (isChildOfDeletedFrame(el)) {
       shouldSelectEditingGroup = false;
-      if (!isBoundToContainer(el)) {
-        selectedElementIds[el.id] = true;
-      }
+      selectedElementIds[el.id] = true;
       return newElementWith(el, { frameId: null });
     }
 
-    if (isBoundToContainer(el) && appState.selectedElementIds[el.containerId]) {
-      return newElementWith(el, { isDeleted: true });
-    }
     return el;
   });
 
