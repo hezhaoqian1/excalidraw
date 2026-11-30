@@ -11,6 +11,7 @@ import { pointFrom, type GlobalPoint, type LocalPoint } from "@excalidraw/math";
 
 import {
   computeBucketFillPolygon,
+  isBoundToContainer,
   isBucketFillCompatible,
   isFrameLikeElement,
   isRestylableFill,
@@ -19,6 +20,8 @@ import {
 } from "@excalidraw/element";
 
 import type {
+  ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   NonDeletedExcalidrawElement,
   Theme,
 } from "@excalidraw/element/types";
@@ -39,6 +42,157 @@ type ScenePoint = {
 const BUCKET_FILL_KEYBOARD_COLOR_PICKS = BUCKET_FILL_BACKGROUND_PICKS.filter(
   (color) => color !== COLOR_PALETTE.white,
 );
+
+/**
+ * Resolves the bucket-fill z-order insertion index against the deleted-inclusive
+ * scene array while preserving:
+ * 1. Owning-frame contiguity (a framed fill stays inside its frame's span).
+ * 2. Live `[container, boundText]` adjacency (never wedges between them).
+ * 3. Unrelated frame contiguity (never wedges inside another frame's span).
+ */
+const resolveBucketFillInsertionIndex = (
+  allElements: readonly ExcalidrawElement[],
+  insertion: {
+    elementId: ExcalidrawElement["id"];
+    placement: "above" | "below";
+  },
+  frameId: ExcalidrawFrameLikeElement["id"] | null,
+): number | null => {
+  const anchorIndex = allElements.findIndex(
+    (el) => el.id === insertion.elementId,
+  );
+  let ownMin = 0;
+  let ownMax = allElements.length;
+  let ownFrameIndex = -1;
+
+  if (frameId !== null) {
+    let firstOwnIndex = -1;
+    let lastOwnChildIndex = -1;
+    for (let i = 0; i < allElements.length; i++) {
+      const el = allElements[i];
+      if (el.isDeleted) {
+        continue;
+      }
+      if (el.id === frameId) {
+        ownFrameIndex = i;
+        if (firstOwnIndex === -1) {
+          firstOwnIndex = i;
+        }
+      } else if (el.frameId === frameId) {
+        if (firstOwnIndex === -1) {
+          firstOwnIndex = i;
+        }
+        lastOwnChildIndex = i;
+      }
+    }
+    if (ownFrameIndex !== -1) {
+      ownMin = firstOwnIndex;
+      ownMax = Math.max(ownFrameIndex, lastOwnChildIndex + 1);
+    }
+  }
+
+  if (anchorIndex < 0) {
+    return ownFrameIndex !== -1 ? ownMax : null;
+  }
+
+  const rawIndex =
+    insertion.placement === "above" ? anchorIndex + 1 : anchorIndex;
+  const clampedBase = Math.max(ownMin, Math.min(ownMax, rawIndex));
+
+  const liveIndexById = new Map<ExcalidrawElement["id"], number>();
+  const liveOrderById = new Map<ExcalidrawElement["id"], number>();
+  const otherFrameSpans = new Map<
+    ExcalidrawFrameLikeElement["id"],
+    { min: number; max: number }
+  >();
+  let liveOrder = 0;
+  for (let i = 0; i < allElements.length; i++) {
+    const el = allElements[i];
+    if (el.isDeleted) {
+      continue;
+    }
+    liveIndexById.set(el.id, i);
+    liveOrderById.set(el.id, liveOrder++);
+    if (isFrameLikeElement(el) && el.id !== frameId) {
+      const existing = otherFrameSpans.get(el.id);
+      if (existing) {
+        existing.min = Math.min(existing.min, i);
+        existing.max = Math.max(existing.max, i);
+      } else {
+        otherFrameSpans.set(el.id, { min: i, max: i });
+      }
+    } else if (el.frameId && el.frameId !== frameId) {
+      const existing = otherFrameSpans.get(el.frameId);
+      if (existing) {
+        existing.min = Math.min(existing.min, i);
+        existing.max = Math.max(existing.max, i);
+      } else {
+        otherFrameSpans.set(el.frameId, { min: i, max: i });
+      }
+    }
+  }
+
+  const forbiddenSpans: Array<{ start: number; end: number }> = [];
+  for (const [otherFrameId, span] of otherFrameSpans) {
+    if (liveIndexById.has(otherFrameId) && span.min < span.max) {
+      forbiddenSpans.push({ start: span.min, end: span.max });
+    }
+  }
+  for (let i = 0; i < allElements.length; i++) {
+    const el = allElements[i];
+    if (el.isDeleted || !isBoundToContainer(el)) {
+      continue;
+    }
+    const containerIdx = liveIndexById.get(el.containerId);
+    const containerLiveOrder = liveOrderById.get(el.containerId);
+    const textLiveOrder = liveOrderById.get(el.id);
+    if (
+      containerIdx !== undefined &&
+      containerLiveOrder !== undefined &&
+      textLiveOrder !== undefined &&
+      Math.abs(containerLiveOrder - textLiveOrder) === 1
+    ) {
+      forbiddenSpans.push({
+        start: Math.min(containerIdx, i),
+        end: Math.max(containerIdx, i),
+      });
+    }
+  }
+
+  if (!forbiddenSpans.length) {
+    return clampedBase;
+  }
+
+  const resolveDirection = (
+    startIdx: number,
+    direction: "above" | "below",
+  ): number | null => {
+    let idx = startIdx;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const span of forbiddenSpans) {
+        if (span.start < idx && idx <= span.end) {
+          idx = direction === "above" ? span.end + 1 : span.start;
+          changed = true;
+          break;
+        }
+      }
+      if (idx < ownMin || idx > ownMax) {
+        return null;
+      }
+    }
+    return idx;
+  };
+
+  const primaryDir = insertion.placement;
+  const fallbackDir = primaryDir === "above" ? "below" : "above";
+  return (
+    resolveDirection(clampedBase, primaryDir) ??
+    resolveDirection(clampedBase, fallbackDir) ??
+    clampedBase
+  );
+};
 
 /** Owns bucket-fill interaction and App-bound scene mutations. */
 export class AppBucketFill {
@@ -229,16 +383,26 @@ export class AppBucketFill {
         ? owner.id
         : owner.frameId
       : this.app.getTopLayerFrameAtSceneCoords(scenePointer)?.id ?? null;
+    const { lockedMultiSelections } = this.app.state;
     const groupIds = owner
-      ? owner.groupIds
+      ? isFrameLikeElement(owner) || owner.locked
+        ? []
+        : owner.groupIds.filter((groupId) => !lockedMultiSelections[groupId])
       : result.boundaryElementIds
-          .map((id) => elementsMap.get(id)?.groupIds)
-          .filter((groupIds): groupIds is string[] => !!groupIds)
+          .map((id) => {
+            const el = elementsMap.get(id);
+            return el &&
+              !el.locked &&
+              !isFrameLikeElement(el) &&
+              el.frameId === frameId
+              ? el.groupIds.filter((groupId) => !lockedMultiSelections[groupId])
+              : [];
+          })
           .reduce(
-            (common, groupIds) =>
+            (common, nextGroupIds) =>
               common === null
-                ? groupIds
-                : common.filter((groupId) => groupIds.includes(groupId)),
+                ? nextGroupIds
+                : common.filter((groupId) => nextGroupIds.includes(groupId)),
             null as string[] | null,
           ) ?? [];
 
@@ -266,17 +430,12 @@ export class AppBucketFill {
 
     // resolve the geometry's relative placement against the
     // deleted-inclusive array that `insertElementsAtIndex` operates on
-    const anchorIndex = this.app.scene
-      .getElementsIncludingDeleted()
-      .findIndex((el) => el.id === result.insertion.elementId);
-    this.app.scene.insertElementsAtIndex(
-      [fill],
-      anchorIndex < 0
-        ? null
-        : result.insertion.placement === "above"
-        ? anchorIndex + 1
-        : anchorIndex,
+    const insertionIndex = resolveBucketFillInsertionIndex(
+      this.app.scene.getElementsIncludingDeleted(),
+      result.insertion,
+      frameId,
     );
+    this.app.scene.insertElementsAtIndex([fill], insertionIndex);
 
     // Keep the bucket fill tool active and do NOT select the new fill, so the
     // user can keep filling regions back-to-back without re-selecting the tool

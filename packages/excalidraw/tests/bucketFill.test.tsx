@@ -836,4 +836,377 @@ describe("bucket fill tool", () => {
       h.elements.filter((el) => el.type === "rectangle" && !el.isDeleted),
     ).toHaveLength(1);
   });
+
+  it("does not inherit a grouped frame's groupIds onto a fill created inside the frame (#79)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "bf-grouped-frame",
+      x: 20,
+      y: 20,
+      width: 140,
+      height: 120,
+      groupIds: ["bf-g1"],
+    });
+    const partner = API.createElement({
+      type: "rectangle",
+      id: "bf-partner",
+      x: 220,
+      y: 20,
+      width: 80,
+      height: 80,
+      groupIds: ["bf-g1"],
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [frame, partner],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    mouse.clickAt(90, 80);
+
+    const fill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement | undefined;
+    expect(fill).toBeDefined();
+    expect(fill!.frameId).toBe(frame.id);
+    expect(fill!.groupIds).toEqual([]);
+    expect(h.elements.findIndex((el) => el.id === fill!.id)).toBeLessThan(
+      h.elements.findIndex((el) => el.id === frame.id),
+    );
+  });
+
+  it("does not split a live [container, boundText] pair when inserting above an opaque labeled shape (#79)", () => {
+    const below = API.createElement({
+      type: "rectangle",
+      id: "bf-below-opaque",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "#ff0000",
+      boundElements: [{ id: "bf-below-text", type: "text" }],
+    });
+    const belowText = API.createElement({
+      type: "text",
+      id: "bf-below-text",
+      x: 20,
+      y: 40,
+      width: 40,
+      height: 20,
+      text: "hi",
+      containerId: below.id,
+    });
+    const owner = API.createElement({
+      type: "rectangle",
+      id: "bf-owner-top",
+      x: 50,
+      y: 50,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [below, belowText, owner],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // Click inside the overlap lens (above opaque `below`, below `owner`)
+    mouse.clickAt(75, 75);
+
+    const fill = h.elements.find((el) => el.type === "line" && !el.isDeleted)!;
+    expect(fill).toBeDefined();
+    expect(h.elements.map((el) => el.id)).toEqual([
+      below.id,
+      belowText.id,
+      fill.id,
+      owner.id,
+    ]);
+  });
+
+  it("does not wedge an unframed fill inside an unrelated frame's contiguous span (#79)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "bf-unrelated-frame",
+      x: 0,
+      y: 0,
+      width: 140,
+      height: 140,
+    });
+    const fChild1 = API.createElement({
+      type: "rectangle",
+      id: "bf-fchild-1",
+      x: 10,
+      y: 10,
+      width: 90,
+      height: 90,
+      roundness: null,
+      backgroundColor: "#ff0000",
+      frameId: frame.id,
+    });
+    const fChild2 = API.createElement({
+      type: "rectangle",
+      id: "bf-fchild-2",
+      x: 10,
+      y: 110,
+      width: 40,
+      height: 20,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: frame.id,
+    });
+    const outer = API.createElement({
+      type: "rectangle",
+      id: "bf-outer",
+      x: 50,
+      y: 50,
+      width: 120,
+      height: 120,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: null,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [fChild1, fChild2, frame, outer],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // Click overlap of unframed `outer` over framed opaque `fChild1`
+    mouse.clickAt(75, 75);
+
+    const fill = h.elements.find((el) => el.type === "line" && !el.isDeleted)!;
+    expect(fill).toBeDefined();
+    expect(fill.frameId).toBeNull();
+    expect(h.elements.map((el) => el.id)).toEqual([
+      fChild1.id,
+      fChild2.id,
+      frame.id,
+      fill.id,
+      outer.id,
+    ]);
+  });
+
+  it("clamps a framed fill inside its owning frame's contiguous span instead of placing it across unrelated elements (#79)", () => {
+    const extOpaque = API.createElement({
+      type: "rectangle",
+      id: "bf-ext-opaque",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "#ff0000",
+      frameId: null,
+    });
+    const unrelatedUnframed = API.createElement({
+      type: "rectangle",
+      id: "bf-unrelated-mid",
+      x: 300,
+      y: 300,
+      width: 60,
+      height: 60,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: null,
+    });
+    const frame = API.createElement({
+      type: "frame",
+      id: "bf-own-frame",
+      x: 30,
+      y: 30,
+      width: 140,
+      height: 140,
+    });
+    const framedRect = API.createElement({
+      type: "rectangle",
+      id: "bf-framed-rect",
+      x: 40,
+      y: 40,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: frame.id,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [extOpaque, unrelatedUnframed, framedRect, frame],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // Click inside framedRect overlapping extOpaque -> raw anchor is above extOpaque (index 1),
+    // which would split unrelatedUnframed away from the frame if unclamped!
+    mouse.clickAt(70, 70);
+
+    const fill = h.elements.find((el) => el.type === "line" && !el.isDeleted)!;
+    expect(fill).toBeDefined();
+    expect(fill.frameId).toBe(frame.id);
+    expect(h.elements.map((el) => el.id)).toEqual([
+      extOpaque.id,
+      unrelatedUnframed.id,
+      fill.id,
+      framedRect.id,
+      frame.id,
+    ]);
+  });
+
+  it("does not build a wide forbidden span across non-adjacent [arrow, frameId:null label] inside a frame (#79)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "bf-arrow-frame",
+      x: 0,
+      y: 0,
+      width: 260,
+      height: 200,
+    });
+    const framedArrow = API.createElement({
+      type: "arrow",
+      id: "bf-framed-arrow",
+      x: 160,
+      y: 20,
+      width: 80,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      frameId: frame.id,
+      boundElements: [{ id: "bf-framed-arrow-label", type: "text" }],
+    });
+    const framedArrowLabel = API.createElement({
+      type: "text",
+      id: "bf-framed-arrow-label",
+      x: 185,
+      y: 10,
+      width: 30,
+      height: 20,
+      text: "a",
+      containerId: framedArrow.id,
+      frameId: null,
+    });
+    const opaqueChild = API.createElement({
+      type: "rectangle",
+      id: "bf-opaque-child",
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "#ff0000",
+      frameId: frame.id,
+    });
+    const transparentChild = API.createElement({
+      type: "rectangle",
+      id: "bf-transparent-child",
+      x: 50,
+      y: 50,
+      width: 100,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: frame.id,
+    });
+
+    act(() => {
+      h.app.updateScene({
+        elements: [
+          framedArrow,
+          opaqueChild,
+          transparentChild,
+          frame,
+          framedArrowLabel,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // Fill the overlap of transparentChild over opaqueChild inside frame:
+    // must land above opaqueChild and below transparentChild, NOT behind opaqueChild!
+    mouse.clickAt(75, 75);
+
+    const fill = h.elements.find((el) => el.type === "line" && !el.isDeleted)!;
+    expect(fill).toBeDefined();
+    expect(fill.frameId).toBe(frame.id);
+    expect(h.elements.map((el) => el.id)).toEqual([
+      framedArrow.id,
+      opaqueChild.id,
+      fill.id,
+      transparentChild.id,
+      frame.id,
+      framedArrowLabel.id,
+    ]);
+  });
+
+  it("does not inherit groupIds or lockedMultiSelections from a locked owner onto an unlocked fill (#79)", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "bf-locked-r1",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "bf-locked-r2",
+      x: 200,
+      y: 20,
+      width: 120,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [r1, r2],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setSelectedElements([r1, r2]);
+    });
+
+    // Lock both shapes together -> creates a synthetic lockedMultiSelections groupId
+    Keyboard.withModifierKeys({ ctrl: true, shift: true }, () => {
+      Keyboard.keyPress(KEYS.L);
+    });
+    const lockedR1 = h.elements.find((el) => el.id === r1.id)!;
+    expect(lockedR1.locked).toBe(true);
+    expect(lockedR1.groupIds.length).toBeGreaterThan(0);
+
+    act(() => {
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    mouse.clickAt(80, 70);
+
+    const fill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement | undefined;
+    expect(fill).toBeDefined();
+    expect(fill!.locked).toBe(false);
+    expect(fill!.groupIds).toEqual([]);
+
+    // Clicking the fill with selection tool must select ONLY the unlocked fill, not locked r1/r2
+    act(() => {
+      h.app.setActiveTool({ type: "selection" });
+    });
+    mouse.clickAt(80, 70);
+    expect(API.getSelectedElements().map((el) => el.id)).toEqual([fill!.id]);
+  });
 });
