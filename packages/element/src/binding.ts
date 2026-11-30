@@ -1427,6 +1427,154 @@ export const reanchorBindingsToOutline = (
 };
 
 /**
+ * Re-anchors a transferred arrow binding (e.g. from freestanding rectangular
+ * text onto a shape container) onto `container`'s settled outline and binding
+ * gap, stripping any source-element gap overshoot encoded in `fixedPoint`.
+ */
+export const reanchorTransferredBinding = (
+  arrow: NonDeleted<ExcalidrawArrowElement>,
+  container: NonDeleted<ExcalidrawBindableElement>,
+  startOrEnd: "start" | "end",
+  binding: FixedPointBinding,
+  elementsMap: ElementsMap,
+  zoom: AppState["zoom"],
+): FixedPointBinding => {
+  const [rawX, rawY] = normalizeFixedPoint(binding.fixedPoint);
+  const clamped: FixedPoint = [clamp(rawX, 0, 1), clamp(rawY, 0, 1)];
+  const targetPoint = getGlobalFixedPointForBindableElement(
+    clamped,
+    container,
+    elementsMap,
+  );
+  const bindingGap = getBindingGap(container);
+  const center = elementCenterPoint(container, elementsMap);
+  const reach =
+    Math.hypot(container.width, container.height) + bindingGap * 2 + 1;
+
+  const projectOntoOutline = (gap: number): GlobalPoint | null => {
+    const direction = vectorFromPoint(targetPoint, center);
+    if (direction[0] === 0 && direction[1] === 0) {
+      return null;
+    }
+    return (
+      intersectElementWithLineSegment(
+        container,
+        elementsMap,
+        lineSegment(
+          center,
+          pointFromVector(
+            vectorScale(vectorNormalize(direction), reach),
+            center,
+          ),
+        ),
+        gap,
+      ).sort(
+        (a, b) =>
+          pointDistanceSq(a, targetPoint) - pointDistanceSq(b, targetPoint),
+      )[0] ?? null
+    );
+  };
+
+  if (isElbowArrow(arrow)) {
+    const probeArrow: NonDeleted<ExcalidrawElbowArrowElement> = {
+      ...arrow,
+      x: targetPoint[0],
+      y: targetPoint[1],
+      width: 1,
+      height: 0,
+      angle: 0 as Radians,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(1, 0)],
+    };
+    const snapped = calculateFixedPointForElbowArrowBinding(
+      probeArrow,
+      container,
+      "start",
+      elementsMap,
+      zoom,
+      true,
+      false,
+    );
+    const snappedPoint = getGlobalFixedPointForBindableElement(
+      snapped.fixedPoint,
+      container,
+      elementsMap,
+    );
+    if (
+      distanceToElement(container, elementsMap, snappedPoint) <=
+      bindingGap + 1
+    ) {
+      return {
+        ...binding,
+        elementId: container.id,
+        ...snapped,
+      };
+    }
+
+    const fallbackPoint = projectOntoOutline(bindingGap);
+    if (fallbackPoint) {
+      return {
+        ...binding,
+        elementId: container.id,
+        ...calculateFixedPointForNonElbowArrowBinding(
+          arrow,
+          container,
+          startOrEnd,
+          elementsMap,
+          fallbackPoint,
+        ),
+      };
+    }
+
+    return {
+      ...binding,
+      elementId: container.id,
+      ...snapped,
+    };
+  }
+
+  const threshold = binding.mode === "inside" ? 0 : bindingGap;
+  if (
+    hitElementItself({
+      element: container,
+      point: targetPoint,
+      elementsMap,
+      threshold,
+      overrideShouldTestInside: true,
+    })
+  ) {
+    return {
+      ...binding,
+      elementId: container.id,
+      fixedPoint:
+        clamped[0] !== rawX || clamped[1] !== rawY
+          ? normalizeFixedPoint(clamped)
+          : binding.fixedPoint,
+    };
+  }
+
+  const outlinePoint = projectOntoOutline(0);
+  if (!outlinePoint) {
+    return {
+      ...binding,
+      elementId: container.id,
+      fixedPoint: normalizeFixedPoint(clamped),
+    };
+  }
+
+  return {
+    ...binding,
+    elementId: container.id,
+    ...calculateFixedPointForNonElbowArrowBinding(
+      arrow,
+      container,
+      startOrEnd,
+      elementsMap,
+      outlinePoint,
+    ),
+  };
+};
+
+/**
  * Places both bound ends of `arrow` where its bindings put them on the elements
  * in `elementsMap` they're bound to, and rewraps its label along it as placed.
  * Leaves the label's x/y as they were (the editor derives arrow labels' x/y as

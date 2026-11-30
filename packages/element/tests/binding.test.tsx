@@ -2,7 +2,11 @@ import { KEYS, ROUNDNESS, arrayToMap, DEFAULT_ZOOM } from "@excalidraw/common";
 
 import { pointFrom } from "@excalidraw/math";
 
-import { actionWrapTextInContainer } from "@excalidraw/excalidraw/actions/actionBoundText";
+import {
+  actionBindText,
+  actionUnbindText,
+  actionWrapTextInContainer,
+} from "@excalidraw/excalidraw/actions/actionBoundText";
 
 import { Excalidraw, isLinearElement } from "@excalidraw/excalidraw";
 
@@ -16,13 +20,15 @@ import {
 
 import { defaultLang, setLanguage } from "@excalidraw/excalidraw/i18n";
 
-import type { Radians } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import {
   bindBindingElement,
   getBindingGap,
   updateBoundElements,
 } from "../src/binding";
+import { distanceToElement } from "../src/distance";
+import { updateElbowArrowPoints } from "../src/elbowArrow";
 import { Scene } from "../src/Scene";
 import { convertToExcalidrawElements } from "../src/transform";
 import { getAllMidpoints } from "../src/utils";
@@ -36,6 +42,7 @@ import type { RenderEnvironment } from "../src/renderEnvironment";
 import type {
   ExcalidrawArrowElement,
   ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
   FixedPointBinding,
@@ -975,6 +982,913 @@ describe("binding for simple arrows", () => {
       expect(arrow1.endBinding?.elementId).toBe(container.id);
       expect(arrow2.startBinding?.elementId).toBe(container.id);
       expect(arrow2.endBinding?.elementId).toBe(rectangle1.id);
+    });
+
+    it("actionBindText syncs frameId/groupIds, transfers freestanding arrows without duplicates, and routes arrows onto grown container (#65)", () => {
+      const getArrowEndGlobal = (
+        arrow: ExcalidrawArrowElement,
+        end: "start" | "end",
+      ): GlobalPoint => {
+        const pt =
+          end === "start"
+            ? arrow.points[0]
+            : arrow.points[arrow.points.length - 1];
+        return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+      };
+
+      const frame = API.createElement({
+        type: "frame",
+        id: "bt-frame",
+        x: -20,
+        y: -20,
+        width: 300,
+        height: 300,
+      });
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "bt-rect",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+        frameId: "bt-frame",
+        groupIds: ["bt-group"],
+        boundElements: [
+          { id: "bt-rect-arrow", type: "arrow" },
+          { id: "bt-cross-arrow", type: "arrow" },
+        ],
+      });
+      const rectArrow = API.createElement({
+        type: "arrow",
+        id: "bt-rect-arrow",
+        x: 40,
+        y: 46,
+        width: 0,
+        height: 150,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 150)],
+        startBinding: {
+          elementId: "bt-rect",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const text = API.createElement({
+        type: "text",
+        id: "bt-free-text",
+        x: 400,
+        y: 0,
+        width: 240,
+        height: 25,
+        text: "One Two Three Four Five Six Seven Eight",
+        fontSize: 20,
+        frameId: null,
+        groupIds: [],
+        boundElements: [
+          { id: "bt-text-simple", type: "arrow" },
+          { id: "bt-text-elbow", type: "arrow" },
+          { id: "bt-cross-arrow", type: "arrow" },
+        ],
+      });
+      const textSimple = API.createElement({
+        type: "arrow",
+        id: "bt-text-simple",
+        x: 520,
+        y: 31,
+        width: 0,
+        height: 150,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 150)],
+        startBinding: {
+          elementId: "bt-free-text",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const textElbow = API.createElement({
+        type: "arrow",
+        id: "bt-text-elbow",
+        elbowed: true,
+        x: 646,
+        y: 12,
+        width: 150,
+        height: 80,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 80)],
+        startBinding: {
+          elementId: "bt-free-text",
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const crossArrow = API.createElement({
+        type: "arrow",
+        id: "bt-cross-arrow",
+        x: 86,
+        y: 20,
+        width: 308,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(308, 0)],
+        startBinding: {
+          elementId: "bt-rect",
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: {
+          elementId: "bt-free-text",
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+      });
+
+      API.setElements([
+        rect,
+        frame,
+        rectArrow,
+        text,
+        textSimple,
+        textElbow,
+        crossArrow,
+      ]);
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "bt-text-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("bt-rect")!,
+        h.app.scene.getNonDeletedElement("bt-free-text")!,
+      ]);
+      API.executeAction(actionBindText);
+
+      const elementsMap = h.app.scene.getNonDeletedElementsMap();
+      const afterRect = h.app.scene.getNonDeletedElement(
+        "bt-rect",
+      ) as ExcalidrawBindableElement;
+      const afterText = h.app.scene.getNonDeletedElement(
+        "bt-free-text",
+      ) as ExcalidrawTextElement;
+      const afterRectArrow = h.app.scene.getNonDeletedElement(
+        "bt-rect-arrow",
+      ) as ExcalidrawArrowElement;
+      const afterTextSimple = h.app.scene.getNonDeletedElement(
+        "bt-text-simple",
+      ) as ExcalidrawArrowElement;
+      const afterTextElbow = h.app.scene.getNonDeletedElement(
+        "bt-text-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const afterCross = h.app.scene.getNonDeletedElement(
+        "bt-cross-arrow",
+      ) as ExcalidrawArrowElement;
+
+      // frameId & groupIds synced to container; text.boundElements cleared
+      expect(afterText.containerId).toBe("bt-rect");
+      expect(afterText.frameId).toBe("bt-frame");
+      expect(afterText.groupIds).toEqual(["bt-group"]);
+      expect(afterText.boundElements).toBeNull();
+
+      // Transferred arrows rebound cleanly with zero duplicate entries on container.boundElements
+      expect(afterTextSimple.startBinding?.elementId).toBe("bt-rect");
+      expect(afterTextElbow.startBinding?.elementId).toBe("bt-rect");
+      expect(afterCross.startBinding?.elementId).toBe("bt-rect");
+      expect(afterCross.endBinding?.elementId).toBe("bt-rect");
+      const boundIds = (afterRect.boundElements ?? []).map((b) => b.id);
+      expect(new Set(boundIds).size).toBe(boundIds.length);
+      expect(boundIds).toEqual(
+        expect.arrayContaining([
+          "bt-free-text",
+          "bt-rect-arrow",
+          "bt-text-simple",
+          "bt-text-elbow",
+          "bt-cross-arrow",
+        ]),
+      );
+
+      // Grown container + all bound arrows sit on the settled outline
+      expect(afterRect.height).toBeGreaterThan(100);
+      expect(
+        distanceToElement(
+          afterRect,
+          elementsMap,
+          getArrowEndGlobal(afterRectArrow, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(afterRect) + 2);
+      expect(
+        distanceToElement(
+          afterRect,
+          elementsMap,
+          getArrowEndGlobal(afterTextSimple, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(afterRect) + 2);
+      expect(
+        distanceToElement(
+          afterRect,
+          elementsMap,
+          getArrowEndGlobal(afterTextElbow, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(afterRect) + 2);
+    });
+
+    it("actionBindText onto an arrow unbinds all freestanding arrows (including self-loop) instead of transferring onto the arrow (#65)", () => {
+      const hostArrow = API.createElement({
+        type: "arrow",
+        id: "bt-host-arrow",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        startBinding: null,
+        endBinding: {
+          elementId: "bt-arrow-text",
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+      });
+      const otherArrow = API.createElement({
+        type: "arrow",
+        id: "bt-other-arrow",
+        x: 260,
+        y: 40,
+        width: 0,
+        height: 120,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 120)],
+        startBinding: {
+          elementId: "bt-arrow-text",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const text = API.createElement({
+        type: "text",
+        id: "bt-arrow-text",
+        x: 210,
+        y: -10,
+        width: 100,
+        height: 25,
+        text: "Arrow Label",
+        boundElements: [
+          { id: "bt-host-arrow", type: "arrow" },
+          { id: "bt-other-arrow", type: "arrow" },
+        ],
+      });
+
+      API.setElements([hostArrow, otherArrow, text]);
+      API.setSelectedElements([hostArrow, text]);
+      API.executeAction(actionBindText);
+
+      const afterHost = h.app.scene.getNonDeletedElement(
+        "bt-host-arrow",
+      ) as ExcalidrawArrowElement;
+      const afterOther = h.app.scene.getNonDeletedElement(
+        "bt-other-arrow",
+      ) as ExcalidrawArrowElement;
+      const afterText = h.app.scene.getNonDeletedElement(
+        "bt-arrow-text",
+      ) as ExcalidrawTextElement;
+
+      expect(afterText.containerId).toBe("bt-host-arrow");
+      expect(afterText.boundElements).toBeNull();
+      expect(afterHost.endBinding).toBeNull();
+      expect(afterOther.startBinding).toBeNull();
+      expect(afterHost.boundElements).toEqual([
+        { id: "bt-arrow-text", type: "text" },
+      ]);
+    });
+
+    it("actionUnbindText re-routes simple & elbow arrows when non-sticky container restores originalContainerHeight (#65)", () => {
+      const getArrowEndGlobal = (
+        arrow: ExcalidrawArrowElement,
+        end: "start" | "end",
+      ): GlobalPoint => {
+        const pt =
+          end === "start"
+            ? arrow.points[0]
+            : arrow.points[arrow.points.length - 1];
+        return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+      };
+
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "ub-rect",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+        boundElements: [
+          { id: "ub-simple", type: "arrow" },
+          { id: "ub-elbow", type: "arrow" },
+        ],
+      });
+      const text = API.createElement({
+        type: "text",
+        id: "ub-text",
+        x: 200,
+        y: 0,
+        width: 240,
+        height: 25,
+        text: "One Two Three Four Five Six Seven Eight",
+        fontSize: 20,
+      });
+      const simpleArrow = API.createElement({
+        type: "arrow",
+        id: "ub-simple",
+        x: 40,
+        y: 46,
+        width: 0,
+        height: 200,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+        startBinding: {
+          elementId: "ub-rect",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const elbowArrow = API.createElement({
+        type: "arrow",
+        id: "ub-elbow",
+        elbowed: true,
+        x: 40,
+        y: 46,
+        width: 150,
+        height: 200,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 200)],
+        startBinding: {
+          elementId: "ub-rect",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+
+      API.setElements([rect, text, simpleArrow, elbowArrow]);
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "ub-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      // Bind text -> rect grows from 40 to >100 (caching original height 40)
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("ub-rect")!,
+        h.app.scene.getNonDeletedElement("ub-text")!,
+      ]);
+      API.executeAction(actionBindText);
+      expect(
+        h.app.scene.getNonDeletedElement("ub-rect")!.height,
+      ).toBeGreaterThan(100);
+      // Ensure arrows are seated on the grown rect before testing unbind independently
+      act(() => {
+        updateBoundElements(
+          h.app.scene.getNonDeletedElement("ub-rect")!,
+          h.app.scene,
+        );
+      });
+      expect(
+        getArrowEndGlobal(
+          h.app.scene.getNonDeletedElement(
+            "ub-simple",
+          ) as ExcalidrawArrowElement,
+          "start",
+        )[1],
+      ).toBeGreaterThan(100);
+
+      // Unbind text -> rect shrinks back to 40, BOTH simple & elbow arrows must snap back!
+      API.setSelectedElements([h.app.scene.getNonDeletedElement("ub-rect")!]);
+      API.executeAction(actionUnbindText);
+
+      const elementsMap = h.app.scene.getNonDeletedElementsMap();
+      const restoredRect = h.app.scene.getNonDeletedElement(
+        "ub-rect",
+      ) as ExcalidrawBindableElement;
+      const afterSimple = h.app.scene.getNonDeletedElement(
+        "ub-simple",
+      ) as ExcalidrawArrowElement;
+      const afterElbow = h.app.scene.getNonDeletedElement(
+        "ub-elbow",
+      ) as ExcalidrawElbowArrowElement;
+
+      expect(restoredRect.height).toBe(40);
+      expect(
+        distanceToElement(
+          restoredRect,
+          elementsMap,
+          getArrowEndGlobal(afterSimple, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(restoredRect) + 2);
+      expect(
+        distanceToElement(
+          restoredRect,
+          elementsMap,
+          getArrowEndGlobal(afterElbow, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(restoredRect) + 2);
+    });
+
+    it("actionWrapTextInContainer re-routes shared simple & elbow arrows onto outer padded container outlines (#65)", () => {
+      const getArrowEndGlobal = (
+        arrow: ExcalidrawArrowElement,
+        end: "start" | "end",
+      ): GlobalPoint => {
+        const pt =
+          end === "start"
+            ? arrow.points[0]
+            : arrow.points[arrow.points.length - 1];
+        return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+      };
+
+      const text1 = API.createElement({
+        type: "text",
+        id: "wr-text-1",
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 25,
+        text: "Start",
+        boundElements: [
+          { id: "wr-simple", type: "arrow" },
+          { id: "wr-elbow", type: "arrow" },
+        ],
+      });
+      const text2 = API.createElement({
+        type: "text",
+        id: "wr-text-2",
+        x: 300,
+        y: 120,
+        width: 60,
+        height: 25,
+        text: "End",
+        boundElements: [
+          { id: "wr-simple", type: "arrow" },
+          { id: "wr-elbow", type: "arrow" },
+        ],
+      });
+      const simpleArrow = API.createElement({
+        type: "arrow",
+        id: "wr-simple",
+        x: 66,
+        y: 12,
+        width: 228,
+        height: 120,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(228, 120)],
+        startBinding: {
+          elementId: "wr-text-1",
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: {
+          elementId: "wr-text-2",
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+      });
+      const elbowArrow = API.createElement({
+        type: "arrow",
+        id: "wr-elbow",
+        elbowed: true,
+        x: 66,
+        y: 12,
+        width: 228,
+        height: 120,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(228, 120)],
+        startBinding: {
+          elementId: "wr-text-1",
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: {
+          elementId: "wr-text-2",
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+      });
+
+      API.setElements([text1, text2, simpleArrow, elbowArrow]);
+      act(() => {
+        updateBoundElements(
+          h.app.scene.getNonDeletedElement("wr-text-1")!,
+          h.app.scene,
+        );
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "wr-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("wr-text-1")!,
+        h.app.scene.getNonDeletedElement("wr-text-2")!,
+      ]);
+      API.executeAction(actionWrapTextInContainer);
+
+      const elementsMap = h.app.scene.getNonDeletedElementsMap();
+      const afterText1 = h.app.scene.getNonDeletedElement(
+        "wr-text-1",
+      ) as ExcalidrawTextElement;
+      const afterText2 = h.app.scene.getNonDeletedElement(
+        "wr-text-2",
+      ) as ExcalidrawTextElement;
+      const c1 = elementsMap.get(
+        afterText1.containerId!,
+      ) as ExcalidrawBindableElement;
+      const c2 = elementsMap.get(
+        afterText2.containerId!,
+      ) as ExcalidrawBindableElement;
+      const afterSimple = h.app.scene.getNonDeletedElement(
+        "wr-simple",
+      ) as ExcalidrawArrowElement;
+      const afterElbow = h.app.scene.getNonDeletedElement(
+        "wr-elbow",
+      ) as ExcalidrawElbowArrowElement;
+
+      expect(c1).toBeDefined();
+      expect(c2).toBeDefined();
+      expect(afterSimple.startBinding?.elementId).toBe(c1.id);
+      expect(afterSimple.endBinding?.elementId).toBe(c2.id);
+      expect(afterElbow.startBinding?.elementId).toBe(c1.id);
+      expect(afterElbow.endBinding?.elementId).toBe(c2.id);
+
+      // Endpoints must sit on the outer padded container outlines (not poked inside by BOUND_TEXT_PADDING)
+      const simpleStart = getArrowEndGlobal(afterSimple, "start");
+      const simpleEnd = getArrowEndGlobal(afterSimple, "end");
+      const elbowStart = getArrowEndGlobal(afterElbow, "start");
+      const elbowEnd = getArrowEndGlobal(afterElbow, "end");
+
+      // Simple arrows sit a binding gap outside; elbow arrows sit directly on the
+      // outer padded container outline (not poked inside at the old text bounds!)
+      expect(simpleStart[0]).toBeGreaterThanOrEqual(
+        c1.x + c1.width + getBindingGap(c1) - 2,
+      );
+      expect(simpleEnd[0]).toBeLessThanOrEqual(c2.x - getBindingGap(c2) + 2);
+      expect(elbowStart[0]).toBeGreaterThanOrEqual(c1.x + c1.width - 1);
+      expect(elbowEnd[0]).toBeLessThanOrEqual(c2.x + 1);
+      expect(
+        distanceToElement(c1, elementsMap, simpleStart),
+      ).toBeLessThanOrEqual(getBindingGap(c1) + 2);
+      expect(distanceToElement(c2, elementsMap, simpleEnd)).toBeLessThanOrEqual(
+        getBindingGap(c2) + 2,
+      );
+      expect(
+        distanceToElement(c1, elementsMap, elbowStart),
+      ).toBeLessThanOrEqual(getBindingGap(c1) + 2);
+      expect(distanceToElement(c2, elementsMap, elbowEnd)).toBeLessThanOrEqual(
+        getBindingGap(c2) + 2,
+      );
+    });
+
+    it("actionBindText re-anchors transferred elbow and simple arrows onto diamond outline and drops stale text.boundElements (#65)", () => {
+      const getArrowEndGlobal = (
+        arrow: ExcalidrawArrowElement,
+        end: "start" | "end",
+      ): GlobalPoint => {
+        const pt =
+          end === "start"
+            ? arrow.points[0]
+            : arrow.points[arrow.points.length - 1];
+        return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+      };
+
+      const diamond = API.createElement({
+        type: "diamond",
+        id: "bt-diamond",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+      });
+      const text = API.createElement({
+        type: "text",
+        id: "bt-diamond-text",
+        x: 400,
+        y: 0,
+        width: 100,
+        height: 25,
+        text: "Node",
+        boundElements: [
+          { id: "bt-dia-elbow", type: "arrow" },
+          { id: "bt-dia-inside", type: "arrow" },
+          { id: "bt-dia-orbit", type: "arrow" },
+          { id: "bt-dia-stale", type: "arrow" },
+        ],
+      });
+      const diaElbow = API.createElement({
+        type: "arrow",
+        id: "bt-dia-elbow",
+        elbowed: true,
+        x: 420,
+        y: -6,
+        width: 0,
+        height: 120,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, -120)],
+        startBinding: {
+          elementId: "bt-diamond-text",
+          fixedPoint: [0.2, 0],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const diaInside = API.createElement({
+        type: "arrow",
+        id: "bt-dia-inside",
+        x: 410,
+        y: 2,
+        width: 120,
+        height: 120,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(-120, -120),
+        ],
+        startBinding: {
+          elementId: "bt-diamond-text",
+          fixedPoint: [0.1, 0.1],
+          mode: "inside",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const diaOrbit = API.createElement({
+        type: "arrow",
+        id: "bt-dia-orbit",
+        x: 405,
+        y: 1,
+        width: 120,
+        height: 120,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(-120, -120),
+        ],
+        startBinding: {
+          elementId: "bt-diamond-text",
+          fixedPoint: [0.05, 0.05],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+      const staleArrow = API.createElement({
+        type: "arrow",
+        id: "bt-dia-stale",
+        x: 600,
+        y: 0,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        startBinding: null,
+        endBinding: null,
+      });
+
+      API.setElements([
+        diamond,
+        text,
+        diaElbow,
+        diaInside,
+        diaOrbit,
+        staleArrow,
+      ]);
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "bt-dia-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("bt-diamond")!,
+        h.app.scene.getNonDeletedElement("bt-diamond-text")!,
+      ]);
+      API.executeAction(actionBindText);
+
+      const elementsMap = h.app.scene.getNonDeletedElementsMap();
+      const afterDiamond = h.app.scene.getNonDeletedElement(
+        "bt-diamond",
+      ) as ExcalidrawBindableElement;
+      const afterElbow = h.app.scene.getNonDeletedElement(
+        "bt-dia-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const afterInside = h.app.scene.getNonDeletedElement(
+        "bt-dia-inside",
+      ) as ExcalidrawArrowElement;
+      const afterOrbit = h.app.scene.getNonDeletedElement(
+        "bt-dia-orbit",
+      ) as ExcalidrawArrowElement;
+
+      const boundIds = (afterDiamond.boundElements ?? []).map((b) => b.id);
+      expect(boundIds).not.toContain("bt-dia-stale");
+      expect(boundIds).toEqual(
+        expect.arrayContaining([
+          "bt-diamond-text",
+          "bt-dia-elbow",
+          "bt-dia-inside",
+          "bt-dia-orbit",
+        ]),
+      );
+
+      expect(
+        distanceToElement(
+          afterDiamond,
+          elementsMap,
+          getArrowEndGlobal(afterElbow, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+      expect(
+        distanceToElement(
+          afterDiamond,
+          elementsMap,
+          getArrowEndGlobal(afterInside, "start"),
+        ),
+      ).toBeLessThanOrEqual(2);
+      expect(
+        distanceToElement(
+          afterDiamond,
+          elementsMap,
+          getArrowEndGlobal(afterOrbit, "start"),
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+    });
+
+    it("actionBindText and actionWrapTextInContainer re-anchor gap-encoded elbow fixedPoints from narrow text onto wider containers (#65)", () => {
+      const getArrowEndGlobal = (
+        arrow: ExcalidrawArrowElement,
+        end: "start" | "end",
+      ): GlobalPoint => {
+        const pt =
+          end === "start"
+            ? arrow.points[0]
+            : arrow.points[arrow.points.length - 1];
+        return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+      };
+
+      // Part A: actionBindText transferring gap-encoded elbow fixedPoint from narrow "Hi" (w=24, gap=6 -> 1.25) onto 200x120 rect
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "gap-rect",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 120,
+      });
+      const narrowText = API.createElement({
+        type: "text",
+        id: "gap-text",
+        x: 300,
+        y: 0,
+        width: 24,
+        height: 25,
+        text: "Hi",
+        boundElements: [{ id: "gap-elbow", type: "arrow" }],
+      });
+      const gapElbow = API.createElement({
+        type: "arrow",
+        id: "gap-elbow",
+        elbowed: true,
+        x: 330,
+        y: 12,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startBinding: {
+          elementId: "gap-text",
+          fixedPoint: [1.25, 0.5001],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+
+      API.setElements([rect, narrowText, gapElbow]);
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "gap-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("gap-rect")!,
+        h.app.scene.getNonDeletedElement("gap-text")!,
+      ]);
+      API.executeAction(actionBindText);
+
+      const bindMap = h.app.scene.getNonDeletedElementsMap();
+      const afterRect = h.app.scene.getNonDeletedElement(
+        "gap-rect",
+      ) as ExcalidrawBindableElement;
+      const afterGapElbow = h.app.scene.getNonDeletedElement(
+        "gap-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const bindElbowStart = getArrowEndGlobal(afterGapElbow, "start");
+
+      expect(
+        distanceToElement(afterRect, bindMap, bindElbowStart),
+      ).toBeLessThanOrEqual(getBindingGap(afterRect) + 2);
+      expect(bindElbowStart[0]).toBeLessThanOrEqual(
+        afterRect.x + afterRect.width + getBindingGap(afterRect) + 2,
+      );
+
+      // Part B: actionWrapTextInContainer transferring gap-encoded elbow fixedPoint from ultra-narrow "I" (w=6, gap=6 -> 2.0)
+      const tinyText = API.createElement({
+        type: "text",
+        id: "wrap-gap-text",
+        x: 0,
+        y: 300,
+        width: 6,
+        height: 25,
+        text: "I",
+        boundElements: [{ id: "wrap-gap-elbow", type: "arrow" }],
+      });
+      const wrapGapElbow = API.createElement({
+        type: "arrow",
+        id: "wrap-gap-elbow",
+        elbowed: true,
+        x: 12,
+        y: 312,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startBinding: {
+          elementId: "wrap-gap-text",
+          fixedPoint: [2.0, 0.5001],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: null,
+      });
+
+      API.setElements([tinyText, wrapGapElbow]);
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "wrap-gap-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      });
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("wrap-gap-text")!,
+      ]);
+      API.executeAction(actionWrapTextInContainer);
+
+      const wrapMap = h.app.scene.getNonDeletedElementsMap();
+      const afterTinyText = h.app.scene.getNonDeletedElement(
+        "wrap-gap-text",
+      ) as ExcalidrawTextElement;
+      const wrappedRect = wrapMap.get(
+        afterTinyText.containerId!,
+      ) as ExcalidrawBindableElement;
+      const afterWrapElbow = h.app.scene.getNonDeletedElement(
+        "wrap-gap-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const wrapElbowStart = getArrowEndGlobal(afterWrapElbow, "start");
+
+      expect(wrappedRect).toBeDefined();
+      expect(
+        distanceToElement(wrappedRect, wrapMap, wrapElbowStart),
+      ).toBeLessThanOrEqual(getBindingGap(wrappedRect) + 2);
+      expect(wrapElbowStart[0]).toBeLessThanOrEqual(
+        wrappedRect.x + wrappedRect.width + getBindingGap(wrappedRect) + 2,
+      );
     });
 
     it("should keep binding on text update", async () => {

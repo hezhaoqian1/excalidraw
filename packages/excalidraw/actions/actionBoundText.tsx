@@ -19,13 +19,17 @@ import {
   computeContainerDimensionForBoundText,
   getBoundTextElement,
   normalizeStickyNoteFontSize,
+  reanchorTransferredBinding,
   redrawTextBoundingBox,
+  updateBoundElements,
   updateStickyNoteLayout,
 } from "@excalidraw/element";
 
 import {
   hasBoundTextElement,
   isArrowElement,
+  isBindableElement,
+  isNonDeletedElement,
   isStickyNoteElement,
   isTextBindableContainer,
   isTextElement,
@@ -42,7 +46,6 @@ import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
-  ExcalidrawLinearElement,
   ExcalidrawTextContainer,
   ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
@@ -70,11 +73,17 @@ export const unbindTextFromContainer = (
   container: ExcalidrawElement,
   boundTextElement: ExcalidrawTextElementWithContainer,
   app: AppClassProperties,
+  options?: {
+    updateBoundArrows?: boolean;
+    informMutation?: boolean;
+  },
 ) => {
   const { scene } = app;
-  const originalContainerHeight = getOriginalContainerHeightFromCache(
-    container.id,
-  );
+  const informMutation = options?.informMutation ?? true;
+  const updateBoundArrows = options?.updateBoundArrows ?? true;
+  const originalContainerHeight = !isArrowElement(container)
+    ? getOriginalContainerHeightFromCache(container.id)
+    : null;
   resetOriginalContainerCache(container.id);
 
   const { x, y } = computeBoundTextPosition(
@@ -82,27 +91,56 @@ export const unbindTextFromContainer = (
     boundTextElement,
     scene.getNonDeletedElementsMap(),
   );
-  scene.mutateElement(boundTextElement as ExcalidrawTextElement, {
-    containerId: null,
-    autoResize: false,
-    baseFontSize: null,
-    x,
-    y,
-    labelPosition: null,
-  });
-  scene.mutateElement(container, {
-    boundElements: container.boundElements?.filter(
-      (ele) => ele.id !== boundTextElement.id,
-    ),
-  });
+  scene.mutateElement(
+    boundTextElement as ExcalidrawTextElement,
+    {
+      containerId: null,
+      autoResize: false,
+      baseFontSize: null,
+      x,
+      y,
+      labelPosition: null,
+    },
+    { informMutation, isDragging: false },
+  );
+  scene.mutateElement(
+    container,
+    {
+      boundElements: container.boundElements?.filter(
+        (ele) => ele.id !== boundTextElement.id,
+      ),
+    },
+    { informMutation, isDragging: false },
+  );
 
   if (isStickyNoteElement(container)) {
-    // an empty note sits at its base height; bound arrows follow
+    // an empty note sits at its base height; bound arrows follow unless caller owns the pass
     updateStickyNoteLayout(container, scene, {
+      bindings: updateBoundArrows ? undefined : false,
       renderEnvironment: app.renderEnvironment,
+      informMutation,
     });
-  } else if (originalContainerHeight) {
-    scene.mutateElement(container, { height: originalContainerHeight });
+  } else if (
+    originalContainerHeight &&
+    originalContainerHeight !== container.height
+  ) {
+    scene.mutateElement(
+      container,
+      { height: originalContainerHeight },
+      {
+        informMutation: updateBoundArrows ? false : informMutation,
+        isDragging: false,
+      },
+    );
+    if (updateBoundArrows && isNonDeletedElement(container)) {
+      updateBoundElements(container, scene, {
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+      if (informMutation) {
+        scene.triggerUpdate();
+      }
+    }
   }
 };
 
@@ -119,13 +157,41 @@ export const actionUnbindText = register({
     const selectedElements = app.scene.getSelectedElements(appState);
     const elementsMap = app.scene.getNonDeletedElementsMap();
     const freedTextElements: NonDeletedExcalidrawElement[] = [];
+    const resizedContainers: NonDeletedExcalidrawElement[] = [];
+
     selectedElements.forEach((element) => {
       const boundTextElement = getBoundTextElement(element, elementsMap);
       if (boundTextElement) {
         freedTextElements.push(boundTextElement);
-        unbindTextFromContainer(element, boundTextElement, app);
+        const prevWidth = element.width;
+        const prevHeight = element.height;
+        const prevX = element.x;
+        const prevY = element.y;
+        unbindTextFromContainer(element, boundTextElement, app, {
+          updateBoundArrows: false,
+          informMutation: false,
+        });
+        if (
+          isBindableElement(element) &&
+          (element.width !== prevWidth ||
+            element.height !== prevHeight ||
+            element.x !== prevX ||
+            element.y !== prevY)
+        ) {
+          resizedContainers.push(element);
+        }
       }
     });
+
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const container of resizedContainers) {
+      updateBoundElements(container, app.scene, {
+        updatedArrowIds,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+    }
+
     return {
       elements,
       appState: {
@@ -216,43 +282,203 @@ export const bindTextToContainer = (
   container: NonDeleted<ExcalidrawTextContainer>,
   app: AppClassProperties,
 ): ActionResult => {
-  const stickyInk = getStickyNoteInk(textElement, container);
-  app.scene.mutateElement(textElement, {
-    containerId: container.id,
-    verticalAlign: VERTICAL_ALIGN.MIDDLE,
-    textAlign: TEXT_ALIGN.CENTER,
-    autoResize: true,
-    angle: (isArrowElement(container) ? 0 : container?.angle ?? 0) as Radians,
-    labelPosition: isArrowElement(container)
-      ? DEFAULT_BOUND_TEXT_LABEL_POSITION
-      : null,
-    ...(stickyInk
-      ? {
-          baseFontSize: normalizeStickyNoteFontSize(
-            textElement.baseFontSize ?? textElement.fontSize,
-          ),
-          strokeColor: stickyInk,
-        }
-      : null),
-  });
-  app.scene.mutateElement(container, {
-    boundElements: (container.boundElements || []).concat({
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const textBoundArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (const binding of textElement.boundElements ?? []) {
+    if (binding.type !== "arrow") {
+      continue;
+    }
+    const arrow = elementsMap.get(binding.id);
+    if (
+      arrow &&
+      isArrowElement(arrow) &&
+      !arrow.isDeleted &&
+      (arrow.startBinding?.elementId === textElement.id ||
+        arrow.endBinding?.elementId === textElement.id)
+    ) {
+      textBoundArrowIds.add(arrow.id);
+    }
+  }
+
+  const canTransferArrows = isBindableElement(container);
+
+  // When binding text onto an arrow container (which cannot host bound arrows /
+  // self-loops), unbind freestanding text's arrows before laying out the label.
+  if (!canTransferArrows) {
+    for (const arrowId of textBoundArrowIds) {
+      const arrow = elementsMap.get(arrowId);
+      if (!arrow || !isArrowElement(arrow) || arrow.isDeleted) {
+        continue;
+      }
+      const nextStartBinding =
+        arrow.startBinding?.elementId === textElement.id
+          ? null
+          : arrow.startBinding;
+      const nextEndBinding =
+        arrow.endBinding?.elementId === textElement.id
+          ? null
+          : arrow.endBinding;
+
+      if (
+        nextStartBinding !== arrow.startBinding ||
+        nextEndBinding !== arrow.endBinding
+      ) {
+        app.scene.mutateElement(
+          arrow,
+          {
+            startBinding: nextStartBinding,
+            endBinding: nextEndBinding,
+          },
+          { informMutation: false, isDragging: false },
+        );
+      }
+    }
+  }
+
+  const nextContainerBoundElements = [...(container.boundElements || [])];
+  const existingBoundIds = new Set(
+    nextContainerBoundElements.map((binding) => binding.id),
+  );
+  if (canTransferArrows) {
+    for (const arrowId of textBoundArrowIds) {
+      if (!existingBoundIds.has(arrowId)) {
+        nextContainerBoundElements.push({ type: "arrow", id: arrowId });
+        existingBoundIds.add(arrowId);
+      }
+    }
+  }
+  if (!existingBoundIds.has(textElement.id)) {
+    nextContainerBoundElements.push({
       type: "text",
       id: textElement.id,
-    }),
-    // the footer paints with the note's ink
-    ...(stickyInk ? { strokeColor: stickyInk } : null),
-  });
-  const originalContainerHeight = container.height;
-  redrawTextBoundingBox(
+    });
+  }
+
+  const stickyInk = getStickyNoteInk(textElement, container);
+  app.scene.mutateElement(
     textElement,
-    container,
-    app.scene,
-    app.renderEnvironment,
+    {
+      containerId: container.id,
+      boundElements: null,
+      frameId: container.frameId,
+      groupIds: [...container.groupIds],
+      verticalAlign: VERTICAL_ALIGN.MIDDLE,
+      textAlign: TEXT_ALIGN.CENTER,
+      autoResize: true,
+      angle: (isArrowElement(container) ? 0 : container?.angle ?? 0) as Radians,
+      labelPosition: isArrowElement(container)
+        ? DEFAULT_BOUND_TEXT_LABEL_POSITION
+        : null,
+      ...(stickyInk
+        ? {
+            baseFontSize: normalizeStickyNoteFontSize(
+              textElement.baseFontSize ?? textElement.fontSize,
+            ),
+            strokeColor: stickyInk,
+          }
+        : null),
+    },
+    { informMutation: false, isDragging: false },
   );
+  app.scene.mutateElement(
+    container,
+    {
+      boundElements: nextContainerBoundElements,
+      // the footer paints with the note's ink
+      ...(stickyInk ? { strokeColor: stickyInk } : null),
+    },
+    { informMutation: false, isDragging: false },
+  );
+
+  const originalContainerHeight = container.height;
+  const prevWidth = container.width;
+  const prevX = container.x;
+  const prevY = container.y;
+
+  if (isStickyNoteElement(container)) {
+    updateStickyNoteLayout(container, app.scene, {
+      text: textElement,
+      bindings: false,
+      renderEnvironment: app.renderEnvironment,
+      informMutation: false,
+    });
+  } else {
+    redrawTextBoundingBox(
+      textElement,
+      container,
+      app.scene,
+      app.renderEnvironment,
+      { informMutation: false },
+    );
+  }
   // overwritting the cache with original container height so
   // it can be restored when unbind
-  updateOriginalContainerCache(container.id, originalContainerHeight);
+  if (!isArrowElement(container)) {
+    updateOriginalContainerCache(container.id, originalContainerHeight);
+  }
+
+  // Re-anchor transferred arrows AFTER container layout settles so elbow gap
+  // ratios & non-rectangular outlines (diamond/ellipse) match final bounds.
+  if (canTransferArrows) {
+    for (const arrowId of textBoundArrowIds) {
+      const arrow = elementsMap.get(arrowId);
+      if (!arrow || !isArrowElement(arrow) || arrow.isDeleted) {
+        continue;
+      }
+      const nextStartBinding =
+        arrow.startBinding?.elementId === textElement.id
+          ? reanchorTransferredBinding(
+              arrow,
+              container,
+              "start",
+              arrow.startBinding,
+              elementsMap,
+              appState.zoom,
+            )
+          : arrow.startBinding;
+      const nextEndBinding =
+        arrow.endBinding?.elementId === textElement.id
+          ? reanchorTransferredBinding(
+              arrow,
+              container,
+              "end",
+              arrow.endBinding,
+              elementsMap,
+              appState.zoom,
+            )
+          : arrow.endBinding;
+
+      if (
+        nextStartBinding !== arrow.startBinding ||
+        nextEndBinding !== arrow.endBinding
+      ) {
+        app.scene.mutateElement(
+          arrow,
+          {
+            startBinding: nextStartBinding,
+            endBinding: nextEndBinding,
+          },
+          { informMutation: false, isDragging: false },
+        );
+      }
+    }
+  }
+
+  const containerGeometryChanged =
+    container.height !== originalContainerHeight ||
+    container.width !== prevWidth ||
+    container.x !== prevX ||
+    container.y !== prevY;
+
+  if (
+    canTransferArrows &&
+    (containerGeometryChanged || textBoundArrowIds.size > 0)
+  ) {
+    updateBoundElements(container, app.scene, {
+      renderEnvironment: app.renderEnvironment,
+      informMutation: false,
+    });
+  }
 
   const nextElements = pushTextAboveContainer(elements, container, textElement);
 
@@ -280,11 +506,17 @@ export const pushTextAboveContainer = (
   const textElementIndex = updatedElements.findIndex(
     (ele) => ele.id === textElement.id,
   );
+  if (textElementIndex === -1) {
+    return elements;
+  }
   updatedElements.splice(textElementIndex, 1);
 
   const containerIndex = updatedElements.findIndex(
     (ele) => ele.id === container.id,
   );
+  if (containerIndex === -1) {
+    return elements;
+  }
   updatedElements.splice(containerIndex + 1, 0, textElement);
   syncMovedIndices(updatedElements, arrayToMap([container, textElement]));
 
@@ -300,11 +532,17 @@ export const pushContainerBelowText = (
   const containerIndex = updatedElements.findIndex(
     (ele) => ele.id === container.id,
   );
+  if (containerIndex === -1) {
+    return elements;
+  }
   updatedElements.splice(containerIndex, 1);
 
   const textElementIndex = updatedElements.findIndex(
     (ele) => ele.id === textElement.id,
   );
+  if (textElementIndex === -1) {
+    return elements;
+  }
   updatedElements.splice(textElementIndex, 0, container);
   syncMovedIndices(updatedElements, arrayToMap([container, textElement]));
 
@@ -344,15 +582,40 @@ export const wrapTextsInContainers = (
   app: AppClassProperties,
 ): ActionResult => {
   let updatedElements: readonly ExcalidrawElement[] = elements.slice();
+  const updatedElementsMap = new Map<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  >(arrayToMap(updatedElements));
   const containerIds: Mutable<AppState["selectedElementIds"]> = {};
+  const containersWithArrows: NonDeleted<ExcalidrawElement>[] = [];
 
   for (const textElement of textElements) {
+    const liveArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const binding of textElement.boundElements ?? []) {
+      if (binding.type !== "arrow") {
+        continue;
+      }
+      const arrow = updatedElementsMap.get(binding.id);
+      if (
+        arrow &&
+        isArrowElement(arrow) &&
+        !arrow.isDeleted &&
+        (arrow.startBinding?.elementId === textElement.id ||
+          arrow.endBinding?.elementId === textElement.id)
+      ) {
+        liveArrowIds.add(arrow.id);
+      }
+    }
+
     // a default rectangle (not the current item's style), drawn in the
     // text's color
     const container = newElement({
       type: "rectangle",
       boundElements: [
-        ...(textElement.boundElements || []),
+        ...Array.from(liveArrowIds, (id) => ({
+          id,
+          type: "arrow" as const,
+        })),
         { id: textElement.id, type: "text" },
       ],
       angle: textElement.angle,
@@ -378,53 +641,75 @@ export const wrapTextsInContainers = (
       groupIds: textElement.groupIds,
       frameId: textElement.frameId,
     });
+    updatedElementsMap.set(container.id, container);
 
-    // update bindings
-    if (textElement.boundElements?.length) {
-      const linearElementIds = textElement.boundElements
-        .filter((ele) => ele.type === "arrow")
-        .map((el) => el.id);
-      const linearElements = updatedElements.filter((ele) =>
-        linearElementIds.includes(ele.id),
-      ) as ExcalidrawLinearElement[];
-      linearElements.forEach((ele) => {
-        let startBinding = ele.startBinding;
-        let endBinding = ele.endBinding;
-
-        if (startBinding?.elementId === textElement.id) {
-          startBinding = {
-            ...startBinding,
-            elementId: container.id,
-          };
-        }
-
-        if (endBinding?.elementId === textElement.id) {
-          endBinding = { ...endBinding, elementId: container.id };
-        }
-
-        if (startBinding || endBinding) {
-          app.scene.mutateElement(ele, {
-            startBinding,
-            endBinding,
-          });
-        }
-      });
-    }
-
-    app.scene.mutateElement(textElement, {
-      containerId: container.id,
-      verticalAlign: VERTICAL_ALIGN.MIDDLE,
-      boundElements: null,
-      textAlign: TEXT_ALIGN.CENTER,
-      autoResize: true,
-    });
+    app.scene.mutateElement(
+      textElement,
+      {
+        containerId: container.id,
+        verticalAlign: VERTICAL_ALIGN.MIDDLE,
+        boundElements: null,
+        textAlign: TEXT_ALIGN.CENTER,
+        autoResize: true,
+      },
+      { informMutation: false, isDragging: false },
+    );
 
     redrawTextBoundingBox(
       textElement,
       container,
       app.scene,
       app.renderEnvironment,
+      { informMutation: false, elementsMap: updatedElementsMap },
     );
+
+    // Re-anchor & update bindings on live arrows AFTER container settles
+    // (reading from `updatedElementsMap` so arrows connecting two wrapped texts
+    // preserve the first container's rebind)
+    if (isBindableElement(container)) {
+      for (const arrowId of liveArrowIds) {
+        const ele = updatedElementsMap.get(arrowId);
+        if (!ele || !isArrowElement(ele) || !isNonDeletedElement(ele)) {
+          continue;
+        }
+        const startBinding =
+          ele.startBinding?.elementId === textElement.id
+            ? reanchorTransferredBinding(
+                ele,
+                container,
+                "start",
+                ele.startBinding,
+                updatedElementsMap,
+                appState.zoom,
+              )
+            : ele.startBinding;
+        const endBinding =
+          ele.endBinding?.elementId === textElement.id
+            ? reanchorTransferredBinding(
+                ele,
+                container,
+                "end",
+                ele.endBinding,
+                updatedElementsMap,
+                appState.zoom,
+              )
+            : ele.endBinding;
+
+        if (
+          startBinding !== ele.startBinding ||
+          endBinding !== ele.endBinding
+        ) {
+          app.scene.mutateElement(
+            ele,
+            {
+              startBinding,
+              endBinding,
+            },
+            { informMutation: false, isDragging: false },
+          );
+        }
+      }
+    }
 
     updatedElements = pushContainerBelowText(
       [...updatedElements, container],
@@ -433,6 +718,23 @@ export const wrapTextsInContainers = (
     );
 
     containerIds[container.id] = true;
+    if (liveArrowIds.size > 0) {
+      containersWithArrows.push(container);
+    }
+  }
+
+  // Pass 2: re-route all inherited simple & elbow arrows onto the padded outer
+  // container outlines once every newly created container has settled.
+  if (containersWithArrows.length > 0) {
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const container of containersWithArrows) {
+      updateBoundElements(container, app.scene, {
+        changedElements: updatedElementsMap,
+        updatedArrowIds,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+    }
   }
 
   return {

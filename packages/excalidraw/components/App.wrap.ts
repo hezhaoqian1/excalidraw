@@ -225,7 +225,9 @@ export class AppWrap {
         : [];
 
       const { baseFontSize, labelPosition, autoResize } = text;
-      unbindTextFromContainer(container, text, this.app);
+      unbindTextFromContainer(container, text, this.app, {
+        updateBoundArrows: !isRemoved,
+      });
       unwrapped.push({
         containerId: container.id,
         textId: text.id,
