@@ -59,7 +59,7 @@ import { ShapeCache } from "@excalidraw/element";
 import {
   isBindableElement,
   reanchorBindingsToOutline,
-  updateBindings,
+  updateBoundElements,
 } from "@excalidraw/element";
 
 import type {
@@ -159,6 +159,68 @@ const LINEAR_ELEMENT_CONVERSION_CACHE = new Map<
   ExcalidrawLinearElement
 >();
 
+type LinearGeometrySnapshot = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  angle: number;
+  points: readonly LocalPoint[];
+};
+
+const LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE = new Map<
+  ExcalidrawElement["id"],
+  LinearGeometrySnapshot
+>();
+
+const snapshotLinearGeometry = (
+  element: ExcalidrawLinearElement,
+): LinearGeometrySnapshot => ({
+  x: element.x,
+  y: element.y,
+  width: element.width,
+  height: element.height,
+  angle: element.angle,
+  points: element.points.map((pt) => pointFrom<LocalPoint>(pt[0], pt[1])),
+});
+
+const hasLinearGeometryChanged = (
+  element: ExcalidrawLinearElement,
+  snapshot: LinearGeometrySnapshot,
+): boolean => {
+  if (
+    element.x !== snapshot.x ||
+    element.y !== snapshot.y ||
+    element.width !== snapshot.width ||
+    element.height !== snapshot.height ||
+    element.angle !== snapshot.angle ||
+    element.points.length !== snapshot.points.length
+  ) {
+    return true;
+  }
+  for (let i = 0; i < element.points.length; i++) {
+    if (
+      element.points[i][0] !== snapshot.points[i][0] ||
+      element.points[i][1] !== snapshot.points[i][1]
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const evictStaleLinearConversionCache = (element: ExcalidrawLinearElement) => {
+  const snapshot = LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.get(element.id);
+  if (snapshot && hasLinearGeometryChanged(element, snapshot)) {
+    for (const linearType of LINEAR_TYPES) {
+      LINEAR_ELEMENT_CONVERSION_CACHE.delete(
+        toCacheKey(element.id, linearType),
+      );
+    }
+    LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.delete(element.id);
+  }
+};
+
 const ConvertElementTypePopup = ({ app }: { app: App }) => {
   const selectedElements = app.scene.getSelectedElements(app.state);
   const elementsCategoryRef = useRef<ConversionType>(null);
@@ -188,6 +250,7 @@ const ConvertElementTypePopup = ({ app }: { app: App }) => {
     return () => {
       FONT_SIZE_CONVERSION_CACHE.clear();
       LINEAR_ELEMENT_CONVERSION_CACHE.clear();
+      LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.clear();
     };
   }, []);
 
@@ -273,12 +336,19 @@ const Panel = ({
 
   useEffect(() => {
     for (const linearElement of linearElements) {
+      evictStaleLinearConversionCache(linearElement);
       const cacheKey = toCacheKey(
         linearElement.id,
         getConvertibleType(linearElement),
       );
       if (!LINEAR_ELEMENT_CONVERSION_CACHE.has(cacheKey)) {
         LINEAR_ELEMENT_CONVERSION_CACHE.set(cacheKey, linearElement);
+      }
+      if (!LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.has(linearElement.id)) {
+        LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.set(
+          linearElement.id,
+          snapshotLinearGeometry(linearElement),
+        );
       }
     }
   }, [linearElements]);
@@ -575,14 +645,11 @@ export const convertElementTypes = (
 
     app.scene.replaceAllElements(nextElements);
 
-    for (const element of Object.values(convertedElements)) {
-      if (isBindableElement(element)) {
-        reanchorBindingsToOutline(element, app.scene, app.state.zoom);
-        updateBindings(element, app.scene, app.state, {
-          renderEnvironment: app.renderEnvironment,
-        });
-      }
+    const convertedValues = Object.values(convertedElements);
 
+    // Pass 1: adjust bound text (and allow container growth at MIN_FONT_SIZE)
+    // BEFORE anchoring & routing bound arrows so arrows attach to settled outlines.
+    for (const element of convertedValues) {
       const boundText = getBoundTextElement(
         element,
         app.scene.getNonDeletedElementsMap(),
@@ -592,9 +659,13 @@ export const convertElementTypes = (
           element.id,
         )?.fontSize;
         if (cachedFontSize !== undefined) {
-          app.scene.mutateElement(boundText, {
-            fontSize: cachedFontSize,
-          });
+          app.scene.mutateElement(
+            boundText,
+            {
+              fontSize: cachedFontSize,
+            },
+            { informMutation: false, isDragging: false },
+          );
         }
 
         adjustBoundTextSize(
@@ -604,6 +675,33 @@ export const convertElementTypes = (
           app.renderEnvironment,
         );
       }
+    }
+
+    // Pass 2: reanchor all converted bindables first, then route bound arrows
+    // once (deduplicated across multi-shape conversions).
+    for (const element of convertedValues) {
+      if (isBindableElement(element)) {
+        reanchorBindingsToOutline(element, app.scene, app.state.zoom);
+      }
+    }
+
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    let didMutateBindings = false;
+    for (const element of convertedValues) {
+      if (isBindableElement(element)) {
+        if (
+          updateBoundElements(element, app.scene, {
+            updatedArrowIds,
+            renderEnvironment: app.renderEnvironment,
+            informMutation: false,
+          })
+        ) {
+          didMutateBindings = true;
+        }
+      }
+    }
+    if (didMutateBindings) {
+      app.scene.triggerUpdate();
     }
 
     app.setState((prevState) => {
@@ -645,6 +743,7 @@ export const convertElementTypes = (
 
     const targetLinearType = nextType as ConvertibleLinearTypes;
     const newlyConvertedElements: ExcalidrawLinearElement[] = [];
+    const convertedLinearIds: ExcalidrawElement["id"][] = [];
     let convertedCount = 0;
 
     const nextElementsMap: Map<ExcalidrawElement["id"], ExcalidrawElement> =
@@ -654,6 +753,8 @@ export const convertElementTypes = (
       if (getLinearElementSubType(element) === targetLinearType) {
         continue;
       }
+
+      evictStaleLinearConversionCache(element);
 
       const cachedElement = LINEAR_ELEMENT_CONVERSION_CACHE.get(
         toCacheKey(element.id, targetLinearType),
@@ -668,12 +769,14 @@ export const convertElementTypes = (
       ) {
         const restored = restoreCachedLinearElement(cachedElement, element);
         nextElementsMap.set(restored.id, restored);
+        convertedLinearIds.push(restored.id);
         convertedCount++;
       } else {
         const converted = convertElementType(element, targetLinearType, app);
         nextElementsMap.set(converted.id, converted);
         if (isLinearElement(converted)) {
           newlyConvertedElements.push(converted);
+          convertedLinearIds.push(converted.id);
         }
         convertedCount++;
       }
@@ -731,6 +834,21 @@ export const convertElementTypes = (
           app.scene.mutateElement(element, {
             points,
           });
+        }
+      }
+    }
+
+    if (LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.size > 0) {
+      for (const id of convertedLinearIds) {
+        if (!LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.has(id)) {
+          continue;
+        }
+        const liveElement = app.scene.getElement(id);
+        if (liveElement && isLinearElement(liveElement)) {
+          LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.set(
+            id,
+            snapshotLinearGeometry(liveElement),
+          );
         }
       }
     }

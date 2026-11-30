@@ -1,11 +1,22 @@
 import { KEYS, MIN_FONT_SIZE, ROUNDNESS } from "@excalidraw/common";
-import { getBoundTextElement } from "@excalidraw/element";
+import {
+  distanceToElement,
+  getBindingGap,
+  getBoundTextElement,
+  updateBoundElements,
+  updateElbowArrowPoints,
+} from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
 
+import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawLinearElement,
   ExcalidrawTextContainer,
   ExcalidrawTextElementWithContainer,
+  FixedPointBinding,
 } from "@excalidraw/element/types";
 
 import {
@@ -360,5 +371,173 @@ describe("convert element type", () => {
     ) as ExcalidrawTextElementWithContainer;
     expect(finalTinyText.fontSize).toBeGreaterThanOrEqual(MIN_FONT_SIZE);
     expect(finalTinyText.fontSize).toBe(MIN_FONT_SIZE);
+  });
+
+  it("re-routes bound simple & elbow arrows AFTER adjustBoundTextSize grows a converted shape (R-1)", () => {
+    const getArrowEndGlobal = (
+      arrow: ExcalidrawArrowElement,
+      end: "start" | "end",
+    ): GlobalPoint => {
+      const pt =
+        end === "start"
+          ? arrow.points[0]
+          : arrow.points[arrow.points.length - 1];
+      return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+    };
+
+    const rect = API.createElement({
+      id: "r1-rect",
+      type: "rectangle",
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 30,
+      boundElements: [
+        { id: "r1-text", type: "text" },
+        { id: "r1-simple", type: "arrow" },
+        { id: "r1-elbow", type: "arrow" },
+      ],
+    });
+    const text = API.createElement({
+      id: "r1-text",
+      type: "text",
+      containerId: "r1-rect",
+      x: 5,
+      y: 5,
+      width: 50,
+      height: 20,
+      fontSize: 4,
+      text: "One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve",
+    }) as ExcalidrawTextElementWithContainer;
+    const simpleArrow = API.createElement({
+      id: "r1-simple",
+      type: "arrow",
+      x: 30,
+      y: 36,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: "r1-rect",
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: null,
+    });
+    const elbowArrow = API.createElement({
+      id: "r1-elbow",
+      type: "arrow",
+      elbowed: true,
+      x: 66,
+      y: 15,
+      width: 200,
+      height: 80,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 80)],
+      startBinding: {
+        elementId: "r1-rect",
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      } as FixedPointBinding,
+      endBinding: null,
+    });
+
+    API.setElements([rect, text, simpleArrow, elbowArrow]);
+    act(() => {
+      updateBoundElements(
+        h.app.scene.getNonDeletedElement("r1-rect")!,
+        h.app.scene,
+      );
+      const liveElbow = h.app.scene.getNonDeletedElement(
+        "r1-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      h.app.scene.mutateElement(
+        liveElbow,
+        updateElbowArrowPoints(
+          liveElbow,
+          h.app.scene.getNonDeletedElementsMap(),
+          { points: liveElbow.points },
+        ),
+      );
+    });
+
+    API.setSelectedElements([h.app.scene.getNonDeletedElement("r1-rect")!]);
+
+    act(() => {
+      convertElementTypes(h.app, {
+        conversionType: "generic",
+        nextType: "diamond",
+      });
+    });
+
+    const elementsMap = h.app.scene.getNonDeletedElementsMap();
+    const afterDiamond = h.app.scene.getNonDeletedElement(
+      "r1-rect",
+    ) as ExcalidrawBindableElement;
+    const afterSimple = h.app.scene.getNonDeletedElement(
+      "r1-simple",
+    ) as ExcalidrawArrowElement;
+    const afterElbow = h.app.scene.getNonDeletedElement(
+      "r1-elbow",
+    ) as ExcalidrawElbowArrowElement;
+
+    expect(afterDiamond.type).toBe("diamond");
+    expect(afterDiamond.height).toBeGreaterThan(50);
+    expect(
+      distanceToElement(
+        afterDiamond,
+        elementsMap,
+        getArrowEndGlobal(afterSimple, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+    expect(
+      distanceToElement(
+        afterDiamond,
+        elementsMap,
+        getArrowEndGlobal(afterElbow, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+  });
+
+  it("evicts stale linear conversion cache after nudging/moving while popup stays open (R-2)", () => {
+    const arrow = API.createElement({
+      id: "r2-arrow",
+      type: "arrow",
+      x: 100,
+      y: 100,
+      width: 120,
+      height: 0,
+      roundness: null,
+      elbowed: false,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+    });
+
+    API.setElements([arrow]);
+    API.setSelectedElements([arrow]);
+
+    act(() => {
+      h.app.updateEditorAtom(convertElementTypePopupAtom, { type: "panel" });
+    });
+
+    const popup = h.app.ownerDocument.querySelector<HTMLElement>(
+      ".ConvertElementTypePopup",
+    );
+    expect(popup).not.toBeNull();
+
+    // Convert sharpArrow -> curvedArrow (caches sharpArrow at x: 100)
+    fireEvent.click(within(popup!).getByTestId("toolbar-curvedArrow"));
+    expect(h.app.scene.getNonDeletedElement("r2-arrow")!.x).toBe(100);
+
+    // Move / nudge the arrow to x: 160 while popup remains mounted
+    act(() => {
+      const liveArrow = h.app.scene.getNonDeletedElement("r2-arrow")!;
+      h.app.scene.mutateElement(liveArrow, { x: 160, y: 140 });
+    });
+    expect(h.app.scene.getNonDeletedElement("r2-arrow")!.x).toBe(160);
+
+    // Switch back to sharpArrow: must NOT teleport back to stale x: 100, y: 100!
+    fireEvent.click(within(popup!).getByTestId("toolbar-sharpArrow"));
+    const finalArrow = h.app.scene.getNonDeletedElement("r2-arrow")!;
+    expect(finalArrow.x).toBe(160);
+    expect(finalArrow.y).toBe(140);
   });
 });
