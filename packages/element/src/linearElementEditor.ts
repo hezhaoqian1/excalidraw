@@ -79,6 +79,7 @@ import { getLockedLinearCursorAlignSize } from "./sizeHelpers";
 
 import { canBecomePolygon, isLineElement } from "./typeChecks";
 
+import type { RenderEnvironment } from "./renderEnvironment";
 import type { Scene } from "./Scene";
 
 import type {
@@ -1522,7 +1523,11 @@ export class LinearElementEditor {
 
   // element-mutating methods
   // ---------------------------------------------------------------------------
-  static duplicateSelectedPoints(appState: AppState, scene: Scene): AppState {
+  static duplicateSelectedPoints(
+    appState: AppState,
+    scene: Scene,
+    renderEnvironment?: RenderEnvironment,
+  ): AppState {
     invariant(
       appState.selectedLinearElement?.isEditing,
       "Not currently editing a linear element",
@@ -1541,7 +1546,36 @@ export class LinearElementEditor {
       "There are no selected points to duplicate",
     );
 
+    if (isElbowArrow(element)) {
+      return appState;
+    }
+
     const { points } = element;
+    const lastIdx = points.length - 1;
+    if (
+      lastIdx >= 0 &&
+      appState.selectedLinearElement.lastUncommittedPoint != null &&
+      appState.selectedLinearElement.lastUncommittedPoint === points[lastIdx]
+    ) {
+      return appState;
+    }
+
+    const validSelectedIndices = new Set(
+      selectedPointsIndices.filter((idx) => idx >= 0 && idx < points.length),
+    );
+    if (validSelectedIndices.size === 0) {
+      return appState;
+    }
+
+    const isClosedPolygon =
+      isLineElement(element) &&
+      element.polygon &&
+      lastIdx >= 1 &&
+      pointsEqual(points[0], points[lastIdx]);
+    if (isClosedPolygon && validSelectedIndices.has(lastIdx)) {
+      validSelectedIndices.delete(lastIdx);
+      validSelectedIndices.add(0);
+    }
 
     const nextSelectedIndices: number[] = [];
 
@@ -1551,8 +1585,7 @@ export class LinearElementEditor {
       ++indexCursor;
       acc.push(p);
 
-      const isSelected = selectedPointsIndices.includes(index);
-      if (isSelected) {
+      if (validSelectedIndices.has(index)) {
         const nextPoint = points[index + 1];
 
         if (!nextPoint) {
@@ -1571,7 +1604,17 @@ export class LinearElementEditor {
       return acc;
     }, []);
 
-    scene.mutateElement(element, { points: nextPoints });
+    const shouldUnbindEnd =
+      pointAddedToEnd && isArrowElement(element) && Boolean(element.endBinding);
+    if (shouldUnbindEnd) {
+      unbindBindingElement(element, "end", scene, { informMutation: false });
+    }
+
+    scene.mutateElement(
+      element,
+      { points: nextPoints },
+      { informMutation: false, isDragging: false },
+    );
 
     // temp hack to ensure the line doesn't move when adding point to the end,
     // potentially expanding the bounding box
@@ -1586,8 +1629,29 @@ export class LinearElementEditor {
             { point: pointFrom(lastPoint[0] + 30, lastPoint[1] + 30) },
           ],
         ]),
+        undefined,
+        { informMutation: false },
       );
     }
+
+    const boundTextElement = getBoundTextElement(
+      element,
+      scene.getNonDeletedElementsMap(),
+    );
+    if (boundTextElement && !boundTextElement.isDeleted) {
+      handleBindTextResize(
+        element,
+        scene,
+        false,
+        false,
+        false,
+        false,
+        renderEnvironment,
+        false,
+      );
+    }
+
+    scene.triggerUpdate();
 
     return {
       ...appState,

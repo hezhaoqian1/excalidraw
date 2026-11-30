@@ -47,7 +47,11 @@ export const actionDuplicateSelection = register({
         const newAppState = LinearElementEditor.duplicateSelectedPoints(
           appState,
           app.scene,
+          app.renderEnvironment,
         );
+        if (newAppState === appState) {
+          return false;
+        }
 
         return {
           elements,
