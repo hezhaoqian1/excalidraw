@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 20:49 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 5 `#72`–`#74` LANDED)**
+> Updated: `2026-11-30 21:00 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 5 `#72`–`#75` LANDED)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#74`)
+## 1. Latest Landed Commits (`#20` -> `#75`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -120,8 +120,10 @@
 | `89e9c1b` (`#73` **`[P1]` Element Locking Root Units, Context-Menu Unlock & Post-Unlock Selection — `actionElementLock.ts`, `UnlockPopup.tsx`, `App.tsx`**) | Cloned `initialSelectedElements` (leaving `Scene.getSelectedElements` cache untouched), expanded `frameId: null` bound labels of framed arrows/containers, and derived `rootSelectedElements` so locking a single populated frame, single labeled shape, or group with a populated frame no longer mints bogus temporary `groupIds`/`lockedMultiSelections`, and locking `[frame, externalShape]` adds `newGroupId` only to root units & their own bound text (`shouldReceiveLockGroup`, never frame children/framed arrow labels); fixed `canToggleElementLock` (`predicate`/`keyTest`/`perform`) to block unlocking only when a locked child's owning frame is also locked & unselected; added `App.resolveEffectiveLockedElement` (lifting locked bound text -> locked container -> locked owning frame on left-click `activeLockedId` & right-click context menu); routed `actionToggleElementLock`, `actionUnlockAllElements` (also skipping deleted tombstones), and `UnlockPopup` through `getSelectionStateForElements`; added 5 TDD red-then-green tests in `actionElementLock.test.tsx` (`7/7`) | Local (5/5 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`225/225` PASS** incl. `actionElementLock.test.tsx` `7/7`, `elementLocking.test.tsx` `15/15`, `contextmenu.test.tsx` `17/17`, `frame.test.tsx` `49/49`, `selection.test.tsx` `67/67`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 | `5e578c6` | Recorded `#73` (`89e9c1b`) element locking root-unit & unlock fix in `HOURLY_BRIEF.md` | Local |
 | `56a7e83` (`#74` **`[P1]` `actionFinalize` Discarded Tiny-Arrow Cleanup, Point-Editing Loop Guard & Rebind `boundElements` Hygiene — `actionFinalize.tsx`, `App.tsx`, `linearElementEditor.ts`, `binding.ts`**) | Added `deleteDiscardedElement` (deletes element + bound text and runs `fixBindingsAfterDeletion`) and copy-on-write `removeDeletedFromSelection` across both Branch 1 (pointerup) and Branch 2 (`Esc`/`Enter`) of `actionFinalize.tsx`, guarded loop/polygon mutation (`!isElementDeleted`) and Branch 2 `selectedLinearElement` fallback (`hasLiveSelectedLinearElement`); guarded `App.tsx:10992` (`isEditing: true` collapse — closing `c1bb5ec7` Round 1 Blocker #1 infinite `setTimeout(() => executeAction(actionFinalize))` loop) and `App.tsx:11191` (drag-create `0×0` grid-snap) with `scene.getNonDeletedElement(...)`; fixed previous-target `boundElements` cleanup in `linearElementEditor.ts:_updatePoints` and `binding.ts:applyBinding` when endpoint drags/rebinds move an arrow off a bound target (preserving self-loops & emitting 0 extra renders); updated 2 inline render-count expectations in `dragCreate.test.tsx` (`7->6` interactive, `6->5` static; 0 `.snap` diffs); added 4 TDD red-then-green tests in `binding.test.tsx` (`43/43`) | Local (4/4 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 7 suites **`267/267` PASS** incl. `binding.test.tsx` `43/43`, `linearElementEditor.test.tsx` `59/59`, `elbowArrow.test.tsx` `20/20`, `history.test.tsx` `70/70`, `drawShape.test.tsx` `36/36`, `dragCreate.test.tsx` `19/19`, `undoRedoStateMachine.fuzz.test.ts` `20/20`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
+| `5388e4e` | Recorded `#74` (`56a7e83`) `actionFinalize` and binding cleanup fix in `HOURLY_BRIEF.md` | Local |
+| `ece7b2e` (`#75` **`[P1]` Align Shortcuts Frame Guard & Arrow-Key Modifier Fallthrough — `actionAlign.tsx`, `App.tsx`**) | Enforced `alignActionsPredicate(appState, app)` in `perform` across all 6 align actions and in `keyTest` across all 4 `Ctrl+Shift+Arrow*` shortcuts in `actionAlign.tsx` (matching `actionDistribute.tsx`), preventing frames from detaching from their children or creating spurious Undo entries on `< 2` layout groups; guarded `App.tsx` `onKeyDown` (`:6496`) and `onKeyUp` (`:6811`) with `isArrowKey(event.key) && !event[KEYS.CTRL_OR_CMD] && !event.altKey` so rejected `Ctrl+Shift+Arrow*` / `Alt+Arrow*` shortcuts never fall through into 10px keyboard nudges; added TDD red-then-green regression test in `align.test.tsx` (`54/54`) | Local (TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`184/184` PASS** incl. `align.test.tsx` `54/54`, `distribute.test.tsx` `6/6`, `move.test.tsx` `5/5`, `frame.test.tsx` `49/49`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (115 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (117 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -177,9 +179,8 @@
 
 ## 3. Next Single-Shot Priorities (Wave 5 Adversarial Hunt post-`#71` by `d1c64878`, 1 Atomic Commit Each, Zero Render-Pipeline Touches)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, AND Wave 5 `#72`–`#74`: **ALL CLOSED**.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, AND Wave 5 `#72`–`#75`: **ALL CLOSED**.)*
 
-1. **`#75` `[P1]` `actionAlign` Shortcuts Bypassing `alignActionsPredicate` (`actionAlign.tsx`)**: Enforce `alignActionsPredicate` in `keyTest` and `perform` so `Ctrl+Shift+Arrow*` never moves Frames away from their children.
-2. **`#76` `[P1]` `actionSelectAll` (`Ctrl+A`) `elements[0]` Indexing & Frame+Children Co-Selection (`actionSelectAll.ts`)**: Delegate to `getSelectionStateForElements` over selectable elements so `Ctrl+A` never attaches `LinearElementEditor` to deleted/locked arrows or co-selects Frames with their children.
-3. **Post-Wave-5 Full Verification (`#72`–`#76`)**: Full monorepo Vitest sweep, read-only Wave 5 Retrospective Audit (`d1c64878`), and live `:16573` byte-exact verification.
-4. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **`#76` `[P1]` `actionSelectAll` (`Ctrl+A`) `elements[0]` Indexing & Frame+Children Co-Selection (`actionSelectAll.ts`)**: Delegate to `getSelectionStateForElements` over selectable elements so `Ctrl+A` never attaches `LinearElementEditor` to deleted/locked arrows or co-selects Frames with their children.
+2. **Post-Wave-5 Full Verification (`#72`–`#76`)**: Full monorepo Vitest sweep, read-only Wave 5 Retrospective Audit (`d1c64878`), and live `:16573` byte-exact verification.
+3. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
