@@ -2,6 +2,7 @@ import {
   convertToExcalidrawElements,
   Excalidraw,
 } from "@excalidraw/excalidraw";
+import { actionGroup } from "@excalidraw/excalidraw/actions";
 import { arrayToMap, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { pointFrom } from "@excalidraw/math";
 
@@ -19,6 +20,7 @@ import { exportScene } from "@excalidraw/excalidraw/scene/export";
 
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
+import { validateFractionalIndices } from "../src/fractionalIndex";
 import {
   elementOverlapsWithFrame,
   getElementsOverlappingFrame,
@@ -1872,5 +1874,258 @@ describe("arrows in frames", () => {
       pointFrom(midPoint[0] + ELEMENT_TRANSLATE_AMOUNT, midPoint[1]),
     );
     expect(nextEndPoint).toEqual(endPoint);
+  });
+});
+
+describe("grouping elements with frames (actionGroup z-order & contiguity)", () => {
+  beforeEach(async () => {
+    await render(<Excalidraw />);
+  });
+
+  const makeRect = (
+    id: string,
+    opts?: { frameId?: string | null; isDeleted?: boolean },
+  ) =>
+    API.createElement({
+      type: "rectangle",
+      id,
+      x: 10,
+      y: 10,
+      width: 50,
+      height: 50,
+      frameId: opts?.frameId ?? null,
+      isDeleted: opts?.isDeleted ?? false,
+    });
+
+  const makeFrame = (id: string) =>
+    API.createElement({
+      type: "frame",
+      id,
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+    });
+
+  it("keeps populated frames contiguous with their children when grouped with shapes or other frames", () => {
+    // 1A. Populated frame below higher unframed shape: [F1_1, F1_2, F1, M1, R2], group {F1, R2}
+    {
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1_2 = makeRect("F1_2", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      const m1 = makeRect("M1");
+      const r2 = makeRect("R2");
+      API.setElements([f1_1, f1_2, f1, m1, r2]);
+      API.setSelectedElements([f1, r2]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "M1",
+        "F1_1",
+        "F1_2",
+        "F1",
+        "R2",
+      ]);
+      expect(h.app.scene.getElement("F1_1")?.frameId).toBe("F1");
+      expect(h.app.scene.getElement("F1_2")?.frameId).toBe("F1");
+      expect(h.app.scene.getElement("F1_1")?.groupIds).toEqual([]);
+      expect(h.app.scene.getElement("F1")?.groupIds).toHaveLength(1);
+      expect(h.app.scene.getElement("R2")?.groupIds).toEqual(
+        h.app.scene.getElement("F1")?.groupIds,
+      );
+      expect(() =>
+        validateFractionalIndices(ordered, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    }
+
+    // 1B. Unframed shape below populated frame: [R1, M1, F1_1, F1_2, F1], group {R1, F1}
+    {
+      const r1 = makeRect("R1");
+      const m1 = makeRect("M1");
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1_2 = makeRect("F1_2", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      API.setElements([r1, m1, f1_1, f1_2, f1]);
+      API.setSelectedElements([r1, f1]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "M1",
+        "R1",
+        "F1_1",
+        "F1_2",
+        "F1",
+      ]);
+      expect(() =>
+        validateFractionalIndices(ordered, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    }
+
+    // 1C. Two populated frames: [F1_1, F1, M1, F2_1, F2], group {F1, F2}
+    {
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      const m1 = makeRect("M1");
+      const f2_1 = makeRect("F2_1", { frameId: "F2" });
+      const f2 = makeFrame("F2");
+      API.setElements([f1_1, f1, m1, f2_1, f2]);
+      API.setSelectedElements([f1, f2]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "M1",
+        "F1_1",
+        "F1",
+        "F2_1",
+        "F2",
+      ]);
+      expect(() =>
+        validateFractionalIndices(ordered, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    }
+  });
+
+  it("avoids wedging newly unframed groups inside frames while keeping same-frame groups inside their frame", () => {
+    // 2A. Outside R1 + middle child F1_1 of F1 -> must NOT wedge inside F1
+    {
+      const r1 = makeRect("R1");
+      const f1_0 = makeRect("F1_0", { frameId: "F1" });
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1_2 = makeRect("F1_2", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      const tail = makeRect("tail");
+      API.setElements([r1, f1_0, f1_1, f1_2, f1, tail]);
+      API.setSelectedElements([r1, f1_1]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "F1_0",
+        "F1_2",
+        "F1",
+        "R1",
+        "F1_1",
+        "tail",
+      ]);
+      expect(h.app.scene.getElement("R1")?.frameId).toBeNull();
+      expect(h.app.scene.getElement("F1_1")?.frameId).toBeNull();
+      expect(() =>
+        validateFractionalIndices(ordered, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+    }
+
+    // 2B. Outside R1 + first child F1_1 of F1 -> sits cleanly above F1, not behind F1
+    {
+      const r1 = makeRect("R1");
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1_2 = makeRect("F1_2", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      const tail = makeRect("tail");
+      API.setElements([r1, f1_1, f1_2, f1, tail]);
+      API.setSelectedElements([r1, f1_1]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "F1_2",
+        "F1",
+        "R1",
+        "F1_1",
+        "tail",
+      ]);
+    }
+
+    // 2C. Child F1_1 from F1 + child F2_1 from F2 -> both frames stay contiguous
+    {
+      const f1_0 = makeRect("F1_0", { frameId: "F1" });
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      const f2_0 = makeRect("F2_0", { frameId: "F2" });
+      const f2_1 = makeRect("F2_1", { frameId: "F2" });
+      const f2_2 = makeRect("F2_2", { frameId: "F2" });
+      const f2 = makeFrame("F2");
+      API.setElements([f1_0, f1_1, f1, f2_0, f2_1, f2_2, f2]);
+      API.setSelectedElements([f1_1, f2_1]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "F1_0",
+        "F1",
+        "F2_0",
+        "F2_2",
+        "F2",
+        "F1_1",
+        "F2_1",
+      ]);
+      expect(h.app.scene.getElement("F1_1")?.frameId).toBeNull();
+      expect(h.app.scene.getElement("F2_1")?.frameId).toBeNull();
+    }
+
+    // 2D. Siblings inside the SAME frame F1 stay inside F1 before F1
+    {
+      const f1_0 = makeRect("F1_0", { frameId: "F1" });
+      const f1_1 = makeRect("F1_1", { frameId: "F1" });
+      const f1_2 = makeRect("F1_2", { frameId: "F1" });
+      const f1 = makeFrame("F1");
+      API.setElements([f1_0, f1_1, f1_2, f1]);
+      API.setSelectedElements([f1_0, f1_2]);
+
+      API.executeAction(actionGroup);
+
+      const ordered = h.app.scene.getElementsIncludingDeleted();
+      expect(ordered.map((el) => el.id)).toEqual([
+        "F1_1",
+        "F1_0",
+        "F1_2",
+        "F1",
+      ]);
+      expect(h.app.scene.getElement("F1_0")?.frameId).toBe("F1");
+      expect(h.app.scene.getElement("F1_2")?.frameId).toBe("F1");
+    }
+  });
+
+  it("ignores deleted frame tombstones when computing live frame ranges", () => {
+    const f2Del = makeRect("F2_del", { frameId: "F2", isDeleted: true });
+    const r1 = makeRect("R1");
+    const m1 = makeRect("M1");
+    const r2 = makeRect("R2");
+    const f2_1 = makeRect("F2_1", { frameId: "F2" });
+    const f2 = makeFrame("F2");
+    API.setElements([f2Del, r1, m1, r2, f2_1, f2]);
+    API.setSelectedElements([r1, r2]);
+
+    API.executeAction(actionGroup);
+
+    const ordered = h.app.scene.getElementsIncludingDeleted();
+    expect(ordered.map((el) => el.id)).toEqual([
+      "F2_del",
+      "M1",
+      "R1",
+      "R2",
+      "F2_1",
+      "F2",
+    ]);
   });
 });

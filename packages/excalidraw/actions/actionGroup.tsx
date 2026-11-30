@@ -1,16 +1,16 @@
-import { getNonDeletedElements } from "@excalidraw/element";
-
-import { newElementWith } from "@excalidraw/element";
-
-import { isBoundToContainer } from "@excalidraw/element";
+import {
+  getBoundTextElement,
+  getNonDeletedElements,
+  isBoundToContainer,
+  isFrameLikeElement,
+  newElementWith,
+} from "@excalidraw/element";
 
 import {
   frameAndChildrenSelectedTogether,
   getElementsInResizingFrame,
   getFrameLikeElements,
   getRootElements,
-  groupByFrameLikes,
-  removeElementsFromFrame,
   replaceAllElementsInFrame,
 } from "@excalidraw/element";
 
@@ -140,50 +140,191 @@ export const actionGroup = register({
     // and elements outside that frame
     const groupingElementsFromDifferentFrames =
       new Set(selectedElements.map((element) => element.frameId)).size > 1;
-    // when it happens, we want to remove elements that are in the frame
-    // and are going to be grouped from the frame (mouthful, I know)
-    if (groupingElementsFromDifferentFrames) {
-      const frameElementsMap = groupByFrameLikes(selectedElements);
 
-      frameElementsMap.forEach((elementsInFrame, frameId) => {
-        removeElementsFromFrame(
-          elementsInFrame,
-          app.scene.getNonDeletedElementsMap(),
-        );
-      });
+    const sourceFrameIdByElementId = new Map<
+      ExcalidrawElement["id"],
+      ExcalidrawElement["frameId"]
+    >();
+    const unframeElementIds = new Set<ExcalidrawElement["id"]>();
+    const removedFromFrameIds = new Set<string>();
+
+    // when grouping across frames (or frame + outside), remove framed elements
+    // (and their bound text) from their frames immutably
+    if (groupingElementsFromDifferentFrames) {
+      const nonDeletedElementsMap = app.scene.getNonDeletedElementsMap();
+      for (const element of selectedElements) {
+        if (element.frameId) {
+          sourceFrameIdByElementId.set(element.id, element.frameId);
+          unframeElementIds.add(element.id);
+          removedFromFrameIds.add(element.frameId);
+          const boundText = getBoundTextElement(element, nonDeletedElementsMap);
+          if (boundText) {
+            sourceFrameIdByElementId.set(
+              boundText.id,
+              boundText.frameId ?? element.frameId,
+            );
+            unframeElementIds.add(boundText.id);
+          }
+        }
+      }
     }
 
     const newGroupId = randomId();
     const selectElementIds = arrayToMap(selectedElements);
 
     nextElements = nextElements.map((element) => {
-      if (!selectElementIds.get(element.id)) {
+      const shouldGroup = Boolean(selectElementIds.get(element.id));
+      const shouldUnframe = unframeElementIds.has(element.id);
+      if (!shouldGroup && !shouldUnframe) {
         return element;
       }
       return newElementWith(element, {
-        groupIds: addToGroup(
-          element.groupIds,
-          newGroupId,
-          appState.editingGroupId,
-        ),
+        ...(shouldGroup
+          ? {
+              groupIds: addToGroup(
+                element.groupIds,
+                newGroupId,
+                appState.editingGroupId,
+              ),
+            }
+          : {}),
+        ...(shouldUnframe ? { frameId: null } : {}),
       });
     });
-    // keep the z order within the group the same, but move them
-    // to the z order of the highest element in the layer stack
-    const elementsInGroup = getElementsInGroup(nextElements, newGroupId);
+
+    // Keep the z-order within the group the same and move the group to the
+    // z-level of its highest element, while keeping populated frames contiguous
+    // with their children and never wedging unframed groups inside other frames.
+    const elementsInGroup = getElementsInGroup(
+      nextElements,
+      newGroupId,
+    ) as OrderedExcalidrawElement[];
+    if (elementsInGroup.length === 0) {
+      return {
+        appState,
+        elements,
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      };
+    }
+
+    const groupedFrameIds = new Set<string>();
+    for (const element of elementsInGroup) {
+      if (isFrameLikeElement(element)) {
+        groupedFrameIds.add(element.id);
+      }
+    }
+
+    const groupedFrameChildren = new Map<string, OrderedExcalidrawElement[]>();
+    if (groupedFrameIds.size > 0) {
+      for (const element of nextElements) {
+        if (
+          element.frameId &&
+          groupedFrameIds.has(element.frameId) &&
+          !isElementInGroup(element, newGroupId)
+        ) {
+          const children = groupedFrameChildren.get(element.frameId) ?? [];
+          children.push({ ...element } as OrderedExcalidrawElement);
+          groupedFrameChildren.set(element.frameId, children);
+        }
+      }
+    }
+
+    // Emit each grouped frame's children immediately before their frame so
+    // populated frames stay contiguous with their children as an atomic unit.
+    const movedElements: OrderedExcalidrawElement[] = [];
+    for (const element of elementsInGroup) {
+      if (isFrameLikeElement(element)) {
+        const children = groupedFrameChildren.get(element.id);
+        if (children) {
+          movedElements.push(...children);
+        }
+      }
+      movedElements.push(element);
+    }
+
+    const movedElementIds = new Set(movedElements.map((el) => el.id));
     const lastElementInGroup = elementsInGroup[elementsInGroup.length - 1];
-    const lastGroupElementIndex = nextElements.lastIndexOf(
-      lastElementInGroup as OrderedExcalidrawElement,
-    );
-    const elementsAfterGroup = nextElements.slice(lastGroupElementIndex + 1);
-    const elementsBeforeGroup = nextElements
-      .slice(0, lastGroupElementIndex)
-      .filter(
-        (updatedElement) => !isElementInGroup(updatedElement, newGroupId),
-      );
+    const lastGroupElementIndex = nextElements.lastIndexOf(lastElementInGroup);
+
+    const remainingElements: OrderedExcalidrawElement[] = [];
+    let insertionIndex = 0;
+    for (let i = 0; i < nextElements.length; i++) {
+      const element = nextElements[i] as OrderedExcalidrawElement;
+      if (!movedElementIds.has(element.id)) {
+        remainingElements.push(element);
+      }
+      if (i === lastGroupElementIndex) {
+        insertionIndex = remainingElements.length;
+      }
+    }
+
+    const commonGroupFrameId =
+      !groupingElementsFromDifferentFrames &&
+      elementsInGroup[0].frameId !== null &&
+      elementsInGroup.every(
+        (element) => element.frameId === elementsInGroup[0].frameId,
+      )
+        ? elementsInGroup[0].frameId
+        : null;
+
+    if (commonGroupFrameId === null && remainingElements.length > 0) {
+      const frameRanges = new Map<string, { start: number; end: number }>();
+      for (let i = 0; i < remainingElements.length; i++) {
+        const element = remainingElements[i];
+        if (element.isDeleted) {
+          continue;
+        }
+        const fid = isFrameLikeElement(element) ? element.id : element.frameId;
+        if (!fid) {
+          continue;
+        }
+        const range = frameRanges.get(fid);
+        if (range) {
+          range.end = i;
+        } else {
+          frameRanges.set(fid, { start: i, end: i });
+        }
+      }
+
+      const lastElementSourceFrameId =
+        sourceFrameIdByElementId.get(lastElementInGroup.id) ?? null;
+
+      let advanced = true;
+      while (advanced) {
+        advanced = false;
+        for (const [fid, range] of frameRanges) {
+          const straddles =
+            range.start < insertionIndex && range.end >= insertionIndex;
+          const unframedSourceAbove =
+            removedFromFrameIds.has(fid) &&
+            lastElementSourceFrameId === fid &&
+            range.end >= insertionIndex;
+          if (straddles || unframedSourceAbove) {
+            insertionIndex = range.end + 1;
+            advanced = true;
+          }
+        }
+        if (insertionIndex > 0 && insertionIndex < remainingElements.length) {
+          const candidate = remainingElements[insertionIndex];
+          if (
+            !candidate.isDeleted &&
+            isBoundToContainer(candidate) &&
+            candidate.containerId === remainingElements[insertionIndex - 1]?.id
+          ) {
+            insertionIndex++;
+            advanced = true;
+          }
+        }
+      }
+    }
+
     const reorderedElements = syncMovedIndices(
-      [...elementsBeforeGroup, ...elementsInGroup, ...elementsAfterGroup],
-      arrayToMap(elementsInGroup),
+      [
+        ...remainingElements.slice(0, insertionIndex),
+        ...movedElements,
+        ...remainingElements.slice(insertionIndex),
+      ],
+      arrayToMap(movedElements),
     );
 
     return {
@@ -192,7 +333,7 @@ export const actionGroup = register({
         ...selectGroup(
           newGroupId,
           { ...appState, selectedGroupIds: {} },
-          getNonDeletedElements(nextElements),
+          getNonDeletedElements(reorderedElements),
         ),
       },
       elements: reorderedElements,
