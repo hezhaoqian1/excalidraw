@@ -26,20 +26,82 @@ import { getElementsInGroup } from "@excalidraw/element";
 
 import { shouldTestInside } from "@excalidraw/element";
 import { hasBoundTextElement, isBoundToContainer } from "@excalidraw/element";
-import { getBoundTextElementId } from "@excalidraw/element";
 
 import type { Bounds } from "@excalidraw/common";
 
 import type { GlobalPoint, LineSegment } from "@excalidraw/math/types";
-import type { ElementsMap, ExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  ElementsMap,
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
+} from "@excalidraw/element/types";
 
 import { AnimatedTrail } from "../animatedTrail";
 
 import type App from "../components/App";
 
+export const collectErasableRelatedElements = (
+  element: ExcalidrawElement,
+  nonDeletedElementsMap: NonDeletedSceneElementsMap,
+): Set<ExcalidrawElement["id"]> => {
+  const elementIds = new Set<ExcalidrawElement["id"]>();
+  if (element.isDeleted || element.locked) {
+    return elementIds;
+  }
+
+  elementIds.add(element.id);
+
+  let unlockedContainer: NonDeletedExcalidrawElement | undefined;
+  if (isBoundToContainer(element)) {
+    const container = nonDeletedElementsMap.get(element.containerId);
+    if (container && !container.locked) {
+      unlockedContainer = container;
+      elementIds.add(container.id);
+    }
+  }
+
+  const shallowestGroupId =
+    unlockedContainer?.groupIds.at(-1) ?? element.groupIds.at(-1);
+
+  if (shallowestGroupId) {
+    const elementsInGroup = getElementsInGroup(
+      nonDeletedElementsMap,
+      shallowestGroupId,
+    );
+    for (const elementInGroup of elementsInGroup) {
+      if (!elementInGroup.locked) {
+        elementIds.add(elementInGroup.id);
+      }
+    }
+  }
+
+  for (const id of Array.from(elementIds)) {
+    const current = nonDeletedElementsMap.get(id);
+    if (!current || current.locked) {
+      continue;
+    }
+
+    if (hasBoundTextElement(current)) {
+      const boundText = getBoundTextElement(current, nonDeletedElementsMap);
+      if (boundText && !boundText.locked) {
+        elementIds.add(boundText.id);
+      }
+    }
+
+    if (isBoundToContainer(current)) {
+      const container = nonDeletedElementsMap.get(current.containerId);
+      if (container && !container.locked) {
+        elementIds.add(container.id);
+      }
+    }
+  }
+
+  return elementIds;
+};
+
 export class EraserTrail extends AnimatedTrail {
   private elementsToErase: Set<ExcalidrawElement["id"]> = new Set();
-  private groupsToErase: Set<ExcalidrawElement["id"]> = new Set();
 
   constructor(app: App) {
     super(app, {
@@ -103,6 +165,7 @@ export class EraserTrail extends AnimatedTrail {
     );
 
     const candidateElementsMap = arrayToMap(candidateElements);
+    const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
 
     for (const element of candidateElements) {
       // restore only if already added to the to-be-erased set
@@ -115,32 +178,12 @@ export class EraserTrail extends AnimatedTrail {
         );
 
         if (intersects) {
-          const shallowestGroupId = element.groupIds.at(-1)!;
-
-          if (this.groupsToErase.has(shallowestGroupId)) {
-            const elementsInGroup = getElementsInGroup(
-              this.app.scene.getNonDeletedElementsMap(),
-              shallowestGroupId,
-            );
-            for (const elementInGroup of elementsInGroup) {
-              this.elementsToErase.delete(elementInGroup.id);
-            }
-            this.groupsToErase.delete(shallowestGroupId);
+          for (const id of collectErasableRelatedElements(
+            element,
+            nonDeletedElementsMap,
+          )) {
+            this.elementsToErase.delete(id);
           }
-
-          if (isBoundToContainer(element)) {
-            this.elementsToErase.delete(element.containerId);
-          }
-
-          if (hasBoundTextElement(element)) {
-            const boundText = getBoundTextElementId(element);
-
-            if (boundText) {
-              this.elementsToErase.delete(boundText);
-            }
-          }
-
-          this.elementsToErase.delete(element.id);
         }
       } else if (!restoreToErase && !this.elementsToErase.has(element.id)) {
         const intersects = eraserTest(
@@ -151,33 +194,12 @@ export class EraserTrail extends AnimatedTrail {
         );
 
         if (intersects) {
-          const shallowestGroupId = element.groupIds.at(-1)!;
-
-          if (!this.groupsToErase.has(shallowestGroupId)) {
-            const elementsInGroup = getElementsInGroup(
-              this.app.scene.getNonDeletedElementsMap(),
-              shallowestGroupId,
-            );
-
-            for (const elementInGroup of elementsInGroup) {
-              this.elementsToErase.add(elementInGroup.id);
-            }
-            this.groupsToErase.add(shallowestGroupId);
+          for (const id of collectErasableRelatedElements(
+            element,
+            nonDeletedElementsMap,
+          )) {
+            this.elementsToErase.add(id);
           }
-
-          if (hasBoundTextElement(element)) {
-            const boundText = getBoundTextElementId(element);
-
-            if (boundText) {
-              this.elementsToErase.add(boundText);
-            }
-          }
-
-          if (isBoundToContainer(element)) {
-            this.elementsToErase.add(element.containerId);
-          }
-
-          this.elementsToErase.add(element.id);
         }
       }
     }
@@ -189,7 +211,6 @@ export class EraserTrail extends AnimatedTrail {
     super.endPath();
     super.clearTrails();
     this.elementsToErase.clear();
-    this.groupsToErase.clear();
   }
 }
 

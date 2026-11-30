@@ -199,7 +199,7 @@ import {
   positionElementsOnGrid,
   calculateFixedPointForNonElbowArrowBinding,
   bindOrUnbindBindingElement,
-  mutateElement,
+  fixBindingsAfterDeletion,
   getElementBounds,
   doBoundsIntersect,
   isPointInElement,
@@ -366,7 +366,7 @@ import { LaserTrails } from "../laserTrails";
 import { withBatchedUpdates, withBatchedUpdatesThrottled } from "../reactUtils";
 import { isOverScrollBars } from "../scene/scrollbars";
 import { LassoTrail } from "../lasso";
-import { EraserTrail } from "../eraser";
+import { collectErasableRelatedElements, EraserTrail } from "../eraser";
 import { getShortcutKey } from "../shortcut";
 
 import {
@@ -3748,6 +3748,9 @@ class App extends React.Component<AppProps, AppState> {
     this.clearDirectElementsToHighlight();
     this.lassoTrail.endPath();
     this.eraserTrail.endPath();
+    if (this.elementsPendingErasure.size > 0) {
+      this.elementsPendingErasure = new Set();
+    }
     this.cancelStatsInputScrub(true);
     this.setState((prevState) => ({
       contextMenu: null,
@@ -4973,6 +4976,9 @@ class App extends React.Component<AppProps, AppState> {
 
       if (isEraserActive(prevState) && !isEraserActive(this.state)) {
         this.eraserTrail.endPath();
+        if (this.elementsPendingErasure.size > 0) {
+          this.restoreReadyToEraseElements();
+        }
       }
 
       // cleanup
@@ -11555,9 +11561,15 @@ class App extends React.Component<AppProps, AppState> {
             scenePointer.x,
             scenePointer.y,
           );
-          hitElements.forEach((hitElement) =>
-            this.elementsPendingErasure.add(hitElement.id),
-          );
+          const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+          for (const hitElement of hitElements) {
+            for (const id of collectErasableRelatedElements(
+              hitElement,
+              nonDeletedElementsMap,
+            )) {
+              this.elementsPendingErasure.add(id);
+            }
+          }
         }
         this.eraseElements();
         return;
@@ -11716,86 +11728,76 @@ class App extends React.Component<AppProps, AppState> {
   };
 
   private eraseElements = () => {
-    let didChange = false;
+    const hadPendingErasure = this.elementsPendingErasure.size > 0;
+    const currentElements = this.scene.getElementsIncludingDeleted();
+    const erasedFrameIds = new Set<ExcalidrawElement["id"]>();
+    const deletedIds = new Set<ExcalidrawElement["id"]>();
 
-    // Binding is double accounted on both elements and if one of them is
-    // deleted, the binding should be removed
-    this.elementsPendingErasure.forEach((id) => {
-      const element = this.scene.getElement(id);
-      if (isBindingElement(element)) {
-        if (element.startBinding) {
-          const bindable = this.scene.getElement(
-            element.startBinding.elementId,
-          )!;
-          // NOTE: We use the raw mutateElement() because we don't want history
-          // entries or multiplayer updates
-          mutateElement(bindable, this.scene.getElementsMapIncludingDeleted(), {
-            boundElements: bindable.boundElements!.filter(
-              (e) => e.id !== element.id,
-            ),
-          });
-        }
-        if (element.endBinding) {
-          const bindable = this.scene.getElement(element.endBinding.elementId)!;
-          // NOTE: We use the raw mutateElement() because we don't want history
-          // entries or multiplayer updates
-          mutateElement(bindable, this.scene.getElementsMapIncludingDeleted(), {
-            boundElements: bindable.boundElements!.filter(
-              (e) => e.id !== element.id,
-            ),
-          });
-        }
-      } else if (isBindableElement(element)) {
-        element.boundElements?.forEach((boundElement) => {
-          if (boundElement.type === "arrow") {
-            const arrow = this.scene.getElement(
-              boundElement.id,
-            ) as ExcalidrawArrowElement;
-            if (arrow?.startBinding?.elementId === element.id) {
-              // NOTE: We use the raw mutateElement() because we don't want history
-              // entries or multiplayer updates
-              mutateElement(
-                arrow,
-                this.scene.getElementsMapIncludingDeleted(),
-                {
-                  startBinding: null,
-                },
-              );
-            }
-            if (arrow?.endBinding?.elementId === element.id) {
-              // NOTE: We use the raw mutateElement() because we don't want history
-              // entries or multiplayer updates
-              mutateElement(
-                arrow,
-                this.scene.getElementsMapIncludingDeleted(),
-                {
-                  endBinding: null,
-                },
-              );
-            }
-          }
-        });
+    for (const ele of currentElements) {
+      if (ele.isDeleted || ele.locked) {
+        continue;
       }
-    });
+      if (this.elementsPendingErasure.has(ele.id)) {
+        deletedIds.add(ele.id);
+        if (isFrameLikeElement(ele)) {
+          erasedFrameIds.add(ele.id);
+        }
+      }
+    }
 
-    const elements = this.scene.getElementsIncludingDeleted().map((ele) => {
-      if (
-        this.elementsPendingErasure.has(ele.id) ||
-        (ele.frameId && this.elementsPendingErasure.has(ele.frameId)) ||
-        (isBoundToContainer(ele) &&
-          this.elementsPendingErasure.has(ele.containerId))
-      ) {
+    if (erasedFrameIds.size > 0) {
+      for (const ele of currentElements) {
+        if (ele.isDeleted || ele.locked) {
+          continue;
+        }
+        if (ele.frameId && erasedFrameIds.has(ele.frameId)) {
+          deletedIds.add(ele.id);
+        }
+      }
+    }
+
+    // Cascade deletion to unlocked bound text of any erased element (including
+    // framed arrows/containers whose bound text label has frameId: null).
+    for (const ele of currentElements) {
+      if (ele.isDeleted || ele.locked) {
+        continue;
+      }
+      if (isBoundToContainer(ele) && deletedIds.has(ele.containerId)) {
+        deletedIds.add(ele.id);
+      }
+    }
+
+    let didChange = false;
+    const newlyDeletedElements: ExcalidrawElement[] = [];
+
+    const nextElements = currentElements.map((ele) => {
+      if (ele.isDeleted) {
+        return ele;
+      }
+      if (deletedIds.has(ele.id)) {
         didChange = true;
-        return newElementWith(ele, { isDeleted: true });
+        const deleted = newElementWith(ele, { isDeleted: true });
+        newlyDeletedElements.push(deleted);
+        return deleted;
+      }
+      if (ele.frameId && erasedFrameIds.has(ele.frameId)) {
+        didChange = true;
+        return newElementWith(ele, { frameId: null });
       }
       return ele;
     });
+
+    if (newlyDeletedElements.length > 0) {
+      fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
+    }
 
     this.elementsPendingErasure = new Set();
 
     if (didChange) {
       this.store.scheduleCapture();
-      this.scene.replaceAllElements(elements);
+      this.scene.replaceAllElements(nextElements);
+    } else if (hadPendingErasure) {
+      this.triggerRender();
     }
   };
 
