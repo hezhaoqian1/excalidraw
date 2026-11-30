@@ -2,8 +2,9 @@ import {
   isElbowArrow,
   isLinearElement,
   isLineElement,
+  LinearElementEditor,
 } from "@excalidraw/element";
-import { arrayToMap, invariant } from "@excalidraw/common";
+import { arrayToMap } from "@excalidraw/common";
 
 import {
   toggleLinePolygonState,
@@ -41,48 +42,95 @@ export const actionToggleLinearEditor = register({
     category: "element",
   },
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = app.scene.getSelectedElements(appState);
     if (
-      !appState.selectedLinearElement?.isEditing &&
       selectedElements.length === 1 &&
       isLinearElement(selectedElements[0]) &&
-      !isElbowArrow(selectedElements[0])
+      !isElbowArrow(selectedElements[0]) &&
+      !selectedElements[0].locked &&
+      (!appState.selectedLinearElement?.isEditing ||
+        appState.selectedLinearElement.elementId !== selectedElements[0].id)
     ) {
       return true;
     }
     return false;
   },
   perform(elements, appState, _, app) {
-    invariant(
-      appState.selectedLinearElement,
-      "No selected linear element found",
-    );
+    const selectedElements = app.scene.getSelectedElements(appState);
+    const singleSelectedEditableLinear =
+      !appState.viewModeEnabled &&
+      selectedElements.length === 1 &&
+      isLinearElement(selectedElements[0]) &&
+      !isElbowArrow(selectedElements[0]) &&
+      !selectedElements[0].locked
+        ? selectedElements[0]
+        : null;
 
-    const selectedElement = app.scene.getElement(
-      appState.selectedLinearElement.elementId,
-    ) as ExcalidrawLinearElement | null;
+    if (
+      appState.selectedLinearElement?.isEditing &&
+      (!singleSelectedEditableLinear ||
+        singleSelectedEditableLinear.id ===
+          appState.selectedLinearElement.elementId)
+    ) {
+      const editingElement = app.scene.getNonDeletedElement(
+        appState.selectedLinearElement.elementId,
+      );
+      const isEditingElementSoleSelection =
+        editingElement !== null &&
+        isLinearElement(editingElement) &&
+        selectedElements.length === 1 &&
+        selectedElements[0].id === editingElement.id;
 
-    invariant(selectedElement, "No selected element found");
+      return {
+        appState: {
+          ...appState,
+          selectedLinearElement: isEditingElementSoleSelection
+            ? {
+                ...appState.selectedLinearElement,
+                isEditing: false,
+              }
+            : null,
+        },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      };
+    }
 
-    const selectedLinearElement = {
-      ...appState.selectedLinearElement,
-      isEditing: !appState.selectedLinearElement.isEditing,
-    };
+    if (!singleSelectedEditableLinear) {
+      return false;
+    }
+
+    const baseSelectedLinearElement =
+      appState.selectedLinearElement?.elementId ===
+      singleSelectedEditableLinear.id
+        ? appState.selectedLinearElement
+        : new LinearElementEditor(
+            singleSelectedEditableLinear,
+            app.scene.getNonDeletedElementsMap(),
+          );
 
     return {
       appState: {
         ...appState,
-        selectedLinearElement,
+        selectedLinearElement: {
+          ...baseSelectedLinearElement,
+          isEditing: true,
+        },
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
   PanelComponent: ({ appState, updateData, app }) => {
+    if (appState.viewModeEnabled) {
+      return null;
+    }
     const selectedElement = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
-    })[0] as ExcalidrawLinearElement;
+    })[0] as ExcalidrawLinearElement | undefined;
 
-    if (!selectedElement) {
+    if (!selectedElement || selectedElement.locked) {
       return null;
     }
 
@@ -125,6 +173,9 @@ export const actionTogglePolygon = register({
     category: "element",
   },
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
     });
@@ -132,14 +183,25 @@ export const actionTogglePolygon = register({
     return (
       selectedElements.length > 0 &&
       selectedElements.every(
-        (element) => isLineElement(element) && element.points.length >= 4,
+        (element) =>
+          isLineElement(element) &&
+          !element.locked &&
+          element.points.length >= 4,
       )
     );
   },
   perform(elements, appState, _, app) {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = app.scene.getSelectedElements(appState);
 
-    if (selectedElements.some((element) => !isLineElement(element))) {
+    if (
+      selectedElements.length === 0 ||
+      selectedElements.some(
+        (element) => !isLineElement(element) || element.locked,
+      )
+    ) {
       return false;
     }
 
@@ -168,6 +230,9 @@ export const actionTogglePolygon = register({
     };
   },
   PanelComponent: ({ appState, updateData, app }) => {
+    if (appState.viewModeEnabled) {
+      return null;
+    }
     const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
     });
@@ -177,6 +242,7 @@ export const actionTogglePolygon = register({
       selectedElements.some(
         (element) =>
           !isLineElement(element) ||
+          element.locked ||
           // only show polygon button if every selected element is already
           // a polygon, effectively showing this button only to allow for
           // disabling the polygon state

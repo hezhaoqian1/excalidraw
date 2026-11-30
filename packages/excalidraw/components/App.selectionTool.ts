@@ -80,10 +80,7 @@ import {
   snapResizingElements,
 } from "../snapping";
 
-import {
-  getSelectionStateForElements,
-  selectGroupsForSelectedElements,
-} from "./App.selection";
+import { getSelectionStateForElements } from "./App.selection";
 
 import type React from "react";
 import type { AppState, PointerDownState } from "../types";
@@ -1539,18 +1536,27 @@ export class AppSelectionTool {
                 delete nextSelectedElementIds[element.id];
               });
 
+            const nonDeletedElements = this.app.scene.getNonDeletedElements();
+            const remainingElements = nonDeletedElements.filter(
+              (el) => nextSelectedElementIds[el.id],
+            );
+            const selectionState = getSelectionStateForElements(
+              remainingElements,
+              nonDeletedElements,
+              prevState,
+            );
+            const selectedIds = Object.keys(selectionState.selectedElementIds);
+            const singleSelectedElement =
+              selectedIds.length === 1
+                ? this.app.scene.getNonDeletedElementsMap().get(selectedIds[0])
+                : null;
+
             return {
-              ...selectGroupsForSelectedElements(
-                {
-                  editingGroupId: prevState.editingGroupId,
-                  selectedElementIds: nextSelectedElementIds,
-                },
-                this.app.scene.getNonDeletedElements(),
-                prevState,
-                this.app,
-              ),
+              ...selectionState,
               showHyperlinkPopup:
-                hitElement.link || isEmbeddableElement(hitElement)
+                singleSelectedElement &&
+                (singleSelectedElement.link ||
+                  isEmbeddableElement(singleSelectedElement))
                   ? "info"
                   : false,
             };

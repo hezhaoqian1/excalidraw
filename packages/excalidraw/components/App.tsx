@@ -6612,7 +6612,11 @@ class App extends React.Component<AppProps, AppState> {
         if (selectedElements.length === 1) {
           const selectedElement = selectedElements[0];
           if (event[KEYS.CTRL_OR_CMD] || isLineElement(selectedElement)) {
-            if (isLinearElement(selectedElement)) {
+            if (
+              !this.state.viewModeEnabled &&
+              isLinearElement(selectedElement) &&
+              !selectedElement.locked
+            ) {
               if (
                 !this.state.selectedLinearElement?.isEditing ||
                 this.state.selectedLinearElement.elementId !==
@@ -7491,6 +7495,10 @@ class App extends React.Component<AppProps, AppState> {
       const selectedLinearElement: ExcalidrawLinearElement =
         selectedElements[0];
 
+      if (this.state.viewModeEnabled || selectedLinearElement.locked) {
+        return;
+      }
+
       if (
         ((event[KEYS.CTRL_OR_CMD] && isSimpleArrow(selectedLinearElement)) ||
           isLineElement(selectedLinearElement)) &&
@@ -7602,14 +7610,13 @@ class App extends React.Component<AppProps, AppState> {
         this.store.scheduleCapture();
         this.setState((prevState) => ({
           ...prevState,
-          ...selectGroupsForSelectedElements(
-            {
-              editingGroupId: selectedGroupId,
-              selectedElementIds: { [hitElement!.id]: true },
-            },
+          ...getSelectionStateForElements(
+            [hitElement!],
             this.scene.getNonDeletedElements(),
-            prevState,
-            this,
+            {
+              ...prevState,
+              editingGroupId: selectedGroupId,
+            },
           ),
         }));
         return;

@@ -29,7 +29,7 @@ import { IconButton } from "../components/IconButton";
 
 import { useStylesPanelMode } from "../components/App";
 
-import { selectGroupsForSelectedElements } from "../components/App.selection";
+import { getSelectionStateForElements } from "../components/App.selection";
 
 import { register } from "./register";
 
@@ -145,7 +145,7 @@ const deleteSelectedElements = (
     const elems = getElementsInGroup(
       nextElements,
       appState.editingGroupId,
-    ).filter((el) => !el.isDeleted);
+    ).filter((el) => !el.isDeleted && !isBoundToContainer(el));
     if (elems.length > 1) {
       if (elems[0]) {
         selectedElementIds[elems[0].id] = true;
@@ -165,13 +165,14 @@ const deleteSelectedElements = (
         );
         const superGroupId = lastElementInGroup.groupIds[editingGroupIdx + 1];
         if (superGroupId) {
-          const elems = getElementsInGroup(nextElements, superGroupId).filter(
-            (el) => !el.isDeleted,
-          );
-          if (elems.length > 1) {
+          const superElems = getElementsInGroup(
+            nextElements,
+            superGroupId,
+          ).filter((el) => !el.isDeleted && !isBoundToContainer(el));
+          if (superElems.length > 1) {
             nextEditingGroupId = superGroupId;
 
-            elems.forEach((el) => {
+            superElems.forEach((el) => {
               selectedElementIds[el.id] = true;
             });
           }
@@ -180,18 +181,23 @@ const deleteSelectedElements = (
     }
   }
 
+  const nonDeletedNextElements = getNonDeletedElements(nextElements);
+  const nextSelectedElements = nonDeletedNextElements.filter(
+    (el) => selectedElementIds[el.id],
+  );
+
   return {
     elements: nextElements,
     appState: {
       ...appState,
-      ...selectGroupsForSelectedElements(
+      ...getSelectionStateForElements(
+        nextSelectedElements,
+        nonDeletedNextElements,
         {
-          selectedElementIds,
+          ...appState,
           editingGroupId: nextEditingGroupId,
+          selectedLinearElement: null,
         },
-        getNonDeletedElements(nextElements),
-        appState,
-        null,
       ),
     },
   };
@@ -202,16 +208,29 @@ const handleGroupEditingState = (
   elements: readonly ExcalidrawElement[],
 ): AppState => {
   if (appState.editingGroupId) {
-    const siblingElements = getElementsInGroup(
-      getNonDeletedElements(elements),
-      appState.editingGroupId!,
-    );
+    const nonDeletedElements = getNonDeletedElements(elements);
+    const siblingElements = getNonDeletedElements(
+      getElementsInGroup(nonDeletedElements, appState.editingGroupId),
+    ).filter((el) => !isBoundToContainer(el));
     if (siblingElements.length) {
       return {
         ...appState,
-        selectedElementIds: { [siblingElements[0].id]: true },
+        ...getSelectionStateForElements(
+          [siblingElements[0]],
+          nonDeletedElements,
+          {
+            ...appState,
+            selectedLinearElement: null,
+          },
+        ),
       };
     }
+    return {
+      ...appState,
+      editingGroupId: null,
+      selectedGroupIds: {},
+      selectedLinearElement: null,
+    };
   }
   return appState;
 };
@@ -290,7 +309,13 @@ export const actionDeleteSelected = register<{
           return el;
         });
         fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
-        const nextAppState = handleGroupEditingState(appState, nextElements);
+        const nextAppState = handleGroupEditingState(
+          {
+            ...appState,
+            selectedLinearElement: null,
+          },
+          nextElements,
+        );
         const nextSelectedElementIds = { ...nextAppState.selectedElementIds };
         for (const deleted of newlyDeletedElements) {
           delete nextSelectedElementIds[deleted.id];
@@ -301,7 +326,7 @@ export const actionDeleteSelected = register<{
           appState: {
             ...nextAppState,
             selectedElementIds: nextSelectedElementIds,
-            selectedLinearElement: null,
+            selectedLinearElement: nextAppState.selectedLinearElement,
             multiElement:
               nextAppState.multiElement?.id === linearElement.id
                 ? null
@@ -376,7 +401,7 @@ export const actionDeleteSelected = register<{
         multiElement: null,
         newElement: null,
         activeEmbeddable: null,
-        selectedLinearElement: null,
+        selectedLinearElement: nextAppState.selectedLinearElement,
       },
       captureUpdate: isSomeElementSelected(
         getNonDeletedElements(elements),

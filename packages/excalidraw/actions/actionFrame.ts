@@ -66,19 +66,19 @@ export const actionSelectAllElementsInFrame = register({
       app.scene.getSelectedElements(appState).at(0) || null;
 
     if (isFrameLikeElement(selectedElement)) {
-      const elementsInFrame = getFrameChildren(
-        getNonDeletedElements(elements),
-        selectedElement.id,
+      const nonDeletedElements = getNonDeletedElements(elements);
+      const elementsInFrame = getNonDeletedElements(
+        getFrameChildren(nonDeletedElements, selectedElement.id),
       ).filter((element) => !(element.type === "text" && element.containerId));
 
       return {
         elements,
         appState: {
           ...appState,
-          selectedElementIds: elementsInFrame.reduce((acc, element) => {
-            acc[element.id] = true;
-            return acc;
-          }, {} as Record<ExcalidrawElement["id"], true>),
+          ...getSelectionStateForElements(elementsInFrame, nonDeletedElements, {
+            ...appState,
+            editingGroupId: null,
+          }),
         },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       };

@@ -38,6 +38,12 @@ import {
   getTextEditor,
   TEXT_EDITOR_SELECTOR,
 } from "../../excalidraw/tests/queries/dom";
+import { actionDeleteSelected } from "../../excalidraw/actions/actionDeleteSelected";
+import { actionSelectAllElementsInFrame } from "../../excalidraw/actions/actionFrame";
+import {
+  actionToggleLinearEditor,
+  actionTogglePolygon,
+} from "../../excalidraw/actions/actionLinearEditor";
 
 import type {
   ExcalidrawArrowElement,
@@ -2095,6 +2101,270 @@ describe("Test Linear Elements", () => {
       const tolerance = 0.01; // Small tolerance for floating point precision
 
       expect(angleDifference).toBeLessThan(tolerance);
+    });
+
+    it("attaches selectedLinearElement and toggles editor without invariant crash across frame select-all, group double-click, Shift-click frame child, and delete (#85a)", () => {
+      // 1. actionToggleLinearEditor lazily constructs editor when selectedLinearElement is null
+      const soloLine = API.createElement({
+        type: "line",
+        id: "s85a-solo-line",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      });
+      API.setElements([soloLine]);
+      API.setAppState({
+        selectedElementIds: { [soloLine.id]: true },
+        selectedLinearElement: null,
+      });
+      expect(() =>
+        act(() => {
+          h.app.actionManager.executeAction(actionToggleLinearEditor);
+        }),
+      ).not.toThrow();
+      expect(h.state.selectedLinearElement?.elementId).toBe(soloLine.id);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+
+      // 2. actionSelectAllElementsInFrame on a 1-line frame attaches selectedLinearElement
+      const frame1 = API.createElement({
+        type: "frame",
+        id: "s85a-frame1",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+      });
+      const framedLine = API.createElement({
+        type: "line",
+        id: "s85a-framed-line",
+        x: 40,
+        y: 40,
+        width: 80,
+        height: 0,
+        frameId: frame1.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      });
+      API.setElements([frame1, framedLine]);
+      API.setSelectedElements([frame1]);
+      act(() => {
+        h.app.actionManager.executeAction(actionSelectAllElementsInFrame);
+      });
+      expect(h.state.selectedElementIds).toEqual({ [framedLine.id]: true });
+      expect(h.state.selectedLinearElement?.elementId).toBe(framedLine.id);
+
+      // 3. Shift-clicking framedLine while frame1 is selected attaches selectedLinearElement
+      act(() => {
+        h.app.selection.select(frame1);
+      });
+      expect(h.state.selectedLinearElement).toBeNull();
+      Keyboard.withModifierKeys({ shift: true }, () => {
+        mouse.clickAt(80, 40);
+      });
+      expect(h.state.selectedElementIds).toEqual({ [framedLine.id]: true });
+      expect(h.state.selectedLinearElement?.elementId).toBe(framedLine.id);
+
+      // 4. Deleting frame1 (keeping its lone framedLine child) attaches selectedLinearElement
+      act(() => {
+        h.app.selection.select(frame1);
+      });
+      expect(h.state.selectedLinearElement).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionDeleteSelected);
+      });
+      expect(h.state.selectedElementIds).toEqual({ [framedLine.id]: true });
+      expect(h.state.selectedLinearElement?.elementId).toBe(framedLine.id);
+
+      // 5. Double-clicking a grouped line enters editingGroupId WITH selectedLinearElement
+      const groupedLine = API.createElement({
+        type: "line",
+        id: "s85a-grp-line",
+        x: 50,
+        y: 120,
+        width: 100,
+        height: 0,
+        groupIds: ["s85a-g1"],
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      });
+      const groupedRect = API.createElement({
+        type: "rectangle",
+        id: "s85a-grp-rect",
+        x: 220,
+        y: 100,
+        width: 80,
+        height: 80,
+        groupIds: ["s85a-g1"],
+      });
+      API.setElements([groupedLine, groupedRect]);
+      mouse.select(groupedLine);
+      expect(h.state.selectedGroupIds).toEqual({ "s85a-g1": true });
+      mouse.doubleClickAt(100, 120);
+      expect(h.state.editingGroupId).toBe("s85a-g1");
+      expect(h.state.selectedElementIds).toEqual({ [groupedLine.id]: true });
+      expect(h.state.selectedLinearElement?.elementId).toBe(groupedLine.id);
+      // Pressing Enter enters linear point editing cleanly
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+
+      // 6. Deleting groupedRect inside editingGroupId leaves lone groupedLine with selectedLinearElement
+      API.setAppState({
+        editingGroupId: "s85a-g1",
+        selectedElementIds: { [groupedRect.id]: true },
+        selectedLinearElement: null,
+      });
+      act(() => {
+        h.app.actionManager.executeAction(actionDeleteSelected);
+      });
+      expect(h.state.selectedElementIds).toEqual({ [groupedLine.id]: true });
+      expect(h.state.selectedLinearElement?.elementId).toBe(groupedLine.id);
+    });
+
+    it("blocks locked and viewMode linear elements from entering point editor or toggling polygon (#85a)", () => {
+      const lockedLine = API.createElement({
+        type: "line",
+        id: "s85a-locked-line",
+        x: 40,
+        y: 40,
+        width: 100,
+        height: 100,
+        locked: true,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 100),
+          pointFrom<LocalPoint>(0, 100),
+        ],
+      });
+      API.setElements([lockedLine]);
+      API.setAppState({
+        selectedElementIds: { [lockedLine.id]: true },
+        selectedLinearElement: null,
+      });
+
+      expect(
+        actionToggleLinearEditor.predicate!(
+          h.elements,
+          h.state,
+          h.app.props,
+          h.app,
+        ),
+      ).toBe(false);
+      expect(
+        actionTogglePolygon.predicate!(h.elements, h.state, h.app.props, h.app),
+      ).toBe(false);
+
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor);
+        h.app.actionManager.executeAction(actionTogglePolygon);
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(
+        (h.scene.getNonDeletedElement(lockedLine.id) as ExcalidrawLinearElement)
+          .type === "line" &&
+          (
+            h.scene.getNonDeletedElement(
+              lockedLine.id,
+            ) as ExcalidrawLinearElement & { polygon: boolean }
+          ).polygon,
+      ).toBe(false);
+
+      // Enter key and double-click must NOT open line editor on locked line
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      mouse.doubleClickAt(90, 40);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+
+      // View mode also blocks actionToggleLinearEditor & actionTogglePolygon on unlocked line
+      const unlockedLine = API.createElement({
+        type: "line",
+        id: "s85a-unlocked-line",
+        x: 40,
+        y: 40,
+        width: 100,
+        height: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 100),
+          pointFrom<LocalPoint>(0, 100),
+        ],
+      });
+      API.setElements([unlockedLine]);
+      API.setAppState({
+        viewModeEnabled: true,
+        selectedElementIds: { [unlockedLine.id]: true },
+      });
+      expect(
+        actionToggleLinearEditor.predicate!(
+          h.elements,
+          h.state,
+          h.app.props,
+          h.app,
+        ),
+      ).toBe(false);
+      expect(
+        actionTogglePolygon.predicate!(h.elements, h.state, h.app.props, h.app),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor);
+        h.app.actionManager.executeAction(actionTogglePolygon);
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(
+        (
+          h.scene.getNonDeletedElement(
+            unlockedLine.id,
+          ) as ExcalidrawLinearElement & { polygon: boolean }
+        ).polygon,
+      ).toBe(false);
+    });
+
+    it("handles desynced selectedLinearElement.isEditing when switching to another line or exiting while deselected (red-team #85a)", () => {
+      const lineA = API.createElement({
+        type: "line",
+        id: "rt85a-lineA",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      });
+      const lineB = API.createElement({
+        type: "line",
+        id: "rt85a-lineB",
+        x: 20,
+        y: 120,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      });
+      API.setElements([lineA, lineB]);
+
+      // 1. Mismatched elementId: editing lineA while selectedElementIds holds lineB
+      const editorA = new LinearElementEditor(
+        lineA,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      API.setAppState({
+        selectedElementIds: { [lineB.id]: true },
+        selectedLinearElement: { ...editorA, isEditing: true },
+      });
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor);
+      });
+      expect(h.state.selectedLinearElement?.elementId).toBe(lineB.id);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+
+      // 2. Deselected editing element: selectedElementIds is empty while isEditing is true
+      API.setAppState({
+        selectedElementIds: {},
+        selectedLinearElement: { ...editorA, isEditing: true },
+      });
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor);
+      });
+      expect(h.state.selectedLinearElement).toBeNull();
     });
   });
 });
