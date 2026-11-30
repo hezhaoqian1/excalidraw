@@ -1,4 +1,5 @@
 import {
+  arrayToMap,
   isShallowEqual,
   viewportCoordsToSceneCoords,
   type Bounds,
@@ -12,6 +13,7 @@ import type {
 
 import { elementsOverlappingBBox, getElementAbsoluteCoords } from "./bounds";
 import { isElementInViewport } from "./sizeHelpers";
+import { getBoundTextElementId } from "./textElement";
 import {
   isBoundToContainer,
   isFrameLikeElement,
@@ -348,14 +350,38 @@ export const getSelectedElements = (
 
   if (includeElementsInFrames && selectedElements.length > 0 && addedElements) {
     const elementsToInclude: NonDeletedExcalidrawElement[] = [];
+    let elementsMap: ElementsMap | null = null;
     for (let i = 0, len = selectedElements.length; i < len; i++) {
       const element = selectedElements[i];
       if (isFrameLikeElement(element)) {
+        if (includeBoundTextElement && elementsMap === null) {
+          elementsMap =
+            elements instanceof Map ? elements : arrayToMap(elements);
+        }
         const frameChildren = getFrameChildren(elements, element.id);
         for (let j = 0, childLen = frameChildren.length; j < childLen; j++) {
           const child = frameChildren[j];
-          if (!addedElements.has(child.id)) {
-            elementsToInclude.push(child as NonDeletedExcalidrawElement);
+          if (!isNonDeletedElement(child) || addedElements.has(child.id)) {
+            continue;
+          }
+          addedElements.add(child.id);
+          elementsToInclude.push(child);
+
+          if (includeBoundTextElement && elementsMap) {
+            const boundTextId = getBoundTextElementId(child);
+            const boundText = boundTextId
+              ? elementsMap.get(boundTextId)
+              : undefined;
+            if (
+              boundText &&
+              isNonDeletedElement(boundText) &&
+              isBoundToContainer(boundText) &&
+              boundText.containerId === child.id &&
+              !addedElements.has(boundText.id)
+            ) {
+              addedElements.add(boundText.id);
+              elementsToInclude.push(boundText);
+            }
           }
         }
       }

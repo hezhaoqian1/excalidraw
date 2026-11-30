@@ -35,7 +35,7 @@ import {
   isFrameLikeElement,
 } from "./typeChecks";
 
-import { getBoundTextElement, getContainerElement } from "./textElement";
+import { getBoundTextElementId, getContainerElement } from "./textElement";
 
 import { fixDuplicatedBindingsAfterDuplication } from "./binding";
 
@@ -215,16 +215,29 @@ export const duplicateElements = (
   const elementsMap = arrayToMap(elements) as ElementsMap;
   const _idsOfElementsToDuplicate =
     opts.type === "in-place"
-      ? opts.idsOfElementsToDuplicate
-      : new Map(elements.map((el) => [el.id, el]));
+      ? new Map(
+          Array.from(opts.idsOfElementsToDuplicate.entries()).filter(([, el]) =>
+            isNonDeletedElement(el),
+          ),
+        )
+      : new Map(
+          elements
+            .filter((el) => isNonDeletedElement(el))
+            .map((el) => [el.id, el]),
+        );
   const preserveFrameChildrenOrder =
     opts.type === "everything" && opts.preserveFrameChildrenOrder;
 
   // For sanity
   if (opts.type === "in-place") {
     for (const groupId of Object.keys(opts.appState.selectedGroupIds)) {
+      if (!opts.appState.selectedGroupIds[groupId]) {
+        continue;
+      }
       elements
-        .filter((el) => el.groupIds?.includes(groupId))
+        .filter(
+          (el) => isNonDeletedElement(el) && el.groupIds?.includes(groupId),
+        )
         .forEach((el) => _idsOfElementsToDuplicate.set(el.id, el));
     }
   }
@@ -259,6 +272,7 @@ export const duplicateElements = (
           console.error(
             "[NONDELETED][INVARIANT] Element to duplicate should be non-deleted",
           );
+          return acc;
         }
 
         const newElement = duplicateElement(
@@ -308,19 +322,55 @@ export const duplicateElements = (
     elementsWithDuplicates.splice(index + 1, 0, ...castArray(elements));
   };
 
+  const getLiveBoundTextElement = (element: ExcalidrawElement) => {
+    const boundTextId = getBoundTextElementId(element);
+    if (!boundTextId) {
+      return null;
+    }
+    const boundText = elementsMap.get(boundTextId);
+    return boundText &&
+      isNonDeletedElement(boundText) &&
+      isBoundToContainer(boundText) &&
+      boundText.containerId === element.id
+      ? boundText
+      : null;
+  };
+
+  const getLiveFrameElements = (frame: ExcalidrawElement) => {
+    const result: ExcalidrawElement[] = [];
+    const seen = new Set<ExcalidrawElement["id"]>();
+    for (const child of getFrameChildren(elements, frame.id)) {
+      if (!isNonDeletedElement(child) || seen.has(child.id)) {
+        continue;
+      }
+      seen.add(child.id);
+      result.push(child);
+      const boundText = getLiveBoundTextElement(child);
+      if (boundText && !seen.has(boundText.id)) {
+        seen.add(boundText.id);
+        result.push(boundText);
+      }
+    }
+    result.push(frame);
+    return result;
+  };
+
   // main
   // ---------------------------------------------------------------------------
 
   const frameIdsToDuplicate = new Set(
     elements
       .filter(
-        (el) => _idsOfElementsToDuplicate.has(el.id) && isFrameLikeElement(el),
+        (el) =>
+          isNonDeletedElement(el) &&
+          _idsOfElementsToDuplicate.has(el.id) &&
+          isFrameLikeElement(el),
       )
       .map((el) => el.id),
   );
 
   for (const element of elements) {
-    if (processedIds.has(element.id)) {
+    if (!isNonDeletedElement(element) || processedIds.has(element.id)) {
       continue;
     }
 
@@ -333,15 +383,25 @@ export const duplicateElements = (
 
     const groupId = getSelectedGroupForElement(appState, element);
     if (groupId) {
-      const groupElements = getElementsInGroup(elements, groupId).flatMap(
-        (element) =>
-          isFrameLikeElement(element) && !preserveFrameChildrenOrder
-            ? [...getFrameChildren(elements, element.id), element]
-            : [element],
+      const groupMembers = getElementsInGroup(elements, groupId).filter((el) =>
+        isNonDeletedElement(el),
       );
+      const groupElements = groupMembers.flatMap((el) => {
+        if (isFrameLikeElement(el) && !preserveFrameChildrenOrder) {
+          return getLiveFrameElements(el);
+        }
+        if (hasBoundTextElement(el)) {
+          const boundText = getLiveBoundTextElement(el);
+          if (boundText) {
+            return [el, boundText];
+          }
+        }
+        return [el];
+      });
+      const groupElementIds = new Set(groupElements.map((el) => el.id));
 
       const targetIndex = findLastIndex(elementsWithDuplicates, (el) => {
-        return el.groupIds?.includes(groupId);
+        return isNonDeletedElement(el) && groupElementIds.has(el.id);
       });
 
       insertBeforeOrAfterIndex(targetIndex, copyElements(groupElements));
@@ -351,12 +411,21 @@ export const duplicateElements = (
     // frame duplication
     // -------------------------------------------------------------------------
 
-    if (
-      !preserveFrameChildrenOrder &&
-      element.frameId &&
-      frameIdsToDuplicate.has(element.frameId)
-    ) {
-      continue;
+    if (!preserveFrameChildrenOrder) {
+      if (element.frameId && frameIdsToDuplicate.has(element.frameId)) {
+        continue;
+      }
+      if (isBoundToContainer(element)) {
+        const container = getContainerElement(element, elementsMap);
+        if (
+          container &&
+          isNonDeletedElement(container) &&
+          container.frameId &&
+          frameIdsToDuplicate.has(container.frameId)
+        ) {
+          continue;
+        }
+      }
     }
 
     if (isFrameLikeElement(element)) {
@@ -370,16 +439,13 @@ export const duplicateElements = (
         continue;
       }
 
-      const frameChildren = getFrameChildren(elements, frameId);
-
+      const frameElements = getLiveFrameElements(element);
+      const frameElementIds = new Set(frameElements.map((el) => el.id));
       const targetIndex = findLastIndex(elementsWithDuplicates, (el) => {
-        return el.frameId === frameId || el.id === frameId;
+        return isNonDeletedElement(el) && frameElementIds.has(el.id);
       });
 
-      insertBeforeOrAfterIndex(
-        targetIndex,
-        copyElements([...frameChildren, element]),
-      );
+      insertBeforeOrAfterIndex(targetIndex, copyElements(frameElements));
       continue;
     }
 
@@ -387,12 +453,13 @@ export const duplicateElements = (
     // -------------------------------------------------------------------------
 
     if (hasBoundTextElement(element)) {
-      const boundTextElement = getBoundTextElement(element, elementsMap);
+      const boundTextElement = getLiveBoundTextElement(element);
 
       const targetIndex = findLastIndex(elementsWithDuplicates, (el) => {
         return (
-          el.id === element.id ||
-          ("containerId" in el && el.containerId === element.id)
+          isNonDeletedElement(el) &&
+          (el.id === element.id ||
+            ("containerId" in el && el.containerId === element.id))
         );
       });
 
@@ -412,10 +479,13 @@ export const duplicateElements = (
       const container = getContainerElement(element, elementsMap);
 
       const targetIndex = findLastIndex(elementsWithDuplicates, (el) => {
-        return el.id === element.id || el.id === container?.id;
+        return (
+          isNonDeletedElement(el) &&
+          (el.id === element.id || el.id === container?.id)
+        );
       });
 
-      if (container) {
+      if (container && isNonDeletedElement(container)) {
         insertBeforeOrAfterIndex(
           targetIndex,
           copyElements([container, element]),

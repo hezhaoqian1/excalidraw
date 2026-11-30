@@ -17,6 +17,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../index";
+import { prepareElementsForExport } from "../data";
 import { API } from "../tests/helpers/api";
 import {
   act,
@@ -991,6 +992,330 @@ describe("actionDuplicateSelection", () => {
       expect(afterPoly.version).toBe(polyVersionBefore);
       expect(afterPoly.points).toEqual(polyPointsBefore);
       expect(API.getUndoStack().length).toBe(polyUndoBefore);
+    });
+  });
+
+  describe("framed arrow labels & deleted tombstones (#82)", () => {
+    it("duplicates framed arrow frameId:null labels adjacently, skips tombstones, and exports multi-selection cleanly", () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      try {
+        // Case 1: Ungrouped frame with [arrow, label(frameId:null), deletedChild, frame]
+        // (label appears BEFORE frame in elements array)
+        const frame1 = API.createElement({
+          type: "frame",
+          id: "dup82-f1",
+          x: 0,
+          y: 0,
+          width: 300,
+          height: 200,
+        });
+        const arrow1 = API.createElement({
+          type: "arrow",
+          id: "dup82-a1",
+          x: 40,
+          y: 80,
+          width: 120,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+          frameId: frame1.id,
+          boundElements: [{ id: "dup82-t1", type: "text" }],
+        });
+        const label1 = API.createElement({
+          type: "text",
+          id: "dup82-t1",
+          x: 80,
+          y: 70,
+          width: 40,
+          height: 20,
+          text: "lbl1",
+          containerId: arrow1.id,
+          frameId: null,
+        });
+        const deletedChild1 = API.createElement({
+          type: "rectangle",
+          id: "dup82-del-child1",
+          x: 20,
+          y: 20,
+          width: 40,
+          height: 40,
+          frameId: frame1.id,
+          isDeleted: true,
+        });
+        const externalRect = API.createElement({
+          type: "rectangle",
+          id: "dup82-ext",
+          x: 400,
+          y: 0,
+          width: 60,
+          height: 60,
+        });
+
+        API.setElements([arrow1, label1, deletedChild1, frame1, externalRect]);
+        API.setSelectedElements([frame1]);
+
+        // prepareElementsForExport on multi-selection [frame1, externalRect] includes label1 and skips deletedChild1
+        const { exportedElements } = prepareElementsForExport(
+          h.elements,
+          {
+            selectedElementIds: { [frame1.id]: true, [externalRect.id]: true },
+          },
+          true,
+        );
+        expect(exportedElements.map((el) => el.id)).toEqual([
+          arrow1.id,
+          label1.id,
+          frame1.id,
+          externalRect.id,
+        ]);
+
+        // Duplicate ungrouped frame1
+        act(() => {
+          h.app.actionManager.executeAction(actionDuplicateSelection);
+        });
+
+        const frame1Dup = getCloneByOrigId(frame1.id)!;
+        const arrow1Dup = getCloneByOrigId(arrow1.id)!;
+        const label1Dup = getCloneByOrigId(label1.id)!;
+        expect(frame1Dup).toBeDefined();
+        expect(arrow1Dup).toBeDefined();
+        expect(label1Dup).toBeDefined();
+        expect(getCloneByOrigId(deletedChild1.id, true)).toBeNull();
+        expect(arrow1Dup.frameId).toBe(frame1Dup.id);
+        expect(label1Dup.frameId).toBeNull();
+        expect("containerId" in label1Dup ? label1Dup.containerId : null).toBe(
+          arrow1Dup.id,
+        );
+        expect(arrow1Dup.boundElements).toEqual([
+          { id: label1Dup.id, type: "text" },
+        ]);
+
+        // Verify [arrow1Dup, label1Dup, frame1Dup] are contiguous and outside original frame1
+        const idsAfter1 = h.elements.map((el) => el.id);
+        const f1Idx = idsAfter1.indexOf(frame1.id);
+        const a1DupIdx = idsAfter1.indexOf(arrow1Dup.id);
+        const t1DupIdx = idsAfter1.indexOf(label1Dup.id);
+        const f1DupIdx = idsAfter1.indexOf(frame1Dup.id);
+        expect(a1DupIdx).toBeGreaterThan(f1Idx);
+        expect(t1DupIdx).toBe(a1DupIdx + 1);
+        expect(f1DupIdx).toBe(t1DupIdx + 1);
+
+        // Case 2: Grouped frame [frame2(G), partner(G)] with arrow2 + label2(frameId:null) AFTER frame2,
+        // deleted frame child, deleted group sibling, and false entry in selectedGroupIds
+        const frame2 = API.createElement({
+          type: "frame",
+          id: "dup82-f2",
+          x: 0,
+          y: 300,
+          width: 300,
+          height: 200,
+          groupIds: ["dup82-g"],
+        });
+        const arrow2 = API.createElement({
+          type: "arrow",
+          id: "dup82-a2",
+          x: 40,
+          y: 380,
+          width: 120,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+          frameId: frame2.id,
+          boundElements: [{ id: "dup82-t2", type: "text" }],
+        });
+        const label2 = API.createElement({
+          type: "text",
+          id: "dup82-t2",
+          x: 80,
+          y: 370,
+          width: 40,
+          height: 20,
+          text: "lbl2",
+          containerId: arrow2.id,
+          frameId: null,
+        });
+        const deletedChild2 = API.createElement({
+          type: "rectangle",
+          id: "dup82-del-child2",
+          x: 20,
+          y: 320,
+          width: 40,
+          height: 40,
+          frameId: frame2.id,
+          isDeleted: true,
+        });
+        const deletedGroupSibling = API.createElement({
+          type: "rectangle",
+          id: "dup82-del-gsib",
+          x: 340,
+          y: 320,
+          width: 40,
+          height: 40,
+          groupIds: ["dup82-g"],
+          isDeleted: true,
+        });
+        const partner = API.createElement({
+          type: "rectangle",
+          id: "dup82-partner",
+          x: 340,
+          y: 380,
+          width: 60,
+          height: 60,
+          groupIds: ["dup82-g"],
+        });
+        const unrelatedGroupEl = API.createElement({
+          type: "rectangle",
+          id: "dup82-unrelated-g",
+          x: 500,
+          y: 380,
+          width: 60,
+          height: 60,
+          groupIds: ["dup82-false-g"],
+        });
+
+        API.setElements([
+          arrow2,
+          deletedChild2,
+          frame2,
+          deletedGroupSibling,
+          partner,
+          label2,
+          unrelatedGroupEl,
+        ]);
+        API.setAppState({
+          selectedElementIds: { [frame2.id]: true, [partner.id]: true },
+          selectedGroupIds: { "dup82-g": true, "dup82-false-g": false },
+        });
+
+        act(() => {
+          h.app.actionManager.executeAction(actionDuplicateSelection);
+        });
+
+        const frame2Dup = getCloneByOrigId(frame2.id)!;
+        const arrow2Dup = getCloneByOrigId(arrow2.id)!;
+        const label2Dup = getCloneByOrigId(label2.id)!;
+        const partnerDup = getCloneByOrigId(partner.id)!;
+        expect(frame2Dup).toBeDefined();
+        expect(arrow2Dup).toBeDefined();
+        expect(label2Dup).toBeDefined();
+        expect(partnerDup).toBeDefined();
+        expect(getCloneByOrigId(deletedChild2.id, true)).toBeNull();
+        expect(getCloneByOrigId(deletedGroupSibling.id, true)).toBeNull();
+        expect(getCloneByOrigId(unrelatedGroupEl.id, true)).toBeNull();
+        expect(arrow2Dup.frameId).toBe(frame2Dup.id);
+        expect(label2Dup.frameId).toBeNull();
+        expect("containerId" in label2Dup ? label2Dup.containerId : null).toBe(
+          arrow2Dup.id,
+        );
+        expect(arrow2Dup.boundElements).toEqual([
+          { id: label2Dup.id, type: "text" },
+        ]);
+
+        const idsAfter2 = h.elements.map((el) => el.id);
+        const a2DupIdx = idsAfter2.indexOf(arrow2Dup.id);
+        const t2DupIdx = idsAfter2.indexOf(label2Dup.id);
+        const f2DupIdx = idsAfter2.indexOf(frame2Dup.id);
+        expect(t2DupIdx).toBe(a2DupIdx + 1);
+        expect(f2DupIdx).toBe(t2DupIdx + 1);
+
+        // Case 3 (Blocker #1): Duplicating a group whose trailing arrow label has groupIds: []
+        // and an ungrouped frame whose trailing child arrow label has frameId: null must NOT
+        // wedge the duplicates between the original [arrow, label] pair
+        const gRect = API.createElement({
+          type: "rectangle",
+          id: "dup82-b1-rect",
+          x: 0,
+          y: 600,
+          width: 60,
+          height: 60,
+          groupIds: ["dup82-b1-g"],
+        });
+        const gArrow = API.createElement({
+          type: "arrow",
+          id: "dup82-b1-arrow",
+          x: 100,
+          y: 630,
+          width: 100,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+          groupIds: ["dup82-b1-g"],
+          boundElements: [{ id: "dup82-b1-lbl", type: "text" }],
+        });
+        const gLabel = API.createElement({
+          type: "text",
+          id: "dup82-b1-lbl",
+          x: 130,
+          y: 620,
+          width: 40,
+          height: 20,
+          text: "glbl",
+          containerId: gArrow.id,
+          groupIds: [],
+        });
+        API.setElements([gRect, gArrow, gLabel]);
+        API.setAppState({
+          selectedElementIds: { [gRect.id]: true, [gArrow.id]: true },
+          selectedGroupIds: { "dup82-b1-g": true },
+        });
+        act(() => {
+          h.app.actionManager.executeAction(actionDuplicateSelection);
+        });
+        const idsAfter3a = h.elements.map((el) => el.id);
+        expect(idsAfter3a.indexOf(gLabel.id)).toBe(
+          idsAfter3a.indexOf(gArrow.id) + 1,
+        );
+        expect(
+          idsAfter3a.indexOf(getCloneByOrigId(gRect.id)!.id),
+        ).toBeGreaterThan(idsAfter3a.indexOf(gLabel.id));
+
+        const fTrail = API.createElement({
+          type: "frame",
+          id: "dup82-b1-frame",
+          x: 300,
+          y: 600,
+          width: 240,
+          height: 160,
+        });
+        const fArrow = API.createElement({
+          type: "arrow",
+          id: "dup82-b1-farrow",
+          x: 330,
+          y: 660,
+          width: 100,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+          frameId: fTrail.id,
+          boundElements: [{ id: "dup82-b1-flbl", type: "text" }],
+        });
+        const fLabel = API.createElement({
+          type: "text",
+          id: "dup82-b1-flbl",
+          x: 360,
+          y: 650,
+          width: 40,
+          height: 20,
+          text: "flbl",
+          containerId: fArrow.id,
+          frameId: null,
+        });
+        API.setElements([fTrail, fArrow, fLabel]);
+        API.setSelectedElements([fTrail]);
+        act(() => {
+          h.app.actionManager.executeAction(actionDuplicateSelection);
+        });
+        const idsAfter3b = h.elements.map((el) => el.id);
+        expect(idsAfter3b.indexOf(fLabel.id)).toBe(
+          idsAfter3b.indexOf(fArrow.id) + 1,
+        );
+        expect(
+          idsAfter3b.indexOf(getCloneByOrigId(fArrow.id)!.id),
+        ).toBeGreaterThan(idsAfter3b.indexOf(fLabel.id));
+
+        expect(consoleErrorSpy).not.toHaveBeenCalled();
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
     });
   });
 });
