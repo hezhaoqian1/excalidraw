@@ -58,6 +58,7 @@ import {
   calculateFixedPointForNonElbowArrowBinding,
   getBindingStrategyForDraggingBindingElementEndpoints,
   isBindingEnabled,
+  unbindBindingElement,
   updateBoundPoint,
 } from "./binding";
 import {
@@ -1604,21 +1605,31 @@ export class LinearElementEditor {
   ) {
     const isUncommittedPoint =
       app.state.selectedLinearElement?.isEditing &&
+      app.state.selectedLinearElement?.elementId === element.id &&
       app.state.selectedLinearElement?.lastUncommittedPoint ===
         element.points[element.points.length - 1];
 
+    const pointIndexSet = new Set(pointIndices);
     const nextPoints = element.points.filter((_, idx) => {
-      return !pointIndices.includes(idx);
+      return !pointIndexSet.has(idx);
     });
 
     const isPolygon = isLineElement(element) && element.polygon;
+    const minRemainingPoints = isPolygon ? 3 : 2;
+
+    if (
+      nextPoints.length < minRemainingPoints ||
+      nextPoints.length === element.points.length
+    ) {
+      return;
+    }
 
     // keep polygon intact if deleting start/end point or uncommitted point
     if (
       isPolygon &&
       (isUncommittedPoint ||
-        pointIndices.includes(0) ||
-        pointIndices.includes(element.points.length - 1))
+        pointIndexSet.has(0) ||
+        pointIndexSet.has(element.points.length - 1))
     ) {
       nextPoints[0] = pointFrom(
         nextPoints[nextPoints.length - 1][0],
@@ -1626,19 +1637,87 @@ export class LinearElementEditor {
       );
     }
 
-    const {
-      points: normalizedPoints,
-      offsetX,
-      offsetY,
-    } = getNormalizedPoints({ points: nextPoints });
+    const isDeletingStart = pointIndexSet.has(0);
+    // When cancelling only an Alt-previewed uncommitted last point, the real
+    // committed endpoint sits at `points.length - 2` (do not unbind "end").
+    const lastCommittedPointIdx = isUncommittedPoint
+      ? element.points.length - 2
+      : element.points.length - 1;
+    const isDeletingEnd = pointIndexSet.has(lastCommittedPointIdx);
 
-    LinearElementEditor._updatePoints(
+    const shouldUnbindStart =
+      isArrowElement(element) &&
+      isDeletingStart &&
+      Boolean(element.startBinding);
+    const shouldUnbindEnd =
+      isArrowElement(element) && isDeletingEnd && Boolean(element.endBinding);
+
+    const boundTextElement = getBoundTextElement(
       element,
-      app.scene,
-      normalizedPoints,
-      offsetX,
-      offsetY,
+      app.scene.getNonDeletedElementsMap(),
     );
+    const hasSideEffects =
+      shouldUnbindStart || shouldUnbindEnd || Boolean(boundTextElement);
+
+    if (shouldUnbindStart) {
+      unbindBindingElement(element, "start", app.scene, {
+        informMutation: false,
+      });
+    }
+    if (shouldUnbindEnd) {
+      unbindBindingElement(element, "end", app.scene, {
+        informMutation: false,
+      });
+    }
+
+    if (isElbowArrow(element)) {
+      LinearElementEditor._updatePoints(
+        element,
+        app.scene,
+        [nextPoints[0], nextPoints[nextPoints.length - 1]],
+        0,
+        0,
+        undefined,
+        {
+          informMutation: !hasSideEffects,
+        },
+      );
+    } else {
+      const {
+        points: normalizedPoints,
+        offsetX,
+        offsetY,
+      } = getNormalizedPoints({ points: nextPoints });
+
+      LinearElementEditor._updatePoints(
+        element,
+        app.scene,
+        normalizedPoints,
+        offsetX,
+        offsetY,
+        undefined,
+        {
+          informMutation: !hasSideEffects,
+        },
+      );
+    }
+
+    if (boundTextElement) {
+      handleBindTextResize(
+        element,
+        app.scene,
+        false,
+        false,
+        false,
+        false,
+        app.renderEnvironment,
+        false,
+      );
+    }
+
+    if (hasSideEffects) {
+      app.scene.triggerUpdate();
+    }
   }
 
   static addPoints(

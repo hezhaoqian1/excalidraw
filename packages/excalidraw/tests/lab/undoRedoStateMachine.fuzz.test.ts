@@ -2634,6 +2634,637 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
       }
     });
 
+    it("actionDeleteSelected deletes whole linear element when remaining points < 2 (or elbow endpoint deleted) and clamps selectedPointsIndices on multi-point delete", () => {
+      const makeBoundArrowScene = (points: LocalPoint[], elbowed = false) => {
+        const rectA = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "del-rem-arrow", type: "arrow" }],
+          seed: 1211,
+          version: 1,
+          versionNonce: 1211,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectA.id = "del-rem-rect-a";
+
+        const rectB = newElement({
+          type: "rectangle",
+          x: 320,
+          y: 0,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "del-rem-arrow", type: "arrow" }],
+          seed: 1212,
+          version: 1,
+          versionNonce: 1212,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectB.id = "del-rem-rect-b";
+
+        const arrow = newArrowElement({
+          type: "arrow",
+          x: 106,
+          y: 40,
+          width: 208,
+          height: 0,
+          points,
+          elbowed,
+          endArrowhead: "arrow",
+          boundElements: [{ id: "del-rem-label", type: "text" }],
+          seed: 1213,
+          version: 1,
+          versionNonce: 1213,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = "del-rem-arrow";
+        arrow.startBinding = {
+          elementId: rectA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        arrow.endBinding = {
+          elementId: rectB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const label = newTextElement({
+          x: 180,
+          y: 25,
+          text: "Edge",
+          containerId: arrow.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 1214,
+          version: 1,
+          versionNonce: 1214,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        label.id = "del-rem-label";
+
+        const scene = new Scene(
+          syncInvalidIndices([rectA, rectB, arrow, label]),
+        );
+        return { scene, rectA, rectB, arrow, label };
+      };
+
+      // Case 1: 2-point arrow, deleting 1 point ([1]) -> remaining < 2 -> delete whole arrow + label + clean bindings
+      {
+        const { scene, rectA, rectB, arrow, label } = makeBoundArrowScene([
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(208, 0),
+        ]);
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [1];
+
+        let appState = createAppState({
+          selectedElementIds: { [arrow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextMap = arrayToMap(res.elements ?? []);
+          expect(nextMap.get(arrow.id)?.isDeleted).toBe(true);
+          expect(nextMap.get(label.id)?.isDeleted).toBe(true);
+          expect(
+            (nextMap.get(rectA.id)?.boundElements ?? []).some(
+              (b) => b.id === arrow.id,
+            ),
+          ).toBe(false);
+          expect(
+            (nextMap.get(rectB.id)?.boundElements ?? []).some(
+              (b) => b.id === arrow.id,
+            ),
+          ).toBe(false);
+          expect(res.appState?.selectedLinearElement).toBeNull();
+          expect(res.appState?.selectedElementIds?.[arrow.id]).toBeUndefined();
+        }
+      }
+
+      // Case 2: 3-point arrow, deleting 2 points ([0, 1]) -> remaining = 1 < 2 -> delete whole arrow
+      {
+        const { scene, rectA, rectB, arrow, label } = makeBoundArrowScene([
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(104, 60),
+          pointFrom<LocalPoint>(208, 0),
+        ]);
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [0, 1];
+
+        let appState = createAppState({
+          selectedElementIds: { [arrow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextMap = arrayToMap(res.elements ?? []);
+          expect(nextMap.get(arrow.id)?.isDeleted).toBe(true);
+          expect(nextMap.get(label.id)?.isDeleted).toBe(true);
+          expect(nextMap.get(rectA.id)?.boundElements ?? []).toEqual([]);
+          expect(nextMap.get(rectB.id)?.boundElements ?? []).toEqual([]);
+          expect(res.appState?.selectedLinearElement).toBeNull();
+        }
+      }
+
+      // Case 3: 4-point elbow arrow, deleting endpoint [0] -> delete whole elbow arrow + bindings
+      {
+        const { scene, rectA, rectB, arrow, label } = makeBoundArrowScene(
+          [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(104, 0),
+            pointFrom<LocalPoint>(104, 50),
+            pointFrom<LocalPoint>(208, 50),
+          ],
+          true,
+        );
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [0];
+
+        let appState = createAppState({
+          selectedElementIds: { [arrow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextMap = arrayToMap(res.elements ?? []);
+          expect(nextMap.get(arrow.id)?.isDeleted).toBe(true);
+          expect(nextMap.get(label.id)?.isDeleted).toBe(true);
+          expect(nextMap.get(rectA.id)?.boundElements ?? []).toEqual([]);
+          expect(nextMap.get(rectB.id)?.boundElements ?? []).toEqual([]);
+          expect(res.appState?.selectedLinearElement).toBeNull();
+        }
+      }
+
+      // Case 4: 4-point line, deleting unsorted [3, 2] -> remaining = 2 -> selectedPointsIndices clamped to [1]
+      {
+        const line = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(50, 0),
+            pointFrom<LocalPoint>(100, 50),
+            pointFrom<LocalPoint>(150, 50),
+          ],
+          seed: 1215,
+          version: 1,
+          versionNonce: 1215,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        line.id = "del-clamp-line";
+        const scene = new Scene(syncInvalidIndices([line]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            line.id,
+          ) as NonDeleted<ExcalidrawLineElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [3, 2];
+
+        let appState = createAppState({
+          selectedElementIds: { [line.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          expect(line.points).toHaveLength(2);
+          expect(
+            res.appState?.selectedLinearElement?.selectedPointsIndices,
+          ).toEqual([1]);
+        }
+      }
+
+      // Case 5 (Blocker #1): 6-point elbow arrow deleting middle point [4] re-routes down to 2 points ->
+      // selectedPointsIndices must clamp to post-delete linearElement.points.length - 1 (<= 1, never out-of-bounds [3])
+      {
+        const elbow = newArrowElement({
+          type: "arrow",
+          x: 0,
+          y: 0,
+          width: 200,
+          height: 0,
+          elbowed: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(50, 0),
+            pointFrom<LocalPoint>(50, 50),
+            pointFrom<LocalPoint>(150, 50),
+            pointFrom<LocalPoint>(150, 0),
+            pointFrom<LocalPoint>(200, 0),
+          ],
+          seed: 1216,
+          version: 1,
+          versionNonce: 1216,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        elbow.id = "del-clamp-elbow";
+        const scene = new Scene(syncInvalidIndices([elbow]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            elbow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [4];
+
+        let appState = createAppState({
+          selectedElementIds: { [elbow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextSelected =
+            res.appState?.selectedLinearElement?.selectedPointsIndices ?? [];
+          expect(nextSelected).toHaveLength(1);
+          expect(nextSelected[0]).toBeLessThan(elbow.points.length);
+          expect(nextSelected[0]).toBeGreaterThanOrEqual(0);
+        }
+      }
+
+      // Case 6 (Blocker #2): Closed triangle polygon [P0, P1, P2, P0], box-selecting closed corner [0, 3]
+      // leaves only 2 points (< 3 min for polygon) -> delete whole polygon instead of 0x0 [[0,0],[0,0]] ghost dot
+      {
+        const poly = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          polygon: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(50, 100),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          seed: 1217,
+          version: 1,
+          versionNonce: 1217,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        poly.id = "del-poly-corner";
+        const scene = new Scene(syncInvalidIndices([poly]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            poly.id,
+          ) as NonDeleted<ExcalidrawLineElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [0, 3];
+
+        let appState = createAppState({
+          selectedElementIds: { [poly.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextMap = arrayToMap(res.elements ?? []);
+          expect(nextMap.get(poly.id)?.isDeleted).toBe(true);
+          expect(res.appState?.selectedLinearElement).toBeNull();
+          expect(res.appState?.selectedElementIds?.[poly.id]).toBeUndefined();
+        }
+      }
+    });
+
+    it("LinearElementEditor.deletePoints unbinds deleted start/end endpoints, repositions bound text in a single triggerUpdate, and guards uncommitted/polygon/<2-point deletions", () => {
+      const makeThreePointBoundArrow = () => {
+        const rectA = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "dp-arrow", type: "arrow" }],
+          seed: 1221,
+          version: 1,
+          versionNonce: 1221,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectA.id = "dp-rect-a";
+
+        const rectB = newElement({
+          type: "rectangle",
+          x: 400,
+          y: 0,
+          width: 100,
+          height: 80,
+          boundElements: [{ id: "dp-arrow", type: "arrow" }],
+          seed: 1222,
+          version: 1,
+          versionNonce: 1222,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectB.id = "dp-rect-b";
+
+        const arrow = newArrowElement({
+          type: "arrow",
+          x: 106,
+          y: 40,
+          width: 288,
+          height: 160,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(144, 160),
+            pointFrom<LocalPoint>(288, 0),
+          ],
+          endArrowhead: "arrow",
+          boundElements: [{ id: "dp-label", type: "text" }],
+          seed: 1223,
+          version: 1,
+          versionNonce: 1223,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = "dp-arrow";
+        arrow.startBinding = {
+          elementId: rectA.id,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        };
+        arrow.endBinding = {
+          elementId: rectB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+
+        const label = newTextElement({
+          x: 220,
+          y: 185,
+          text: "Long Connector Label Text",
+          containerId: arrow.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 1224,
+          version: 1,
+          versionNonce: 1224,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        label.id = "dp-label";
+
+        const scene = new Scene(
+          syncInvalidIndices([rectA, rectB, arrow, label]),
+        );
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            arrow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        let appState = createAppState({
+          selectedElementIds: { [arrow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+        return {
+          scene,
+          rectA,
+          rectB,
+          arrow,
+          label,
+          editor,
+          appForActions,
+          setAppState: (next: AppState) => {
+            appState = next;
+          },
+          getAppState: () => appState,
+        };
+      };
+
+      // 1. Delete start point (index 0): unbinds startBinding only, re-wraps label for narrower arrow, 1 triggerUpdate
+      {
+        const { scene, rectA, rectB, arrow, label, appForActions } =
+          makeThreePointBoundArrow();
+        const labelHeightBefore = label.height;
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+        LinearElementEditor.deletePoints(arrow, appForActions, [0]);
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+        expect(arrow.points).toHaveLength(2);
+        expect(arrow.startBinding).toBeNull();
+        expect(rectA.boundElements ?? []).toEqual([]);
+        expect(arrow.endBinding?.elementId).toBe(rectB.id);
+        expect((rectB.boundElements ?? []).some((b) => b.id === arrow.id)).toBe(
+          true,
+        );
+        // Arrow width shrank from 288 -> 144: handleBindTextResize must re-wrap the label
+        expect(label.text.includes("\n")).toBe(true);
+        expect(label.height).toBeGreaterThan(labelHeightBefore);
+      }
+
+      // 2. Delete end point (index 2): unbinds endBinding only, preserves startBinding, re-wraps label, 1 triggerUpdate
+      {
+        const { scene, rectA, rectB, arrow, label, appForActions } =
+          makeThreePointBoundArrow();
+        const labelHeightBefore = label.height;
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+        LinearElementEditor.deletePoints(arrow, appForActions, [2]);
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+        expect(arrow.points).toHaveLength(2);
+        expect(arrow.endBinding).toBeNull();
+        expect(rectB.boundElements ?? []).toEqual([]);
+        expect(arrow.startBinding?.elementId).toBe(rectA.id);
+        expect((rectA.boundElements ?? []).some((b) => b.id === arrow.id)).toBe(
+          true,
+        );
+        expect(label.text.includes("\n")).toBe(true);
+        expect(label.height).toBeGreaterThan(labelHeightBefore);
+      }
+
+      // 3. Delete middle point (index 1): preserves BOTH bindings, straightens arrow path, 1 triggerUpdate
+      {
+        const { scene, rectA, rectB, arrow, label, appForActions } =
+          makeThreePointBoundArrow();
+        const triggerSpy = vi.spyOn(scene, "triggerUpdate");
+
+        LinearElementEditor.deletePoints(arrow, appForActions, [1]);
+
+        expect(triggerSpy).toHaveBeenCalledTimes(1);
+        expect(arrow.points).toHaveLength(2);
+        expect(arrow.startBinding?.elementId).toBe(rectA.id);
+        expect(arrow.endBinding?.elementId).toBe(rectB.id);
+        const computedPos = LinearElementEditor.getBoundTextElementPosition(
+          arrow,
+          label,
+          scene.getNonDeletedElementsMap(),
+        );
+        expect(computedPos.y).toBeLessThan(80);
+      }
+
+      // 4. Deleting temporary Alt-previewed lastUncommittedPoint preserves endBinding
+      {
+        const {
+          rectB,
+          arrow,
+          editor,
+          appForActions,
+          getAppState,
+          setAppState,
+        } = makeThreePointBoundArrow();
+        setAppState({
+          ...getAppState(),
+          selectedLinearElement: {
+            ...editor,
+            lastUncommittedPoint: arrow.points[arrow.points.length - 1],
+          },
+        });
+        LinearElementEditor.deletePoints(arrow, appForActions, [2]);
+        expect(arrow.points).toHaveLength(2);
+        expect(arrow.endBinding?.elementId).toBe(rectB.id);
+      }
+
+      // 5. Direct deletePoints leaving < 2 points (including polygon) is a safe no-op
+      {
+        const poly = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          polygon: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          seed: 1225,
+          version: 1,
+          versionNonce: 1225,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        poly.id = "dp-poly";
+        const scene = new Scene(syncInvalidIndices([poly]));
+        let appState = createAppState({});
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+        expect(() =>
+          LinearElementEditor.deletePoints(poly, appForActions, [0, 1, 2]),
+        ).not.toThrow();
+        expect(poly.points).toHaveLength(3);
+        // Deleting 1 vertex from a 3-point polygon leaves < 3 points -> safe no-op (never 0x0 [[0,0],[0,0]])
+        LinearElementEditor.deletePoints(poly, appForActions, [0]);
+        expect(poly.points).toHaveLength(3);
+      }
+    });
+
     it("actionChangeArrowType strips elbow fields on elbow->sharp/round and enforces mode='orbit' + angle=0 on inside-bound->elbow (actionProperties.tsx:2077-2263)", () => {
       const rectA = newElement({
         type: "rectangle",

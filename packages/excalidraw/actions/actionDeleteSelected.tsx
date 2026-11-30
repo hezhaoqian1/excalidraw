@@ -9,7 +9,12 @@ import { fixBindingsAfterDeletion } from "@excalidraw/element";
 import { LinearElementEditor } from "@excalidraw/element";
 import { newElementWith } from "@excalidraw/element";
 import { getContainerElement } from "@excalidraw/element";
-import { isBoundToContainer, isFrameLikeElement } from "@excalidraw/element";
+import {
+  isBoundToContainer,
+  isElbowArrow,
+  isFrameLikeElement,
+  isLineElement,
+} from "@excalidraw/element";
 import { getFrameChildren } from "@excalidraw/element";
 
 import { getElementsInGroup } from "@excalidraw/element";
@@ -220,8 +225,33 @@ export const actionDeleteSelected = register<{
         return false;
       }
 
-      // case: deleting all points
-      if (selectedPointsIndices.length >= linearElement.points.length) {
+      const uniqueValidSelectedIndices = Array.from(
+        new Set(
+          selectedPointsIndices.filter(
+            (idx) => idx >= 0 && idx < linearElement.points.length,
+          ),
+        ),
+      );
+      if (uniqueValidSelectedIndices.length === 0) {
+        return false;
+      }
+
+      const remainingPointsCount =
+        linearElement.points.length - uniqueValidSelectedIndices.length;
+      const minRemainingPoints =
+        isLineElement(linearElement) && linearElement.polygon ? 3 : 2;
+      const isDeletingElbowEndpoint =
+        isElbowArrow(linearElement) &&
+        (uniqueValidSelectedIndices.includes(0) ||
+          uniqueValidSelectedIndices.includes(linearElement.points.length - 1));
+
+      // case: deleting all points, leaving fewer than the minimum valid points
+      // (2 for open linear elements, 3 for closed polygons), or deleting an
+      // elbow arrow's semantic endpoint -> delete the entire linear element
+      if (
+        remainingPointsCount < minRemainingPoints ||
+        isDeletingElbowEndpoint
+      ) {
         const newlyDeletedElements: ExcalidrawElement[] = [];
         const nextElements = elements.map((el) => {
           if (
@@ -238,12 +268,25 @@ export const actionDeleteSelected = register<{
         });
         fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
         const nextAppState = handleGroupEditingState(appState, nextElements);
+        const nextSelectedElementIds = { ...nextAppState.selectedElementIds };
+        for (const deleted of newlyDeletedElements) {
+          delete nextSelectedElementIds[deleted.id];
+        }
 
         return {
           elements: nextElements,
           appState: {
             ...nextAppState,
+            selectedElementIds: nextSelectedElementIds,
             selectedLinearElement: null,
+            multiElement:
+              nextAppState.multiElement?.id === linearElement.id
+                ? null
+                : nextAppState.multiElement,
+            newElement:
+              nextAppState.newElement?.id === linearElement.id
+                ? null
+                : nextAppState.newElement,
           },
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         };
@@ -252,7 +295,13 @@ export const actionDeleteSelected = register<{
       LinearElementEditor.deletePoints(
         linearElement,
         app,
-        selectedPointsIndices,
+        uniqueValidSelectedIndices,
+      );
+
+      const minDeletedIndex = Math.min(...uniqueValidSelectedIndices);
+      const nextSelectedPointIndex = Math.min(
+        Math.max(0, minDeletedIndex - 1),
+        Math.max(0, linearElement.points.length - 1),
       );
 
       return {
@@ -261,10 +310,13 @@ export const actionDeleteSelected = register<{
           ...appState,
           selectedLinearElement: {
             ...appState.selectedLinearElement,
-            selectedPointsIndices:
-              selectedPointsIndices?.[0] > 0
-                ? [selectedPointsIndices[0] - 1]
-                : [0],
+            selectedPointsIndices: [nextSelectedPointIndex],
+            lastUncommittedPoint:
+              appState.selectedLinearElement.lastUncommittedPoint &&
+              linearElement.points[linearElement.points.length - 1] ===
+                appState.selectedLinearElement.lastUncommittedPoint
+                ? appState.selectedLinearElement.lastUncommittedPoint
+                : null,
           },
         },
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
