@@ -10,6 +10,7 @@ import {
 } from "@excalidraw/element";
 import { pointFrom, pointRotateRads, type LocalPoint } from "@excalidraw/math";
 
+import { actionGroup, actionSelectAll } from "../actions";
 import { TOOLS } from "../components/Tools";
 
 import { Excalidraw } from "../index";
@@ -2027,5 +2028,130 @@ describe("deselecting", () => {
     expect(API.getSelectedElements()).toEqual([]);
     expect(h.state.editingGroupId).toBeNull();
     expect(h.state.selectedGroupIds).toEqual({});
+  });
+});
+
+describe("actionSelectAll (#76)", () => {
+  beforeEach(async () => {
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+  });
+
+  it("does not attach LinearElementEditor to a deleted or locked arrow at elements[0] (#76)", () => {
+    const deletedArrow = API.createElement({
+      type: "arrow",
+      id: "sa-del-arrow",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      isDeleted: true,
+    });
+    const unlockedRect = API.createElement({
+      type: "rectangle",
+      id: "sa-rect",
+      x: 200,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+
+    API.setElements([deletedArrow, unlockedRect]);
+    API.executeAction(actionSelectAll);
+
+    expect(h.state.selectedElementIds).toEqual({ [unlockedRect.id]: true });
+    expect(h.state.selectedLinearElement).toBeNull();
+
+    const lockedArrow = API.createElement({
+      type: "arrow",
+      id: "sa-locked-arrow",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      locked: true,
+    });
+    API.setElements([lockedArrow, unlockedRect]);
+    API.executeAction(actionSelectAll);
+
+    expect(h.state.selectedElementIds).toEqual({ [unlockedRect.id]: true });
+    expect(h.state.selectedLinearElement).toBeNull();
+  });
+
+  it("attaches LinearElementEditor when a lone unlocked arrow is not at elements[0] (#76)", () => {
+    const deletedRect = API.createElement({
+      type: "rectangle",
+      id: "sa-del-rect",
+      isDeleted: true,
+    });
+    const lockedRect = API.createElement({
+      type: "rectangle",
+      id: "sa-locked-rect",
+      locked: true,
+    });
+    const unlockedArrow = API.createElement({
+      type: "arrow",
+      id: "sa-live-arrow",
+      x: 50,
+      y: 50,
+      width: 120,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+    });
+
+    API.setElements([deletedRect, lockedRect, unlockedArrow]);
+    API.executeAction(actionSelectAll);
+
+    expect(h.state.selectedElementIds).toEqual({ [unlockedArrow.id]: true });
+    expect(h.state.selectedLinearElement?.elementId).toBe(unlockedArrow.id);
+  });
+
+  it("keeps frames winning over their children on Ctrl+A so actionGroup works and no child editor leaks (#76)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "sa-frame",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 180,
+    });
+    const childArrow = API.createElement({
+      type: "arrow",
+      id: "sa-child-arrow",
+      x: 20,
+      y: 40,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      frameId: frame.id,
+    });
+    const externalRect = API.createElement({
+      type: "rectangle",
+      id: "sa-ext-rect",
+      x: 320,
+      y: 20,
+      width: 100,
+      height: 80,
+    });
+
+    // Frame + child + external: Ctrl+A selects frame and external (NOT child), and grouping works
+    API.setElements([childArrow, frame, externalRect]);
+    API.executeAction(actionSelectAll);
+
+    expect(h.state.selectedElementIds).toEqual({
+      [frame.id]: true,
+      [externalRect.id]: true,
+    });
+    expect(h.state.selectedLinearElement).toBeNull();
+    expect(
+      actionGroup.predicate!(h.elements, h.state, h.app.props, h.app),
+    ).toBe(true);
+
+    // Frame + child arrow only: Ctrl+A selects only the frame with no child linear editor
+    API.setElements([childArrow, frame]);
+    API.executeAction(actionSelectAll);
+    expect(h.state.selectedElementIds).toEqual({ [frame.id]: true });
+    expect(h.state.selectedLinearElement).toBeNull();
   });
 });

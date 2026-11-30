@@ -1,18 +1,12 @@
-import { getNonDeletedElements } from "@excalidraw/element";
-import { LinearElementEditor } from "@excalidraw/element";
-import { isLinearElement, isTextElement } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  getNonDeletedElements,
+  isBoundToContainer,
+} from "@excalidraw/element";
 
-import { arrayToMap, KEYS } from "@excalidraw/common";
+import { KEYS } from "@excalidraw/common";
 
-import { CaptureUpdateAction } from "@excalidraw/element";
-
-import type {
-  ExcalidrawElement,
-  ExcalidrawLinearElement,
-  NonDeleted,
-} from "@excalidraw/element/types";
-
-import { selectGroupsForSelectedElements } from "../components/App.selection";
+import { getSelectionStateForElements } from "../components/App.selection";
 
 import { selectAllIcon } from "../components/icons";
 
@@ -24,44 +18,27 @@ export const actionSelectAll = register({
   icon: selectAllIcon,
   trackEvent: { category: "canvas" },
   viewMode: false,
-  perform: (elements, appState, value, app) => {
+  perform: (elements, appState) => {
     if (appState.selectedLinearElement?.isEditing) {
       return false;
     }
 
-    const selectedElementIds = elements
-      .filter(
-        (element) =>
-          !element.isDeleted &&
-          !(isTextElement(element) && element.containerId) &&
-          !element.locked,
-      )
-      .reduce((map: Record<ExcalidrawElement["id"], true>, element) => {
-        map[element.id] = true;
-        return map;
-      }, {});
+    const nonDeletedElements = getNonDeletedElements(elements);
+    const selectableElements = nonDeletedElements.filter(
+      (element) => !isBoundToContainer(element) && !element.locked,
+    );
 
     return {
       appState: {
         ...appState,
-        ...selectGroupsForSelectedElements(
+        ...getSelectionStateForElements(
+          selectableElements,
+          nonDeletedElements,
           {
+            ...appState,
             editingGroupId: null,
-            selectedElementIds,
           },
-          getNonDeletedElements(elements),
-          appState,
-          app,
         ),
-        selectedLinearElement:
-          // single linear element selected
-          Object.keys(selectedElementIds).length === 1 &&
-          isLinearElement(elements[0])
-            ? new LinearElementEditor(
-                elements[0] as NonDeleted<ExcalidrawLinearElement>,
-                arrayToMap(elements),
-              )
-            : null,
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
