@@ -126,24 +126,57 @@ const getTargetIndexAccountingForBinding = (
   }
 };
 
-const getContiguousFrameRangeElements = (
-  allElements: readonly ExcalidrawElement[],
+const getLiveFrameSpanBounds = (
+  elements: readonly ExcalidrawElement[],
   frameId: ExcalidrawFrameLikeElement["id"],
-) => {
-  let rangeStart = -1;
-  let rangeEnd = -1;
-  allElements.forEach((element, index) => {
-    if (isOfTargetFrame(element, frameId)) {
-      if (rangeStart === -1) {
-        rangeStart = index;
+): { minIndex: number; maxIndex: number } | null => {
+  let minIndex = -1;
+  let maxIndex = -1;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (!el.isDeleted && isOfTargetFrame(el, frameId)) {
+      if (minIndex === -1) {
+        minIndex = i;
       }
-      rangeEnd = index;
+      maxIndex = i;
     }
-  });
-  if (rangeStart === -1) {
-    return [];
   }
-  return allElements.slice(rangeStart, rangeEnd + 1);
+  return minIndex !== -1 ? { minIndex, maxIndex } : null;
+};
+
+const getGroupSpanBounds = (
+  elements: readonly ExcalidrawElement[],
+  groupElements: readonly ExcalidrawElement[],
+): { minIndex: number; maxIndex: number } | null => {
+  let minIndex = Infinity;
+  let maxIndex = -1;
+  for (const el of groupElements) {
+    if (el.isDeleted) {
+      continue;
+    }
+    const idx = elements.indexOf(el);
+    if (idx === -1) {
+      continue;
+    }
+    if (idx < minIndex) {
+      minIndex = idx;
+    }
+    if (idx > maxIndex) {
+      maxIndex = idx;
+    }
+    if (isFrameLikeElement(el)) {
+      const frameBounds = getLiveFrameSpanBounds(elements, el.id);
+      if (frameBounds) {
+        if (frameBounds.minIndex < minIndex) {
+          minIndex = frameBounds.minIndex;
+        }
+        if (frameBounds.maxIndex > maxIndex) {
+          maxIndex = frameBounds.maxIndex;
+        }
+      }
+    }
+  }
+  return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
 };
 
 /**
@@ -327,10 +360,32 @@ const getTargetIndex = (
   }
 
   if (appState.editingGroupId) {
+    const nextEditingIdx = nextElement.groupIds.indexOf(
+      appState.editingGroupId,
+    );
+    if (nextEditingIdx === -1) {
+      // candidate element is outside current editing group → prevent
+      return -1;
+    }
     if (
-      // candidate element is a sibling in current editing group → return
+      // candidate element is a direct sibling in current editing group → return
+      nextEditingIdx === 0 ||
       sourceElement?.groupIds.join("") === nextElement?.groupIds.join("")
     ) {
+      if (
+        !containingFrame &&
+        (nextElement.frameId || isFrameLikeElement(nextElement))
+      ) {
+        const frameBounds = getLiveFrameSpanBounds(
+          elements,
+          nextElement.frameId || nextElement.id,
+        );
+        if (frameBounds) {
+          return direction === "left"
+            ? frameBounds.minIndex
+            : frameBounds.maxIndex;
+        }
+      }
       return (
         getTargetIndexAccountingForBinding(
           nextElement,
@@ -339,9 +394,6 @@ const getTargetIndex = (
           scene,
         ) ?? candidateIndex
       );
-    } else if (!nextElement?.groupIds.includes(appState.editingGroupId)) {
-      // candidate element is outside current editing group → prevent
-      return -1;
     }
   }
 
@@ -349,13 +401,38 @@ const getTargetIndex = (
     !containingFrame &&
     (nextElement.frameId || isFrameLikeElement(nextElement))
   ) {
-    const frameElements = getContiguousFrameRangeElements(
-      elements,
-      nextElement.frameId || nextElement.id,
-    );
-    return direction === "left"
-      ? elements.indexOf(frameElements[0])
-      : elements.indexOf(frameElements[frameElements.length - 1]);
+    const frameId = nextElement.frameId || nextElement.id;
+    const frameOwner = isFrameLikeElement(nextElement)
+      ? nextElement
+      : elements.find((el) => el.id === frameId && !el.isDeleted);
+    let frameSiblingGroupId: string | undefined;
+    if (frameOwner?.groupIds.length) {
+      if (appState.editingGroupId) {
+        const editingIdx = frameOwner.groupIds.indexOf(appState.editingGroupId);
+        if (editingIdx > 0) {
+          frameSiblingGroupId = frameOwner.groupIds[editingIdx - 1];
+        }
+      } else {
+        frameSiblingGroupId =
+          frameOwner.groupIds[frameOwner.groupIds.length - 1];
+      }
+    }
+    if (frameSiblingGroupId) {
+      const groupBounds = getGroupSpanBounds(
+        elements,
+        getElementsInGroup(elements, frameSiblingGroupId),
+      );
+      if (groupBounds) {
+        return direction === "left"
+          ? groupBounds.minIndex
+          : groupBounds.maxIndex;
+      }
+    }
+    const frameBounds = getLiveFrameSpanBounds(elements, frameId);
+    if (frameBounds) {
+      return direction === "left" ? frameBounds.minIndex : frameBounds.maxIndex;
+    }
+    return candidateIndex;
   }
 
   if (!nextElement.groupIds.length) {
@@ -378,13 +455,10 @@ const getTargetIndex = (
   const elementsInSiblingGroup = getElementsInGroup(elements, siblingGroupId);
 
   if (elementsInSiblingGroup.length) {
-    // assumes getElementsInGroup() returned elements are sorted
-    // by zIndex (ascending)
-    return direction === "left"
-      ? elements.indexOf(elementsInSiblingGroup[0])
-      : elements.indexOf(
-          elementsInSiblingGroup[elementsInSiblingGroup.length - 1],
-        );
+    const groupBounds = getGroupSpanBounds(elements, elementsInSiblingGroup);
+    if (groupBounds) {
+      return direction === "left" ? groupBounds.minIndex : groupBounds.maxIndex;
+    }
   }
 
   return candidateIndex;
@@ -552,10 +626,11 @@ const shiftElementsToEnd = (
         elements,
         appState.editingGroupId,
       );
-      if (!groupElements.length) {
+      const groupBounds = getGroupSpanBounds(elements, groupElements);
+      if (!groupBounds) {
         return elements;
       }
-      leadingIndex = elements.indexOf(groupElements[0]);
+      leadingIndex = groupBounds.minIndex;
     } else {
       leadingIndex = 0;
     }
@@ -571,10 +646,11 @@ const shiftElementsToEnd = (
         elements,
         appState.editingGroupId,
       );
-      if (!groupElements.length) {
+      const groupBounds = getGroupSpanBounds(elements, groupElements);
+      if (!groupBounds) {
         return elements;
       }
-      trailingIndex = elements.indexOf(groupElements[groupElements.length - 1]);
+      trailingIndex = groupBounds.maxIndex;
     } else {
       trailingIndex = elements.length - 1;
     }

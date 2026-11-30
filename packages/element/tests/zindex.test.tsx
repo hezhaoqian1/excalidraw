@@ -1554,6 +1554,136 @@ describe("z-indexing with frames", () => {
       ],
     });
   });
+
+  it("z-ordering past or inside a group containing a populated frame preserves frame and group contiguity (#70)", () => {
+    // 1. Moving unframed X backward/forward past group G1 = [R1(F1), F1(G1), U(G1)]
+    assertZindex({
+      elements: [
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"] },
+        { id: "U", groupIds: ["G1"] },
+        { id: "X", isSelected: true },
+      ],
+      operations: [
+        [actionSendBackward, ["X", "R1", "F1", "U"]],
+        [actionBringForward, ["R1", "F1", "U", "X"]],
+      ],
+    });
+
+    // 2. Moving unframed X backward/forward past group G1 = [U(G1), R1(F1), F1(G1)]
+    assertZindex({
+      elements: [
+        { id: "U", groupIds: ["G1"] },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"] },
+        { id: "X", isSelected: true },
+      ],
+      operations: [
+        [actionSendBackward, ["X", "U", "R1", "F1"]],
+        [actionBringForward, ["U", "R1", "F1", "X"]],
+      ],
+    });
+
+    // 3. Editing group G1 containing populated frame F1: moving U backward/forward/to-back/to-front
+    assertZindex({
+      elements: [
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"] },
+        { id: "U", groupIds: ["G1"], isSelected: true },
+      ],
+      appState: { editingGroupId: "G1" },
+      operations: [
+        [actionSendBackward, ["U", "R1", "F1"]],
+        [actionBringForward, ["R1", "F1", "U"]],
+        [actionSendToBack, ["U", "R1", "F1"]],
+        [actionBringToFront, ["R1", "F1", "U"]],
+      ],
+    });
+
+    // 4. Editing outer group G1 containing nested subgroup G2 = [R1(F1), F1(G2,G1), V(G2,G1)]
+    assertZindex({
+      elements: [
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G2", "G1"] },
+        { id: "V", groupIds: ["G2", "G1"] },
+        { id: "U", groupIds: ["G1"], isSelected: true },
+      ],
+      appState: { editingGroupId: "G1" },
+      operations: [
+        [actionSendBackward, ["U", "R1", "F1", "V"]],
+        [actionBringForward, ["R1", "F1", "V", "U"]],
+      ],
+    });
+
+    // 5. Blocker #1: Inside editingGroupId G1, moving grouped frame F1 or subgroup G2
+    //    backward past direct sibling container+bound-text [U(G1), U_T(G1)] must stay atomic
+    assertZindex({
+      elements: [
+        { id: "U", groupIds: ["G1"] },
+        { id: "U_T", containerId: "U", groupIds: ["G1"] },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"], isSelected: true },
+      ],
+      appState: { editingGroupId: "G1" },
+      operations: [
+        [actionSendBackward, ["R1", "F1", "U", "U_T"]],
+        [actionBringForward, ["U", "U_T", "R1", "F1"]],
+      ],
+    });
+
+    assertZindex({
+      elements: [
+        { id: "U", groupIds: ["G1"] },
+        { id: "U_T", containerId: "U", groupIds: ["G1"] },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G2", "G1"], isSelected: true },
+        { id: "V", groupIds: ["G2", "G1"], isSelected: true },
+      ],
+      appState: { editingGroupId: "G1" },
+      operations: [
+        [actionSendBackward, ["R1", "F1", "V", "U", "U_T"]],
+        [actionBringForward, ["U", "U_T", "R1", "F1", "V"]],
+      ],
+    });
+
+    // 6. Blocker #2: Deleted group/frame tombstones must NOT drag elements past unrelated A
+    assertZindex({
+      elements: [
+        { id: "DEL_U", groupIds: ["G1"], isDeleted: true },
+        { id: "A" },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"] },
+        { id: "U", groupIds: ["G1"] },
+        { id: "X", isSelected: true },
+      ],
+      appState: { editingGroupId: null },
+      operations: [[actionSendBackward, ["DEL_U", "A", "X", "R1", "F1", "U"]]],
+    });
+
+    assertZindex({
+      elements: [
+        { id: "DEL_U", groupIds: ["G1"], isDeleted: true },
+        { id: "A" },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame", groupIds: ["G1"] },
+        { id: "U", groupIds: ["G1"], isSelected: true },
+      ],
+      appState: { editingGroupId: "G1" },
+      operations: [[actionSendToBack, ["DEL_U", "A", "U", "R1", "F1"]]],
+    });
+
+    assertZindex({
+      elements: [
+        { id: "DEL_R0", frameId: "F1", isDeleted: true },
+        { id: "A" },
+        { id: "R1", frameId: "F1" },
+        { id: "F1", type: "frame" },
+        { id: "X", isSelected: true },
+      ],
+      appState: { editingGroupId: null },
+      operations: [[actionSendBackward, ["DEL_R0", "A", "X", "R1", "F1"]]],
+    });
+  });
 });
 
 /**
