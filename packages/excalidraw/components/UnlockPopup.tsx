@@ -2,7 +2,6 @@ import {
   getCommonBounds,
   getElementsInGroup,
   isNonDeletedElement,
-  selectGroupsFromGivenElements,
 } from "@excalidraw/element";
 import { sceneCoordsToViewportCoords } from "@excalidraw/common";
 
@@ -15,6 +14,7 @@ import { t } from "../i18n";
 
 import "./UnlockPopup.scss";
 
+import { getSelectionStateForElements } from "./App.selection";
 import { LockedIconFilled } from "./icons";
 
 import type App from "./App";
@@ -66,18 +66,14 @@ const UnlockPopup = ({
       }}
       onClick={() => {
         flushSync(() => {
-          const groupIds = selectGroupsFromGivenElements(elements, app.state);
-          app.setState({
-            selectedElementIds: elements.reduce(
-              (acc, element) => ({
-                ...acc,
-                [element.id]: true,
-              }),
-              {},
+          app.setState((prevState) => ({
+            ...getSelectionStateForElements(
+              elements,
+              app.scene.getNonDeletedElements(),
+              prevState,
             ),
-            selectedGroupIds: groupIds,
             activeLockedId: null,
-          });
+          }));
         });
         app.actionManager.executeAction(actionToggleElementLock);
       }}

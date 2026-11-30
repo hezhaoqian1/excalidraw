@@ -2,25 +2,44 @@ import { KEYS, arrayToMap, randomId } from "@excalidraw/common";
 
 import {
   elementsAreInSameGroup,
+  getBoundTextElement,
   getNonDeletedElements,
+  isBoundToContainer,
+  isFrameLikeElement,
   newElementWith,
-  selectGroupsFromGivenElements,
 } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
+import { getSelectionStateForElements } from "../components/App.selection";
 import { LockedIcon, UnlockedIcon } from "../components/icons";
 
 import { getSelectedElements } from "../scene";
 
 import { register } from "./register";
 
-import type { AppState } from "../types";
+import type { AppClassProperties, AppState } from "../types";
 
 const shouldLock = (elements: readonly ExcalidrawElement[]) =>
   elements.every((el) => !el.locked);
+
+const canToggleElementLock = (appState: AppState, app: AppClassProperties) => {
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const selectedElements = app.scene.getSelectedElements(appState);
+  if (selectedElements.length === 0) {
+    return false;
+  }
+  const selectedIds = new Set(selectedElements.map((el) => el.id));
+  return !selectedElements.some((element) => {
+    if (!element.locked || !element.frameId) {
+      return false;
+    }
+    const frame = elementsMap.get(element.frameId);
+    return !!frame?.locked && !selectedIds.has(frame.id);
+  });
+};
 
 export const actionToggleElementLock = register({
   name: "toggleElementLock",
@@ -39,43 +58,64 @@ export const actionToggleElementLock = register({
     return shouldLock(selectedElements) ? LockedIcon : UnlockedIcon;
   },
   trackEvent: { category: "element" },
-  predicate: (elements, appState, _, app) => {
-    const selectedElements = app.scene.getSelectedElements(appState);
-    return (
-      selectedElements.length > 0 &&
-      !selectedElements.some((element) => element.locked && element.frameId)
-    );
-  },
+  predicate: (elements, appState, _, app) =>
+    canToggleElementLock(appState, app),
   perform: (elements, appState, _, app) => {
-    const selectedElements = app.scene.getSelectedElements({
+    if (!canToggleElementLock(appState, app)) {
+      return false;
+    }
+
+    const initialSelectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
       includeBoundTextElement: true,
       includeElementsInFrames: true,
     });
 
-    if (!selectedElements.length) {
+    if (!initialSelectedElements.length) {
       return false;
     }
 
-    const nextLockState = shouldLock(selectedElements);
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = initialSelectedElements.slice();
     const selectedElementsMap = arrayToMap(selectedElements);
+    // Include bound text of framed containers/arrows whose label has `frameId: null`
+    for (const el of initialSelectedElements) {
+      const boundText = getBoundTextElement(el, elementsMap);
+      if (boundText && !selectedElementsMap.has(boundText.id)) {
+        selectedElements.push(boundText);
+        selectedElementsMap.set(boundText.id, boundText);
+      }
+    }
+    const selectedFrameIds = new Set(
+      selectedElements
+        .filter((el) => isFrameLikeElement(el))
+        .map((el) => el.id),
+    );
+    const rootSelectedElements = selectedElements.filter((el) => {
+      if (el.frameId && selectedFrameIds.has(el.frameId)) {
+        return false;
+      }
+      if (isBoundToContainer(el) && selectedElementsMap.has(el.containerId)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (!rootSelectedElements.length) {
+      return false;
+    }
+
+    const nextLockState = shouldLock(rootSelectedElements);
+    const rootSelectedIds = new Set(rootSelectedElements.map((el) => el.id));
+    const shouldReceiveLockGroup = (el: ExcalidrawElement) =>
+      rootSelectedIds.has(el.id) ||
+      (isBoundToContainer(el) && rootSelectedIds.has(el.containerId));
 
     const isAGroup =
-      selectedElements.length > 1 && elementsAreInSameGroup(selectedElements);
-    const isASingleUnit = selectedElements.length === 1 || isAGroup;
+      rootSelectedElements.length > 1 &&
+      elementsAreInSameGroup(rootSelectedElements);
+    const isASingleUnit = rootSelectedElements.length === 1 || isAGroup;
     const newGroupId = isASingleUnit ? null : randomId();
-
-    let nextLockedMultiSelections = { ...appState.lockedMultiSelections };
-
-    if (nextLockState) {
-      nextLockedMultiSelections = {
-        ...appState.lockedMultiSelections,
-        ...(newGroupId ? { [newGroupId]: true } : {}),
-      };
-    } else if (isAGroup) {
-      const groupId = selectedElements[0].groupIds.at(-1)!;
-      delete nextLockedMultiSelections[groupId];
-    }
 
     const nextElements = elements.map((element) => {
       if (!selectedElementsMap.has(element.id)) {
@@ -84,10 +124,11 @@ export const actionToggleElementLock = register({
 
       let nextGroupIds = element.groupIds;
 
-      // if locking together, add to group
-      // if unlocking, remove the temporary group
+      // if locking together, add top-level lock units (and their bound text,
+      // never children of locked frames) to the temporary group;
+      // if unlocking, remove any temporary lock group
       if (nextLockState) {
-        if (newGroupId) {
+        if (newGroupId && shouldReceiveLockGroup(element)) {
           nextGroupIds = [...nextGroupIds, newGroupId];
         }
       } else {
@@ -106,17 +147,45 @@ export const actionToggleElementLock = register({
       });
     });
 
+    let nextLockedMultiSelections = { ...appState.lockedMultiSelections };
+    if (nextLockState) {
+      if (newGroupId) {
+        nextLockedMultiSelections = {
+          ...nextLockedMultiSelections,
+          [newGroupId]: true,
+        };
+      }
+    } else {
+      const remainingGroupIds = new Set<string>();
+      for (const el of nextElements) {
+        if (!el.isDeleted) {
+          for (const groupId of el.groupIds) {
+            remainingGroupIds.add(groupId);
+          }
+        }
+      }
+      for (const groupId of Object.keys(nextLockedMultiSelections)) {
+        if (!remainingGroupIds.has(groupId)) {
+          delete nextLockedMultiSelections[groupId];
+        }
+      }
+    }
+
+    const nextNonDeletedElements = getNonDeletedElements(nextElements);
     const nextElementsMap = arrayToMap(nextElements);
-    const nextSelectedElementIds: AppState["selectedElementIds"] = nextLockState
-      ? {}
-      : Object.fromEntries(selectedElements.map((el) => [el.id, true]));
     const unlockedSelectedElements = selectedElements.map(
       (el) => nextElementsMap.get(el.id) || el,
     );
-    const nextSelectedGroupIds = nextLockState
-      ? {}
-      : selectGroupsFromGivenElements(
+    const nextSelectionState = nextLockState
+      ? {
+          selectedElementIds: {},
+          selectedGroupIds: {},
+          editingGroupId: appState.editingGroupId,
+          selectedLinearElement: null,
+        }
+      : getSelectionStateForElements(
           getNonDeletedElements(unlockedSelectedElements),
+          nextNonDeletedElements,
           appState,
         );
 
@@ -124,8 +193,8 @@ export const actionToggleElementLock = register({
       ? newGroupId
         ? newGroupId
         : isAGroup
-        ? selectedElements[0].groupIds.at(-1)!
-        : selectedElements[0].id
+        ? rootSelectedElements[0].groupIds.at(-1)!
+        : rootSelectedElements[0].id
       : null;
 
     return {
@@ -133,11 +202,7 @@ export const actionToggleElementLock = register({
 
       appState: {
         ...appState,
-        selectedElementIds: nextSelectedElementIds,
-        selectedGroupIds: nextSelectedGroupIds,
-        selectedLinearElement: nextLockState
-          ? null
-          : appState.selectedLinearElement,
+        ...nextSelectionState,
         lockedMultiSelections: nextLockedMultiSelections,
         activeLockedId,
       },
@@ -149,10 +214,7 @@ export const actionToggleElementLock = register({
       event.key.toLocaleLowerCase() === KEYS.L &&
       event[KEYS.CTRL_OR_CMD] &&
       event.shiftKey &&
-      app.scene.getSelectedElements({
-        selectedElementIds: appState.selectedElementIds,
-        includeBoundTextElement: false,
-      }).length > 0
+      canToggleElementLock(appState, app)
     );
   },
 });
@@ -166,14 +228,14 @@ export const actionUnlockAllElements = register({
     const selectedElements = getSelectedElements(elements, appState);
     return (
       selectedElements.length === 0 &&
-      elements.some((element) => element.locked)
+      elements.some((element) => !element.isDeleted && element.locked)
     );
   },
   perform: (elements, appState) => {
-    const lockedElements = elements.filter((el) => el.locked);
+    const lockedElements = elements.filter((el) => !el.isDeleted && el.locked);
 
     const nextElements = elements.map((element) => {
-      if (element.locked) {
+      if (!element.isDeleted && element.locked) {
         // remove the temporary groupId if it exists
         const nextGroupIds = element.groupIds.filter(
           (gid) => !appState.lockedMultiSelections[gid],
@@ -192,6 +254,7 @@ export const actionUnlockAllElements = register({
     });
 
     const nextElementsMap = arrayToMap(nextElements);
+    const nextNonDeletedElements = getNonDeletedElements(nextElements);
 
     const unlockedElements = lockedElements.map(
       (el) => nextElementsMap.get(el.id) || el,
@@ -202,11 +265,9 @@ export const actionUnlockAllElements = register({
       elements: nextElements,
       appState: {
         ...appState,
-        selectedElementIds: Object.fromEntries(
-          unlockedNonDeletedElements.map((el) => [el.id, true]),
-        ),
-        selectedGroupIds: selectGroupsFromGivenElements(
+        ...getSelectionStateForElements(
           unlockedNonDeletedElements,
+          nextNonDeletedElements,
           appState,
         ),
         lockedMultiSelections: {},

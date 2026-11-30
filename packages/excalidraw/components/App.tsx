@@ -10916,11 +10916,13 @@ class App extends React.Component<AppProps, AppState> {
         }
 
         if (hitLockedElement?.locked) {
+          const effectiveLockedElement =
+            this.resolveEffectiveLockedElement(hitLockedElement);
           this.setState({
             activeLockedId:
-              hitLockedElement.groupIds.length > 0
-                ? hitLockedElement.groupIds.at(-1) || ""
-                : hitLockedElement.id,
+              effectiveLockedElement.groupIds.length > 0
+                ? effectiveLockedElement.groupIds.at(-1) || ""
+                : effectiveLockedElement.id,
           });
         } else {
           this.setState({
@@ -12467,9 +12469,12 @@ class App extends React.Component<AppProps, AppState> {
 
     trackEvent("contextMenu", "openContextMenu", type);
 
-    if (element && !this.state.selectedElementIds[element.id]) {
+    const contextTarget = element?.locked
+      ? this.resolveEffectiveLockedElement(element)
+      : element;
+    if (contextTarget && !this.state.selectedElementIds[contextTarget.id]) {
       // (locked ones too, for the menu to offer unlocking them)
-      this.selection.select(element, { includeLocked: true });
+      this.selection.select(contextTarget, { includeLocked: true });
     }
     this.setState(
       {
@@ -12481,6 +12486,26 @@ class App extends React.Component<AppProps, AppState> {
         });
       },
     );
+  };
+
+  private resolveEffectiveLockedElement = (
+    element: NonDeletedExcalidrawElement,
+  ): NonDeletedExcalidrawElement => {
+    const elementsMap = this.scene.getNonDeletedElementsMap();
+    let effectiveElement = element;
+    if (isBoundToContainer(effectiveElement)) {
+      const container = elementsMap.get(effectiveElement.containerId);
+      if (container?.locked) {
+        effectiveElement = container;
+      }
+    }
+    if (effectiveElement.frameId) {
+      const frame = elementsMap.get(effectiveElement.frameId);
+      if (frame?.locked) {
+        effectiveElement = frame;
+      }
+    }
+    return effectiveElement;
   };
 
   public maybeDragNewGenericElement = (
