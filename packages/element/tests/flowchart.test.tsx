@@ -1,10 +1,16 @@
 import { KEYS, reseed } from "@excalidraw/common";
 
+import { CaptureUpdateAction } from "@excalidraw/element";
 import { Excalidraw } from "@excalidraw/excalidraw";
+import {
+  createRedoAction,
+  createUndoAction,
+} from "@excalidraw/excalidraw/actions/actionHistory";
 
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { UI, Keyboard, Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
 import {
+  act,
   render,
   unmountComponent,
 } from "@excalidraw/excalidraw/tests/test-utils";
@@ -528,6 +534,138 @@ describe("flow chart band-search placement", () => {
     // the obstacles were not moved
     expect({ x: c1.x, y: c1.y }).toEqual({ x: 300, y: -300 });
     expect({ x: c2.x, y: c2.y }).toEqual({ x: 300, y: 300 });
+  });
+
+  it("does not mutate startNode.boundElements or version during preview or on Escape cancel (#72)", () => {
+    API.clearSelection();
+    const startNode = API.createElement({
+      type: "rectangle",
+      id: "fc-cancel-start",
+      width: 200,
+      height: 100,
+    });
+    API.updateScene({
+      elements: [startNode],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setSelectedElements([startNode]);
+
+    const liveBefore = h.elements.find((el) => el.id === startNode.id)!;
+    const initialVersion = liveBefore.version;
+    const initialBoundElements = liveBefore.boundElements;
+
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      Keyboard.keyPress(KEYS.ARROW_RIGHT);
+      Keyboard.keyPress(KEYS.ARROW_RIGHT);
+      Keyboard.keyPress(KEYS.ARROW_LEFT);
+      // Mid-preview: live scene startNode must still be completely untouched
+      const liveMidPreview = h.elements.find((el) => el.id === startNode.id)!;
+      expect(liveMidPreview.boundElements).toEqual(initialBoundElements);
+      expect(liveMidPreview.version).toBe(initialVersion);
+    });
+
+    Keyboard.keyPress(KEYS.ESCAPE);
+    Keyboard.keyUp(KEYS.CTRL_OR_CMD);
+
+    const liveAfterCancel = h.elements.find((el) => el.id === startNode.id)!;
+    expect(h.elements).toHaveLength(1);
+    expect(liveAfterCancel.boundElements).toEqual(initialBoundElements);
+    expect(liveAfterCancel.version).toBe(initialVersion);
+  });
+
+  it("attaches only committed arrow IDs after direction switches and restores cleanly on Undo/Redo (#72)", () => {
+    API.clearSelection();
+    const startNode = API.createElement({
+      type: "rectangle",
+      id: "fc-commit-start",
+      width: 200,
+      height: 100,
+    });
+    API.updateScene({
+      elements: [startNode],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setSelectedElements([startNode]);
+
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      Keyboard.keyPress(KEYS.ARROW_RIGHT);
+      Keyboard.keyPress(KEYS.ARROW_RIGHT);
+      Keyboard.keyPress(KEYS.ARROW_LEFT);
+      Keyboard.keyPress(KEYS.ARROW_UP);
+      Keyboard.keyPress(KEYS.ARROW_UP);
+      Keyboard.keyPress(KEYS.ARROW_UP);
+    });
+    Keyboard.keyUp(KEYS.CTRL_OR_CMD);
+
+    const liveArrows = h.elements.filter(
+      (el) => !el.isDeleted && el.type === "arrow",
+    );
+    const liveStart = h.elements.find((el) => el.id === startNode.id)!;
+    expect(liveArrows).toHaveLength(3);
+    expect(liveStart.boundElements).toEqual(
+      liveArrows.map((arrow) => ({ id: arrow.id, type: "arrow" })),
+    );
+
+    // Undo cleanly reverts both created nodes/arrows and startNode.boundElements
+    act(() => {
+      h.app.actionManager.executeAction(createUndoAction(h.history));
+    });
+    const afterUndoStart = h.elements.find((el) => el.id === startNode.id)!;
+    expect(h.elements.filter((el) => !el.isDeleted).map((el) => el.id)).toEqual(
+      [startNode.id],
+    );
+    expect(afterUndoStart.boundElements ?? []).toEqual([]);
+
+    // Redo cleanly restores all 3 committed arrows and exact boundElements
+    act(() => {
+      h.app.actionManager.executeAction(createRedoAction(h.history));
+    });
+    const afterRedoStart = h.elements.find((el) => el.id === startNode.id)!;
+    expect(afterRedoStart.boundElements).toEqual(
+      liveArrows.map((arrow) => ({ id: arrow.id, type: "arrow" })),
+    );
+  });
+
+  it("supports creating flowchart nodes inside a magicframe without throwing (#72)", () => {
+    API.clearSelection();
+    const magicFrame = API.createElement({
+      type: "magicframe",
+      id: "fc-magic-frame",
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    });
+    const startNode = API.createElement({
+      type: "rectangle",
+      id: "fc-magic-start",
+      x: 50,
+      y: 200,
+      width: 150,
+      height: 80,
+      frameId: magicFrame.id,
+    });
+    API.setElements([startNode, magicFrame]);
+    API.setSelectedElements([startNode]);
+
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      Keyboard.keyPress(KEYS.ARROW_RIGHT);
+    });
+    Keyboard.keyUp(KEYS.CTRL_OR_CMD);
+
+    const createdNodes = h.elements.filter(
+      (el) =>
+        !el.isDeleted && el.id !== magicFrame.id && el.id !== startNode.id,
+    );
+    expect(createdNodes).toHaveLength(2);
+    for (const el of createdNodes) {
+      expect(el.frameId).toBe(magicFrame.id);
+    }
+    const createdArrow = createdNodes.find((el) => el.type === "arrow")!;
+    const liveStart = h.elements.find((el) => el.id === startNode.id)!;
+    expect(liveStart.boundElements).toEqual([
+      { id: createdArrow.id, type: "arrow" },
+    ]);
   });
 });
 

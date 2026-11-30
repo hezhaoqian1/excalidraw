@@ -7,9 +7,8 @@ import type {
   PendingExcalidrawElements,
 } from "@excalidraw/excalidraw/types";
 
-import { bindBindingElement } from "./binding";
+import { calculateFixedPointForElbowArrowBinding } from "./binding";
 import { updateElbowArrowPoints } from "./elbowArrow";
-import { LinearElementEditor } from "./linearElementEditor";
 import { mutateElement } from "./mutateElement";
 import {
   newArrowElement,
@@ -21,7 +20,7 @@ import { elementsAreInFrameBounds, elementOverlapsWithFrame } from "./frame";
 import {
   isBindableElement,
   isArrowElement,
-  isFrameElement,
+  isFrameLikeElement,
   isFlowchartNodeElement,
 } from "./typeChecks";
 import {
@@ -30,10 +29,10 @@ import {
   type ExcalidrawBindableElement,
   type ExcalidrawElement,
   type ExcalidrawFlowchartNodeElement,
+  type FixedPointBinding,
   type NonDeletedExcalidrawElement,
   type NonDeletedSceneElementsMap,
   type Ordered,
-  type OrderedExcalidrawElement,
 } from "./types";
 
 import type { Scene } from "./Scene";
@@ -388,66 +387,63 @@ const createBindingArrow = (
   });
 
   const elementsMap = scene.getNonDeletedElementsMap();
-
-  bindBindingElement(
-    bindingArrow,
-    startBindingElement,
-    "orbit",
-    "start",
-    scene,
-    appState.zoom,
-  );
-  bindBindingElement(
-    bindingArrow,
-    endBindingElement,
-    "orbit",
-    "end",
-    scene,
-    appState.zoom,
-  );
-
-  const changedElements = new Map<string, OrderedExcalidrawElement>();
-  changedElements.set(
-    startBindingElement.id,
-    startBindingElement as OrderedExcalidrawElement,
-  );
-  changedElements.set(
-    endBindingElement.id,
-    endBindingElement as OrderedExcalidrawElement,
-  );
-  changedElements.set(
-    bindingArrow.id,
-    bindingArrow as OrderedExcalidrawElement,
-  );
-
-  LinearElementEditor.movePoints(
-    bindingArrow,
-    scene,
+  const syntheticElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
     new Map([
-      [
-        1,
-        {
-          point: bindingArrow.points[1],
-        },
-      ],
-    ]),
+      ...elementsMap.entries(),
+      [startBindingElement.id, startBindingElement],
+      [endBindingElement.id, endBindingElement],
+      [bindingArrow.id, bindingArrow],
+    ] as [string, Ordered<NonDeletedExcalidrawElement>][]),
   );
 
-  const update = updateElbowArrowPoints(
-    bindingArrow,
-    toBrandedType<NonDeletedSceneElementsMap>(
-      new Map([
-        ...elementsMap.entries(),
-        [startBindingElement.id, startBindingElement],
-        [endBindingElement.id, endBindingElement],
-        [bindingArrow.id, bindingArrow],
-      ] as [string, Ordered<NonDeletedExcalidrawElement>][]),
+  // Compute bindings purely without mutating live scene elements during preview;
+  // `startBindingElement.boundElements` is attached only when nodes are committed.
+  const startBinding: FixedPointBinding = {
+    elementId: startBindingElement.id,
+    mode: "orbit",
+    ...calculateFixedPointForElbowArrowBinding(
+      bindingArrow,
+      startBindingElement,
+      "start",
+      syntheticElementsMap,
+      appState.zoom,
     ),
-    { points: bindingArrow.points },
-  );
+  };
+  const endBinding: FixedPointBinding = {
+    elementId: endBindingElement.id,
+    mode: "orbit",
+    ...calculateFixedPointForElbowArrowBinding(
+      bindingArrow,
+      endBindingElement,
+      "end",
+      syntheticElementsMap,
+      appState.zoom,
+    ),
+  };
+
+  if (
+    !(endBindingElement.boundElements || []).some(
+      (bound) => bound.id === bindingArrow.id,
+    )
+  ) {
+    mutateElement(endBindingElement, syntheticElementsMap, {
+      boundElements: (endBindingElement.boundElements || []).concat({
+        id: bindingArrow.id,
+        type: "arrow",
+      }),
+    });
+  }
+
+  const update = updateElbowArrowPoints(bindingArrow, syntheticElementsMap, {
+    points: bindingArrow.points,
+    startBinding,
+    endBinding,
+  });
 
   return {
     ...bindingArrow,
+    startBinding,
+    endBinding,
     ...update,
     isDeleted: bindingArrow.isDeleted,
   };
@@ -659,13 +655,9 @@ export class FlowChartCreator {
     if (startNode.frameId) {
       const frame = elementsMap.get(startNode.frameId);
 
-      invariant(
-        frame && isFrameElement(frame),
-        "not an ExcalidrawFrameElement",
-      );
-
       if (
         frame &&
+        isFrameLikeElement(frame) &&
         this.pendingNodes.every(
           (node) =>
             elementsAreInFrameBounds([node], frame, elementsMap) ||

@@ -6,11 +6,16 @@ import {
   FlowChartCreator,
   FlowChartNavigator,
   getSelectedElements,
+  isArrowElement,
+  isBindableElement,
   isFlowchartNodeElement,
+  isFrameLikeElement,
   type LinkDirection,
 } from "@excalidraw/element";
 
 import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
   ExcalidrawElement,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -63,6 +68,7 @@ export class AppFlowchart {
         event.preventDefault();
         if (operation.pending.length) {
           this.app.revealIfHidden(operation.pending);
+          this.app.triggerRender(true);
         }
         return true;
       case "navigating": {
@@ -77,12 +83,77 @@ export class AppFlowchart {
       }
       case "committed": {
         if (operation.nodes.length) {
-          this.app.insertNewElements(operation.nodes);
-        }
+          const elementsMap = this.app.scene.getNonDeletedElementsMap();
+          const arrowsByStartId = new Map<
+            ExcalidrawBindableElement["id"],
+            ExcalidrawArrowElement[]
+          >();
+          const committedNodes: NonDeletedExcalidrawElement[] = [];
 
-        const firstNode = operation.nodes[0];
-        if (firstNode) {
-          this.selectAndReveal(firstNode);
+          for (const node of operation.nodes) {
+            const hasLiveFrame =
+              !node.frameId ||
+              (() => {
+                const frame = elementsMap.get(node.frameId);
+                return !!frame && isFrameLikeElement(frame);
+              })();
+
+            if (isArrowElement(node) && node.startBinding) {
+              const startElement = elementsMap.get(node.startBinding.elementId);
+              if (startElement && isBindableElement(startElement)) {
+                const list = arrowsByStartId.get(startElement.id);
+                if (list) {
+                  list.push(node);
+                } else {
+                  arrowsByStartId.set(startElement.id, [node]);
+                }
+                committedNodes.push(
+                  hasLiveFrame ? node : { ...node, frameId: null },
+                );
+              } else {
+                committedNodes.push({
+                  ...node,
+                  startBinding: null,
+                  ...(hasLiveFrame ? {} : { frameId: null }),
+                });
+              }
+            } else {
+              committedNodes.push(
+                hasLiveFrame ? node : { ...node, frameId: null },
+              );
+            }
+          }
+
+          for (const [startId, arrows] of arrowsByStartId) {
+            const startElement = elementsMap.get(startId);
+            if (!startElement || !isBindableElement(startElement)) {
+              continue;
+            }
+            const existingIds = new Set(
+              (startElement.boundElements || []).map((bound) => bound.id),
+            );
+            const toAdd = arrows
+              .filter((arrow) => !existingIds.has(arrow.id))
+              .map((arrow) => ({ id: arrow.id, type: "arrow" as const }));
+            if (toAdd.length) {
+              this.app.scene.mutateElement(
+                startElement,
+                {
+                  boundElements: (startElement.boundElements || []).concat(
+                    toAdd,
+                  ),
+                },
+                { informMutation: false, isDragging: false },
+              );
+            }
+          }
+
+          this.app.insertNewElements(committedNodes);
+
+          const firstNode = committedNodes[0];
+          if (firstNode) {
+            this.selectAndReveal(firstNode);
+          }
         }
 
         this.captureUpdate();
