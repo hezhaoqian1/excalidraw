@@ -53,6 +53,7 @@ import {
   getBoundTextElementId,
   getBaseFontSize,
   getBaseFontSizeUpdate,
+  handleBindTextResize,
   redrawTextBoundingBox,
 } from "@excalidraw/element";
 
@@ -93,7 +94,6 @@ import type {
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
-  ExcalidrawLinearElement,
   ExcalidrawTextElement,
   FixedPointBinding,
   FontFamilyValues,
@@ -2458,6 +2458,80 @@ const getArrowheadOptions = (flip: boolean) => {
   } as const;
 };
 
+const getArrowType = (
+  element: ExcalidrawArrowElement,
+): keyof typeof ARROW_TYPE =>
+  element.elbowed
+    ? ARROW_TYPE.elbow
+    : element.roundness
+    ? ARROW_TYPE.round
+    : ARROW_TYPE.sharp;
+
+const rewrapBoundTextForArrows = (
+  nextElements: ExcalidrawElement[],
+  changedArrows: readonly NonDeleted<ExcalidrawArrowElement>[],
+  app: AppClassProperties,
+): ExcalidrawElement[] => {
+  if (!changedArrows.length) {
+    return nextElements;
+  }
+
+  let nextElementsMap: Map<
+    ExcalidrawElement["id"],
+    NonDeletedExcalidrawElement
+  > | null = null;
+  let nextIndexById: Map<ExcalidrawElement["id"], number> | null = null;
+
+  for (const arrow of changedArrows) {
+    if (!getBoundTextElementId(arrow)) {
+      continue;
+    }
+
+    if (!nextElementsMap || !nextIndexById) {
+      nextElementsMap = new Map();
+      nextIndexById = new Map();
+      for (let i = 0; i < nextElements.length; i++) {
+        const el = nextElements[i];
+        nextIndexById.set(el.id, i);
+        if (isNonDeletedElement(el)) {
+          nextElementsMap.set(el.id, el);
+        }
+      }
+    }
+
+    const boundText = getBoundTextElement(arrow, nextElementsMap);
+    if (!boundText || boundText.isDeleted) {
+      continue;
+    }
+    const labelIdx = nextIndexById.get(boundText.id);
+    if (labelIdx === undefined) {
+      continue;
+    }
+
+    const clonedBoundText = { ...boundText };
+    nextElementsMap.set(clonedBoundText.id, clonedBoundText);
+    handleBindTextResize(
+      arrow,
+      app.scene,
+      false,
+      false,
+      false,
+      false,
+      app.renderEnvironment,
+      false,
+      nextElementsMap,
+    );
+    const updatedBoundText = nextElementsMap.get(clonedBoundText.id);
+    if (updatedBoundText && updatedBoundText.version !== boundText.version) {
+      nextElements[labelIdx] = updatedBoundText;
+    } else {
+      nextElementsMap.set(boundText.id, boundText);
+    }
+  }
+
+  return nextElements;
+};
+
 export const actionChangeArrowhead = register<{
   position: "start" | "end";
   type: Arrowhead;
@@ -2468,30 +2542,39 @@ export const actionChangeArrowhead = register<{
   perform: (elements, appState, value, app) => {
     invariant(value, "actionChangeArrowhead: value must be defined");
 
-    return {
-      elements: changeProperty(elements, appState, (el) => {
-        if (isLinearElement(el)) {
-          const { position, type } = value;
-
-          const element: ExcalidrawLinearElement = newElementWith(
-            el,
-            position === "start"
-              ? { startArrowhead: type }
-              : { endArrowhead: type },
-          );
-          return isElbowArrow(element)
-            ? newElementWith(
-                element,
-                updateElbowArrowRoute(
-                  element,
-                  app.scene.getNonDeletedElementsMap(),
-                ),
-              )
-            : element;
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const changedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
+    const nextElements = changeProperty(elements, appState, (el) => {
+      if (isArrowElement(el)) {
+        const { position, type } = value;
+        const currentArrowhead =
+          position === "start" ? el.startArrowhead : el.endArrowhead;
+        if (currentArrowhead === type) {
+          return el;
         }
 
-        return el;
-      }),
+        const element = newElementWith(
+          el,
+          position === "start"
+            ? { startArrowhead: type }
+            : { endArrowhead: type },
+        );
+        if (isElbowArrow(element)) {
+          const routed = newElementWith(
+            element,
+            updateElbowArrowRoute(element, elementsMap),
+          );
+          changedElbowArrows.push(routed);
+          return routed;
+        }
+        return element;
+      }
+
+      return el;
+    });
+
+    return {
+      elements: rewrapBoundTextForArrows(nextElements, changedElbowArrows, app),
       appState: {
         ...appState,
         [value.position === "start"
@@ -2580,11 +2663,16 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
   label: "Change arrow types",
   trackEvent: false,
   perform: (elements, appState, value, app) => {
+    if (!value) {
+      return false;
+    }
+
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const changedArrows: NonDeleted<ExcalidrawArrowElement>[] = [];
     const newElements = changeProperty(elements, appState, (el) => {
-      if (!isArrowElement(el)) {
+      if (!isArrowElement(el) || getArrowType(el) === value) {
         return el;
       }
-      const elementsMap = app.scene.getNonDeletedElementsMap();
       const startPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
         el,
         0,
@@ -2652,8 +2740,6 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
 
       if (isElbowArrow(newElement)) {
         newElement.fixedSegments = null;
-
-        app.dismissLinearEditor();
 
         const startGlobalPoint =
           LinearElementEditor.getPointAtIndexGlobalCoordinates(
@@ -2834,29 +2920,50 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
         }
       }
 
+      changedArrows.push(newElement);
       return newElement;
     });
 
-    const newState = {
+    const finalElements = rewrapBoundTextForArrows(
+      newElements,
+      changedArrows,
+      app,
+    );
+
+    const newState: AppState = {
       ...appState,
       currentItemArrowType: value,
     };
 
     // Change the arrow type and update any other state settings for
     // the arrow.
-    const selectedId = appState.selectedLinearElement?.elementId;
-    if (selectedId) {
-      const selected = newElements.find((el) => el.id === selectedId);
-      if (selected) {
-        newState.selectedLinearElement = new LinearElementEditor(
-          selected as NonDeleted<ExcalidrawLinearElement>,
-          arrayToMap(newElements),
-        );
+    const selectedLinearElement = appState.selectedLinearElement;
+    if (selectedLinearElement) {
+      const selected = finalElements.find(
+        (el) => el.id === selectedLinearElement.elementId,
+      );
+      if (
+        selected &&
+        isNonDeletedElement(selected) &&
+        isLinearElement(selected)
+      ) {
+        const prevSelected = elementsMap.get(selectedLinearElement.elementId);
+        if (selected !== prevSelected) {
+          newState.selectedLinearElement = new LinearElementEditor(
+            selected,
+            arrayToMap(getNonDeletedElements(finalElements)),
+          );
+        } else if (isElbowArrow(selected) && selectedLinearElement.isEditing) {
+          newState.selectedLinearElement = {
+            ...selectedLinearElement,
+            isEditing: false,
+          };
+        }
       }
     }
 
     return {
-      elements: newElements,
+      elements: finalElements,
       appState: newState,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
@@ -2893,11 +3000,7 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
               app,
               (element) => {
                 if (isArrowElement(element)) {
-                  return element.elbowed
-                    ? ARROW_TYPE.elbow
-                    : element.roundness
-                    ? ARROW_TYPE.round
-                    : ARROW_TYPE.sharp;
+                  return getArrowType(element);
                 }
 
                 return null;

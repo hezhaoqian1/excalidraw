@@ -1,6 +1,7 @@
 import { act, fireEvent, queryByTestId, waitFor } from "@testing-library/react";
 
 import {
+  ARROW_TYPE,
   COLOR_PALETTE,
   DEFAULT_ELEMENT_BACKGROUND_PICKS,
   FREEDRAW_STROKE_WIDTH,
@@ -8,8 +9,10 @@ import {
   STROKE_WIDTH,
 } from "@excalidraw/common";
 import {
+  CaptureUpdateAction,
   distanceToElement,
   getBindingGap,
+  LinearElementEditor,
   redrawTextBoundingBox,
   updateBoundElements,
   updateElbowArrowPoints,
@@ -23,6 +26,7 @@ import type {
   ExcalidrawElbowArrowElement,
   ExcalidrawTextElement,
   FixedPointBinding,
+  NonDeleted,
 } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../index";
@@ -31,6 +35,8 @@ import { UI } from "../tests/helpers/ui";
 import { GlobalTestState, render } from "../tests/test-utils";
 
 import {
+  actionChangeArrowhead,
+  actionChangeArrowType,
   actionChangeFontFamily,
   actionChangeFontSize,
 } from "./actionProperties";
@@ -1210,6 +1216,453 @@ describe("element locking", () => {
           getArrowEndGlobal(undoneElbow, "end"),
         ),
       ).toBeLessThanOrEqual(getBindingGap(undoneB) + 2);
+    });
+  });
+
+  describe("arrow type and arrowhead actions (#78)", () => {
+    it("actionChangeArrowType skips already-matching arrows (preserving fixedSegments & version) and dismisses linear editor synchronously without calling dismissLinearEditor", () => {
+      const h = getTestHook();
+      const fixedSegments = [
+        {
+          index: 2,
+          start: pointFrom<LocalPoint>(0, -80),
+          end: pointFrom<LocalPoint>(200, -80),
+        },
+      ];
+      const alreadyElbow: NonDeleted<ExcalidrawElbowArrowElement> = {
+        ...(API.createElement({
+          type: "arrow",
+          id: "at-elbow",
+          x: 50,
+          y: 120,
+          width: 200,
+          height: 160,
+          elbowed: true,
+          roundness: null,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(0, -80),
+            pointFrom<LocalPoint>(200, -80),
+            pointFrom<LocalPoint>(200, 80),
+          ],
+        }) as NonDeleted<ExcalidrawElbowArrowElement>),
+        fixedSegments,
+      };
+      const sharpArrow = API.createElement({
+        type: "arrow",
+        id: "at-sharp",
+        x: 50,
+        y: 300,
+        width: 180,
+        height: 60,
+        elbowed: false,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 60)],
+      });
+
+      API.updateScene({
+        elements: [alreadyElbow, sharpArrow],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const elbowBefore = h.app.scene.getNonDeletedElement(
+        "at-elbow",
+      ) as NonDeleted<ExcalidrawElbowArrowElement>;
+      expect(elbowBefore.fixedSegments).toEqual(fixedSegments);
+      const elbowVersionBefore = elbowBefore.version;
+
+      API.setSelectedElements([
+        elbowBefore,
+        h.app.scene.getNonDeletedElement("at-sharp")!,
+      ]);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeArrowType,
+          "ui",
+          ARROW_TYPE.elbow,
+        );
+      });
+
+      const elbowAfter = h.app.scene.getNonDeletedElement(
+        "at-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const sharpAfter = h.app.scene.getNonDeletedElement(
+        "at-sharp",
+      ) as ExcalidrawArrowElement;
+
+      expect(elbowAfter.version).toBe(elbowVersionBefore);
+      expect(elbowAfter.fixedSegments).toEqual(fixedSegments);
+      expect(elbowAfter.points).toEqual(elbowBefore.points);
+      expect(sharpAfter.elbowed).toBe(true);
+
+      // Converting a sharp arrow while in point-editing mode must clear isEditing
+      // synchronously without calling async app.dismissLinearEditor()
+      const editingSharp = API.createElement({
+        type: "arrow",
+        id: "at-editing-sharp",
+        x: 300,
+        y: 300,
+        width: 140,
+        height: 80,
+        elbowed: false,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 80)],
+      });
+      API.updateScene({
+        elements: [editingSharp],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const liveEditingSharp = h.app.scene.getNonDeletedElement(
+        "at-editing-sharp",
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      API.setAppState({
+        selectedElementIds: { [liveEditingSharp.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveEditingSharp,
+          h.app.scene.getNonDeletedElementsMap(),
+          true,
+        ),
+      });
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+
+      const dismissSpy = vi.spyOn(h.app, "dismissLinearEditor");
+      try {
+        act(() => {
+          h.app.actionManager.executeAction(
+            actionChangeArrowType,
+            "ui",
+            ARROW_TYPE.elbow,
+          );
+        });
+        expect(dismissSpy).not.toHaveBeenCalled();
+        expect(h.state.selectedLinearElement?.isEditing).toBe(false);
+        expect(
+          (
+            h.app.scene.getNonDeletedElement(
+              "at-editing-sharp",
+            ) as ExcalidrawArrowElement
+          ).elbowed,
+        ).toBe(true);
+      } finally {
+        dismissSpy.mockRestore();
+      }
+    });
+
+    it("actionChangeArrowType immutably re-wraps bound text labels when arrow width changes and undoes cleanly", () => {
+      const h = getTestHook();
+      // Wide U-detour elbow arrow (width 640) whose endpoints are only 40px apart horizontally
+      const elbow = API.createElement({
+        type: "arrow",
+        id: "at-label-elbow",
+        x: 50,
+        y: 120,
+        width: 640,
+        height: 120,
+        elbowed: true,
+        roundness: null,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(640, 0),
+          pointFrom<LocalPoint>(640, 120),
+          pointFrom<LocalPoint>(40, 120),
+        ],
+        boundElements: [{ id: "at-label-text", type: "text" }],
+      });
+      const originalText = "One Two Three Four Five Six";
+      const label = API.createElement({
+        type: "text",
+        id: "at-label-text",
+        x: 120,
+        y: 100,
+        width: 320,
+        height: 25,
+        fontSize: 20,
+        text: originalText,
+        containerId: elbow.id,
+      });
+
+      API.updateScene({
+        elements: [elbow, label],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      act(() => {
+        const liveLabel = h.app.scene.getNonDeletedElement(
+          "at-label-text",
+        ) as ExcalidrawTextElement;
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "at-label-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        redrawTextBoundingBox(liveLabel, liveElbow, h.app.scene);
+        h.app.store.scheduleCapture();
+        h.app.setState({});
+      });
+
+      const preTextRef = h.app.scene.getNonDeletedElement(
+        "at-label-text",
+      ) as ExcalidrawTextElement;
+      const preTextVersion = preTextRef.version;
+      const preTextContent = preTextRef.text;
+      const preTextWidth = preTextRef.width;
+      const preTextHeight = preTextRef.height;
+      expect(preTextContent).toBe(originalText);
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("at-label-elbow")!,
+      ]);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeArrowType,
+          "ui",
+          ARROW_TYPE.sharp,
+        );
+      });
+
+      // Pre-action live text object must NOT be mutated in place
+      expect(preTextRef.version).toBe(preTextVersion);
+
+      const afterArrow = h.app.scene.getNonDeletedElement(
+        "at-label-elbow",
+      ) as ExcalidrawArrowElement;
+      const afterText = h.app.scene.getNonDeletedElement(
+        "at-label-text",
+      ) as ExcalidrawTextElement;
+
+      expect(afterArrow.elbowed).toBe(false);
+      expect(afterArrow.width).toBeCloseTo(40, 2);
+      expect(afterText.text).toContain("\n");
+      expect(afterText.width).toBeLessThan(preTextWidth);
+      expect(afterText.height).toBeGreaterThan(preTextHeight);
+
+      // Single Undo restores both arrow and label cleanly
+      API.executeAction(h.app.actionManager.actions.undo);
+
+      const undoneArrow = h.app.scene.getNonDeletedElement(
+        "at-label-elbow",
+      ) as ExcalidrawArrowElement;
+      const undoneText = h.app.scene.getNonDeletedElement(
+        "at-label-text",
+      ) as ExcalidrawTextElement;
+
+      expect(undoneArrow.elbowed).toBe(true);
+      expect(undoneText.text).toBe(preTextContent);
+      expect(undoneText.width).toBeCloseTo(preTextWidth, 2);
+    });
+
+    it("actionChangeArrowhead ignores line elements in mixed selections and skips unchanged arrowheads", () => {
+      const h = getTestHook();
+      const line = API.createElement({
+        type: "line",
+        id: "ah-line",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      });
+      const alreadyTriangle = API.createElement({
+        type: "arrow",
+        id: "ah-already",
+        x: 0,
+        y: 60,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startArrowhead: null,
+        endArrowhead: "triangle",
+      });
+      const plainArrow = API.createElement({
+        type: "arrow",
+        id: "ah-plain",
+        x: 0,
+        y: 120,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startArrowhead: null,
+        endArrowhead: null,
+      });
+
+      API.updateScene({
+        elements: [line, alreadyTriangle, plainArrow],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const lineVersionBefore =
+        h.app.scene.getNonDeletedElement("ah-line")!.version;
+      const alreadyVersionBefore =
+        h.app.scene.getNonDeletedElement("ah-already")!.version;
+      const plainVersionBefore =
+        h.app.scene.getNonDeletedElement("ah-plain")!.version;
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement("ah-line")!,
+        h.app.scene.getNonDeletedElement("ah-already")!,
+        h.app.scene.getNonDeletedElement("ah-plain")!,
+      ]);
+
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeArrowhead, "ui", {
+          position: "end",
+          type: "triangle",
+        });
+      });
+
+      const lineAfter = h.app.scene.getNonDeletedElement("ah-line")!;
+      const alreadyAfter = h.app.scene.getNonDeletedElement(
+        "ah-already",
+      ) as ExcalidrawArrowElement;
+      const plainAfter = h.app.scene.getNonDeletedElement(
+        "ah-plain",
+      ) as ExcalidrawArrowElement;
+
+      expect(lineAfter.type).toBe("line");
+      expect(
+        (lineAfter as unknown as { endArrowhead: unknown }).endArrowhead,
+      ).toBeNull();
+      expect(lineAfter.version).toBe(lineVersionBefore);
+
+      expect(alreadyAfter.endArrowhead).toBe("triangle");
+      expect(alreadyAfter.version).toBe(alreadyVersionBefore);
+
+      expect(plainAfter.endArrowhead).toBe("triangle");
+      expect(plainAfter.version).toBeGreaterThan(plainVersionBefore);
+    });
+
+    it("actionChangeArrowhead immutably re-wraps bound text on labeled elbow arrows when route width changes and undoes cleanly", () => {
+      const h = getTestHook();
+      // 90-degree rotation of elbowArrow.test.tsx's short-leg test:
+      // rectA bottom-center (x=330) to rectB left-center (x=346) gives a ~16px
+      // horizontal width with endArrowhead: null; adding endArrowhead: "arrow"
+      // forces a wider horizontal entry leg (width ~46px), widening maxWidth
+      // above minWidth (fontSize * 11 = 22px) and re-wrapping the bound label.
+      const rectA = API.createElement({
+        type: "rectangle",
+        id: "ah-rect-a",
+        x: 200,
+        y: 0,
+        width: 260,
+        height: 80,
+        boundElements: [{ id: "ah-elbow", type: "arrow" }],
+      });
+      const rectB = API.createElement({
+        type: "rectangle",
+        id: "ah-rect-b",
+        x: 346,
+        y: 180,
+        width: 200,
+        height: 200,
+        boundElements: [{ id: "ah-elbow", type: "arrow" }],
+      });
+      const elbow = API.createElement({
+        type: "arrow",
+        id: "ah-elbow",
+        x: 330,
+        y: 86,
+        width: 10,
+        height: 194,
+        elbowed: true,
+        roundness: null,
+        startArrowhead: null,
+        endArrowhead: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(10, 194)],
+        startBinding: {
+          elementId: rectA.id,
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        } as FixedPointBinding,
+        endBinding: {
+          elementId: rectB.id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        } as FixedPointBinding,
+        boundElements: [{ id: "ah-elbow-label", type: "text" }],
+      });
+      const originalText = "Alpha Beta Gamma Delta Epsilon Zeta";
+      const label = API.createElement({
+        type: "text",
+        id: "ah-elbow-label",
+        x: 320,
+        y: 180,
+        width: 60,
+        height: 10,
+        fontSize: 2,
+        text: originalText,
+        containerId: elbow.id,
+      });
+
+      API.updateScene({
+        elements: [rectA, rectB, elbow, label],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      act(() => {
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          "ah-elbow",
+        ) as ExcalidrawElbowArrowElement;
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+        const liveLabel = h.app.scene.getNonDeletedElement(
+          "ah-elbow-label",
+        ) as ExcalidrawTextElement;
+        redrawTextBoundingBox(
+          liveLabel,
+          h.app.scene.getNonDeletedElement("ah-elbow")!,
+          h.app.scene,
+        );
+        h.app.store.scheduleCapture();
+        h.app.setState({});
+      });
+
+      const preArrow = h.app.scene.getNonDeletedElement(
+        "ah-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const preTextRef = h.app.scene.getNonDeletedElement(
+        "ah-elbow-label",
+      ) as ExcalidrawTextElement;
+      const preTextVersion = preTextRef.version;
+      const preTextContent = preTextRef.text;
+      const preTextWidth = preTextRef.width;
+      expect(preTextContent).toContain("\n");
+
+      API.setSelectedElements([h.app.scene.getNonDeletedElement("ah-elbow")!]);
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeArrowhead, "ui", {
+          position: "end",
+          type: "arrow",
+        });
+      });
+
+      expect(preTextRef.version).toBe(preTextVersion);
+
+      const afterArrow = h.app.scene.getNonDeletedElement(
+        "ah-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const afterText = h.app.scene.getNonDeletedElement(
+        "ah-elbow-label",
+      ) as ExcalidrawTextElement;
+
+      expect(afterArrow.endArrowhead).toBe("arrow");
+      expect(afterArrow.width).toBeGreaterThan(preArrow.width + 20);
+      expect(afterText.width).toBeGreaterThan(preTextWidth);
+
+      API.executeAction(h.app.actionManager.actions.undo);
+
+      const undoneArrow = h.app.scene.getNonDeletedElement(
+        "ah-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      const undoneText = h.app.scene.getNonDeletedElement(
+        "ah-elbow-label",
+      ) as ExcalidrawTextElement;
+
+      expect(undoneArrow.endArrowhead).toBeNull();
+      expect(undoneArrow.width).toBeCloseTo(preArrow.width, 2);
+      expect(undoneText.text).toBe(preTextContent);
+      expect(undoneText.width).toBeCloseTo(preTextWidth, 2);
     });
   });
 });
