@@ -2155,3 +2155,456 @@ describe("actionSelectAll (#76)", () => {
     expect(h.state.selectedLinearElement).toBeNull();
   });
 });
+
+describe("box-selection invariants (#81)", () => {
+  beforeEach(async () => {
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+  });
+
+  it("does not leak LinearElementEditor when box-selecting a grouped arrow or Shift+box-selecting an arrow", () => {
+    const groupedArrow = API.createElement({
+      type: "arrow",
+      id: "bs-grouped-arrow",
+      x: 10,
+      y: 20,
+      width: 80,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      groupIds: ["bs-g1"],
+    });
+    const groupedRect = API.createElement({
+      type: "rectangle",
+      id: "bs-grouped-rect",
+      x: 300,
+      y: 20,
+      width: 60,
+      height: 60,
+      groupIds: ["bs-g1"],
+    });
+    const soloRect = API.createElement({
+      type: "rectangle",
+      id: "bs-solo-rect",
+      x: 10,
+      y: 160,
+      width: 60,
+      height: 60,
+    });
+    const soloArrow = API.createElement({
+      type: "arrow",
+      id: "bs-solo-arrow",
+      x: 150,
+      y: 190,
+      width: 80,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+    });
+
+    API.setElements([groupedArrow, groupedRect, soloRect, soloArrow]);
+
+    // 1. Overlap-mode box-select over ONLY groupedArrow expands group bs-g1
+    //    and must NOT attach LinearElementEditor to a multi-element group selection
+    API.setAppState({ boxSelectionMode: "overlap" });
+    mouse.downAt(0, 0);
+    mouse.move(1, 1);
+    mouse.moveTo(100, 40);
+    mouse.up();
+
+    expect(h.state.selectedElementIds).toEqual({
+      [groupedArrow.id]: true,
+      [groupedRect.id]: true,
+    });
+    expect(h.state.selectedLinearElement).toBeNull();
+
+    // 2. Shift+box-select soloArrow while soloRect is selected must NOT attach
+    //    LinearElementEditor either mid-drag or after pointerup
+    API.setAppState({ boxSelectionMode: "contain" });
+    API.setSelectedElements([soloRect]);
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(140, 170);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(250, 210);
+      expect(h.state.selectedElementIds).toEqual({
+        [soloRect.id]: true,
+        [soloArrow.id]: true,
+      });
+      expect(h.state.selectedLinearElement).toBeNull();
+      mouse.up();
+    });
+
+    expect(h.state.selectedElementIds).toEqual({
+      [soloRect.id]: true,
+      [soloArrow.id]: true,
+    });
+    expect(h.state.selectedLinearElement).toBeNull();
+
+    // 3. Shift+box-select a linked rectangle while soloRect is selected must NOT open hyperlink popup
+    const linkedRect = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "bs-linked-rect",
+        x: 150,
+        y: 260,
+        width: 60,
+        height: 60,
+      }),
+      link: "https://example.com",
+    };
+    API.setElements([soloRect, linkedRect]);
+    API.setSelectedElements([soloRect]);
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(140, 250);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(220, 330);
+      mouse.up();
+    });
+    expect(h.state.selectedElementIds).toEqual({
+      [soloRect.id]: true,
+      [linkedRect.id]: true,
+    });
+    expect(h.state.showHyperlinkPopup).toBe(false);
+  });
+
+  it("prevents frame+child co-selection on Shift+box-select and grouped-frame box-select", () => {
+    const frame1 = API.createElement({
+      type: "frame",
+      id: "bs-f1",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 160,
+    });
+    const child1 = API.createElement({
+      type: "rectangle",
+      id: "bs-f1-child",
+      x: 30,
+      y: 30,
+      width: 60,
+      height: 60,
+      frameId: frame1.id,
+    });
+    const frame2 = API.createElement({
+      type: "frame",
+      id: "bs-f2",
+      x: 300,
+      y: 0,
+      width: 200,
+      height: 160,
+      groupIds: ["bs-fg"],
+    });
+    const child2 = API.createElement({
+      type: "rectangle",
+      id: "bs-f2-child",
+      x: 330,
+      y: 30,
+      width: 60,
+      height: 60,
+      frameId: frame2.id,
+    });
+    const partner2 = API.createElement({
+      type: "rectangle",
+      id: "bs-f2-partner",
+      x: 330,
+      y: 220,
+      width: 60,
+      height: 60,
+      groupIds: ["bs-fg"],
+    });
+
+    API.setElements([child1, frame1, child2, frame2, partner2]);
+
+    // 1. Frame1 selected -> Shift+box-select child1 inside Frame1: Frame1 wins, child1 not co-selected
+    API.setSelectedElements([frame1]);
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(20, 20);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(100, 100);
+      mouse.up();
+    });
+    expect(h.state.selectedElementIds).toEqual({ [frame1.id]: true });
+
+    // 2. Overlap-mode box-select covering child2 and partner2 (grouped with frame2):
+    //    frame2 expands via group and wins over child2 (no frame2 + child2 co-selection)
+    API.setSelectedElements([]);
+    API.setAppState({ boxSelectionMode: "overlap" });
+    mouse.downAt(320, 20);
+    mouse.move(-1000, -1000);
+    mouse.moveTo(410, 300);
+    mouse.up();
+    expect(h.state.selectedElementIds).toEqual({
+      [frame2.id]: true,
+      [partner2.id]: true,
+    });
+  });
+
+  it("scopes box-selection to editingGroupId without pulling outside elements or outer siblings in", () => {
+    const a = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-a",
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 50,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      groupIds: ["bs-eg-outer"],
+    });
+    const b = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-b",
+      x: 100,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-outer"],
+    });
+    const c = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-c",
+      x: 400,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-outer"],
+    });
+    const inner1 = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-inner1",
+      x: 100,
+      y: 120,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-inner", "bs-eg-outer"],
+    });
+    const inner2 = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-inner2",
+      x: 180,
+      y: 120,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-inner", "bs-eg-outer"],
+    });
+    const outside = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-outside",
+      x: 100,
+      y: 60,
+      width: 50,
+      height: 40,
+    });
+    const foreign1 = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-foreign1",
+      x: 160,
+      y: 60,
+      width: 40,
+      height: 40,
+      groupIds: ["bs-eg-foreign"],
+    });
+    const foreign2 = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-foreign2",
+      x: 210,
+      y: 60,
+      width: 40,
+      height: 40,
+      groupIds: ["bs-eg-foreign"],
+    });
+
+    API.setElements([a, b, c, inner1, inner2, outside, foreign1, foreign2]);
+
+    // 1. Default "contain" mode: while editing "bs-eg-outer" with `a` selected,
+    //    Shift+box-select covering `b`, `outside`, `foreign1`, `foreign2` (not `c`):
+    //    selects `b`, excludes `outside`/`foreign*`, does not drop `b` for missing `c`
+    API.setAppState({ boxSelectionMode: "contain" });
+    API.setSelectedElements([a], "bs-eg-outer");
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(90, -10);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(260, 110);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+      [b.id]: true,
+    });
+
+    // 2. Default "contain" mode with nested subgroup: enclosing only `inner1` + `outside`
+    //    must select neither `inner1` (incomplete subgroup) nor `outside`
+    API.setSelectedElements([a], "bs-eg-outer");
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(90, 55);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(160, 180);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+    });
+
+    //    Enclosing BOTH `inner1` and `inner2` (+ `outside`) selects subgroup `bs-eg-inner`, still excluding `outside`
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(90, 55);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(240, 180);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+      [inner1.id]: true,
+      [inner2.id]: true,
+    });
+    expect(h.state.selectedGroupIds).toEqual({ "bs-eg-inner": true });
+
+    // 3. "overlap" mode: while editing "bs-eg-outer" with `a` selected,
+    //    Shift+box-select overlapping `b` and `outside` must select `b` only —
+    //    NOT `outside` and NOT expanding outer sibling `c`
+    API.setAppState({ boxSelectionMode: "overlap" });
+    API.setSelectedElements([a], "bs-eg-outer");
+    Keyboard.withModifierKeys({ shift: true }, () => {
+      mouse.downAt(110, 20);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(130, 80);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+      [b.id]: true,
+    });
+
+    // 4. Ctrl+box-select starting inside `a` (in "bs-eg-outer") over `inner1`, `inner2`,
+    //    `outside`, `foreign1`, `foreign2`: stays scoped to "bs-eg-outer", selects
+    //    `inner1`+`inner2` (subgroup), drops `a`, never pulls `outside`/`foreign*`/`c`
+    API.setAppState({ boxSelectionMode: "contain" });
+    API.setSelectedElements([a], "bs-eg-outer");
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      mouse.downAt(25, 25);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(260, 190);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [inner1.id]: true,
+      [inner2.id]: true,
+    });
+    expect(h.state.selectedGroupIds).toEqual({ "bs-eg-inner": true });
+
+    // 5. While editing "bs-eg-outer", Ctrl+box-select starting on nested subgroup member
+    //    `inner1` (["bs-eg-inner", "bs-eg-outer"]) over sibling `b` (["bs-eg-outer"]) and
+    //    `outside`: stays scoped to "bs-eg-outer" (not trapped in "bs-eg-inner")
+    const solidInner1 = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-solid-inner1",
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 50,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      groupIds: ["bs-eg-inner", "bs-eg-outer"],
+    });
+    const innerPeer = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-solid-inner2",
+      x: 0,
+      y: 200,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-inner", "bs-eg-outer"],
+    });
+    const outerSibling = API.createElement({
+      type: "rectangle",
+      id: "bs-eg-outer-sibling",
+      x: 100,
+      y: 80,
+      width: 50,
+      height: 50,
+      groupIds: ["bs-eg-outer"],
+    });
+    API.setElements([solidInner1, innerPeer, outerSibling, c, outside]);
+    API.setSelectedElements([outerSibling], "bs-eg-outer");
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      mouse.downAt(25, 25);
+      mouse.move(-1000, -1000);
+      mouse.moveTo(200, 160);
+      mouse.up();
+    });
+    expect(h.state.editingGroupId).toBe("bs-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [outerSibling.id]: true,
+    });
+  });
+
+  it("allows Ctrl+box-select starting on a grouped solid background when not editing a group (#81)", () => {
+    const bg = API.createElement({
+      type: "rectangle",
+      id: "bs-bg-grouped",
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 300,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      groupIds: ["bs-g-bg"],
+    });
+    const partner = API.createElement({
+      type: "rectangle",
+      id: "bs-bg-partner",
+      x: 400,
+      y: 0,
+      width: 60,
+      height: 60,
+      groupIds: ["bs-g-bg"],
+    });
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "bs-bg-r1",
+      x: 60,
+      y: 60,
+      width: 50,
+      height: 50,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "bs-bg-r2",
+      x: 140,
+      y: 140,
+      width: 50,
+      height: 50,
+    });
+
+    API.setElements([bg, partner, r1, r2]);
+    API.setSelectedElements([]);
+    expect(h.state.editingGroupId).toBeNull();
+
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      mouse.downAt(40, 40);
+      mouse.move(-1000, -1000);
+      // 1. Box enclosing r1 and r2 over grouped bg selects [r1, r2] (neither bg nor partner)
+      mouse.moveTo(250, 250);
+      expect(h.state.selectedElementIds).toEqual({
+        [r1.id]: true,
+        [r2.id]: true,
+      });
+      expect(h.state.editingGroupId).toBeNull();
+
+      // 2. Shrinking box back off r1/r2 falls back to deep-selected [bg] only (never partner)
+      mouse.moveTo(50, 50);
+      expect(h.state.selectedElementIds).toEqual({
+        [bg.id]: true,
+      });
+      expect(h.state.editingGroupId).toBe("bs-g-bg");
+      mouse.up();
+    });
+
+    expect(h.state.selectedElementIds).toEqual({
+      [bg.id]: true,
+    });
+    expect(h.state.editingGroupId).toBe("bs-g-bg");
+  });
+});

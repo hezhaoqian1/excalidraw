@@ -1326,6 +1326,202 @@ describe("adding elements to frames", () => {
       expect(h.state.editingGroupId).toBeNull();
     });
 
+    it("hardens updateGroupIdsAfterEditingGroup for bound text, tombstones, nested groups, and non-member elements (#81)", () => {
+      // 1. Bound text sync & singleton collapse when remaining sibling has bound text
+      const frame1 = API.createElement({
+        type: "frame",
+        id: "eg-f1",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 220,
+      });
+      const frame2 = API.createElement({
+        type: "frame",
+        id: "eg-f2",
+        x: 340,
+        y: 0,
+        width: 240,
+        height: 220,
+      });
+      const rectA = API.createElement({
+        type: "rectangle",
+        id: "eg-ra",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 60,
+        groupIds: ["eg-g1"],
+        frameId: frame1.id,
+        boundElements: [{ id: "eg-ta", type: "text" }],
+      });
+      const textA = API.createElement({
+        type: "text",
+        id: "eg-ta",
+        x: 35,
+        y: 40,
+        width: 30,
+        height: 20,
+        text: "A",
+        containerId: rectA.id,
+        groupIds: ["eg-g1"],
+        frameId: frame1.id,
+      });
+      const rectB = API.createElement({
+        type: "rectangle",
+        id: "eg-rb",
+        x: 110,
+        y: 100,
+        width: 60,
+        height: 60,
+        groupIds: ["eg-g1"],
+        frameId: frame1.id,
+        boundElements: [{ id: "eg-tb", type: "text" }],
+      });
+      const textB = API.createElement({
+        type: "text",
+        id: "eg-tb",
+        x: 125,
+        y: 120,
+        width: 30,
+        height: 20,
+        text: "B",
+        containerId: rectB.id,
+        groupIds: ["eg-g1"],
+        frameId: frame1.id,
+      });
+      const tombstone = API.createElement({
+        type: "rectangle",
+        id: "eg-tombstone",
+        x: 20,
+        y: 120,
+        width: 40,
+        height: 40,
+        groupIds: ["eg-g1"],
+        frameId: frame1.id,
+        isDeleted: true,
+      });
+
+      API.setElements([rectA, textA, rectB, textB, tombstone, frame1, frame2]);
+      const tombstoneVersionBefore = h.elements.find(
+        (el) => el.id === tombstone.id,
+      )!.version;
+      API.setSelectedElements([rectB], "eg-g1");
+
+      mouse.downAt(rectB.x + rectB.width / 2, rectB.y + rectB.height / 2);
+      mouse.moveTo(420, 80);
+      mouse.upAt(420, 80);
+
+      expect(h.elements.find((el) => el.id === rectB.id)!.groupIds).toEqual([]);
+      expect(h.elements.find((el) => el.id === textB.id)!.groupIds).toEqual([]);
+      expect(h.elements.find((el) => el.id === rectA.id)!.groupIds).toEqual([]);
+      expect(h.elements.find((el) => el.id === textA.id)!.groupIds).toEqual([]);
+      expect(h.elements.find((el) => el.id === tombstone.id)!.version).toBe(
+        tombstoneVersionBefore,
+      );
+      expect(h.state.editingGroupId).toBeNull();
+
+      // 2. Nested inner group is preserved when outer singleton collapses, and a
+      //    co-selected element outside editingGroupId keeps its unrelated group
+      const f3 = API.createElement({
+        type: "frame",
+        id: "eg-f3",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 220,
+      });
+      const f4 = API.createElement({
+        type: "frame",
+        id: "eg-f4",
+        x: 340,
+        y: 0,
+        width: 240,
+        height: 220,
+      });
+      const nestedA = API.createElement({
+        type: "rectangle",
+        id: "eg-nested-a",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 50,
+        groupIds: ["eg-inner", "eg-outer"],
+        frameId: f3.id,
+      });
+      const nestedPartner = API.createElement({
+        type: "rectangle",
+        id: "eg-nested-partner",
+        x: 20,
+        y: 100,
+        width: 50,
+        height: 50,
+        groupIds: ["eg-inner"],
+        frameId: f3.id,
+      });
+      const nestedB = API.createElement({
+        type: "rectangle",
+        id: "eg-nested-b",
+        x: 110,
+        y: 80,
+        width: 50,
+        height: 50,
+        groupIds: ["eg-outer"],
+        frameId: f3.id,
+      });
+      const unrelated = API.createElement({
+        type: "rectangle",
+        id: "eg-unrelated",
+        x: 110,
+        y: 150,
+        width: 40,
+        height: 40,
+        groupIds: ["eg-other"],
+        frameId: f3.id,
+      });
+      const unrelatedSibling = API.createElement({
+        type: "rectangle",
+        id: "eg-unrelated-sib",
+        x: 20,
+        y: 160,
+        width: 40,
+        height: 40,
+        groupIds: ["eg-other"],
+        frameId: f3.id,
+      });
+
+      API.setElements([
+        nestedA,
+        nestedPartner,
+        nestedB,
+        unrelated,
+        unrelatedSibling,
+        f3,
+        f4,
+      ]);
+      API.setSelectedElements([nestedB, unrelated], "eg-outer");
+
+      mouse.downAt(
+        nestedB.x + nestedB.width / 2,
+        nestedB.y + nestedB.height / 2,
+      );
+      mouse.moveTo(420, 80);
+      mouse.upAt(420, 80);
+
+      // nestedB left eg-outer; nestedA is alone in eg-outer so ONLY eg-outer pops,
+      // keeping eg-inner intact alongside nestedPartner!
+      expect(h.elements.find((el) => el.id === nestedB.id)!.groupIds).toEqual(
+        [],
+      );
+      expect(h.elements.find((el) => el.id === nestedA.id)!.groupIds).toEqual([
+        "eg-inner",
+      ]);
+      // unrelated was NOT in eg-outer (index === -1) so eg-other must NOT be stripped!
+      expect(h.elements.find((el) => el.id === unrelated.id)!.groupIds).toEqual(
+        ["eg-other"],
+      );
+    });
+
     it.skip("should drag element inside, duplicate it and keep it in frame", () => {
       API.setElements([frame, rect2]);
 

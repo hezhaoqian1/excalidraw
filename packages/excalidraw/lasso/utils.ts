@@ -21,6 +21,7 @@ import {
   getElementBounds,
   intersectElementWithLineSegment,
   isBoundToContainer,
+  isElementInGroup,
   isFrameClippable,
   pointInsideBoundsInclusive,
 } from "@excalidraw/element";
@@ -31,9 +32,32 @@ import type {
   LineSegment,
   Polygon,
 } from "@excalidraw/math/types";
-import type { ElementsMap, ExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  ElementsMap,
+  ExcalidrawElement,
+  GroupId,
+} from "@excalidraw/element/types";
 
 import type { BoxSelectionMode } from "../types";
+
+const getEffectiveSelectionGroupId = (
+  element: ExcalidrawElement,
+  editingGroupId: GroupId | null | undefined,
+): GroupId | undefined => {
+  const groupIds = element.groupIds;
+  if (groupIds.length === 0) {
+    return undefined;
+  }
+  if (editingGroupId) {
+    const editingGroupIndex = groupIds.indexOf(editingGroupId);
+    if (editingGroupIndex > -1) {
+      return editingGroupIndex > 0
+        ? groupIds[editingGroupIndex - 1]
+        : undefined;
+    }
+  }
+  return groupIds[groupIds.length - 1];
+};
 
 export const getLassoSelectedElementIds = (input: {
   lassoPath: GlobalPoint[];
@@ -44,6 +68,7 @@ export const getLassoSelectedElementIds = (input: {
   enclosedElements: Set<ExcalidrawElement["id"]>;
   simplifyDistance?: number;
   mode?: BoxSelectionMode;
+  editingGroupId?: GroupId | null;
 }): {
   selectedElementIds: string[];
 } => {
@@ -56,15 +81,20 @@ export const getLassoSelectedElementIds = (input: {
     enclosedElements,
     simplifyDistance,
     mode = "contain",
+    editingGroupId = null,
   } = input;
   // simplify the path to reduce the number of points
   let path: GlobalPoint[] = lassoPath;
   if (simplifyDistance) {
     path = simplify(lassoPath, simplifyDistance) as GlobalPoint[];
   }
-  // bound text is never selected on its own, it's covered by its container
+  // bound text is never selected on its own, it's covered by its container;
+  // while editing a group, restrict lasso candidates to that group
   const selectableElements = elements.filter(
-    (el) => !el.locked && !isBoundToContainer(el),
+    (el) =>
+      !el.locked &&
+      !isBoundToContainer(el) &&
+      (!editingGroupId || isElementInGroup(el, editingGroupId)),
   );
   // as the path might not enclose a shape anymore, clear before checking
   enclosedElements.clear();
@@ -140,7 +170,11 @@ export const getLassoSelectedElementIds = (input: {
 
   const results =
     mode === "contain"
-      ? excludeIncompleteGroups([...enclosedElements], elementsMap)
+      ? excludeIncompleteGroups(
+          [...enclosedElements],
+          elementsMap,
+          editingGroupId,
+        )
       : [...intersectedElements, ...enclosedElements];
 
   return {
@@ -270,27 +304,37 @@ const clipSegmentsToBounds = (
 
 /**
  * In "contain" mode a group is only selected if every one of its members is,
- * mirroring marquee selection.
- *
- * NOTE: currently we only support top-level group handling since we don't
- * support box selecting while editing the group/subgroup
+ * mirroring marquee selection. When editing a group, containment is evaluated
+ * at the editing depth and elements outside `editingGroupId` are ignored.
  */
 const excludeIncompleteGroups = (
   selectedElementIds: ExcalidrawElement["id"][],
   elementsMap: ElementsMap,
+  editingGroupId: GroupId | null = null,
 ): ExcalidrawElement["id"][] => {
-  if (!selectedElementIds.some((id) => elementsMap.get(id)?.groupIds.length)) {
+  if (
+    !selectedElementIds.some((id) => {
+      const element = elementsMap.get(id);
+      return element && getEffectiveSelectionGroupId(element, editingGroupId);
+    })
+  ) {
     return selectedElementIds;
   }
 
   const groups = new Map<string, ExcalidrawElement["id"][]>();
 
   for (const element of elementsMap.values()) {
-    const groupId = element.groupIds.at(-1);
+    if (
+      element.isDeleted ||
+      element.locked ||
+      isBoundToContainer(element) ||
+      (editingGroupId && !isElementInGroup(element, editingGroupId))
+    ) {
+      continue;
+    }
 
-    // ignored elements such as bound text and locked elements must not
-    // affect group selection
-    if (!groupId || element.locked || isBoundToContainer(element)) {
+    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+    if (!groupId) {
       continue;
     }
 
@@ -309,7 +353,10 @@ const excludeIncompleteGroups = (
   const selected = new Set(selectedElementIds);
 
   return selectedElementIds.filter((id) => {
-    const groupId = elementsMap.get(id)?.groupIds.at(-1);
+    const element = elementsMap.get(id);
+    const groupId = element
+      ? getEffectiveSelectionGroupId(element, editingGroupId)
+      : undefined;
     const group = groupId ? groups.get(groupId) : null;
 
     return !group || group.every((memberId) => selected.has(memberId));

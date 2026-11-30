@@ -27,6 +27,7 @@ import type {
   ExcalidrawTextElement,
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "./types";
@@ -75,6 +76,7 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
   // TODO remove (this flag is effectively unused AFAIK)
   excludeElementsInFrames: boolean = true,
   boxSelectionMode: BoxSelectionMode = "contain",
+  editingGroupId: GroupId | null = null,
 ): T[] => {
   const [selectionStartX, selectionStartY, selectionEndX, selectionEndY] =
     getElementAbsoluteCoords(selection, elementsMap);
@@ -96,6 +98,7 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
     type: boxSelectionMode,
     shouldIgnoreElementFromSelection,
     excludeElementsInFrames,
+    editingGroupId,
   });
 };
 

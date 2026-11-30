@@ -2219,4 +2219,272 @@ describe("Box selection mode (through the lasso tool)", () => {
       expect([side, selectedIds()]).toEqual([side, ["rect"]]);
     }
   });
+
+  it("enforces frame-wins-over-children for grouped frames, clears stale editingGroupId, and attaches LinearElementEditor for lone labeled/singleton-group arrows (#81)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "lasso-gf",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 160,
+      groupIds: ["lasso-g-frame"],
+    });
+    const child = API.createElement({
+      type: "rectangle",
+      id: "lasso-gf-child",
+      x: 30,
+      y: 30,
+      width: 60,
+      height: 60,
+      frameId: frame.id,
+    });
+    const partner = API.createElement({
+      type: "rectangle",
+      id: "lasso-gf-partner",
+      x: 30,
+      y: 220,
+      width: 60,
+      height: 60,
+      groupIds: ["lasso-g-frame"],
+    });
+
+    API.setElements([child, frame, partner]);
+
+    // 1. Lasso child + partner (partner expands grouped frame) -> frame wins, child excluded
+    act(() => {
+      h.app.lassoTrail.startPath(0, 0, false);
+      h.app.lassoTrail.selectElementsFromIds([child.id, partner.id]);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.selectedElementIds).toEqual({
+      [frame.id]: true,
+      [partner.id]: true,
+    });
+
+    // 2. Fresh lasso clears stale editingGroupId so group expands cleanly
+    const g1 = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-1",
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: ["lasso-eg"],
+    });
+    const g2 = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-2",
+      x: 100,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: ["lasso-eg"],
+    });
+    API.setElements([g1, g2]);
+    API.setSelectedElements([g1], "lasso-eg");
+    expect(h.state.editingGroupId).toBe("lasso-eg");
+
+    act(() => {
+      h.app.lassoTrail.startPath(0, 0, false);
+      h.app.lassoTrail.selectElementsFromIds([g1.id]);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.editingGroupId).toBeNull();
+    expect(h.state.selectedElementIds).toEqual({
+      [g1.id]: true,
+      [g2.id]: true,
+    });
+
+    // 3a. Lone labeled arrow (no group) keeps only arrow selected and attaches LinearElementEditor
+    const arrow = API.createElement({
+      type: "arrow",
+      id: "lasso-solo-arrow",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      boundElements: [{ id: "lasso-solo-label", type: "text" }],
+    });
+    const label = API.createElement({
+      type: "text",
+      id: "lasso-solo-label",
+      x: 30,
+      y: -10,
+      width: 40,
+      height: 20,
+      text: "lbl",
+      containerId: arrow.id,
+    });
+    API.setElements([arrow, label]);
+    act(() => {
+      h.app.lassoTrail.startPath(0, 0, false);
+      h.app.lassoTrail.selectElementsFromIds([arrow.id, label.id]);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.selectedElementIds).toEqual({ [arrow.id]: true });
+    expect(h.state.selectedLinearElement?.elementId).toBe(arrow.id);
+
+    // 3b. Lone arrow with a singleton groupId also attaches LinearElementEditor
+    const singletonArrow = API.createElement({
+      type: "arrow",
+      id: "lasso-singleton-arrow",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      groupIds: ["lasso-singleton-group"],
+    });
+    API.setElements([singletonArrow]);
+    act(() => {
+      h.app.lassoTrail.startPath(0, 0, false);
+      h.app.lassoTrail.selectElementsFromIds([singletonArrow.id]);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.selectedElementIds).toEqual({ [singletonArrow.id]: true });
+    expect(h.state.selectedLinearElement?.elementId).toBe(singletonArrow.id);
+  });
+
+  it("scopes Shift+lasso to editingGroupId without selecting outside elements (#81)", () => {
+    const a = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-a",
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 40,
+      groupIds: ["lasso-eg-outer"],
+    });
+    const b = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-b",
+      x: 100,
+      y: 0,
+      width: 40,
+      height: 40,
+      groupIds: ["lasso-eg-outer"],
+    });
+    const c = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-c",
+      x: 400,
+      y: 0,
+      width: 40,
+      height: 40,
+      groupIds: ["lasso-eg-outer"],
+    });
+    const inner1 = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-inner1",
+      x: 100,
+      y: 120,
+      width: 40,
+      height: 40,
+      groupIds: ["lasso-eg-inner", "lasso-eg-outer"],
+    });
+    const inner2 = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-inner2",
+      x: 180,
+      y: 120,
+      width: 40,
+      height: 40,
+      groupIds: ["lasso-eg-inner", "lasso-eg-outer"],
+    });
+    const outside = API.createElement({
+      type: "rectangle",
+      id: "lasso-eg-outside",
+      x: 100,
+      y: 55,
+      width: 40,
+      height: 40,
+    });
+
+    API.setElements([a, b, c, inner1, inner2, outside]);
+    API.setAppState({ boxSelectionMode: "contain" });
+    API.setSelectedElements([a], "lasso-eg-outer");
+
+    // 1. Shift+lasso enclosing `b` and `outside` (not `c`) in "contain" mode:
+    //    adds `b` and excludes `outside`, while preserving editingGroupId
+    act(() => {
+      h.app.lassoTrail.startPath(80, -20, true);
+      h.app.lassoTrail.addPointToPath(160, -20, true);
+      h.app.lassoTrail.addPointToPath(160, 110, true);
+      h.app.lassoTrail.addPointToPath(80, 110, true);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.editingGroupId).toBe("lasso-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+      [b.id]: true,
+    });
+
+    // 2. Shift+lasso enclosing only `inner1` + `outside` (missing `inner2`) in "contain" mode:
+    //    neither incomplete nested subgroup nor outside element is added
+    API.setSelectedElements([a], "lasso-eg-outer");
+    act(() => {
+      h.app.lassoTrail.startPath(80, 45, true);
+      h.app.lassoTrail.addPointToPath(155, 45, true);
+      h.app.lassoTrail.addPointToPath(155, 175, true);
+      h.app.lassoTrail.addPointToPath(80, 175, true);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.editingGroupId).toBe("lasso-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+    });
+
+    // 3. Shift+lasso in "overlap" mode touching `b` and `outside`:
+    //    selects `b`, never `outside`, never outer sibling `c`
+    API.setAppState({ boxSelectionMode: "overlap" });
+    API.setSelectedElements([a], "lasso-eg-outer");
+    act(() => {
+      h.app.lassoTrail.startPath(115, 20, true);
+      h.app.lassoTrail.addPointToPath(125, 20, true);
+      h.app.lassoTrail.addPointToPath(125, 75, true);
+      h.app.lassoTrail.addPointToPath(115, 75, true);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.editingGroupId).toBe("lasso-eg-outer");
+    expect(h.state.selectedElementIds).toEqual({
+      [a.id]: true,
+      [b.id]: true,
+    });
+
+    // 4. Shift+lassoing a second element onto a linked element clears stale showHyperlinkPopup
+    const linked = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "lasso-linked",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+      }),
+      link: "https://example.com",
+    };
+    const plain = API.createElement({
+      type: "rectangle",
+      id: "lasso-plain",
+      x: 100,
+      y: 0,
+      width: 40,
+      height: 40,
+    });
+    API.setElements([linked, plain]);
+    API.setSelectedElements([linked]);
+    API.setAppState({ showHyperlinkPopup: "info" });
+    act(() => {
+      h.app.lassoTrail.startPath(0, 0, true);
+      h.app.lassoTrail.selectElementsFromIds([plain.id]);
+      h.app.lassoTrail.endPath();
+    });
+    expect(h.state.selectedElementIds).toEqual({
+      [linked.id]: true,
+      [plain.id]: true,
+    });
+    expect(h.state.showHyperlinkPopup).toBe(false);
+  });
 });

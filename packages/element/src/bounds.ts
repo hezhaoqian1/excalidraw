@@ -76,6 +76,7 @@ import type {
   ExcalidrawLinearElement,
   ExcalidrawRectanguloidElement,
   ExcalidrawTextElementWithContainer,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "./types";
@@ -1855,6 +1856,25 @@ export const boundsContainBounds = (
  * It can be used to get elements overlapping a selection box, for example.
  *
  */
+const getEffectiveSelectionGroupId = (
+  element: ExcalidrawElement,
+  editingGroupId: GroupId | null | undefined,
+): GroupId | undefined => {
+  const groupIds = element.groupIds;
+  if (groupIds.length === 0) {
+    return undefined;
+  }
+  if (editingGroupId) {
+    const editingGroupIndex = groupIds.indexOf(editingGroupId);
+    if (editingGroupIndex > -1) {
+      return editingGroupIndex > 0
+        ? groupIds[editingGroupIndex - 1]
+        : undefined;
+    }
+  }
+  return groupIds[groupIds.length - 1];
+};
+
 export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   elements,
   elementsMap,
@@ -1863,6 +1883,7 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   excludeElementsInFrames,
   shouldIgnoreElementFromSelection,
   includeStroke = true,
+  editingGroupId = null,
 }: {
   elements: readonly T[];
   elementsMap?: ElementsMap;
@@ -1876,6 +1897,8 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   shouldIgnoreElementFromSelection?: (element: T) => boolean;
   /** whether elements extend by their stroke, as they render */
   includeStroke?: boolean;
+  /** when editing a group, restrict selection and group containment to its members */
+  editingGroupId?: GroupId | null;
 }) => {
   if (!elementsMap) {
     elementsMap = arrayToMap(elements) as ElementsMap;
@@ -1900,20 +1923,21 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     if (shouldIgnoreElementFromSelection?.(element)) {
       continue;
     }
+    if (editingGroupId && !element.groupIds.includes(editingGroupId)) {
+      continue;
+    }
 
-    // Track only selectable top-level group members, so ignored elements such
-    // as bound text and locked elements don't affect group selection.
-    const groupIds = element.groupIds;
-    if (groupIds.length > 0) {
-      const groupId = groupIds[groupIds.length - 1];
-      if (groupId) {
-        let group = groups[groupId];
-        if (!group) {
-          group = [];
-          groups[groupId] = group;
-        }
-        group.push(element);
+    // Track only selectable group members at the active editing depth, so
+    // ignored elements such as bound text and locked elements don't affect
+    // group selection.
+    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+    if (groupId) {
+      let group = groups[groupId];
+      if (!group) {
+        group = [];
+        groups[groupId] = group;
       }
+      group.push(element);
     }
 
     const strokeWidth = includeStroke ? element.strokeWidth : 0;
@@ -2157,9 +2181,7 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
 
   if (type === "overlap") {
     Array.from(elementsInSelection).forEach((element) => {
-      const groupIds = element.groupIds;
-      const groupId =
-        groupIds.length > 0 ? groupIds[groupIds.length - 1] : undefined;
+      const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
       const group = groupId ? groups[groupId] : null;
 
       if (group) {
@@ -2170,13 +2192,7 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     });
   } else if (type === "contain") {
     elementsInSelection.forEach((element) => {
-      // note: currently we only support top-level group handling since
-      // we don't support box selecting while editing the group/subgroup
-      // see https://github.com/excalidraw/excalidraw/pull/11234#issuecomment-4387654451
-      const groupIds = element.groupIds;
-      const groupId =
-        groupIds.length > 0 ? groupIds[groupIds.length - 1] : undefined;
-
+      const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
       const group = groupId ? groups[groupId] : null;
 
       if (

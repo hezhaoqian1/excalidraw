@@ -4,11 +4,12 @@ import {
   pointFrom,
 } from "@excalidraw/math";
 
-import { getElementLineSegments } from "@excalidraw/element";
-import { LinearElementEditor } from "@excalidraw/element";
-import { isFrameLikeElement, isLinearElement } from "@excalidraw/element";
-
-import { getFrameChildren } from "@excalidraw/element";
+import {
+  getElementLineSegments,
+  getSelectedElements,
+  isElementInGroup,
+  isEmbeddableElement,
+} from "@excalidraw/element";
 
 import {
   arrayToMap,
@@ -19,11 +20,10 @@ import {
 
 import type {
   ExcalidrawElement,
-  ExcalidrawLinearElement,
-  NonDeleted,
+  NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
-import { selectGroupsForSelectedElements } from "../components/App.selection";
+import { getSelectionStateForElements } from "../components/App.selection";
 
 import { AnimatedTrail } from "../animatedTrail";
 import { getSelectionColor } from "../renderer/helpers";
@@ -84,66 +84,66 @@ export class LassoTrail extends AnimatedTrail {
       this.app.setState({
         selectedElementIds: {},
         selectedGroupIds: {},
+        editingGroupId: null,
         selectedLinearElement: null,
+        showHyperlinkPopup: false,
       });
     }
   }
 
   selectElementsFromIds = (ids: string[]) => {
     this.app.setState((prevState) => {
-      const nextSelectedElementIds = ids.reduce((acc, id) => {
-        acc[id] = true;
-        return acc;
-      }, {} as Record<ExcalidrawElement["id"], true>);
+      const nonDeletedElements = this.app.scene.getNonDeletedElements();
+      const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
+      const baseState = this.keepPreviousSelection
+        ? prevState
+        : { ...prevState, selectedGroupIds: {}, editingGroupId: null };
+      const editingGroupId = baseState.editingGroupId;
+      const targetIds = new Set<ExcalidrawElement["id"]>();
 
       if (this.keepPreviousSelection) {
         for (const id of Object.keys(prevState.selectedElementIds)) {
-          nextSelectedElementIds[id] = true;
-        }
-      }
-
-      // remove all children of selected frames
-      for (const [id] of Object.entries(nextSelectedElementIds)) {
-        const element = this.app.scene.getNonDeletedElement(id);
-
-        if (element && isFrameLikeElement(element)) {
-          const elementsInFrame = getFrameChildren(
-            this.app.scene.getNonDeletedElementsMap(),
-            element.id,
-          );
-          for (const child of elementsInFrame) {
-            delete nextSelectedElementIds[child.id];
+          if (prevState.selectedElementIds[id]) {
+            targetIds.add(id);
           }
         }
       }
+      for (const id of ids) {
+        const element = nonDeletedElementsMap.get(id);
+        if (
+          element &&
+          (!editingGroupId || isElementInGroup(element, editingGroupId))
+        ) {
+          targetIds.add(id);
+        }
+      }
 
-      const nextSelection = selectGroupsForSelectedElements(
-        {
-          editingGroupId: prevState.editingGroupId,
-          selectedElementIds: nextSelectedElementIds,
-        },
-        this.app.scene.getNonDeletedElements(),
-        prevState,
-        this.app,
+      const targetElements: NonDeletedExcalidrawElement[] = [];
+      for (const id of targetIds) {
+        const element = nonDeletedElementsMap.get(id);
+        if (element) {
+          targetElements.push(element);
+        }
+      }
+
+      const nextSelection = getSelectionStateForElements(
+        targetElements,
+        nonDeletedElements,
+        baseState,
+      );
+      const finalSelectedElements = getSelectedElements(
+        nonDeletedElements,
+        nextSelection,
       );
 
-      const selectedIds = [...Object.keys(nextSelection.selectedElementIds)];
-      const selectedGroupIds = [...Object.keys(nextSelection.selectedGroupIds)];
-
       return {
-        selectedElementIds: nextSelection.selectedElementIds,
-        selectedGroupIds: nextSelection.selectedGroupIds,
-        selectedLinearElement:
-          selectedIds.length === 1 &&
-          !selectedGroupIds.length &&
-          isLinearElement(this.app.scene.getNonDeletedElement(selectedIds[0]))
-            ? new LinearElementEditor(
-                this.app.scene.getNonDeletedElement(
-                  selectedIds[0],
-                ) as NonDeleted<ExcalidrawLinearElement>,
-                this.app.scene.getNonDeletedElementsMap(),
-              )
-            : null,
+        ...nextSelection,
+        showHyperlinkPopup:
+          finalSelectedElements.length === 1 &&
+          (finalSelectedElements[0].link ||
+            isEmbeddableElement(finalSelectedElements[0]))
+            ? "info"
+            : false,
       };
     });
   };
@@ -190,6 +190,9 @@ export class LassoTrail extends AnimatedTrail {
         enclosedElements: this.enclosedElements,
         simplifyDistance: 5 / this.app.state.zoom.value,
         mode: this.app.state.boxSelectionMode,
+        editingGroupId: this.keepPreviousSelection
+          ? this.app.state.editingGroupId
+          : null,
       });
 
       this.selectElementsFromIds(selectedElementIds);

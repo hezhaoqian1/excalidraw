@@ -14,6 +14,7 @@ import {
   addElementsToFrame,
   cropElement,
   dragSelectedElements,
+  getBoundTextElement,
   getCommonBounds,
   getCommonFrameId,
   getElementAbsoluteCoords,
@@ -22,11 +23,13 @@ import {
   getElementWithTransformHandleType,
   getResizeArrowDirection,
   getResizeOffsetXY,
+  getSelectedElements,
   getTransformHandleTypeFromCoords,
   getUncroppedWidthAndHeight,
   handleFocusPointPointerDown,
   hitElementBoundingBoxOnly,
   isBindingElement,
+  isBoundToContainer,
   isElbowArrow,
   isElementInFrame,
   isElementInGroup,
@@ -69,7 +72,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionToggleLinearEditor } from "../actions";
-import { getElementsWithinSelection, isSomeElementSelected } from "../scene";
+import { getElementsWithinSelection } from "../scene";
 
 import {
   areSnapLinesEqual,
@@ -77,7 +80,10 @@ import {
   snapResizingElements,
 } from "../snapping";
 
-import { selectGroupsForSelectedElements } from "./App.selection";
+import {
+  getSelectionStateForElements,
+  selectGroupsForSelectedElements,
+} from "./App.selection";
 
 import type React from "react";
 import type { AppState, PointerDownState } from "../types";
@@ -90,6 +96,8 @@ import type App from "./App";
  * selection's transform handles (resizing, rotating, cropping).
  */
 export class AppSelectionTool {
+  private prePointerDownEditingGroupId: AppState["editingGroupId"] = null;
+
   constructor(private app: App) {}
 
   clearSelectionIfNotUsingSelection = (): void => {
@@ -106,6 +114,7 @@ export class AppSelectionTool {
     pointerDownState: PointerDownState,
   ): boolean => {
     if (isSelectionLikeTool(this.app.state.activeTool.type)) {
+      this.prePointerDownEditingGroupId = this.app.state.editingGroupId;
       if (this.app.duplicate.hitEditedElement(pointerDownState)) {
         return false;
       }
@@ -1079,30 +1088,19 @@ export class AppSelectionTool {
         );
         // regular box-select
       } else {
-        let shouldReuseSelection = true;
-
-        if (
-          !event.shiftKey &&
-          isSomeElementSelected(elements, this.app.state)
-        ) {
-          if (pointerDownState.withCmdOrCtrl && pointerDownState.hit.element) {
-            this.app.setState((prevState) =>
-              selectGroupsForSelectedElements(
-                {
-                  ...prevState,
-                  selectedElementIds: {
-                    [pointerDownState.hit.element!.id]: true,
-                  },
-                },
-                this.app.scene.getNonDeletedElements(),
-                prevState,
-                this.app,
-              ),
-            );
-          } else {
-            shouldReuseSelection = false;
-          }
-        }
+        const isShiftSelection = event.shiftKey;
+        const ctrlHitElement =
+          !isShiftSelection && pointerDownState.withCmdOrCtrl
+            ? pointerDownState.hit.element
+            : null;
+        const activeEditingGroupId = isShiftSelection
+          ? this.app.state.editingGroupId
+          : ctrlHitElement
+          ? this.prePointerDownEditingGroupId &&
+            isElementInGroup(ctrlHitElement, this.prePointerDownEditingGroupId)
+            ? this.prePointerDownEditingGroupId
+            : null
+          : null;
         const elementsWithinSelection = this.app.state.selectionElement
           ? getElementsWithinSelection(
               elements,
@@ -1110,58 +1108,107 @@ export class AppSelectionTool {
               this.app.scene.getNonDeletedElementsMap(),
               false,
               this.app.state.boxSelectionMode,
+              activeEditingGroupId,
             )
           : [];
 
         this.app.setState((prevState) => {
-          const nextSelectedElementIds = {
-            ...(shouldReuseSelection && prevState.selectedElementIds),
-            ...elementsWithinSelection.reduce(
-              (acc: Record<ExcalidrawElement["id"], true>, element) => {
-                acc[element.id] = true;
-                return acc;
-              },
-              {},
-            ),
-          };
+          const nonDeletedElements = this.app.scene.getNonDeletedElements();
+          const nonDeletedElementsMap =
+            this.app.scene.getNonDeletedElementsMap();
 
-          if (pointerDownState.hit.element) {
-            // if using ctrl/cmd, select the hitElement only if we
-            // haven't box-selected anything else
-            if (!elementsWithinSelection.length) {
-              nextSelectedElementIds[pointerDownState.hit.element.id] = true;
-            } else {
-              delete nextSelectedElementIds[pointerDownState.hit.element.id];
+          let nextSelection;
+          if (ctrlHitElement) {
+            const ctrlTargets: NonDeletedExcalidrawElement[] = [];
+            for (const element of elementsWithinSelection) {
+              if (
+                element.id !== ctrlHitElement.id &&
+                (!activeEditingGroupId ||
+                  isElementInGroup(element, activeEditingGroupId))
+              ) {
+                const liveElement = nonDeletedElementsMap.get(element.id);
+                if (liveElement) {
+                  ctrlTargets.push(liveElement);
+                }
+              }
             }
+
+            if (ctrlTargets.length > 0) {
+              nextSelection = getSelectionStateForElements(
+                ctrlTargets,
+                nonDeletedElements,
+                {
+                  ...prevState,
+                  selectedGroupIds: {},
+                  editingGroupId: activeEditingGroupId,
+                },
+              );
+            } else {
+              const liveHitElement = nonDeletedElementsMap.get(
+                ctrlHitElement.id,
+              );
+              nextSelection = liveHitElement
+                ? getSelectionStateForElements(
+                    [liveHitElement],
+                    nonDeletedElements,
+                    prevState,
+                    true,
+                  )
+                : getSelectionStateForElements([], nonDeletedElements, {
+                    ...prevState,
+                    selectedGroupIds: {},
+                    editingGroupId: activeEditingGroupId,
+                  });
+            }
+          } else {
+            const baseState = isShiftSelection
+              ? prevState
+              : { ...prevState, selectedGroupIds: {}, editingGroupId: null };
+            const editingGroupId = baseState.editingGroupId;
+            const targetIds = new Set<ExcalidrawElement["id"]>();
+
+            if (isShiftSelection) {
+              for (const id of Object.keys(prevState.selectedElementIds)) {
+                if (prevState.selectedElementIds[id]) {
+                  targetIds.add(id);
+                }
+              }
+            }
+            for (const element of elementsWithinSelection) {
+              if (
+                !editingGroupId ||
+                isElementInGroup(element, editingGroupId)
+              ) {
+                targetIds.add(element.id);
+              }
+            }
+
+            const targetElements: NonDeletedExcalidrawElement[] = [];
+            for (const id of targetIds) {
+              const element = nonDeletedElementsMap.get(id);
+              if (element) {
+                targetElements.push(element);
+              }
+            }
+
+            nextSelection = getSelectionStateForElements(
+              targetElements,
+              nonDeletedElements,
+              baseState,
+            );
           }
 
-          prevState = !shouldReuseSelection
-            ? { ...prevState, selectedGroupIds: {}, editingGroupId: null }
-            : prevState;
+          const finalSelectedElements = getSelectedElements(
+            nonDeletedElements,
+            nextSelection,
+          );
 
           return {
-            ...selectGroupsForSelectedElements(
-              {
-                editingGroupId: prevState.editingGroupId,
-                selectedElementIds: nextSelectedElementIds,
-              },
-              this.app.scene.getNonDeletedElements(),
-              prevState,
-              this.app,
-            ),
-            // select linear element only when we haven't box-selected anything else
-            selectedLinearElement:
-              elementsWithinSelection.length === 1 &&
-              isLinearElement(elementsWithinSelection[0])
-                ? new LinearElementEditor(
-                    elementsWithinSelection[0],
-                    this.app.scene.getNonDeletedElementsMap(),
-                  )
-                : null,
+            ...nextSelection,
             showHyperlinkPopup:
-              elementsWithinSelection.length === 1 &&
-              (elementsWithinSelection[0].link ||
-                isEmbeddableElement(elementsWithinSelection[0]))
+              finalSelectedElements.length === 1 &&
+              (finalSelectedElements[0].link ||
+                isEmbeddableElement(finalSelectedElements[0]))
                 ? "info"
                 : false,
           };
@@ -1192,41 +1239,112 @@ export class AppSelectionTool {
     let nextElements = this.app.scene.getElementsMapIncludingDeleted();
 
     const updateGroupIdsAfterEditingGroup = (elements: ExcalidrawElement[]) => {
-      if (elements.length > 0) {
-        for (const element of elements) {
-          const index = element.groupIds.indexOf(appState.editingGroupId!);
+      const editingGroupId = appState.editingGroupId;
+      if (!editingGroupId || elements.length === 0) {
+        return;
+      }
 
+      const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
+      const affectedGroupIds = new Set<string>();
+
+      for (const element of elements) {
+        if (element.isDeleted) {
+          continue;
+        }
+        const index = element.groupIds.indexOf(editingGroupId);
+        if (index === -1) {
+          continue;
+        }
+
+        for (let i = index; i < element.groupIds.length; i++) {
+          affectedGroupIds.add(element.groupIds[i]);
+        }
+
+        const nextGroupIds = element.groupIds.slice(0, index);
+        this.app.scene.mutateElement(
+          element,
+          { groupIds: nextGroupIds },
+          { informMutation: false, isDragging: false },
+        );
+
+        const boundText = getBoundTextElement(element, nonDeletedElementsMap);
+        if (boundText && !boundText.isDeleted) {
           this.app.scene.mutateElement(
-            element,
-            {
-              groupIds: element.groupIds.slice(0, index),
-            },
+            boundText,
+            { groupIds: nextGroupIds.slice() },
             { informMutation: false, isDragging: false },
           );
         }
+      }
 
-        nextElements.forEach((element) => {
+      if (!affectedGroupIds.size) {
+        return;
+      }
+
+      const nonDeletedElements = this.app.scene.getNonDeletedElements();
+      const liveGroupMemberCounts = new Map<string, number>();
+      for (const element of nonDeletedElements) {
+        if (
+          isBoundToContainer(element) &&
+          nonDeletedElementsMap.has(element.containerId)
+        ) {
+          continue;
+        }
+        for (const groupId of element.groupIds) {
+          if (affectedGroupIds.has(groupId)) {
+            liveGroupMemberCounts.set(
+              groupId,
+              (liveGroupMemberCounts.get(groupId) ?? 0) + 1,
+            );
+          }
+        }
+      }
+
+      const singletonAffectedGroupIds = new Set<string>();
+      for (const groupId of affectedGroupIds) {
+        if ((liveGroupMemberCounts.get(groupId) ?? 0) < 2) {
+          singletonAffectedGroupIds.add(groupId);
+        }
+      }
+
+      if (singletonAffectedGroupIds.size > 0) {
+        for (const element of nonDeletedElements) {
           if (
-            element.groupIds.length &&
-            getElementsInGroup(
-              nextElements,
-              element.groupIds[element.groupIds.length - 1],
-            ).length < 2
+            !element.groupIds.length ||
+            (isBoundToContainer(element) &&
+              nonDeletedElementsMap.has(element.containerId))
           ) {
+            continue;
+          }
+          if (
+            !element.groupIds.some((gid) => singletonAffectedGroupIds.has(gid))
+          ) {
+            continue;
+          }
+
+          const nextGroupIds = element.groupIds.filter(
+            (gid) => !singletonAffectedGroupIds.has(gid),
+          );
+          this.app.scene.mutateElement(
+            element,
+            { groupIds: nextGroupIds },
+            { informMutation: false, isDragging: false },
+          );
+
+          const boundText = getBoundTextElement(element, nonDeletedElementsMap);
+          if (boundText && !boundText.isDeleted) {
             this.app.scene.mutateElement(
-              element,
-              {
-                groupIds: [],
-              },
+              boundText,
+              { groupIds: nextGroupIds.slice() },
               { informMutation: false, isDragging: false },
             );
           }
-        });
-
-        this.app.setState({
-          editingGroupId: null,
-        });
+        }
       }
+
+      this.app.setState({
+        editingGroupId: null,
+      });
     };
 
     if (topLayerFrame && !appState.selectedElementIds[topLayerFrame.id]) {
