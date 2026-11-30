@@ -2664,6 +2664,9 @@ class App extends React.Component<AppProps, AppState> {
           onPointerDown={(event) => this.handleCanvasPointerDown(event)}
           onContextMenu={this.handleCanvasContextMenu}
           onDoubleClick={() => {
+            if (this.state.viewModeEnabled || f.locked) {
+              return;
+            }
             this.setState({
               editingFrame: f.id,
             });
@@ -5061,11 +5064,28 @@ class App extends React.Component<AppProps, AppState> {
       if (this.state.editingFrame) {
         const sceneElement = this.scene.getElement(this.state.editingFrame);
         if (
+          this.state.viewModeEnabled ||
           !sceneElement ||
           sceneElement.isDeleted ||
-          !isFrameLikeElement(sceneElement)
+          !isFrameLikeElement(sceneElement) ||
+          sceneElement.locked
         ) {
           this.setState({ editingFrame: null });
+        }
+      }
+
+      if (this.state.croppingElementId) {
+        const sceneElement = this.scene.getElement(
+          this.state.croppingElementId,
+        );
+        if (
+          this.state.viewModeEnabled ||
+          !sceneElement ||
+          sceneElement.isDeleted ||
+          !isImageElement(sceneElement) ||
+          sceneElement.locked
+        ) {
+          this.setState({ croppingElementId: null, isCropping: false });
         }
       }
 
@@ -6629,17 +6649,24 @@ class App extends React.Component<AppProps, AppState> {
               }
             }
           } else if (
-            isTextElement(selectedElement) ||
-            isValidTextContainer(selectedElement)
+            !this.state.viewModeEnabled &&
+            !selectedElement.locked &&
+            (isTextElement(selectedElement) ||
+              isValidTextContainer(selectedElement))
           ) {
+            const elementsMap = this.scene.getNonDeletedElementsMap();
             let container;
             if (!isTextElement(selectedElement)) {
+              const boundText = getBoundTextElement(
+                selectedElement,
+                elementsMap,
+              );
+              if (boundText?.locked) {
+                return;
+              }
               container = selectedElement as ExcalidrawTextContainer;
             }
-            const midPoint = getContainerCenter(
-              selectedElement,
-              this.scene.getNonDeletedElementsMap(),
-            );
+            const midPoint = getContainerCenter(selectedElement, elementsMap);
             const sceneX = midPoint.x;
             const sceneY = midPoint.y;
             this.text.startTextEditing({
@@ -6649,7 +6676,11 @@ class App extends React.Component<AppProps, AppState> {
             });
             event.preventDefault();
             return;
-          } else if (isFrameLikeElement(selectedElement)) {
+          } else if (
+            !this.state.viewModeEnabled &&
+            !selectedElement.locked &&
+            isFrameLikeElement(selectedElement)
+          ) {
             this.setState({
               editingFrame: selectedElement.id,
             });
@@ -7400,6 +7431,9 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   private startImageCropping = (image: ExcalidrawImageElement) => {
+    if (this.state.viewModeEnabled || image.locked || image.isDeleted) {
+      return;
+    }
     this.store.scheduleCapture();
     this.setState({
       croppingElementId: image.id,
@@ -7582,6 +7616,9 @@ class App extends React.Component<AppProps, AppState> {
     }
 
     if (selectedElements.length === 1 && isImageElement(selectedElements[0])) {
+      if (this.state.viewModeEnabled || selectedElements[0].locked) {
+        return;
+      }
       if (
         !this.selectionTool.maybeUncropSides(
           selectedElements[0],
@@ -7639,6 +7676,14 @@ class App extends React.Component<AppProps, AppState> {
       // shouldn't edit/create text when inside line editor (often false positive)
 
       if (!this.state.selectedLinearElement?.isEditing) {
+        if (
+          selectedElements.length === 1 &&
+          isTextElement(selectedElements[0]) &&
+          selectedElements[0].locked
+        ) {
+          return;
+        }
+
         const container =
           // skip binding to container on dblclick when holding ctrl
           !event[KEYS.CTRL_OR_CMD] &&
@@ -7651,6 +7696,14 @@ class App extends React.Component<AppProps, AppState> {
             : this.text.getTextBindableContainerAtPosition(sceneX, sceneY));
 
         if (container) {
+          if (
+            getBoundTextElement(
+              container,
+              this.scene.getNonDeletedElementsMap(),
+            )?.locked
+          ) {
+            return;
+          }
           if (
             // with autoshape, any hit inside a bindable shape means "type in
             // this shape" — unlike selection mode, a transparent unfilled

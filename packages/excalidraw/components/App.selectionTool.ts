@@ -441,7 +441,7 @@ export class AppSelectionTool {
     event: MouseEvent | KeyboardEvent,
   ): boolean => {
     // to crop, we must already be in the cropping mode, where croppingElement has been set
-    if (!this.app.state.croppingElementId) {
+    if (!this.app.state.croppingElementId || this.app.state.viewModeEnabled) {
       return false;
     }
 
@@ -461,7 +461,8 @@ export class AppSelectionTool {
       transformHandleType &&
       transformHandleType !== "rotation" &&
       croppingElement &&
-      isImageElement(croppingElement)
+      isImageElement(croppingElement) &&
+      !croppingElement.locked
     ) {
       const croppingAtStateStart = pointerDownState.originalElements.get(
         croppingElement.id,
@@ -549,6 +550,9 @@ export class AppSelectionTool {
     sceneY: number,
     mirrored: boolean,
   ): boolean => {
+    if (this.app.state.viewModeEnabled || image.locked) {
+      return false;
+    }
     const handle =
       image.id === this.app.state.croppingElementId &&
       this.getTransformHandleAt(
@@ -880,7 +884,10 @@ export class AppSelectionTool {
           }
 
           // #region move crop region
-          if (this.app.state.croppingElementId) {
+          if (
+            this.app.state.croppingElementId &&
+            !this.app.state.viewModeEnabled
+          ) {
             const croppingElement = this.app.scene
               .getNonDeletedElementsMap()
               .get(this.app.state.croppingElementId);
@@ -888,6 +895,7 @@ export class AppSelectionTool {
             if (
               croppingElement &&
               isImageElement(croppingElement) &&
+              !croppingElement.locked &&
               croppingElement.crop !== null &&
               pointerDownState.hit.element === croppingElement
             ) {

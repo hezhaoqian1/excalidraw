@@ -458,17 +458,18 @@ export class AppText {
     const selectedElement = selectedElements[0]!;
 
     if (isTextElement(selectedElement)) {
-      return selectedElement;
+      return selectedElement.locked ? null : selectedElement;
     }
 
     if (!container) {
       return null;
     }
 
-    return getBoundTextElement(
+    const boundText = getBoundTextElement(
       selectedElement,
       this.app.scene.getNonDeletedElementsMap(),
     ) as NonDeleted<ExcalidrawTextElement> | null;
+    return boundText && !boundText.locked ? boundText : null;
   }
 
   public getSelectedTextEditingContainerAtPosition(

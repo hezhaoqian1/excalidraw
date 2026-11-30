@@ -7,12 +7,14 @@ import { Excalidraw, exportScene } from "@excalidraw/excalidraw";
 import {
   actionFlipHorizontal,
   actionFlipVertical,
+  actionToggleCropEditor,
 } from "@excalidraw/excalidraw/actions";
 
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { Keyboard, Pointer, UI } from "@excalidraw/excalidraw/tests/helpers/ui";
 import {
   act,
+  fireEvent,
   GlobalTestState,
   render,
   unmountComponent,
@@ -564,5 +566,197 @@ describe("Cropping and other features", async () => {
 
     const exportedSvgRatio = Number(svgWidth) / Number(svgHeight);
     expect(widthToHeightRatio).toBeCloseTo(exportedSvgRatio);
+  });
+
+  it("blocks cropping, uncropping, and Enter text/frame editing on locked elements and in viewMode (#85b)", () => {
+    const image = h.elements[0] as NonDeleted<ExcalidrawImageElement>;
+    const { naturalWidth, naturalHeight } =
+      generateRandomNaturalWidthAndHeight(image);
+
+    // 1. actionToggleCropEditor must NOT be allowed in viewMode
+    expect(actionToggleCropEditor.viewMode).toBeFalsy();
+    API.setAppState({ viewModeEnabled: true });
+    expect(
+      actionToggleCropEditor.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleCropEditor);
+    });
+    expect(h.state.croppingElementId).toBeNull();
+    mouse.doubleClickOn(image);
+    expect(h.state.croppingElementId).toBeNull();
+
+    // 2. Locked image cannot enter crop editor via action, Enter, or double-click, nor uncrop sides
+    API.setAppState({ viewModeEnabled: false });
+    act(() => {
+      h.app.setActiveTool({ type: "selection" });
+      h.app.selection.select(image);
+    });
+    mouse.doubleClickOn(image);
+    expect(h.state.croppingElementId).toBe(image.id);
+    UI.crop(image, "nw", naturalWidth, naturalHeight, [40, 20]);
+    Keyboard.keyDown(KEYS.ESCAPE);
+    expect(h.state.croppingElementId).toBeNull();
+
+    const cropBeforeLock = cloneJSON(image.crop!);
+    API.updateElement(image, { locked: true });
+    API.setAppState({ selectedElementIds: { [image.id]: true } });
+
+    expect(
+      actionToggleCropEditor.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleCropEditor);
+    });
+    expect(h.state.croppingElementId).toBeNull();
+    Keyboard.keyDown(KEYS.ENTER);
+    expect(h.state.croppingElementId).toBeNull();
+    mouse.doubleClickOn(image);
+    expect(h.state.croppingElementId).toBeNull();
+
+    // Even if croppingElementId is forcibly set, maybeUncropSides & componentDidUpdate clear/block it
+    API.setAppState({ croppingElementId: image.id });
+    expect(h.state.croppingElementId).toBeNull();
+    expect(h.scene.getNonDeletedElement(image.id)!.width).toBe(image.width);
+    compareCrops(
+      cropBeforeLock,
+      (h.scene.getNonDeletedElement(image.id) as ExcalidrawImageElement).crop!,
+    );
+
+    // 3. Enter key must NOT open text editor or frame rename on locked elements or in viewMode
+    const lockedRect = API.createElement({
+      type: "rectangle",
+      id: "s85b-locked-rect",
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 60,
+      locked: true,
+    });
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "s85b-locked-frame",
+      x: 150,
+      y: 10,
+      width: 120,
+      height: 80,
+      locked: true,
+    });
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "s85b-unlocked-frame",
+      x: 300,
+      y: 10,
+      width: 120,
+      height: 80,
+    });
+    API.setElements([lockedRect, lockedFrame, unlockedFrame]);
+
+    API.setAppState({ selectedElementIds: { [lockedRect.id]: true } });
+    Keyboard.keyPress(KEYS.ENTER);
+    expect(h.state.editingTextElement).toBeNull();
+
+    API.setAppState({ selectedElementIds: { [lockedFrame.id]: true } });
+    Keyboard.keyPress(KEYS.ENTER);
+    expect(h.state.editingFrame).toBeNull();
+
+    API.setAppState({
+      viewModeEnabled: true,
+      selectedElementIds: { [unlockedFrame.id]: true },
+    });
+    Keyboard.keyPress(KEYS.ENTER);
+    expect(h.state.editingFrame).toBeNull();
+  });
+
+  it("blocks frame-title dblclick rename on locked frame, clears editingFrame on lock, and blocks dblclick on locked text or locked boundText (red-team #85b)", () => {
+    // Blocker 1: double-clicking frame title on a locked frame must NOT enter editingFrame
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "rt85b-locked-frame",
+      x: 40,
+      y: 40,
+      width: 160,
+      height: 120,
+      locked: true,
+    });
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "rt85b-unlocked-frame",
+      x: 240,
+      y: 40,
+      width: 160,
+      height: 120,
+    });
+    API.setAppState({ width: 1000, height: 1000 });
+    API.setElements([lockedFrame, unlockedFrame]);
+    API.updateElement(lockedFrame, { name: "Locked Frame" });
+    API.updateElement(unlockedFrame, { name: "Unlocked Frame" });
+
+    const frameTitles =
+      GlobalTestState.renderResult.container.querySelectorAll(".frame-name");
+    const lockedTitle = Array.from(frameTitles).find((el) =>
+      el.textContent?.includes("Locked Frame"),
+    );
+    expect(lockedTitle).toBeDefined();
+    fireEvent.doubleClick(lockedTitle!);
+    expect(h.state.editingFrame).toBeNull();
+
+    // Locking an actively edited frame clears editingFrame via componentDidUpdate
+    API.setAppState({ editingFrame: unlockedFrame.id });
+    expect(h.state.editingFrame).toBe(unlockedFrame.id);
+    API.updateElement(unlockedFrame, { locked: true });
+    expect(h.state.editingFrame).toBeNull();
+
+    // Blocker 2a: double-clicking a selected locked freestanding text does NOT open TextWysiwyg
+    const lockedText = API.createElement({
+      type: "text",
+      id: "rt85b-locked-text",
+      x: 50,
+      y: 220,
+      width: 80,
+      height: 25,
+      text: "Immutable",
+      locked: true,
+    });
+    // Blocker 2b: unlocked container with a locked boundText does NOT open TextWysiwyg
+    const unlockedBox = API.createElement({
+      type: "rectangle",
+      id: "rt85b-unlocked-box",
+      x: 200,
+      y: 220,
+      width: 120,
+      height: 80,
+      boundElements: [{ type: "text", id: "rt85b-locked-bound-text" }],
+    });
+    const lockedBoundText = API.createElement({
+      type: "text",
+      id: "rt85b-locked-bound-text",
+      x: 220,
+      y: 245,
+      width: 80,
+      height: 25,
+      text: "Locked Label",
+      containerId: unlockedBox.id,
+      locked: true,
+    });
+    API.setElements([lockedText, unlockedBox, lockedBoundText]);
+
+    API.setAppState({ selectedElementIds: { [lockedText.id]: true } });
+    mouse.doubleClickOn(lockedText);
+    expect(h.state.editingTextElement).toBeNull();
+
+    API.setAppState({ selectedElementIds: { [unlockedBox.id]: true } });
+    mouse.doubleClickOn(unlockedBox);
+    expect(h.state.editingTextElement).toBeNull();
   });
 });
