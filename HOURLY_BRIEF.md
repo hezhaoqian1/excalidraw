@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 08:25 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · `#62` `ea24f1e` Landed — Wave 2 `#57`–`#62` 100% Complete!)**
+> Updated: `2026-11-30 08:45 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Post-Wave-2 `163/163` + `:16573` Byte-Exact Verified!)**
 
 ---
 
@@ -91,18 +91,18 @@
 | `22cbe21` | Recorded `#61` (`159dd78`) linear point deletion & unbinding fix in `HOURLY_BRIEF.md` | Local |
 | `ea24f1e` (`#62` **`[P1]` Groups & Frames Z-Order — Contiguous Populated-Frame Grouping, Immutable Cross-Frame Unframing & Straddle-Free Unframed Insertion**) | Upgraded `actionGroup.tsx` to replace in-place `removeElementsFromFrame` mutation with immutable `unframeElementIds` + `newElementWith(..., { groupIds, frameId: null })` (covering bound text), move every grouped populated frame's children (shallow-cloned before `syncMovedIndices` so input `elements` stay unmutated) atomically right before their frame (`[...children, frame]`), and advance `insertionIndex` for unframed groups past any live straddling frame range (skipping `isDeleted` tombstones), any unframed `lastElementSourceFrameId` still above `insertionIndex`, and any live adjacent `[container, boundText]` pair (while keeping same-frame sibling groups inside their frame); synced `selectGroup` against `reorderedElements`; added 3 TDD red-then-green regression tests (3 populated-frame layouts, 4 cross-frame/same-frame layouts, deleted-tombstone range isolation) in `frame.test.tsx` (`48/48`) | Local (2/2 TDD RED confirmed before fix -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`234/234` PASS** incl. `frame.test.tsx` `48/48`, `zindex.test.tsx` `23/23`, `groups.test.ts` `3/3`, `align.test.tsx` `53/53`, `history.test.tsx` `70/70`, `stickyNotes.test.tsx` `37/37`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (82 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (83 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_56` `76a0416` vs `after_p1_final` `b1643b1`)
+## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_62` `3fb3e0e` vs `after_56` `76a0416` vs `after_p1_final` `b1643b1`)
 
-- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#56`)**: **`163/163` test files PASS**, **`2,917/2,917` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+38` new regression tests since `#43`).
-- **Live `:16573` Verification (`after_56_t1` @ `76a0416`)**:
-  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#56`; `2,000` elements).
-  - **Errors & LongTasks**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0` LongTasks** across all 3 phases; `PORT_16573_OPEN=False`.
-  - **Frame Timing (`after_56_t1`)**: Phase 1 `p50 16.63 ms` (`rAF p95 16.8 ms`), Phase 2 `p50 17.19 ms` (`rAF max 16.8 ms`, `0` frames > 33ms), Phase 3 `p50 17.37 ms` (`rAF p50 16.7 ms`, `0` frames > 50ms).
-  - **Visual Check**: `verify_16573_large_canvas_after_56_t1.png` inspected — pixel-clean, 0 visual regressions.
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#62`, with 2 load-timeout files re-verified at `--maxWorkers=1`)**: **`163/163` test files PASS**, **`2,935/2,935` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+18` new Wave 2 regression tests since `#56`, `+56` since `#43`).
+- **Live `:16573` Verification (`after_62_t1` @ `3fb3e0e`)**:
+  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#62`; `2,000` elements).
+  - **Errors, LongTasks & Dropped Frames**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0 / 0 / 0` LongTasks**, **`0 / 0 / 0` frames > 33ms / > 50ms** across ALL 3 phases (60fps locked!); `PORT_16573_OPEN=False`.
+  - **Frame Timing (`after_62_t1`)**: Phase 1 `p50 16.32 ms` (`rAF p95 16.8 ms`, `rAF max 31.03 ms`), Phase 2 `p50 16.96 ms` (`rAF p95 16.8 ms`, `rAF max 16.9 ms`), Phase 3 `p50 16.38 ms` (`rAF p95 16.8 ms`, `rAF max 16.8 ms`).
+  - **Visual Check**: `verify_16573_large_canvas_after_62_t1.png` inspected — pixel-clean, 0 visual regressions.
 - *(Previous baseline comparison table retained below from `after_p1_final` `b1643b1` vs `after_shot6f` `6b2e322` vs `after_shot6e`.)*
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
@@ -144,10 +144,13 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Wave 2 `#57`–`#62` 100% CLOSED -> Final Regression Sweep & Wave 3 Audit)
+## 3. Next Single-Shot Priorities (Wave 3 Adversarial Hunt post-`#62` by `d1c64878`, 1 Atomic Commit Each)
 
-*(Read-only retrospective commit audit (`#39`–`#47`) + Multiplayer `C1–C6` (`#44`, `#45`, `#49`, `#54`–`#57`) + Bound Arrows (`#50`–`#52`, `#59`, `#60`, `#61`) + Undo/Redo (`#46`, `#48`, `#53`, `#58`) + Groups/Frames (`#62`): **ALL CLOSED**. Export / `restore.ts` verified CLEAN of `[P0]/[P1]` drift.)*
+*(Wave 1 `#39`–`#56` + Wave 2 `#57`–`#62`: **ALL CLOSED** and verified by `163/163` (`2,935/2,935`) + `:16573` byte-exact SHA-256 `6c1d7f13...` + `0/0/0` LongTasks & `0/0/0` frames > 33ms. Collab / Sync / Storage / History / Delta & Export / `restore.ts` verified **CLEAN**.)*
 
-1. **Post-Wave-2 Full Monorepo Regression Sweep** (`--minWorkers=1 --maxWorkers=2`) + **Live `:16573` Byte-Exact Export & Visual Check** (`SHA-256 = 6c1d7f13...`, `0` errors, `0` LongTasks, `PORT_16573_OPEN=False`).
-2. **Wave 3 Read-Only Adversarial Hunt** by `d1c64878` @ post-`#62` `HEAD`.
-3. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **`#63` `[P1]` Paste Styles (`actionStyles.ts:actionPasteStyles`)**: Preserve grown non-sticky container dimensions (stop discarding `redrawTextBoundingBox` growth onto stale `selectedElements`), pass `changedElements` + `updatedArrowIds` to `updateBoundElements` for all resized bindables (sticky notes, grown containers, freestanding text), and sync/re-route co-selected bound/elbow arrows against final `nextElements` bounds.
+2. **`#64` `[P1]` Typography Actions (`actionProperties.tsx`, `actionTextAutoResize.ts`)**: Pass updated `changedElements` + `updatedArrowIds` in `changeFontSize` (including grown non-sticky containers & active `editingTextElement`), cache `editingTextElement`'s container + re-route bound arrows on sync/async/`resetAll` in `actionChangeFontFamily`, and pass batch `changedElements` + `updatedArrowIds` in `actionTextAutoResize`.
+3. **`#65` `[P1]` Bound Text Actions (`actionBoundText.tsx`)**: Sync `frameId`/`groupIds`, transfer/unbind freestanding text's bound arrows & update grown container's bound arrows in `bindTextToContainer`; update bound arrows on non-sticky height restore in `unbindTextFromContainer` and on container wrap in `wrapTextsInContainers`.
+4. **`#66` `[P1]` Alt-Drag Duplicate (`App.duplicate.ts:duplicateDraggedSelection`)**: Pass `duplicatedElements` (not originals!) to `maybeCacheSnapData`, restore full arrow geometry/bindings on mid-drag Alt reset, and deduplicate `updateBoundElements` with `updatedArrowIds` on live post-reset elements.
+5. **`#67` `[P1]` Remaining Frame Contiguity (`actionFrame.ts:wrapInFrame`, `App.clipboard.ts:replaceTextElements`)**: Prevent `wrapInFrame` on a subset of an outer frame's children from wedging the new frame inside the outer frame's span, and route unframed (`frameId: null`) split/merged clipboard text out of `first.frameId`'s contiguous block (`element.frameId === first.frameId`).
+6. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
