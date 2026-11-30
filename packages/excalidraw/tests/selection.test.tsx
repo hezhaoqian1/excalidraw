@@ -2029,6 +2029,135 @@ describe("deselecting", () => {
     expect(h.state.editingGroupId).toBeNull();
     expect(h.state.selectedGroupIds).toEqual({});
   });
+
+  it("ignores Escape during active drag, resize, marquee, lasso, eraser, and crop gestures (#83)", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "esc83-frame",
+      x: 240,
+      y: 40,
+      width: 240,
+      height: 200,
+    });
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "esc83-rect",
+      x: 40,
+      y: 80,
+      width: 80,
+      height: 60,
+      backgroundColor: "#a5d8ff",
+      fillStyle: "solid",
+    });
+    API.setElements([frame, rect]);
+    API.setSelectedElements([rect]);
+
+    // 1. Mid-drag into Frame: Escape must NOT wipe selection or strand element outside Frame
+    mouse.downAt(80, 110);
+    mouse.moveTo(140, 110);
+    expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.selectedElementIds).toEqual({ [rect.id]: true });
+    expect(h.state.selectedElementsAreBeingDragged).toBe(true);
+    mouse.moveTo(360, 140);
+    mouse.upAt(360, 140);
+    expect(API.getElement(rect).frameId).toBe(frame.id);
+    expect(h.state.selectedElementIds).toEqual({ [rect.id]: true });
+
+    // After pointerup (idle), Escape cleanly deselects
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.selectedElementIds).toEqual({});
+
+    // 2. Mid-resize: Escape must NOT wipe selection while resizing
+    API.setSelectedElements([rect]);
+    const liveRect = API.getElement(rect);
+    const seX = liveRect.x + liveRect.width + 6;
+    const seY = liveRect.y + liveRect.height + 6;
+    mouse.downAt(seX, seY);
+    mouse.moveTo(seX + 40, seY + 30);
+    expect(h.state.isResizing).toBe(true);
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.selectedElementIds).toEqual({ [rect.id]: true });
+    expect(h.state.isResizing).toBe(true);
+    mouse.upAt(seX + 40, seY + 30);
+    expect(h.state.isResizing).toBe(false);
+
+    // 3. Mid-marquee box-select: Escape must NOT tear selectionElement mid-drag
+    API.setSelectedElements([]);
+    mouse.downAt(20, 20);
+    mouse.move(-1000, -1000);
+    mouse.moveTo(520, 280);
+    expect(h.state.selectionElement).not.toBeNull();
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.selectionElement).not.toBeNull();
+    mouse.upAt(520, 280);
+    expect(h.state.selectionElement).toBeNull();
+
+    // 4. Mid-lasso & mid-eraser trails: Escape must NOT switch tool while stroke is active
+    act(() => {
+      h.app.setActiveTool({ type: "lasso" });
+      h.app.lassoTrail.startPath(10, 10);
+    });
+    expect(h.app.lassoTrail.hasCurrentTrail).toBe(true);
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.activeTool.type).toBe("lasso");
+    act(() => {
+      h.app.lassoTrail.endPath();
+    });
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.activeTool.type).toBe("selection");
+
+    act(() => {
+      h.app.setActiveTool({ type: "eraser" });
+      h.app.eraserTrail.startPath(10, 10);
+    });
+    expect(h.app.eraserTrail.hasCurrentTrail).toBe(true);
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.activeTool.type).toBe("eraser");
+    act(() => {
+      h.app.eraserTrail.endPath();
+    });
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.activeTool.type).toBe("selection");
+
+    // 5. Mid-crop handle drag: Escape must NOT exit cropping while isCropping === true
+    const img = API.createElement({
+      type: "image",
+      id: "esc83-img",
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 100,
+    });
+    API.setElements([img]);
+    API.setSelectedElements([img]);
+    API.setAppState({ croppingElementId: img.id, isCropping: true });
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.croppingElementId).toBe(img.id);
+    // Once idle (isCropping === false), Escape cleanly finishes image cropping
+    API.setAppState({ isCropping: false });
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.croppingElementId).toBeNull();
+
+    // 6. Unwinding a singleton editingGroupId containing a lone arrow attaches LinearElementEditor
+    const arrow = API.createElement({
+      type: "arrow",
+      id: "esc83-arrow",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      groupIds: ["esc83-singleton"],
+    });
+    API.setElements([arrow]);
+    API.setSelectedElements([arrow], "esc83-singleton");
+    expect(h.state.editingGroupId).toBe("esc83-singleton");
+    Keyboard.keyPress(KEYS.ESCAPE);
+    expect(h.state.editingGroupId).toBeNull();
+    expect(h.state.selectedElementIds).toEqual({ [arrow.id]: true });
+    expect(h.state.selectedLinearElement?.elementId).toBe(arrow.id);
+  });
 });
 
 describe("actionSelectAll (#76)", () => {

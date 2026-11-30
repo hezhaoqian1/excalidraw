@@ -6246,7 +6246,9 @@ class App extends React.Component<AppProps, AppState> {
           (event.key === KEYS.ESCAPE || event.key === KEYS.ENTER) &&
           this.state.croppingElementId
         ) {
-          this.finishImageCropping();
+          if (!this.state.isCropping) {
+            this.finishImageCropping();
+          }
           return;
         }
 

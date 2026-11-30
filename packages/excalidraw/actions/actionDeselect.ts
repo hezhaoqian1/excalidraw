@@ -6,11 +6,14 @@ import {
 import { CaptureUpdateAction } from "@excalidraw/element";
 import { KEYS, isWritableElement, updateActiveTool } from "@excalidraw/common";
 
-import type { GroupId } from "@excalidraw/element/types";
+import type {
+  GroupId,
+  NonDeletedExcalidrawElement,
+} from "@excalidraw/element/types";
 
 import { TOGGLE_TOOLS } from "../components/Tools";
 
-import { selectGroupsForSelectedElements } from "../components/App.selection";
+import { getSelectionStateForElements } from "../components/App.selection";
 
 import { register } from "./register";
 
@@ -72,36 +75,44 @@ export const actionDeselect = register({
 
     if (appState.editingGroupId) {
       const nonDeletedElements = app.scene.getNonDeletedElements();
-      const selectedElementIds =
-        Object.keys(appState.selectedElementIds).length > 0
-          ? appState.selectedElementIds
-          : getElementsInGroup(
-              nonDeletedElements,
-              appState.editingGroupId,
-            ).reduce((acc, element) => {
-              acc[element.id] = true;
-              return acc;
-            }, {} as Record<string, true>);
+      const nonDeletedElementsMap = app.scene.getNonDeletedElementsMap();
+      const hasSelectedElementIds = Object.keys(
+        appState.selectedElementIds,
+      ).some((id) => appState.selectedElementIds[id]);
+      const selectedElementIds = hasSelectedElementIds
+        ? appState.selectedElementIds
+        : getElementsInGroup(
+            nonDeletedElements,
+            appState.editingGroupId,
+          ).reduce((acc, element) => {
+            acc[element.id] = true;
+            return acc;
+          }, {} as Record<string, true>);
+      const targetElements: NonDeletedExcalidrawElement[] = [];
+      for (const id of Object.keys(selectedElementIds)) {
+        if (!selectedElementIds[id]) {
+          continue;
+        }
+        const element = nonDeletedElementsMap.get(id);
+        if (element) {
+          targetElements.push(element);
+        }
+      }
+      const parentEditingGroupId = getParentEditingGroupId(
+        appState,
+        app,
+        selectedElementIds,
+      );
 
       return {
         appState: {
           ...appState,
-          ...selectGroupsForSelectedElements(
-            {
-              editingGroupId: getParentEditingGroupId(
-                appState,
-                app,
-                selectedElementIds,
-              ),
-              selectedElementIds,
-            },
-            nonDeletedElements,
-            appState,
-            app,
-          ),
+          ...getSelectionStateForElements(targetElements, nonDeletedElements, {
+            ...appState,
+            editingGroupId: parentEditingGroupId,
+          }),
           activeEmbeddable: null,
           activeTool,
-          selectedLinearElement: null,
           selectionElement: null,
           showHyperlinkPopup: false,
           suggestedBinding: null,
@@ -139,8 +150,23 @@ export const actionDeselect = register({
 
     return (
       !appState.newElement &&
+      !appState.selectionElement &&
+      !appState.selectedElementsAreBeingDragged &&
+      !appState.resizingElement &&
+      !appState.isResizing &&
+      !appState.isRotating &&
+      !appState.isCropping &&
+      !appState.editingTextElement &&
+      !appState.editingFrame &&
       appState.multiElement === null &&
       !appState.selectedLinearElement?.isEditing &&
+      !appState.selectedLinearElement?.isDragging &&
+      !appState.selectedLinearElement?.draggedFocusPointBinding &&
+      !app.lassoTrail?.hasCurrentTrail &&
+      !app.eraserTrail?.hasCurrentTrail &&
+      !app.isScrubbingStatsInput?.() &&
+      !app.flowchart?.isCreatingChart &&
+      !app.drawShape?.hasPendingGesture?.() &&
       (appState.activeEmbeddable !== null ||
         appState.activeTool.type !== app.state.preferredSelectionTool.type ||
         !!appState.editingGroupId ||

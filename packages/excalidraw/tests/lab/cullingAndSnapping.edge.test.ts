@@ -73,6 +73,7 @@ import {
 } from "../../../../excalidraw-app/app_constants";
 import { LocalData } from "../../../../excalidraw-app/data/LocalData";
 import { Excalidraw } from "../../index";
+import { actionDeselect } from "../../actions/actionDeselect";
 import {
   distributeHorizontally,
   distributeVertically,
@@ -5444,7 +5445,8 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(observedFrames).toEqual([frame.id, null]);
         mouse.upAt(140, 220);
 
-        // Case C: Escape (actionDeselect) mid-drag clears directFrameToHighlight and canvas highlight
+        // Case C: Escape mid-drag is safely ignored (#83), while programmatic actionDeselect
+        // still flushes directFrameToHighlight and canvas highlight
         const draggedC = { ...dragged, x: 60, y: 160, frameId: null };
         API.setElements([frame, draggedC]);
         API.setSelectedElements([draggedC]);
@@ -5454,6 +5456,13 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         mouse.moveTo(400, 220);
         expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
         Keyboard.keyPress("Escape");
+        expect(h.app.api.getAppState().frameToHighlight?.id).toBe(frame.id);
+        expect(h.app.api.getAppState().selectedElementIds).toEqual({
+          [draggedC.id]: true,
+        });
+        act(() => {
+          h.app.actionManager.executeAction(actionDeselect);
+        });
         expect(h.app.api.getAppState().frameToHighlight).toBeNull();
         expect(observedFrames).toEqual([frame.id, null]);
         expect(
