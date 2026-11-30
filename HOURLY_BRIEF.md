@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 00:34 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 6 `#77`–`#81` 100% LANDED, Post-Wave-6 full regression & audit running)**
+> Updated: `2026-12-01 01:50 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 6 `#77`–`#81` 100% LANDED, FULL-TESTED & AUDITED CLEAN + Live `:16573` Hands-On Feel Playtest Completed, Wave 7 queued)**
 
 ---
 
@@ -135,20 +135,34 @@
 | `b9f4c62` | Recorded `#80` (`0985356`) `AppWrap` fix in `HOURLY_BRIEF.md` | Local |
 | `fc0ea4d` (`#81` **`[P1]` Box & Lasso Selection Unification, `editingGroupId` Scoping & `updateGroupIdsAfterEditingGroup` Hardening — `bounds.ts`, `selection.ts`, `App.selectionTool.ts`, `lasso/index.ts`, `lasso/utils.ts`**) | Delegated `AppSelectionTool.handleBoxSelectionOnPointerMove` and `LassoTrail.selectElementsFromIds` through `getSelectionStateForElements` (eliminating mid-drag/post-drag multi-select & grouped `LinearElementEditor` leaks, Shift+box-select / Shift+lasso stale `showHyperlinkPopup`, Shift+box-select & grouped-frame frame+child co-selection, stale `editingGroupId` on fresh lasso, and lone labeled / singleton-group arrow `LinearElementEditor` misses); added `getEffectiveSelectionGroupId` and `editingGroupId` scoping to `elementsOverlappingBBox`, `getElementsWithinSelection`, `getLassoSelectedElementIds`, `excludeIncompleteGroups` (with tombstone guard), `LassoTrail`, and `AppSelectionTool` so Shift+box-select, Shift+lasso, and Ctrl+box-select inside an edited group evaluate nested subgroups at editing depth without pulling outside elements in or dropping edited-group members; captured `prePointerDownEditingGroupId` and separated `isShiftSelection` / `ctrlHitElement` / plain box-select (closing `c1bb5ec7` Round 1 Blocker #1 grouped-background & nested-subgroup Ctrl+box-select traps without group-partner leaks); hardened `updateGroupIdsAfterEditingGroup` (`index === -1` guard, live bound-text `groupIds` sync on moved elements & collapsed singletons, live non-bound-text counts scoped strictly to `affectedGroupIds`, nested group preservation, tombstone/unrelated-group immutability); added TDD red-then-green suites in `selection.test.tsx` (`74/74`), `lasso.test.tsx` (`19/19`), and `frame.test.tsx` (`50/50`) | Local (all RED -> GREEN confirmed incl. Blocker #1 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`216/216` PASS** incl. `selection.test.tsx` `74/74`, `lasso.test.tsx` `19/19`, `frame.test.tsx` `50/50`, `groups.test.ts` `3/3`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (130 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (131 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_76` `13b8246` vs `after_71` `6bbd12f` vs `after_67` `7d95fcd`)
+## 2. Live `:16573` Large-Canvas, Full Monorepo Sweep (`after_81` `bd96a20`) & Hands-On Feel Playtest
 
-- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#76`, 1st-pass clean with 0 load timeouts)**: **`163/163` test files PASS**, **`2,986/2,986` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+16` new Wave 5 regression tests since `#71`, `+27` since `#67`, `+51` since `#62`, `+107` since `#43`).
-- **Read-Only Retrospective Quality Audit (`#72`–`#76` by `d1c64878`)**: **ALL 5/5 commits (`fdb0d1e`, `89e9c1b`, `56a7e83`, `ece7b2e`, `d1f7ca7`) verified CLEAN** across Undo/Redo, Bound Arrows, Export/Serialization, and Drag Frame Drops (**16/16 consecutive commits across Waves 3–5 CLEAN**, `0` `[P0]`/`[P1]` regressions).
-- **Live `:16573` Verification (`after_76_t1` @ `13b8246`)**:
-  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#76`; `2,000` elements).
-  - **Errors, LongTasks & Dropped Frames**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0 / 0 / 0` LongTasks**, **`0 / 0 / 0` frames > 33ms / > 50ms / > 100ms**; `PORT_16573_OPEN=False`.
-  - **Frame Timing (`after_76_t1`)**: Phase 1 `p50 9.63 ms` (`p95 14.13 ms`, `rAF p50 8.3 ms`, `rAF max 16.6 ms`), Phase 2 `p50 9.00 ms` (`p95 13.66 ms`, `rAF p50 8.3 ms`, `rAF max 16.7 ms`), Phase 3 `p50 11.10 ms` (`p95 14.86 ms`, `rAF p50 8.3 ms`, `rAF max 14.9 ms`).
-  - **Visual Check**: `verify_16573_large_canvas_after_76_t1.png` visually inspected — pixel-clean, 0 visual regressions.
-- *(Previous `after_71` `6bbd12f` sweep: `163/163` / `2,970/2,970` PASS, `4/4` Wave 4 CLEAN, byte-exact SHA-256 `6c1d7f13...`, `0/0/0` LongTasks & `0/0/0` >33ms. Earlier baseline comparison table retained below.)*
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#81`, with `history.test.tsx` solo-confirmed `70/70` after 1 worker-contention image `waitFor` timeout)**: **`164/164` test files PASS**, **`3,017/3,017` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+31` new Wave 6 regression tests since `#76`, `+138` since `#43`).
+- **Read-Only Retrospective Quality Audit (`#77`–`#81` by `d1c64878`)**: **ALL 5/5 commits (`f5556b8`, `3a51a5f`, `f6d4bc0`, `0985356`, `fc0ea4d`) verified CLEAN** across Undo/Redo, Bound Arrows/Labels/Frames, Export/Serialization, and Drag/Selection Performance (**21/21 consecutive commits across Waves 3–6 CLEAN**, `0` `[P0]`/`[P1]` regressions).
+- **Live `:16573` Standard 2,000-Element Verification (`after_81_t1` @ `bd96a20`)**:
+  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#81`; `2,000` elements).
+  - **Errors, LongTasks & Dropped Frames**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0 / 0 / 0` LongTasks**, **`0 / 0 / 0` frames > 50ms / > 100ms** (`1 / 0 / 0` frames > 33ms); `PORT_16573_OPEN=False`.
+  - **Frame Timing (`after_81_t1`)**: Phase 1 `p50 12.32 ms` (`p95 46.91 ms`, `rAF p50 8.3 ms`, `rAF max 50.0 ms`), Phase 2 `p50 11.43 ms` (`p95 26.56 ms`, `rAF p50 8.3 ms`, `rAF max 16.7 ms`), Phase 3 `p50 13.61 ms` (`p95 24.72 ms`, `rAF p50 8.3 ms`, `rAF max 25.1 ms`).
+  - **Visual Check**: `verify_16573_large_canvas_after_81_t1.png` visually inspected — pixel-clean, 0 visual regressions.
+
+### Live `:16573` Hands-On Interactive Playtest ("实机拖画手感测试", 2 Passes across 12 Real-User Gestures)
+- **Overall Feel & Smoothness**:
+  - Real Chromium drawing (shapes/freedraw/bound arrows + labels), populated Frame dragging (`.frame-name` lockstep exact), `Ctrl+Wheel` zoom (`0.48x–1.69x`) + `Space+Drag` pan (cursor `grab -> auto/crosshair` recovers cleanly), multi-selection flip-through-zero resize & `Shift` 15° snap rotation (`75°`), Dark Mode (`Alt+Shift+D`), and rapid Undo/Redo all ran at **`rAF p50 = 8.3 ms`, `rAF max = 8.4–8.5 ms`, `0` frames > 33ms, `0` LongTasks, `0` console/page errors**.
+  - **Wave 6 live-verified clean**: `#81` `editingGroupId` scoping held cleanly across `Shift+Box-Select`, `Ctrl+Box-Select` over grouped solid backgrounds, AND live mid-drag **`Shift+Alt` Box -> Lasso -> Box morph** (zero outside elements pulled in); `#79` Bucket Fill inside Frame bounded by a locked overlapping rect stayed cleanly in Frame z-order (`groupIds: []`); `#77` Eraser drag + `Alt` mid-drag restore + locked immunity + mid-drag `V` tool switch left zero ghost opacity/trails; `#76` `Ctrl+A` excluded frame children; `#75` `Ctrl+Shift+Arrow` did not nudge frames; `#68` `Shift+H` flipped bound labeled arrows without detaching.
+- **Concrete Real-Feel Findings Uncovered in Live Playtest (Not Covered by Existing Tests)**:
+  1. **`[P1]` NEW FEEL BUG — `Escape` (`actionDeselect.ts:140-149`) Fires Mid-Drag / Mid-Resize / Mid-Rotate & Cannot Cancel Active Empty Marquee/Draw**:
+     - `actionDeselect.keyTest` checks `!appState.newElement` and `!appState.selectedLinearElement?.isEditing`, but omits `!appState.selectedElementsAreBeingDragged`, `!appState.isResizing`, `!appState.isRotating`, and `!appState.isCropping`. Tapping `Esc` while dragging a shape wipes `selectedElementIds: []` mid-flight and leaves the element stranded halfway (`(250,250) -> (370,310)` instead of ignoring or reverting); conversely, `Esc` while dragging an empty marquee (`selectionElement !== null` with 0 selected) or half-drawing a new shape does not cancel it.
+  2. **`[P2]` LIVE LAYOUT FEEL QUIRK — Left Floating Properties Panel Steals Double-Clicks at `x < 216px`**:
+     - When nothing is selected (panel hidden) and a shape/group lies under the floating left Properties Panel zone (`x ≈ 16–216px`), Click #1 immediately pops open the panel right underneath the pointer so Click #2 lands on the panel instead of reaching the canvas (can misclick stroke/background controls instead of opening text editing or entering a group).
+  3. **Live-Confirmed Wave 7 High-Pain-Point Feel Bugs**:
+     - **Tall-Box Text Autoshrink Collapse (`W7-5`)**: Typing 12 lines inside a `200×200` rect (`200px -> 310px`) then `Ctrl+A` -> `"Hi"` violently collapsed the rect down to **`35px`** (destroying original height).
+     - **Double-Click Locked Rectangle (`W7-5`)**: Double-clicking a locked, deselected rectangle directly opened text editing inside it.
+     - **Double-Click Grouped Line (`W7-3`)**: Double-clicking a line inside a group entered `editingGroupId` with **`selectedLinearElement: null`** — point handles vanished visually, priming the `Enter` / "Edit line" `invariant("No selected linear element found")` crash.
+- *(Previous `after_76` `13b8246` sweep: `163/163` / `2,986/2,986` PASS, `5/5` Wave 5 CLEAN, byte-exact SHA-256 `6c1d7f13...`, `0/0/0` LongTasks & `0/0/0` >33ms. Earlier baseline comparison table retained below.)*
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
 | Phase | Metric | `after_shot6e` (`9392727`) | `after_shot6f` (`6b2e322`) | **`after_p1_final` (`b1643b1`, post `#39`–`#43`)** |
@@ -189,9 +203,14 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Post-Wave-6 Verification & Wave 7 Queue)
+## 3. Next Single-Shot Priorities (Wave 7 Adversarial Hunt post-`#81` by `d1c64878` + Live Playtest Feel Finding, Zero Render-Pipeline Touches)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, Wave 5 `#72`–`#76` ALL CLOSED & AUDITED CLEAN; Wave 6 `#77`–`#81` 100% LANDED.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, Wave 5 `#72`–`#76`, AND Wave 6 `#77`–`#81`: **ALL CLOSED & AUDITED CLEAN — 21/21 consecutive commits across Waves 3–6 CLEAN**.)*
 
-1. **Post-Wave-6 Full Verification (IN PROGRESS)**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`), `d1c64878` Wave 6 retrospective audit (`#77`–`#81`) + Wave 7 hunt, and live `:16573` byte-exact verification (`after_81_t1`).
-2. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **`#82` (`W7-1`, `[P0]`) Framed Arrow Labels (`frameId: null`) & Deleted Tombstones in `getSelectedElements` / `duplicateElements` (`selection.ts`, `duplicate.ts`)**: Preserve `frameId: null` bound labels of framed arrows across Copy/Cut/Duplicate/Alt-Drag/Library/Multi-Export, keep `[arrow_dup, label_dup]` adjacent, and stop cloning deleted tombstones.
+2. **`#83` (`W7-2`, `[P0]`) Stats Panel Hardening (`Stats/*`)**: Fix uncaught elbow-arrow scrub crash (detached-clone unbinding), 2-pass `MultiPosition`/Frame moves, dead multi-select inside `editingGroupId`, locked-element bypass, crop height ratio/`MIN_HEIGHT`, and `FontSize` `updateBoundElements`.
+3. **`#84` (`W7-3`, `[P0]`) `actionToggleLinearEditor` Crash, Stale `selectedLinearElement` & Locked/ViewMode Action Bypasses (`actionLinearEditor.tsx`, `actionFrame.ts`, `actionCropEditor.tsx`, `actionDeleteSelected.tsx`, `App.tsx`, `App.selectionTool.ts`)**: Eliminate `No selected linear element found` crash across 4 selection flows (live-confirmed on double-click grouped line), restore visual point handles, and close locked/ViewMode edit & crop bypasses.
+4. **`#85` (`W7-4`, `[P1]`) `actionUngroup` & `removeAllElementsFromFrame` Frame Hijack, Live Sibling/Tombstone Mutation & Lock Guard (`actionGroup.tsx`, `frame.ts`, `actionFrame.ts`)**.
+5. **`#86` (`W7-5`, `[P1]`) Text Authoring & Editing (`textWysiwyg.tsx`, `App.text.ts`, `App.tsx`)**: Fix `200px -> 35px` autoshrink collapse (live-confirmed), framed bound-text `frameId: null`, tiny-container bound-arrow detachment, and locked-container text/double-click bypass (live-confirmed).
+6. **`#87` (Live Playtest Feel Finding, `[P1]`) Mid-Gesture `Escape` Guard (`actionDeselect.ts`)**: Block `actionDeselect` from wiping selection mid-drag / mid-resize / mid-rotate / mid-crop, and keep empty-marquee `Esc` cancellation consistent.
+7. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
