@@ -1,14 +1,21 @@
-import { LinearElementEditor } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  LinearElementEditor,
+  updateElbowArrowPoints,
+} from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
 
+import type { LocalPoint } from "@excalidraw/math";
 import type {
   ExcalidrawArrowElement,
+  ExcalidrawElbowArrowElement,
+  ExcalidrawTextElement,
   NonDeleted,
 } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../index";
 import { API } from "../tests/helpers/api";
-import { render } from "../tests/test-utils";
+import { act, render } from "../tests/test-utils";
 
 import { actionFlipHorizontal, actionFlipVertical } from "./actionFlip";
 
@@ -384,5 +391,307 @@ describe("flipping arrowheads", () => {
     API.executeAction(actionFlipHorizontal);
     expect(API.getElement(arrow).startArrowhead).toBe("arrow");
     expect(API.getElement(arrow).endArrowhead).toBe(null);
+  });
+
+  it("flipping a labeled bound simple or elbow arrow reverses arrowheads without unbinding and supports clean Undo (#68)", () => {
+    // Part A: labeled bound simple arrow
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "fl-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ type: "arrow", id: "fl-simple" }],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "fl-r2",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [{ type: "arrow", id: "fl-simple" }],
+    });
+    const simpleArrow = API.createElement({
+      type: "arrow",
+      id: "fl-simple",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startArrowhead: "arrow",
+      endArrowhead: null,
+      startBinding: {
+        elementId: "fl-r1",
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: "fl-r2",
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      },
+      boundElements: [{ type: "text", id: "fl-simple-label" }],
+    });
+    const simpleLabel = API.createElement({
+      type: "text",
+      id: "fl-simple-label",
+      containerId: "fl-simple",
+      x: 180,
+      y: 28,
+      width: 40,
+      height: 25,
+      text: "HTTP",
+    });
+
+    API.updateScene({
+      elements: [r1, r2, simpleArrow, simpleLabel],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setSelectedElements([h.scene.getNonDeletedElement("fl-simple")!]);
+
+    API.executeAction(actionFlipHorizontal);
+
+    const afterSimple = h.scene.getNonDeletedElement(
+      "fl-simple",
+    ) as ExcalidrawArrowElement;
+    const afterR1 = h.scene.getNonDeletedElement("fl-r1")!;
+    const afterR2 = h.scene.getNonDeletedElement("fl-r2")!;
+    const afterLabel = h.scene.getNonDeletedElement(
+      "fl-simple-label",
+    ) as ExcalidrawTextElement;
+
+    expect(afterSimple.startArrowhead).toBeNull();
+    expect(afterSimple.endArrowhead).toBe("arrow");
+    expect(afterSimple.startBinding?.elementId).toBe("fl-r1");
+    expect(afterSimple.endBinding?.elementId).toBe("fl-r2");
+    expect(afterR1.boundElements).toEqual([{ type: "arrow", id: "fl-simple" }]);
+    expect(afterR2.boundElements).toEqual([{ type: "arrow", id: "fl-simple" }]);
+    expect(afterSimple.points).toEqual([
+      pointFrom<LocalPoint>(0, 0),
+      pointFrom<LocalPoint>(188, 0),
+    ]);
+    expect(afterLabel.containerId).toBe("fl-simple");
+
+    // Flip vertical also swaps arrowheads back cleanly
+    API.executeAction(actionFlipVertical);
+    const afterVertical = h.scene.getNonDeletedElement(
+      "fl-simple",
+    ) as ExcalidrawArrowElement;
+    expect(afterVertical.startArrowhead).toBe("arrow");
+    expect(afterVertical.endArrowhead).toBeNull();
+    expect(afterVertical.startBinding?.elementId).toBe("fl-r1");
+    expect(afterVertical.endBinding?.elementId).toBe("fl-r2");
+
+    // Part B: labeled bound elbow arrow + single-step Undo
+    const e1 = API.createElement({
+      type: "rectangle",
+      id: "fl-e1",
+      x: 0,
+      y: 200,
+      width: 100,
+      height: 80,
+      boundElements: [{ type: "arrow", id: "fl-elbow" }],
+    });
+    const e2 = API.createElement({
+      type: "rectangle",
+      id: "fl-e2",
+      x: 320,
+      y: 340,
+      width: 100,
+      height: 80,
+      boundElements: [{ type: "arrow", id: "fl-elbow" }],
+    });
+    const elbowArrow = API.createElement({
+      type: "arrow",
+      id: "fl-elbow",
+      elbowed: true,
+      x: 106,
+      y: 240,
+      width: 208,
+      height: 140,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(208, 140)],
+      startArrowhead: null,
+      endArrowhead: "arrow",
+      startBinding: {
+        elementId: "fl-e1",
+        fixedPoint: [1.06, 0.5001],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: "fl-e2",
+        fixedPoint: [-0.06, 0.5001],
+        mode: "orbit",
+      },
+      boundElements: [{ type: "text", id: "fl-elbow-label" }],
+    });
+    const elbowLabel = API.createElement({
+      type: "text",
+      id: "fl-elbow-label",
+      containerId: "fl-elbow",
+      x: 180,
+      y: 295,
+      width: 120,
+      height: 25,
+      text: "route label",
+    });
+
+    API.updateScene({
+      elements: [e1, e2, elbowArrow, elbowLabel],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    act(() => {
+      const liveElbow = h.scene.getNonDeletedElement(
+        "fl-elbow",
+      ) as ExcalidrawElbowArrowElement;
+      h.scene.mutateElement(
+        liveElbow,
+        updateElbowArrowPoints(liveElbow, h.scene.getNonDeletedElementsMap(), {
+          points: liveElbow.points,
+        }),
+      );
+    });
+    API.updateScene({
+      elements: h.scene.getElementsIncludingDeleted(),
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    API.setSelectedElements([h.scene.getNonDeletedElement("fl-elbow")!]);
+    API.executeAction(actionFlipHorizontal);
+
+    const afterElbow = h.scene.getNonDeletedElement(
+      "fl-elbow",
+    ) as ExcalidrawElbowArrowElement;
+    expect(afterElbow.startArrowhead).toBe("arrow");
+    expect(afterElbow.endArrowhead).toBeNull();
+    expect(afterElbow.startBinding?.elementId).toBe("fl-e1");
+    expect(afterElbow.endBinding?.elementId).toBe("fl-e2");
+
+    // Undo restores original elbow arrowheads cleanly
+    API.executeAction(h.app.actionManager.actions.undo);
+    const undoneElbow = h.scene.getNonDeletedElement(
+      "fl-elbow",
+    ) as ExcalidrawElbowArrowElement;
+    expect(undoneElbow.startArrowhead).toBeNull();
+    expect(undoneElbow.endArrowhead).toBe("arrow");
+    expect(undoneElbow.startBinding?.elementId).toBe("fl-e1");
+    expect(undoneElbow.endBinding?.elementId).toBe("fl-e2");
+  });
+
+  it("handles multiple labeled bound arrows, mixed shape+labeled-arrow selection, and empty selection cleanly (#68)", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "mf-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [
+        { type: "arrow", id: "mf-a1" },
+        { type: "arrow", id: "mf-a2" },
+      ],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "mf-r2",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      boundElements: [
+        { type: "arrow", id: "mf-a1" },
+        { type: "arrow", id: "mf-a2" },
+      ],
+    });
+    const a1 = API.createElement({
+      type: "arrow",
+      id: "mf-a1",
+      x: 106,
+      y: 25,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startArrowhead: "arrow",
+      endArrowhead: null,
+      startBinding: { elementId: "mf-r1", fixedPoint: [1, 0.3], mode: "orbit" },
+      endBinding: { elementId: "mf-r2", fixedPoint: [0, 0.3], mode: "orbit" },
+      boundElements: [{ type: "text", id: "mf-l1" }],
+    });
+    const l1 = API.createElement({
+      type: "text",
+      id: "mf-l1",
+      containerId: "mf-a1",
+      x: 180,
+      y: 12,
+      width: 40,
+      height: 25,
+      text: "req",
+    });
+    const a2 = API.createElement({
+      type: "arrow",
+      id: "mf-a2",
+      x: 106,
+      y: 60,
+      width: 188,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      startArrowhead: null,
+      endArrowhead: "circle",
+      startBinding: { elementId: "mf-r1", fixedPoint: [1, 0.7], mode: "orbit" },
+      endBinding: { elementId: "mf-r2", fixedPoint: [0, 0.7], mode: "orbit" },
+      boundElements: [{ type: "text", id: "mf-l2" }],
+    });
+    const l2 = API.createElement({
+      type: "text",
+      id: "mf-l2",
+      containerId: "mf-a2",
+      x: 180,
+      y: 48,
+      width: 40,
+      height: 25,
+      text: "res",
+    });
+
+    API.setElements([r1, r2, a1, l1, a2, l2]);
+
+    // 1. Empty selection is a safe no-op
+    API.setSelectedElements([]);
+    expect(() => API.executeAction(actionFlipHorizontal)).not.toThrow();
+
+    // 2. Multi-selected labeled bound arrows reverse arrowheads on BOTH without unbinding
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement("mf-a1")!,
+      h.scene.getNonDeletedElement("mf-a2")!,
+    ]);
+    API.executeAction(actionFlipHorizontal);
+
+    const afterA1 = h.scene.getNonDeletedElement(
+      "mf-a1",
+    ) as ExcalidrawArrowElement;
+    const afterA2 = h.scene.getNonDeletedElement(
+      "mf-a2",
+    ) as ExcalidrawArrowElement;
+    expect(afterA1.startArrowhead).toBeNull();
+    expect(afterA1.endArrowhead).toBe("arrow");
+    expect(afterA1.startBinding?.elementId).toBe("mf-r1");
+    expect(afterA1.endBinding?.elementId).toBe("mf-r2");
+    expect(afterA2.startArrowhead).toBe("circle");
+    expect(afterA2.endArrowhead).toBeNull();
+    expect(afterA2.startBinding?.elementId).toBe("mf-r1");
+    expect(afterA2.endBinding?.elementId).toBe("mf-r2");
+
+    // 3. Selecting a shape alongside a labeled bound arrow must NOT swap arrowheads
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement("mf-r1")!,
+      h.scene.getNonDeletedElement("mf-a1")!,
+    ]);
+    API.executeAction(actionFlipHorizontal);
+    const mixedA1 = h.scene.getNonDeletedElement(
+      "mf-a1",
+    ) as ExcalidrawArrowElement;
+    expect(mixedA1.startArrowhead).toBeNull();
+    expect(mixedA1.endArrowhead).toBe("arrow");
   });
 });

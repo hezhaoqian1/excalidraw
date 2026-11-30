@@ -5,7 +5,10 @@ import { newElementWith } from "@excalidraw/element";
 import { deepCopyElement } from "@excalidraw/element";
 import { resizeMultipleElements } from "@excalidraw/element";
 import {
+  getBoundTextElement,
+  handleBindTextResize,
   isArrowElement,
+  isBoundToContainer,
   isElbowArrow,
   updateBoundElements,
   updateElbowArrowRoute,
@@ -20,6 +23,7 @@ import type {
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   NonDeleted,
+  NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
@@ -118,22 +122,77 @@ const flipElements = (
   flipDirection: "horizontal" | "vertical",
   app: AppClassProperties,
 ): ExcalidrawElement[] => {
+  if (!selectedElements.length) {
+    return [];
+  }
+
+  const selectedArrowIds = new Set(
+    selectedElements.filter(isArrowElement).map((element) => element.id),
+  );
+  const nonArrowLabelElements = selectedElements.filter(
+    (element) =>
+      !(
+        isBoundToContainer(element) && selectedArrowIds.has(element.containerId)
+      ),
+  );
+
   if (
-    selectedElements.every(
+    nonArrowLabelElements.length > 0 &&
+    nonArrowLabelElements.every(
       (element) =>
         isArrowElement(element) && (element.startBinding || element.endBinding),
     )
   ) {
-    return selectedElements.map((element) => {
-      const _element = element as ExcalidrawArrowElement;
+    const updatedById = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+    const nextElementsMap = new Map<
+      ExcalidrawElement["id"],
+      NonDeletedExcalidrawElement
+    >(elementsMap);
+    const updatedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
+
+    for (const element of nonArrowLabelElements) {
+      const _element = element as NonDeleted<ExcalidrawArrowElement>;
       const flipped = newElementWith(_element, {
         startArrowhead: _element.endArrowhead,
         endArrowhead: _element.startArrowhead,
       });
-      return isElbowArrow(flipped)
+      const finalArrow = isElbowArrow(flipped)
         ? newElementWith(flipped, updateElbowArrowRoute(flipped, elementsMap))
         : flipped;
-    });
+      updatedById.set(finalArrow.id, finalArrow);
+      nextElementsMap.set(finalArrow.id, finalArrow);
+      if (isElbowArrow(finalArrow)) {
+        updatedElbowArrows.push(finalArrow);
+      }
+    }
+
+    for (const elbowArrow of updatedElbowArrows) {
+      const boundText = getBoundTextElement(elbowArrow, nextElementsMap);
+      if (boundText && !boundText.isDeleted) {
+        const clonedBoundText = { ...boundText };
+        nextElementsMap.set(clonedBoundText.id, clonedBoundText);
+        handleBindTextResize(
+          elbowArrow,
+          app.scene,
+          false,
+          false,
+          false,
+          false,
+          app.renderEnvironment,
+          false,
+          nextElementsMap,
+        );
+        const updatedBoundText = nextElementsMap.get(clonedBoundText.id);
+        if (
+          updatedBoundText &&
+          updatedBoundText.version !== boundText.version
+        ) {
+          updatedById.set(updatedBoundText.id, updatedBoundText);
+        }
+      }
+    }
+
+    return Array.from(updatedById.values());
   }
 
   const { midX, midY } = getCommonBoundingBox(selectedElements);
@@ -156,12 +215,6 @@ const flipElements = (
       shouldMaintainAspectRatio: true,
       renderEnvironment: app.renderEnvironment,
     },
-  );
-
-  bindOrUnbindBindingElements(
-    selectedElements.filter(isArrowElement),
-    app.scene,
-    app.state,
   );
 
   // ---------------------------------------------------------------------------
@@ -219,6 +272,12 @@ const flipElements = (
     });
     app.scene.triggerUpdate();
   }
+
+  bindOrUnbindBindingElements(
+    selectedElements.filter(isArrowElement),
+    app.scene,
+    app.state,
+  );
   // ---------------------------------------------------------------------------
 
   return selectedElements;
