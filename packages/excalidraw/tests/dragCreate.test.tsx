@@ -550,10 +550,12 @@ describe("Test dragCreate", () => {
         key: KEYS.ENTER,
       });
 
+      // Finalizing the discarded 1-point arrow no longer selects the deleted
+      // element, avoiding the extra stale-selection cleanup render in App.
       expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(
-        `7`,
+        `6`,
       );
-      expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`6`);
+      expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`5`);
       expect(h.state.selectionElement).toBeNull();
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -584,10 +586,12 @@ describe("Test dragCreate", () => {
         key: KEYS.ENTER,
       });
 
+      // Finalizing the discarded 1-point line no longer selects the deleted
+      // element, avoiding the extra stale-selection cleanup render in App.
       expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(
-        `7`,
+        `6`,
       );
-      expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`6`);
+      expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`5`);
       expect(h.state.selectionElement).toBeNull();
       expect(h.elements).toEqual([
         expect.objectContaining({

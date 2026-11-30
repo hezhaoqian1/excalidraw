@@ -1125,6 +1125,38 @@ const applyBinding = (
   startOrEnd: "start" | "end",
   scene: Scene,
 ): void => {
+  const prevBinding =
+    startOrEnd === "start" ? arrow.startBinding : arrow.endBinding;
+  if (prevBinding && prevBinding.elementId !== bindableElement.id) {
+    const oppositeBinding =
+      startOrEnd === "start" ? arrow.endBinding : arrow.startBinding;
+    if (
+      !oppositeBinding ||
+      oppositeBinding.elementId !== prevBinding.elementId
+    ) {
+      const prevBoundElement = scene
+        .getNonDeletedElementsMap()
+        .get(prevBinding.elementId) as
+        | NonDeleted<ExcalidrawBindableElement>
+        | undefined;
+      if (
+        prevBoundElement?.boundElements?.some(
+          (element) => element.id === arrow.id,
+        )
+      ) {
+        scene.mutateElement(
+          prevBoundElement,
+          {
+            boundElements: prevBoundElement.boundElements.filter(
+              (element) => element.id !== arrow.id,
+            ),
+          },
+          { informMutation: false, isDragging: false },
+        );
+      }
+    }
+  }
+
   scene.mutateElement(arrow, {
     [startOrEnd === "start" ? "startBinding" : "endBinding"]: binding,
   });

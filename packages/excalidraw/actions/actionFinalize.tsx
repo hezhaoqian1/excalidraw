@@ -1,7 +1,11 @@
 import { pointFrom } from "@excalidraw/math";
 
-import { bindOrUnbindBindingElement } from "@excalidraw/element/binding";
 import {
+  bindOrUnbindBindingElement,
+  fixBindingsAfterDeletion,
+} from "@excalidraw/element/binding";
+import {
+  isBoundToContainer,
   isValidPolygon,
   LinearElementEditor,
   newElementWith,
@@ -33,6 +37,7 @@ import type {
   ExcalidrawElement,
   ExcalidrawLinearElement,
   NonDeleted,
+  OrderedExcalidrawElement,
   PointsPositionUpdates,
 } from "@excalidraw/element/types";
 
@@ -49,6 +54,47 @@ type FormData = {
   event: PointerEvent;
   sceneCoords: { x: number; y: number };
   hitBoundText?: boolean;
+};
+
+const deleteDiscardedElement = (
+  elements: readonly OrderedExcalidrawElement[],
+  targetId: ExcalidrawElement["id"],
+) => {
+  const newlyDeletedElements: OrderedExcalidrawElement[] = [];
+  const nextElements = elements.map((el) => {
+    if (
+      el.id === targetId ||
+      (isBoundToContainer(el) && el.containerId === targetId)
+    ) {
+      const deleted = newElementWith(el, { isDeleted: true });
+      if (!el.isDeleted && deleted.isDeleted) {
+        newlyDeletedElements.push(deleted);
+      }
+      return deleted;
+    }
+    return el;
+  });
+  if (newlyDeletedElements.length) {
+    fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
+  }
+  return { nextElements, newlyDeletedElements };
+};
+
+const removeDeletedFromSelection = (
+  selectedElementIds: AppState["selectedElementIds"],
+  deletedElements: readonly ExcalidrawElement[],
+): AppState["selectedElementIds"] => {
+  let nextSelectedElementIds: Record<ExcalidrawElement["id"], true> | null =
+    null;
+  for (const deleted of deletedElements) {
+    if ((nextSelectedElementIds ?? selectedElementIds)[deleted.id]) {
+      if (!nextSelectedElementIds) {
+        nextSelectedElementIds = { ...selectedElementIds };
+      }
+      delete nextSelectedElementIds[deleted.id];
+    }
+  }
+  return nextSelectedElementIds ?? selectedElementIds;
 };
 
 export const actionFinalize = register<FormData>({
@@ -154,39 +200,34 @@ export const actionFinalize = register<FormData>({
         // `handlePointerUp()` updated the linear element instance,
         // so filter out this element if it is too small,
         // but do an update to all new elements anyway for undo/redo purposes.
+        const shouldDeleteElement =
+          element.points.length < 2 || isInvisiblySmallElement(element);
+        let newlyDeletedElements: ExcalidrawElement[] = [];
 
-        if (element && isInvisiblySmallElement(element)) {
+        if (shouldDeleteElement) {
           // TODO: #7348 in theory this gets recorded by the store, so the invisible elements could be restored by the undo/redo, which might be not what we would want
-          newElements = newElements.map((el) => {
-            if (el.id === element.id) {
-              return newElementWith(el, {
-                isDeleted: true,
-              });
-            }
-            return el;
-          });
+          const result = deleteDiscardedElement(newElements, element.id);
+          newElements = result.nextElements;
+          newlyDeletedElements = result.newlyDeletedElements;
         }
 
         const activeToolLocked = appState.activeTool?.locked;
 
         return {
-          elements:
-            element.points.length < 2 || isInvisiblySmallElement(element)
-              ? elements.map((el) => {
-                  if (el.id === element.id) {
-                    return newElementWith(el, { isDeleted: true });
-                  }
-                  return el;
-                })
-              : newElements,
+          elements: newElements,
           appState: {
             ...appState,
             cursorButton: "up",
             selectedElementIds: isDrawShapeTool
               ? {}
+              : shouldDeleteElement
+              ? removeDeletedFromSelection(
+                  appState.selectedElementIds,
+                  newlyDeletedElements,
+                )
               : appState.selectedElementIds,
             selectedLinearElement:
-              activeToolLocked || isDrawShapeTool
+              activeToolLocked || isDrawShapeTool || shouldDeleteElement
                 ? null
                 : {
                     ...linearElementEditor,
@@ -244,6 +285,9 @@ export const actionFinalize = register<FormData>({
       }
     }
 
+    let isElementDeleted = false;
+    let newlyDeletedElements: ExcalidrawElement[] = [];
+
     if (element) {
       // pen and mouse have hover
       if (
@@ -299,17 +343,22 @@ export const actionFinalize = register<FormData>({
         }
       }
 
-      if (element && isInvisiblySmallElement(element)) {
+      if (
+        element &&
+        (isInvisiblySmallElement(element) ||
+          (isLinearElement(element) && element.points.length < 2))
+      ) {
         // TODO: #7348 in theory this gets recorded by the store, so the invisible elements could be restored by the undo/redo, which might be not what we would want
-        newElements = newElements.map((el) => {
-          if (el.id === element?.id) {
-            return newElementWith(el, { isDeleted: true });
-          }
-          return el;
-        });
+        isElementDeleted = true;
+        const result = deleteDiscardedElement(newElements, element.id);
+        newElements = result.nextElements;
+        newlyDeletedElements = result.newlyDeletedElements;
       }
 
-      if (isLinearElement(element) || isFreeDrawElement(element)) {
+      if (
+        !isElementDeleted &&
+        (isLinearElement(element) || isFreeDrawElement(element))
+      ) {
         // If the multi point line closes the loop,
         // set the last point to first point.
         // This ensures that loop remains closed at different scales.
@@ -372,10 +421,19 @@ export const actionFinalize = register<FormData>({
       app.cursor.applyForTool(activeTool);
     }
 
-    let selectedLinearElement =
-      element && isLinearElement(element)
-        ? new LinearElementEditor(element, arrayToMap(newElements)) // To select the linear element when user has finished mutipoint editing
-        : appState.selectedLinearElement;
+    const hasLiveSelectedLinearElement =
+      !!appState.selectedLinearElement &&
+      newElements.some(
+        (el) =>
+          !el.isDeleted && el.id === appState.selectedLinearElement!.elementId,
+      );
+    let selectedLinearElement = isElementDeleted
+      ? null
+      : element && isLinearElement(element)
+      ? new LinearElementEditor(element, arrayToMap(newElements)) // To select the linear element when user has finished mutipoint editing
+      : hasLiveSelectedLinearElement
+      ? appState.selectedLinearElement
+      : null;
 
     selectedLinearElement = selectedLinearElement
       ? {
@@ -406,6 +464,11 @@ export const actionFinalize = register<FormData>({
         frameToHighlight: null,
         selectedElementIds: isDrawShapeTool
           ? {}
+          : isElementDeleted
+          ? removeDeletedFromSelection(
+              appState.selectedElementIds,
+              newlyDeletedElements,
+            )
           : element && !isToolLocked && appState.activeTool.type !== "freedraw"
           ? {
               ...appState.selectedElementIds,

@@ -10989,7 +10989,10 @@ class App extends React.Component<AppProps, AppState> {
             sceneCoords,
             hitBoundText: pointerDownState.hit.arrowLabel,
           });
-          if (editingLinearElement !== this.state.selectedLinearElement) {
+          if (
+            editingLinearElement !== this.state.selectedLinearElement &&
+            this.scene.getNonDeletedElement(editingLinearElement.elementId)
+          ) {
             this.setState({
               selectedLinearElement: editingLinearElement,
               suggestedBinding: null,
@@ -11189,24 +11192,41 @@ class App extends React.Component<AppProps, AppState> {
           }
           this.setState({ suggestedBinding: null });
           if (!this.isToolLocked()) {
+            const liveNewElement = this.scene.getNonDeletedElement(
+              newElement.id,
+            );
             this.setState(
-              (prevState) => ({
-                newElement: null,
-                activeTool: updateActiveTool(this.state, {
-                  type: this.state.preferredSelectionTool.type,
-                }),
-                selectedElementIds: makeNextSelectedElementIds(
-                  {
-                    ...prevState.selectedElementIds,
-                    [newElement.id]: true,
-                  },
-                  prevState,
-                ),
-                selectedLinearElement: new LinearElementEditor(
-                  newElement,
-                  this.scene.getNonDeletedElementsMap(),
-                ),
-              }),
+              (prevState) => {
+                let nextSelectedElementIds = prevState.selectedElementIds;
+                if (liveNewElement) {
+                  nextSelectedElementIds = makeNextSelectedElementIds(
+                    {
+                      ...prevState.selectedElementIds,
+                      [liveNewElement.id]: true,
+                    },
+                    prevState,
+                  );
+                } else if (prevState.selectedElementIds[newElement.id]) {
+                  const rest = { ...prevState.selectedElementIds };
+                  delete rest[newElement.id];
+                  nextSelectedElementIds = rest;
+                }
+
+                return {
+                  newElement: null,
+                  activeTool: updateActiveTool(this.state, {
+                    type: this.state.preferredSelectionTool.type,
+                  }),
+                  selectedElementIds: nextSelectedElementIds,
+                  selectedLinearElement:
+                    liveNewElement && isLinearElement(liveNewElement)
+                      ? new LinearElementEditor(
+                          liveNewElement,
+                          this.scene.getNonDeletedElementsMap(),
+                        )
+                      : null,
+                };
+              },
               // reset once the tool revert has settled
               () => this.cursor.reset(),
             );

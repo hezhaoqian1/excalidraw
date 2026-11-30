@@ -2096,6 +2096,52 @@ export class LinearElementEditor {
     },
   ) {
     const informMutation = options?.informMutation ?? true;
+
+    if (
+      isArrowElement(element) &&
+      (otherUpdates?.startBinding !== undefined ||
+        otherUpdates?.endBinding !== undefined)
+    ) {
+      const nextStartId =
+        otherUpdates?.startBinding !== undefined
+          ? otherUpdates.startBinding?.elementId ?? null
+          : element.startBinding?.elementId ?? null;
+      const nextEndId =
+        otherUpdates?.endBinding !== undefined
+          ? otherUpdates.endBinding?.elementId ?? null
+          : element.endBinding?.elementId ?? null;
+      const prevStartId = element.startBinding?.elementId ?? null;
+      const prevEndId = element.endBinding?.elementId ?? null;
+      const elementsMap = scene.getNonDeletedElementsMap();
+
+      for (const prevTargetId of new Set([prevStartId, prevEndId])) {
+        if (
+          prevTargetId &&
+          prevTargetId !== nextStartId &&
+          prevTargetId !== nextEndId
+        ) {
+          const prevBoundElement = elementsMap.get(prevTargetId) as
+            | NonDeleted<ExcalidrawBindableElement>
+            | undefined;
+          if (
+            prevBoundElement?.boundElements?.some(
+              (bound) => bound.id === element.id,
+            )
+          ) {
+            scene.mutateElement(
+              prevBoundElement,
+              {
+                boundElements: prevBoundElement.boundElements.filter(
+                  (bound) => bound.id !== element.id,
+                ),
+              },
+              { informMutation: false, isDragging: false },
+            );
+          }
+        }
+      }
+    }
+
     if (isElbowArrow(element)) {
       const updates: {
         startBinding?: FixedPointBinding | null;

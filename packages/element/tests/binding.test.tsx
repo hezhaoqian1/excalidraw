@@ -7,6 +7,7 @@ import {
   actionUnbindText,
   actionWrapTextInContainer,
 } from "@excalidraw/excalidraw/actions/actionBoundText";
+import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
 
 import { Excalidraw, isLinearElement } from "@excalidraw/excalidraw";
 
@@ -2063,5 +2064,283 @@ describe("updateBoundElements with a render environment", () => {
 
     expect(label.text).toBe("aaaa bbbb cccc dddd eeee ffff");
     expect(label.width).toBe(145);
+  });
+});
+
+describe("actionFinalize discarding invisibly small / 1-point bound arrows (#74)", () => {
+  beforeEach(async () => {
+    mouse.reset();
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+  });
+
+  it("cleans target boundElements, selectedElementIds, and selectedLinearElement on single-click arrow + Escape (#74)", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "fin-r1",
+      x: 100,
+      y: 100,
+      width: 120,
+      height: 80,
+    });
+    API.setElements([r1]);
+
+    UI.clickTool("arrow");
+    mouse.clickAt(160, 140);
+    Keyboard.keyPress(KEYS.ESCAPE);
+
+    const arrow = h.elements.find((el) => el.type === "arrow")!;
+    const liveR1 = h.elements.find((el) => el.id === r1.id)!;
+    expect(arrow).toBeDefined();
+    expect(arrow.isDeleted).toBe(true);
+    expect(liveR1.boundElements ?? []).toEqual([]);
+    expect(h.state.selectedElementIds[arrow.id]).toBeUndefined();
+    expect(h.state.selectedLinearElement).toBeNull();
+  });
+
+  it("does not select deleted arrow or leave dangling target bindings when drag-creating an invisibly small arrow (#74)", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "fin-drag-r1",
+      x: 120,
+      y: 120,
+      width: 120,
+      height: 120,
+    });
+    API.setElements([r1]);
+    act(() => {
+      h.setState({ gridModeEnabled: true, gridSize: 60 });
+    });
+
+    // Drag >= MINIMUM_ARROW_SIZE (25px) while grid-snapping collapses both
+    // endpoints to (180, 180), so actionFinalize discards the 0x0 arrow
+    UI.clickTool("arrow");
+    mouse.downAt(180, 180);
+    mouse.moveTo(205, 180);
+    mouse.upAt(205, 180);
+
+    const arrow = h.elements.find((el) => el.type === "arrow")!;
+    const liveR1 = h.elements.find((el) => el.id === r1.id)!;
+    expect(arrow).toBeDefined();
+    expect(arrow.isDeleted).toBe(true);
+    expect(liveR1.boundElements ?? []).toEqual([]);
+    expect(h.state.selectedElementIds[arrow.id]).toBeUndefined();
+    expect(h.state.selectedLinearElement).toBeNull();
+  });
+
+  it("deletes bound text, cleans both targets' boundElements, and clears selection when shrinking a bound labeled arrow to invisibly small (#74)", async () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "fin-shrink-r1",
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "fin-shrink-r2",
+      x: 320,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const arrow = API.createElement({
+      type: "arrow",
+      id: "fin-shrink-arrow",
+      x: 205,
+      y: 140,
+      width: 110,
+      height: 0,
+      points: [pointFrom(0, 0), pointFrom(110, 0)],
+      startBinding: {
+        elementId: r1.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      },
+      endBinding: {
+        elementId: r2.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5],
+      },
+    });
+    const label = API.createElement({
+      type: "text",
+      id: "fin-shrink-label",
+      x: 240,
+      y: 130,
+      width: 40,
+      height: 20,
+      containerId: arrow.id,
+      text: "lbl",
+    });
+    const r1Bound = {
+      ...r1,
+      boundElements: [{ id: arrow.id, type: "arrow" as const }],
+    };
+    const r2Bound = {
+      ...r2,
+      boundElements: [{ id: arrow.id, type: "arrow" as const }],
+    };
+    const arrowBound = {
+      ...arrow,
+      boundElements: [{ id: label.id, type: "text" as const }],
+    };
+
+    API.setElements([r1Bound, r2Bound, arrowBound, label]);
+    API.setSelectedElements([arrowBound]);
+
+    // Collapse the arrow to invisibly small in-place (simulating dragging endpoint onto start)
+    // and finalize via pointerup Branch 1
+    const liveArrow = h.elements.find(
+      (el) => el.id === arrow.id,
+    ) as ExcalidrawArrowElement;
+    act(() => {
+      h.app.scene.mutateElement(liveArrow, {
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 0)],
+        width: 0,
+        height: 0,
+      });
+      h.setState({
+        selectedLinearElement: {
+          ...h.state.selectedLinearElement!,
+          isDragging: true,
+          selectedPointsIndices: [1],
+        },
+      });
+    });
+
+    const pointerUpEvent = new h.app.ownerWindow.MouseEvent("pointerup", {
+      clientX: 205,
+      clientY: 140,
+    }) as unknown as PointerEvent;
+
+    act(() => {
+      h.app.actionManager.executeAction(actionFinalize, "ui", {
+        event: pointerUpEvent,
+        sceneCoords: { x: 205, y: 140 },
+      });
+    });
+
+    const finalArrow = h.elements.find((el) => el.id === arrow.id)!;
+    const finalLabel = h.elements.find((el) => el.id === label.id)!;
+    const finalR1 = h.elements.find((el) => el.id === r1.id)!;
+    const finalR2 = h.elements.find((el) => el.id === r2.id)!;
+    expect(finalArrow.isDeleted).toBe(true);
+    expect(finalLabel.isDeleted).toBe(true);
+    expect(finalR1.boundElements ?? []).toEqual([]);
+    expect(finalR2.boundElements ?? []).toEqual([]);
+    expect(h.state.selectedElementIds[arrow.id]).toBeUndefined();
+    expect(h.state.selectedElementIds[label.id]).toBeUndefined();
+    expect(h.state.selectedLinearElement).toBeNull();
+
+    // Verify no deferred componentDidUpdate actionFinalize timer resurrects editing state
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(h.state.selectedLinearElement).toBeNull();
+  });
+
+  it("clears selectedLinearElement without resurrecting isEditing when collapsing a bound labeled arrow in point-editing mode (#74)", async () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "fin-edit-r1",
+      x: 50,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "fin-edit-r2",
+      x: 320,
+      y: 100,
+      width: 100,
+      height: 80,
+    });
+    const gap = getBindingGap(r1);
+    const startX = r1.x + r1.width + gap;
+    const endX = r2.x - gap;
+    const arrow = API.createElement({
+      type: "arrow",
+      id: "fin-edit-arrow",
+      x: startX,
+      y: 140,
+      width: endX - startX,
+      height: 0,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(endX - startX, 0),
+      ],
+      startBinding: {
+        elementId: r1.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      },
+      endBinding: {
+        elementId: r2.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5],
+      },
+    });
+    const label = API.createElement({
+      type: "text",
+      id: "fin-edit-label",
+      x: 215,
+      y: 130,
+      width: 40,
+      height: 20,
+      containerId: arrow.id,
+      text: "lbl",
+    });
+    const r1Bound = {
+      ...r1,
+      boundElements: [{ id: arrow.id, type: "arrow" as const }],
+    };
+    const r2Bound = {
+      ...r2,
+      boundElements: [{ id: arrow.id, type: "arrow" as const }],
+    };
+    const arrowBound = {
+      ...arrow,
+      boundElements: [{ id: label.id, type: "text" as const }],
+    };
+
+    API.setElements([r1Bound, r2Bound, arrowBound, label]);
+    act(() => {
+      h.app.selection.select(arrowBound);
+    });
+
+    // Enter point-editing mode (isEditing: true) and drag endpoint 1 onto endpoint 0
+    expect(h.state.selectedLinearElement?.elementId).toBe(arrow.id);
+    act(() => {
+      h.setState({
+        selectedLinearElement: {
+          ...h.state.selectedLinearElement!,
+          isEditing: true,
+        },
+      });
+    });
+
+    mouse.downAt(endX, 140);
+    mouse.moveTo(startX, 140);
+    mouse.upAt(startX, 140);
+
+    const finalArrow = h.elements.find((el) => el.id === arrow.id)!;
+    const finalLabel = h.elements.find((el) => el.id === label.id)!;
+    const finalR1 = h.elements.find((el) => el.id === r1.id)!;
+    const finalR2 = h.elements.find((el) => el.id === r2.id)!;
+    expect(finalArrow.isDeleted).toBe(true);
+    expect(finalLabel.isDeleted).toBe(true);
+    expect(finalR1.boundElements ?? []).toEqual([]);
+    expect(finalR2.boundElements ?? []).toEqual([]);
+    expect(h.state.selectedElementIds[arrow.id]).toBeUndefined();
+    expect(h.state.selectedElementIds[label.id]).toBeUndefined();
+    expect(h.state.selectedLinearElement).toBeNull();
+
+    // Verify no deferred componentDidUpdate actionFinalize timer resurrects editing state
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(h.state.selectedLinearElement).toBeNull();
   });
 });
