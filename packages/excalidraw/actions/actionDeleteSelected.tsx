@@ -13,7 +13,6 @@ import {
   isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
-  isLineElement,
 } from "@excalidraw/element";
 import { getFrameChildren } from "@excalidraw/element";
 
@@ -236,22 +235,27 @@ export const actionDeleteSelected = register<{
         return false;
       }
 
-      const remainingPointsCount =
-        linearElement.points.length - uniqueValidSelectedIndices.length;
-      const minRemainingPoints =
-        isLineElement(linearElement) && linearElement.polygon ? 3 : 2;
+      const isUncommittedPoint =
+        Boolean(appState.selectedLinearElement.isEditing) &&
+        appState.selectedLinearElement.elementId === linearElement.id &&
+        appState.selectedLinearElement.lastUncommittedPoint ===
+          linearElement.points[linearElement.points.length - 1];
+      const nextPointsAfterDelete =
+        LinearElementEditor.computePointsAfterDeletion(
+          linearElement,
+          uniqueValidSelectedIndices,
+          isUncommittedPoint,
+        );
       const isDeletingElbowEndpoint =
         isElbowArrow(linearElement) &&
         (uniqueValidSelectedIndices.includes(0) ||
           uniqueValidSelectedIndices.includes(linearElement.points.length - 1));
 
       // case: deleting all points, leaving fewer than the minimum valid points
-      // (2 for open linear elements, 3 for closed polygons), or deleting an
-      // elbow arrow's semantic endpoint -> delete the entire linear element
-      if (
-        remainingPointsCount < minRemainingPoints ||
-        isDeletingElbowEndpoint
-      ) {
+      // (2 for open linear elements, 3 unique vertices / 4 points for closed
+      // polygons), or deleting an elbow arrow's semantic endpoint -> delete the
+      // entire linear element
+      if (!nextPointsAfterDelete || isDeletingElbowEndpoint) {
         const newlyDeletedElements: ExcalidrawElement[] = [];
         const nextElements = elements.map((el) => {
           if (
@@ -292,11 +296,16 @@ export const actionDeleteSelected = register<{
         };
       }
 
+      const prevVersion = linearElement.version;
       LinearElementEditor.deletePoints(
         linearElement,
         app,
         uniqueValidSelectedIndices,
       );
+
+      if (linearElement.version === prevVersion) {
+        return false;
+      }
 
       const minDeletedIndex = Math.min(...uniqueValidSelectedIndices);
       const nextSelectedPointIndex = Math.min(

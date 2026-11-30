@@ -3031,6 +3031,191 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
           expect(res.appState?.selectedElementIds?.[poly.id]).toBeUndefined();
         }
       }
+
+      // Case 7 (R-4): Deleting an interior point of a fixed-segment elbow arrow must clear
+      // fixedSegments and re-route (not silently no-op while committing a bogus Undo step)
+      {
+        const elbow = newArrowElement({
+          type: "arrow",
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 100,
+          elbowed: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(50, 0),
+            pointFrom<LocalPoint>(50, 100),
+            pointFrom<LocalPoint>(100, 100),
+          ],
+          fixedSegments: [
+            {
+              index: 2,
+              start: pointFrom<LocalPoint>(50, 0),
+              end: pointFrom<LocalPoint>(50, 100),
+            },
+          ],
+          seed: 1218,
+          version: 1,
+          versionNonce: 1218,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        elbow.id = "del-fixed-elbow";
+        const scene = new Scene(syncInvalidIndices([elbow]));
+        const prevVersion = elbow.version;
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            elbow.id,
+          ) as NonDeleted<ExcalidrawArrowElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [1];
+
+        let appState = createAppState({
+          selectedElementIds: { [elbow.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        expect(elbow.version).toBeGreaterThan(prevVersion);
+        expect(
+          (elbow as ExcalidrawElbowArrowElement).fixedSegments ?? [],
+        ).toEqual([]);
+      }
+
+      // Case 8 (R-5a): 4-point closed triangle polygon deleting single interior point [1]
+      // cannot remain a valid closed polygon -> delete whole polygon (never degenerate [A, C, A])
+      {
+        const tri = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          polygon: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(50, 80),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          seed: 1219,
+          version: 1,
+          versionNonce: 1219,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        tri.id = "del-tri-interior";
+        const scene = new Scene(syncInvalidIndices([tri]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            tri.id,
+          ) as NonDeleted<ExcalidrawLineElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [1];
+
+        let appState = createAppState({
+          selectedElementIds: { [tri.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        if (isSyncActionResult(res)) {
+          const nextMap = arrayToMap(res.elements ?? []);
+          expect(nextMap.get(tri.id)?.isDeleted).toBe(true);
+          expect(res.appState?.selectedLinearElement).toBeNull();
+        }
+      }
+
+      // Case 9 (R-5b): 5-point closed quad [A, B, C, D, A] deleting closing vertex [0]
+      // removes A and re-closes onto [B, C, D, B] (not [A, C, D, A])
+      {
+        const quad = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          polygon: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(100, 80),
+            pointFrom<LocalPoint>(0, 80),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          seed: 1220,
+          version: 1,
+          versionNonce: 1220,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        quad.id = "del-quad-closing";
+        const scene = new Scene(syncInvalidIndices([quad]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            quad.id,
+          ) as NonDeleted<ExcalidrawLineElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        (editor as Mutable<LinearElementEditor>).selectedPointsIndices = [0];
+
+        let appState = createAppState({
+          selectedElementIds: { [quad.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        const res = actionDeleteSelected.perform(
+          scene.getElementsIncludingDeleted(),
+          appState,
+          null,
+          appForActions,
+        );
+        expect(isSyncActionResult(res)).toBe(true);
+        expect(quad.isDeleted).toBe(false);
+        expect(quad.points).toHaveLength(4);
+        const globalPts = quad.points.map((p) => [
+          Math.round(quad.x + p[0]),
+          Math.round(quad.y + p[1]),
+        ]);
+        expect(globalPts).toEqual([
+          [100, 0],
+          [100, 80],
+          [0, 80],
+          [100, 0],
+        ]);
+      }
     });
 
     it("LinearElementEditor.deletePoints unbinds deleted start/end endpoints, repositions bound text in a single triggerUpdate, and guards uncommitted/polygon/<2-point deletions", () => {
@@ -3262,6 +3447,75 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
         // Deleting 1 vertex from a 3-point polygon leaves < 3 points -> safe no-op (never 0x0 [[0,0],[0,0]])
         LinearElementEditor.deletePoints(poly, appForActions, [0]);
         expect(poly.points).toHaveLength(3);
+      }
+
+      // 6. Blocker #1: Cancelling Alt-preview lastUncommittedPoint on a closed polygon
+      // ([P_unc, B, C, A, P_unc]) restores exact closed [A, B, C, A] (never baking P_unc into points[0])
+      {
+        const poly = newLinearElement({
+          type: "line",
+          x: 0,
+          y: 0,
+          polygon: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(50, 80),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          seed: 1226,
+          version: 1,
+          versionNonce: 1226,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        poly.id = "dp-poly-alt-cancel";
+        const scene = new Scene(syncInvalidIndices([poly]));
+        const editor = new LinearElementEditor(
+          scene.getNonDeletedElement(
+            poly.id,
+          ) as NonDeleted<ExcalidrawLineElement>,
+          scene.getNonDeletedElementsMap(),
+          true,
+        );
+        let appState = createAppState({
+          selectedElementIds: { [poly.id]: true },
+          selectedLinearElement: editor,
+        });
+        const { appForActions } = createMockAppPair(
+          scene,
+          () => appState,
+          (next) => {
+            appState = next;
+          },
+        );
+
+        LinearElementEditor.addPoints(poly, scene, [
+          pointFrom<LocalPoint>(200, 150),
+        ]);
+        expect(poly.points).toHaveLength(5);
+        appState = {
+          ...appState,
+          selectedLinearElement: {
+            ...editor,
+            lastUncommittedPoint: poly.points[poly.points.length - 1],
+          },
+        };
+
+        LinearElementEditor.deletePoints(poly, appForActions, [
+          poly.points.length - 1,
+        ]);
+
+        expect(poly.points).toHaveLength(4);
+        const restoredGlobalPts = poly.points.map((p) => [
+          Math.round(poly.x + p[0]),
+          Math.round(poly.y + p[1]),
+        ]);
+        expect(restoredGlobalPts).toEqual([
+          [0, 0],
+          [100, 0],
+          [50, 80],
+          [0, 0],
+        ]);
       }
     });
 

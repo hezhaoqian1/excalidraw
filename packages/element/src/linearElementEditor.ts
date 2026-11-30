@@ -77,7 +77,7 @@ import { ShapeCache, toggleLinePolygonState } from "./shape";
 
 import { getLockedLinearCursorAlignSize } from "./sizeHelpers";
 
-import { isLineElement } from "./typeChecks";
+import { canBecomePolygon, isLineElement } from "./typeChecks";
 
 import type { Scene } from "./Scene";
 
@@ -1598,43 +1598,109 @@ export class LinearElementEditor {
     };
   }
 
+  static computePointsAfterDeletion(
+    element: NonDeleted<ExcalidrawLinearElement>,
+    pointIndices: readonly number[],
+    isUncommittedPoint = false,
+  ): LocalPoint[] | null {
+    const pointIndexSet = new Set(
+      pointIndices.filter((idx) => idx >= 0 && idx < element.points.length),
+    );
+    if (pointIndexSet.size === 0) {
+      return null;
+    }
+
+    const isPolygon = isLineElement(element) && element.polygon;
+    if (isPolygon) {
+      const lastIdx = element.points.length - 1;
+      const isClosedPolygon =
+        lastIdx >= 1 && pointsEqual(element.points[0], element.points[lastIdx]);
+
+      if (isClosedPolygon) {
+        if (isUncommittedPoint && lastIdx >= 2) {
+          // During Alt-preview, `addPoints` stores
+          // `[P_unc(0), ...interior(1..last-2), A(last-1), P_unc(last)]`.
+          const committedClosingIdx = lastIdx - 1;
+          const remainingUnique: LocalPoint[] = [];
+          if (
+            !pointIndexSet.has(committedClosingIdx) &&
+            !pointIndexSet.has(0)
+          ) {
+            remainingUnique.push(element.points[committedClosingIdx]);
+          }
+          for (let idx = 1; idx < committedClosingIdx; idx++) {
+            if (!pointIndexSet.has(idx)) {
+              remainingUnique.push(element.points[idx]);
+            }
+          }
+          if (remainingUnique.length < 3) {
+            return null;
+          }
+          if (!pointIndexSet.has(lastIdx)) {
+            const previewPt = element.points[lastIdx];
+            return [
+              pointFrom<LocalPoint>(previewPt[0], previewPt[1]),
+              ...remainingUnique.slice(1),
+              remainingUnique[0],
+              previewPt,
+            ];
+          }
+          return [
+            ...remainingUnique,
+            pointFrom<LocalPoint>(remainingUnique[0][0], remainingUnique[0][1]),
+          ];
+        }
+
+        const isDeletingClosingVertex =
+          pointIndexSet.has(0) || pointIndexSet.has(lastIdx);
+        const remainingUnique = element.points
+          .slice(0, lastIdx)
+          .filter(
+            (_, idx) =>
+              !(isDeletingClosingVertex && idx === 0) &&
+              !pointIndexSet.has(idx),
+          );
+        if (remainingUnique.length < 3) {
+          return null;
+        }
+        return [
+          ...remainingUnique,
+          pointFrom<LocalPoint>(remainingUnique[0][0], remainingUnique[0][1]),
+        ];
+      }
+
+      const nextPoints = element.points.filter(
+        (_, idx) => !pointIndexSet.has(idx),
+      );
+      return canBecomePolygon(nextPoints) ? nextPoints : null;
+    }
+
+    const nextPoints = element.points.filter(
+      (_, idx) => !pointIndexSet.has(idx),
+    );
+    return nextPoints.length >= 2 ? nextPoints : null;
+  }
+
   static deletePoints(
     element: NonDeleted<ExcalidrawLinearElement>,
     app: AppClassProperties,
     pointIndices: readonly number[],
   ) {
     const isUncommittedPoint =
-      app.state.selectedLinearElement?.isEditing &&
+      Boolean(app.state.selectedLinearElement?.isEditing) &&
       app.state.selectedLinearElement?.elementId === element.id &&
       app.state.selectedLinearElement?.lastUncommittedPoint ===
         element.points[element.points.length - 1];
 
     const pointIndexSet = new Set(pointIndices);
-    const nextPoints = element.points.filter((_, idx) => {
-      return !pointIndexSet.has(idx);
-    });
+    const nextPoints = LinearElementEditor.computePointsAfterDeletion(
+      element,
+      pointIndices,
+      isUncommittedPoint,
+    );
 
-    const isPolygon = isLineElement(element) && element.polygon;
-    const minRemainingPoints = isPolygon ? 3 : 2;
-
-    if (
-      nextPoints.length < minRemainingPoints ||
-      nextPoints.length === element.points.length
-    ) {
+    if (!nextPoints) {
       return;
-    }
-
-    // keep polygon intact if deleting start/end point or uncommitted point
-    if (
-      isPolygon &&
-      (isUncommittedPoint ||
-        pointIndexSet.has(0) ||
-        pointIndexSet.has(element.points.length - 1))
-    ) {
-      nextPoints[0] = pointFrom(
-        nextPoints[nextPoints.length - 1][0],
-        nextPoints[nextPoints.length - 1][1],
-      );
     }
 
     const isDeletingStart = pointIndexSet.has(0);
@@ -1670,6 +1736,8 @@ export class LinearElementEditor {
       });
     }
 
+    const prevElementVersion = element.version;
+
     if (isElbowArrow(element)) {
       LinearElementEditor._updatePoints(
         element,
@@ -1677,7 +1745,9 @@ export class LinearElementEditor {
         [nextPoints[0], nextPoints[nextPoints.length - 1]],
         0,
         0,
-        undefined,
+        {
+          fixedSegments: null,
+        },
         {
           informMutation: !hasSideEffects,
         },
@@ -1702,7 +1772,12 @@ export class LinearElementEditor {
       );
     }
 
-    if (boundTextElement) {
+    const didMutate =
+      element.version !== prevElementVersion ||
+      shouldUnbindStart ||
+      shouldUnbindEnd;
+
+    if (boundTextElement && didMutate) {
       handleBindTextResize(
         element,
         app.scene,
@@ -1715,7 +1790,7 @@ export class LinearElementEditor {
       );
     }
 
-    if (hasSideEffects) {
+    if (hasSideEffects && didMutate) {
       app.scene.triggerUpdate();
     }
   }
@@ -1945,6 +2020,7 @@ export class LinearElementEditor {
     otherUpdates?: {
       startBinding?: FixedPointBinding | null;
       endBinding?: FixedPointBinding | null;
+      fixedSegments?: FixedSegment[] | null;
     },
     options?: {
       isDragging?: boolean;
@@ -1960,6 +2036,7 @@ export class LinearElementEditor {
       const updates: {
         startBinding?: FixedPointBinding | null;
         endBinding?: FixedPointBinding | null;
+        fixedSegments?: FixedSegment[] | null;
         points?: LocalPoint[];
       } = {};
       if (otherUpdates?.startBinding !== undefined) {
@@ -1967,6 +2044,9 @@ export class LinearElementEditor {
       }
       if (otherUpdates?.endBinding !== undefined) {
         updates.endBinding = otherUpdates.endBinding;
+      }
+      if (otherUpdates?.fixedSegments !== undefined) {
+        updates.fixedSegments = otherUpdates.fixedSegments;
       }
 
       updates.points = Array.from(nextPoints);
