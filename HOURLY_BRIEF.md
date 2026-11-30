@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 16:36 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 4 `#68`–`#69` LANDED)**
+> Updated: `2026-11-30 16:59 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 4 `#68`–`#70` LANDED)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#69`)
+## 1. Latest Landed Commits (`#20` -> `#70`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -110,8 +110,10 @@
 | `dda5945` (`#68` **`[P1]` Flip Labeled Bound Arrows & Post-Recenter Binding — `actionFlip.ts`**) | Guarded empty selection and excluded selected arrows' bound text labels (`isBoundToContainer(el) && selectedArrowIds.has(el.containerId)`) from `actionFlip.ts:flipElements`'s arrowhead-flip fast path so `Shift+H`/`Shift+V` on labeled bound simple/elbow arrows reverses arrowheads instead of falling through to `resizeMultipleElements` and unbinding them; immutably re-wrapped bound labels on flipped elbow arrows via cloned `boundText` + unbranded `nextElementsMap` + `handleBindTextResize(..., informMutation=false)` for clean single-step Undo/Redo; moved `bindOrUnbindBindingElements` after the `(diffX, diffY)` post-flip re-centering block so binding checks evaluate against final settled coordinates; added 2 TDD red-then-green tests in `actionFlip.test.tsx` (`8/8`) | Local (TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`173/173` PASS** incl. `actionFlip.test.tsx` `8/8`, `flip.test.tsx` `38/38`, `binding.test.tsx` `39/39`, `elbowAndBinding.fuzz.test.ts` `18/18`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 | `70fb4c1` | Recorded `#68` (`dda5945`) flip labeled bound arrows fix in `HOURLY_BRIEF.md` | Local |
 | `1bffa79` (`#69` **`[P1]` Linear Editor `Ctrl+D` — Elbow Arrow, Bound Arrow, Closed Polygon & Alt-Preview Hardening**) | Hardened `LinearElementEditor.duplicateSelectedPoints` (`linearElementEditor.ts`) and `actionDuplicateSelection.tsx`: returns unchanged `appState` (making `actionDuplicateSelection` return `false` with zero version bump / Undo entry) for `isElbowArrow(element)`, empty/OOB `selectedPointsIndices`, and active Alt-preview `lastUncommittedPoint === points[lastIdx]` (closing `c1bb5ec7` Round 1 Blocker #1); maps closed-polygon closing vertex `lastIdx -> 0` so duplicating `[last]`, box-selected `[0, last]`, or all vertices cleanly subdivides edges while preserving `points[0] === points[last]`; unbinds `endBinding` via `unbindBindingElement(..., { informMutation: false })` when `pointAddedToEnd` shifts a bound non-elbow arrow tip, re-wraps arrow bound text via `handleBindTextResize(..., renderEnvironment, false)`, and batches under a single `scene.triggerUpdate()`; added 4 TDD red-then-green tests in `actionDuplicateSelection.test.tsx` (`21/21`) | Local (4/4 incl. Blocker #1 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`227/227` PASS** incl. `actionDuplicateSelection.test.tsx` `21/21`, `linearElementEditor.test.tsx` `59/59`, `binding.test.tsx` `39/39`, `elbowAndBinding.fuzz.test.ts` `18/18`, `history.test.tsx` `70/70`, `undoRedoStateMachine.fuzz.test.ts` `20/20`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
+| `bea69c5` | Recorded `#69` (`1bffa79`) linear editor point duplication hardening in `HOURLY_BRIEF.md` | Local |
+| `bc1445c` (`#70` **`[P1]` Z-Order Contiguity Past Grouped Populated Frames — `zindex.ts`**) | Replaced `getContiguousFrameRangeElements` with tombstone-safe `getLiveFrameSpanBounds` and added `getGroupSpanBounds` (skipping `isDeleted` tombstones & expanding live `isFrameLikeElement` group members to their full frame child span) in `packages/element/src/zindex.ts`; updated `getTargetIndex` (`editingGroupId` direct-sibling `nextEditingIdx === 0` detection preserving container/bound-text atomicity when moving grouped frames/subgroups — closing `c1bb5ec7` Round 1 Blocker #1; frame-encounter sibling group/subgroup expansion; `elementsInSiblingGroup` live span) and `shiftElementsToEnd` (`editingGroupId` leading/trailing live bounds — closing Blocker #2); added 6-scenario TDD red-then-green test in `zindex.test.tsx` (`24/24`) | Local (TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`205/205` PASS** incl. `zindex.test.tsx` `24/24`, `frame.test.tsx` `49/49`, `fractionalIndex.test.ts` `59/59`, `groups.test.ts` `3/3`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (104 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (106 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -167,8 +169,8 @@
 
 ## 3. Next Single-Shot Priorities (Wave 4 Adversarial Hunt post-`#67` by `d1c64878`, 1 Atomic Commit Each, Zero Render-Pipeline Touches)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, AND Wave 4 `#68`–`#69`: **ALL CLOSED**.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, AND Wave 4 `#68`–`#70`: **ALL CLOSED**.)*
 
-1. **`#70` `[P1]` Z-Order Past Groups Containing Populated Frames (`zindex.ts:getTargetIndex`, `shiftElementsToEnd`)**: Expand `isFrameLikeElement` group members to their full `getContiguousFrameRangeElements` span so `Ctrl+[` / `Ctrl+]` never wedges unframed elements inside a grouped frame's contiguous child block.
-2. **`#71` `[P1]` Delete Frame with Co-Selected Children (`actionDeleteSelected.tsx:deleteSelectedElements`)**: When `withFrameChildren: false`, clear `frameId: null` on surviving co-selected children & their bound text (`:90-102`, matching `:108-114`) and avoid adding bound text directly into `selectedElementIds`.
+1. **`#71` `[P1]` Delete Frame with Co-Selected Children (`actionDeleteSelected.tsx:deleteSelectedElements`)**: When `withFrameChildren: false`, clear `frameId: null` on surviving co-selected children & their bound text (`:90-102`, matching `:108-114`), avoid adding bound text directly into `selectedElementIds`, and guard unselected bound text (`:116-118`) whose co-selected container survived inside a deleted frame.
+2. **Post-Wave-4 Full Verification (`#68`–`#71`)**: Full monorepo Vitest sweep, read-only Wave 4 Retrospective Audit + Wave 5 hunt (`d1c64878`), and live `:16573` byte-exact verification.
 3. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
