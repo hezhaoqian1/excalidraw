@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-11-30 21:07 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 5 `#72`–`#76` LANDED)**
+> Updated: `2026-11-30 21:18 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 5 `#72`–`#76` 100% VERIFIED & AUDITED CLEAN)**
 
 ---
 
@@ -125,20 +125,20 @@
 | `43f0358` | Recorded `#75` (`ece7b2e`) align shortcuts guard fix in `HOURLY_BRIEF.md` | Local |
 | `d1f7ca7` (`#76` **`[P1]` `actionSelectAll` (`Ctrl+A`) Delegation to `getSelectionStateForElements` — `actionSelectAll.ts`**) | Replaced `actionSelectAll.ts`'s manual `selectedElementIds` reduction and buggy `isLinearElement(elements[0])` indexing with `getSelectionStateForElements(selectableElements, nonDeletedElements, { ...appState, editingGroupId: null })` (`-23` net LOC): prevents deleted/locked arrows at index 0 from receiving a `LinearElementEditor`, ensures lone unlocked arrows at any index receive `selectedLinearElement`, and enforces the frame-wins-over-children invariant so `Ctrl+A` never co-selects frames with their children (keeping `actionGroup`/`Ctrl+G` enabled and preventing child `LinearElementEditor` leaks); added 3 TDD red-then-green tests in `selection.test.tsx` (`70/70`) | Local (3/3 TDD RED confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`207/207` PASS** incl. `selection.test.tsx` `70/70`, `elementLocking.test.tsx` `15/15`, `frame.test.tsx` `49/49`, `groups.test.ts` `3/3`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (119 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (120 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
-## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_71` `6bbd12f` vs `after_67` `7d95fcd` vs `after_62` `3fb3e0e`)
+## 2. Live `:16573` Large-Canvas & Full Monorepo Final Regression Sweep (`after_76` `13b8246` vs `after_71` `6bbd12f` vs `after_67` `7d95fcd`)
 
-- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#71`, 1st-pass clean with 0 load timeouts)**: **`163/163` test files PASS**, **`2,970/2,970` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+11` new Wave 4 regression tests since `#67`, `+35` since `#62`, `+53` since `#56`, `+91` since `#43`).
-- **Read-Only Retrospective Quality Audit (`#68`–`#71` by `d1c64878`)**: **ALL 4/4 commits (`dda5945`, `1bffa79`, `bc1445c`, `351c779`) verified CLEAN** across Undo/Redo, Bound Arrows, Export/Serialization, and Drag Frame Drops (`0` `[P0]`/`[P1]` regressions).
-- **Live `:16573` Verification (`after_71_t1` @ `6bbd12f`)**:
-  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#71`; `2,000` elements).
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#76`, 1st-pass clean with 0 load timeouts)**: **`163/163` test files PASS**, **`2,986/2,986` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+16` new Wave 5 regression tests since `#71`, `+27` since `#67`, `+51` since `#62`, `+107` since `#43`).
+- **Read-Only Retrospective Quality Audit (`#72`–`#76` by `d1c64878`)**: **ALL 5/5 commits (`fdb0d1e`, `89e9c1b`, `56a7e83`, `ece7b2e`, `d1f7ca7`) verified CLEAN** across Undo/Redo, Bound Arrows, Export/Serialization, and Drag Frame Drops (**16/16 consecutive commits across Waves 3–5 CLEAN**, `0` `[P0]`/`[P1]` regressions).
+- **Live `:16573` Verification (`after_76_t1` @ `13b8246`)**:
+  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#76`; `2,000` elements).
   - **Errors, LongTasks & Dropped Frames**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0 / 0 / 0` LongTasks**, **`0 / 0 / 0` frames > 33ms / > 50ms / > 100ms**; `PORT_16573_OPEN=False`.
-  - **Frame Timing (`after_71_t1`)**: Phase 1 `p50 10.55 ms` (`rAF p50 8.3 ms`, `rAF max 30.83 ms`), Phase 2 `p50 11.66 ms` (`rAF p50 8.3 ms`, `rAF max 16.7 ms`), Phase 3 `p50 9.87 ms` (`rAF p50 8.3 ms`, `rAF p95 8.5 ms`, `rAF max 16.6 ms`).
-  - **Visual Check**: `verify_16573_large_canvas_after_71_t1.png` visually inspected — pixel-clean, 0 visual regressions.
-- *(Previous `after_67` `7d95fcd` sweep: `163/163` / `2,959/2,959` PASS, `7/7` Wave 3 CLEAN, byte-exact SHA-256 `6c1d7f13...`, `0/0/0` LongTasks & `0/0/0` >50ms. Earlier baseline comparison table retained below.)*
+  - **Frame Timing (`after_76_t1`)**: Phase 1 `p50 9.63 ms` (`p95 14.13 ms`, `rAF p50 8.3 ms`, `rAF max 16.6 ms`), Phase 2 `p50 9.00 ms` (`p95 13.66 ms`, `rAF p50 8.3 ms`, `rAF max 16.7 ms`), Phase 3 `p50 11.10 ms` (`p95 14.86 ms`, `rAF p50 8.3 ms`, `rAF max 14.9 ms`).
+  - **Visual Check**: `verify_16573_large_canvas_after_76_t1.png` visually inspected — pixel-clean, 0 visual regressions.
+- *(Previous `after_71` `6bbd12f` sweep: `163/163` / `2,970/2,970` PASS, `4/4` Wave 4 CLEAN, byte-exact SHA-256 `6c1d7f13...`, `0/0/0` LongTasks & `0/0/0` >33ms. Earlier baseline comparison table retained below.)*
 
 ### Uninstrumented 3-Trial `pointerMove` & `rAF` Progression
 | Phase | Metric | `after_shot6e` (`9392727`) | `after_shot6f` (`6b2e322`) | **`after_p1_final` (`b1643b1`, post `#39`–`#43`)** |
@@ -179,9 +179,13 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Wave 5 Adversarial Hunt post-`#71` by `d1c64878`, 1 Atomic Commit Each, Zero Render-Pipeline Touches)
+## 3. Next Single-Shot Priorities (Wave 6 Adversarial Hunt post-`#76` by `d1c64878`, 1 Atomic Commit Each, Zero Render-Pipeline Touches)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, AND Wave 5 `#72`–`#76`: **ALL CLOSED**.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, AND Wave 5 `#72`–`#76`: **ALL CLOSED & AUDITED CLEAN**.)*
 
-1. **Post-Wave-5 Full Verification (`#72`–`#76`)**: Full monorepo Vitest sweep, read-only Wave 5 Retrospective Audit + Wave 6 hunt (`d1c64878`), and live `:16573` byte-exact verification.
-2. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **`#77` `[P0]` Eraser Tool Crash, Frame-Child Dangling Bindings/Orphan Labels, Locked Element Deletion & Click-Erase Expansion (`App.tsx`, `eraser/index.ts`)**: Replace crash-prone manual binding loop in `eraseElements` with complete unlocked deletion set + `fixBindingsAfterDeletion` (detaching locked children of erased frames cleanly with `frameId: null`), guard `eraser/index.ts` against `undefined` groupId and locked elements, and align click-erase expansion with drag-erase.
+2. **`#78` `[P1]` `actionChangeArrowType` & `actionChangeArrowhead` (`actionProperties.tsx`)**: Skip no-op arrow type/arrowhead clicks (preserving `fixedSegments` on already-elbow arrows), stop mutating `line` elements in `actionChangeArrowhead`, remove async `dismissLinearEditor()` inside `.map()`, and immutably re-wrap bound text labels on changed arrows.
+3. **`#79` `[P1]` Bucket Fill Frame/Group & Contiguity Invariants (`App.bucketFill.ts`)**: Never inherit a parent frame's `groupIds` onto its fill child, and clamp insertion index so fills never wedge between `[container, boundText]` or inside unrelated frames.
+4. **`#80` `[P1]` `AppWrap.unwrap` / `rewrap` (`App.wrap.ts`)**: Sync cross-frame `frameId`/`groupIds`, transfer all live `text.boundElements` arrows (never orphaning newly bound arrows), and re-anchor bindings cleanly via `reanchorTransferredBinding` when `text` moved/rotated since unwrap.
+5. **`#81` `[P1]` Box & Lasso Selection + `updateGroupIdsAfterEditingGroup` (`App.selectionTool.ts`, `lasso/index.ts`)**: Delegate Box & Lasso selection to `getSelectionStateForElements` (preventing multi-select/grouped `LinearElementEditor` leaks and frame+child co-selection), and harden `updateGroupIdsAfterEditingGroup` for bound text, `-1` index guard, deleted tombstones, and nested groups.
+6. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
