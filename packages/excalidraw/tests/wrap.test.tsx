@@ -3,13 +3,17 @@ import React from "react";
 import { COLOR_PALETTE, KEYS, arrayToMap } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
+  distanceToElement,
+  getBindingGap,
   LinearElementEditor,
   newElementWith,
 } from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
 
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 import type {
   ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
   ExcalidrawElement,
   ExcalidrawTextElement,
   NonDeleted,
@@ -722,6 +726,528 @@ describe("wrap (w)", () => {
       const frame = getElement(getElement("image").frameId!);
       expect(getElement("mark").frameId).toBe(frame.id);
       expect(frame).toMatchObject({ x: 0, y: 0, width: 300, height: 200 });
+    });
+  });
+
+  describe("unwrap & rewrap frame/group and arrow transfer invariants (#80)", () => {
+    it("rewrap syncs frameId and groupIds for both non-removed and removed containers", () => {
+      const frame = API.createElement({
+        type: "frame",
+        id: "wrap-sync-frame",
+        x: 300,
+        y: -50,
+        width: 400,
+        height: 300,
+      });
+      const [rect, label] = createLabeled("rectangle", "wrap-sync-rect");
+      API.setElements([rect, label, frame]);
+      API.setSelectedElements([rect]);
+
+      // Unwrap non-removed container: [rect, label] stay selected
+      pressW();
+      expect(
+        getElement<ExcalidrawTextElement>(label.id).containerId,
+      ).toBeNull();
+
+      // Simulate container moving into frame & joining a group while label did not
+      act(() => {
+        h.app.scene.mutateElement(getElement(rect.id), {
+          frameId: frame.id,
+          groupIds: ["wrap-g1"],
+        });
+      });
+
+      // Rewrap: label must inherit container's frameId and groupIds
+      pressW();
+      const rewrappedLabel = getElement<ExcalidrawTextElement>(label.id);
+      expect(rewrappedLabel.containerId).toBe(rect.id);
+      expect(rewrappedLabel.frameId).toBe(frame.id);
+      expect(rewrappedLabel.groupIds).toEqual(["wrap-g1"]);
+
+      // Now test removed container (wrap -> unwrap -> mutate text groupIds/frameId -> rewrap)
+      const { containerId } = wrapAndUnwrapText([frame]);
+      act(() => {
+        h.app.scene.mutateElement(getElement("text"), {
+          frameId: frame.id,
+          groupIds: ["wrap-g2"],
+        });
+      });
+      pressW();
+      const restoredContainer = getElement(containerId);
+      expect(restoredContainer.isDeleted).toBe(false);
+      expect(restoredContainer.frameId).toBe(frame.id);
+      expect(restoredContainer.groupIds).toEqual(["wrap-g2"]);
+    });
+
+    it("rewrap transfers all live arrows bound to text onto a bindable container and unbinds them for an arrow container", () => {
+      // Part A: non-removed diamond container receives arrow bound to text while unwrapped
+      const [diamond, label] = createLabeled("diamond", "wrap-diamond");
+      const externalArrow = API.createElement({
+        type: "arrow",
+        id: "wrap-ext-arrow",
+        x: 0,
+        y: 250,
+        width: 50,
+        height: -210,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, -210)],
+      });
+      API.setElements([diamond, label, externalArrow]);
+      API.setSelectedElements([diamond]);
+
+      pressW(); // unwrap diamond -> label
+
+      act(() => {
+        const liveLabel = getElement<ExcalidrawTextElement>(label.id);
+        const liveArrow = getElement<ExcalidrawArrowElement>(externalArrow.id);
+        h.app.scene.mutateElement(liveLabel, {
+          boundElements: [{ id: liveArrow.id, type: "arrow" }],
+        });
+        h.app.scene.mutateElement(liveArrow, {
+          endBinding: {
+            elementId: liveLabel.id,
+            fixedPoint: [0, 0],
+            mode: "orbit",
+          },
+        });
+      });
+
+      pressW(); // rewrap label -> diamond
+
+      const diamondAfter = getElement<ExcalidrawBindableElement>(diamond.id);
+      const labelAfter = getElement<ExcalidrawTextElement>(label.id);
+      const arrowAfter = getElement<ExcalidrawArrowElement>(externalArrow.id);
+
+      expect(labelAfter.boundElements).toBeNull();
+      expect(diamondAfter.boundElements).toEqual(
+        expect.arrayContaining([
+          { id: label.id, type: "text" },
+          { id: externalArrow.id, type: "arrow" },
+        ]),
+      );
+      expect(arrowAfter.endBinding?.elementId).toBe(diamond.id);
+      const endPt = arrowAfter.points[arrowAfter.points.length - 1];
+      const endGlobal = pointFrom<GlobalPoint>(
+        arrowAfter.x + endPt[0],
+        arrowAfter.y + endPt[1],
+      );
+      expect(
+        distanceToElement(
+          diamondAfter,
+          h.app.scene.getNonDeletedElementsMap(),
+          endGlobal,
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(diamondAfter) + 2);
+
+      // Part B: non-removed arrow container cannot host bound arrows -> unbind cleanly
+      const [hostArrow, hostLabel] = API.createLabeledArrow();
+      const arrowOnLabel = API.createElement({
+        type: "arrow",
+        id: "wrap-arrow-on-label",
+        x: 0,
+        y: 300,
+        width: 50,
+        height: -100,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, -100)],
+      });
+      API.setElements([hostArrow, hostLabel, arrowOnLabel]);
+      API.setSelectedElements([hostArrow]);
+
+      pressW(); // unwrap hostArrow -> hostLabel
+      act(() => {
+        const liveLabel = getElement<ExcalidrawTextElement>(hostLabel.id);
+        const liveArrow = getElement<ExcalidrawArrowElement>(arrowOnLabel.id);
+        h.app.scene.mutateElement(liveLabel, {
+          boundElements: [{ id: liveArrow.id, type: "arrow" }],
+        });
+        h.app.scene.mutateElement(liveArrow, {
+          endBinding: {
+            elementId: liveLabel.id,
+            fixedPoint: [0.5, 1],
+            mode: "orbit",
+          },
+        });
+      });
+
+      pressW(); // rewrap hostLabel -> hostArrow
+      expect(
+        getElement<ExcalidrawTextElement>(hostLabel.id).boundElements,
+      ).toBeNull();
+      expect(
+        getElement<ExcalidrawArrowElement>(arrowOnLabel.id).endBinding,
+      ).toBeNull();
+      expect(
+        getElement(hostArrow.id).boundElements?.some(
+          (b) => b.id === arrowOnLabel.id,
+        ) ?? false,
+      ).toBe(false);
+
+      // Part C: removed container receives a NEW live arrow bound to text after unwrap
+      const newArrow = API.createElement({
+        type: "arrow",
+        id: "wrap-new-arrow",
+        x: 0,
+        y: 300,
+        width: 50,
+        height: -260,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, -260)],
+      });
+      const { containerId } = wrapAndUnwrapText([newArrow]);
+      act(() => {
+        const liveText = getElement<ExcalidrawTextElement>("text");
+        const liveNewArrow = getElement<ExcalidrawArrowElement>(newArrow.id);
+        h.app.scene.mutateElement(liveText, {
+          boundElements: [{ id: liveNewArrow.id, type: "arrow" }],
+        });
+        h.app.scene.mutateElement(liveNewArrow, {
+          endBinding: {
+            elementId: liveText.id,
+            fixedPoint: [0.5, 1],
+            mode: "orbit",
+          },
+        });
+      });
+
+      pressW(); // rewrap text -> restored container
+      expect(getElement("text").boundElements).toBeNull();
+      expect(getElement(containerId).boundElements).toEqual(
+        expect.arrayContaining([
+          { id: "text", type: "text" },
+          { id: newArrow.id, type: "arrow" },
+        ]),
+      );
+      expect(
+        getElement<ExcalidrawArrowElement>(newArrow.id).endBinding?.elementId,
+      ).toBe(containerId);
+    });
+
+    it("unwrap re-anchors bindings transferred from a removed container onto text", () => {
+      const text = API.createElement({
+        type: "text",
+        id: "text-reanchor",
+        x: 100,
+        y: 100,
+        text: "hello",
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "arrow-reanchor",
+        x: 0,
+        y: 120,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      });
+      API.setElements([text, arrow]);
+      API.setSelectedElements([text]);
+
+      pressW(); // wrap text in created container
+      const containerId =
+        getElement<ExcalidrawTextElement>("text-reanchor").containerId!;
+
+      // Attach arrow with an out-of-range fixedPoint on the created container
+      act(() => {
+        const liveContainer = getElement(containerId);
+        const liveArrow = getElement<ExcalidrawArrowElement>(arrow.id);
+        h.app.scene.mutateElement(liveContainer, {
+          boundElements: [
+            ...(liveContainer.boundElements ?? []),
+            { id: liveArrow.id, type: "arrow" },
+          ],
+        });
+        h.app.scene.mutateElement(liveArrow, {
+          endBinding: {
+            elementId: containerId,
+            fixedPoint: [1.6, 0.5],
+            mode: "orbit",
+          },
+        });
+      });
+
+      pressW(); // unwrap & remove container -> transfer & reanchor onto text
+
+      const arrowAfter = getElement<ExcalidrawArrowElement>(arrow.id);
+      const textAfter = getElement<ExcalidrawBindableElement>("text-reanchor");
+      expect(getElement(containerId).isDeleted).toBe(true);
+      expect(arrowAfter.endBinding?.elementId).toBe("text-reanchor");
+      expect(arrowAfter.endBinding!.fixedPoint[0]).toBeLessThanOrEqual(1);
+      expect(arrowAfter.endBinding!.fixedPoint[0]).toBeGreaterThanOrEqual(0);
+      const endPt = arrowAfter.points[arrowAfter.points.length - 1];
+      const endGlobal = pointFrom<GlobalPoint>(
+        arrowAfter.x + endPt[0],
+        arrowAfter.y + endPt[1],
+      );
+      expect(
+        distanceToElement(
+          textAfter,
+          h.app.scene.getNonDeletedElementsMap(),
+          endGlobal,
+        ),
+      ).toBeLessThanOrEqual(getBindingGap(textAfter) + 2);
+    });
+
+    it("rewrap re-anchors elbow arrows when unwrapped text was rotated before rewrap", () => {
+      const text = API.createElement({
+        type: "text",
+        id: "text-rot",
+        x: 100,
+        y: 100,
+        text: "rotate me",
+      });
+      const elbow = API.createElement({
+        type: "arrow",
+        id: "elbow-rot",
+        x: 120,
+        y: 350,
+        width: 0,
+        height: -200,
+        elbowed: true,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, -200)],
+        endBinding: {
+          elementId: "text-rot",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        },
+      });
+      const textWithBound = newElementWith(text, {
+        boundElements: [{ id: elbow.id, type: "arrow" }],
+      });
+      API.setElements([textWithBound, elbow]);
+      API.setSelectedElements([textWithBound]);
+
+      pressW(); // wrap text-rot -> created container
+      const containerId =
+        getElement<ExcalidrawTextElement>("text-rot").containerId!;
+      pressW(); // unwrap -> removes container, transfers elbow back to text-rot
+
+      // Rotate unwrapped text to 45 degrees and shift its edge binding before rewrap
+      const rotatedAngle = (Math.PI / 4) as Radians;
+      act(() => {
+        h.app.scene.mutateElement(getElement("text-rot"), {
+          angle: rotatedAngle,
+        });
+        h.app.scene.mutateElement(
+          getElement<ExcalidrawArrowElement>(elbow.id),
+          {
+            endBinding: {
+              elementId: "text-rot",
+              fixedPoint: [0.5, 0],
+              mode: "orbit",
+            },
+          },
+        );
+      });
+
+      pressW(); // rewrap -> container rotates to 45 deg and must re-anchor from current text binding, not stale pre-unwrap [0.5, 1]
+
+      const containerAfter = getElement<ExcalidrawBindableElement>(containerId);
+      const elbowAfter = getElement<ExcalidrawArrowElement>(elbow.id);
+      expect(containerAfter.angle).toBeCloseTo(rotatedAngle, 5);
+      expect(elbowAfter.endBinding?.elementId).toBe(containerId);
+      // Must reflect the updated top-edge binding (y near 0), NOT the stale pre-unwrap [0.5, 1]
+      expect(elbowAfter.endBinding!.fixedPoint[1]).toBeLessThan(0.5);
+    });
+
+    it("rewrap does not revert live arrow bindings mutated on an unmoved/unrotated unwrapped text", () => {
+      const text = API.createElement({
+        type: "text",
+        id: "text-unmoved",
+        x: 100,
+        y: 100,
+        text: "stay put",
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "arrow-unmoved",
+        x: 120,
+        y: 350,
+        width: 0,
+        height: -200,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, -200)],
+        endBinding: {
+          elementId: "text-unmoved",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        },
+      });
+      const textWithBound = newElementWith(text, {
+        boundElements: [{ id: arrow.id, type: "arrow" }],
+      });
+      API.setElements([textWithBound, arrow]);
+      API.setSelectedElements([textWithBound]);
+
+      pressW(); // wrap -> container
+      const containerId =
+        getElement<ExcalidrawTextElement>("text-unmoved").containerId!;
+      pressW(); // unwrap -> removes container, transfers arrow back to text-unmoved
+
+      // Without moving, rotating, or resizing text-unmoved, update arrow's live binding
+      act(() => {
+        h.app.scene.mutateElement(
+          getElement<ExcalidrawArrowElement>(arrow.id),
+          {
+            endBinding: {
+              elementId: "text-unmoved",
+              fixedPoint: [0.5, 0],
+              mode: "inside",
+            },
+          },
+        );
+      });
+
+      pressW(); // rewrap -> must re-anchor from the updated [0.5, 0] / "inside" binding
+
+      const arrowAfter = getElement<ExcalidrawArrowElement>(arrow.id);
+      expect(arrowAfter.endBinding?.elementId).toBe(containerId);
+      expect(arrowAfter.endBinding?.mode).toBe("inside");
+      expect(arrowAfter.endBinding!.fixedPoint[1]).toBeLessThan(0.5);
+    });
+
+    it("preserves all elements, arrow bindings, and frame/group membership cleanly across Undo and Redo of unwrap/rewrap", () => {
+      const frame = API.createElement({
+        type: "frame",
+        id: "ur-frame",
+        x: 50,
+        y: 50,
+        width: 300,
+        height: 220,
+      });
+      const text = API.createElement({
+        type: "text",
+        id: "ur-text",
+        x: 120,
+        y: 120,
+        text: "roundtrip",
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      const partner = API.createElement({
+        type: "rectangle",
+        id: "ur-partner",
+        x: 240,
+        y: 120,
+        width: 60,
+        height: 40,
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "ur-arrow",
+        x: 140,
+        y: 340,
+        width: 0,
+        height: -190,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, -190)],
+        endBinding: {
+          elementId: "ur-text",
+          fixedPoint: [0.5, 1],
+          mode: "orbit",
+        },
+      });
+      const textWithArrow = newElementWith(text, {
+        boundElements: [{ id: arrow.id, type: "arrow" }],
+      });
+
+      API.updateScene({
+        elements: [textWithArrow, partner, frame, arrow],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setSelectedElements([getElement("ur-text")]);
+
+      // Step 1: wrap -> creates container with frameId/groupIds and transfers arrow
+      pressW();
+      const containerId =
+        getElement<ExcalidrawTextElement>("ur-text").containerId!;
+      expect(getElement(containerId)).toMatchObject({
+        isDeleted: false,
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe(containerId);
+
+      // Step 2: unwrap -> removes container, transfers arrow back to ur-text
+      pressW();
+      expect(getElement(containerId).isDeleted).toBe(true);
+      expect(
+        getElement<ExcalidrawTextElement>("ur-text").containerId,
+      ).toBeNull();
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe("ur-text");
+
+      // Step 3: rewrap -> restores container with frameId/groupIds & arrow binding
+      pressW();
+      expect(getElement(containerId)).toMatchObject({
+        isDeleted: false,
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      expect(getElement<ExcalidrawTextElement>("ur-text").containerId).toBe(
+        containerId,
+      );
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe(containerId);
+
+      // Undo Step 3 (back to unwrapped state: container deleted, arrow bound to ur-text)
+      act(() => {
+        Keyboard.undo();
+      });
+      expect(getElement(containerId).isDeleted).toBe(true);
+      expect(getElement("ur-text").isDeleted).toBe(false);
+      expect(
+        getElement<ExcalidrawTextElement>("ur-text").containerId,
+      ).toBeNull();
+      expect(getElement("ur-text").frameId).toBe(frame.id);
+      expect(getElement("ur-text").groupIds).toEqual(["ur-g1"]);
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe("ur-text");
+      expect(getElement("ur-text").boundElements).toEqual([
+        { id: "ur-arrow", type: "arrow" },
+      ]);
+
+      // Undo Step 2 (back to wrapped state: container alive, arrow bound to container)
+      act(() => {
+        Keyboard.undo();
+      });
+      expect(getElement(containerId).isDeleted).toBe(false);
+      expect(getElement<ExcalidrawTextElement>("ur-text").containerId).toBe(
+        containerId,
+      );
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe(containerId);
+
+      // Redo Step 2 -> Redo Step 3 (back to rewrapped state cleanly)
+      act(() => {
+        Keyboard.redo();
+        Keyboard.redo();
+      });
+      expect(getElement(containerId)).toMatchObject({
+        isDeleted: false,
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      expect(getElement<ExcalidrawTextElement>("ur-text")).toMatchObject({
+        isDeleted: false,
+        containerId,
+        frameId: frame.id,
+        groupIds: ["ur-g1"],
+      });
+      expect(getElement("ur-text").boundElements ?? []).toEqual([]);
+      expect(
+        getElement<ExcalidrawArrowElement>("ur-arrow").endBinding?.elementId,
+      ).toBe(containerId);
+      expect(getElement(containerId).boundElements).toEqual(
+        expect.arrayContaining([
+          { id: "ur-text", type: "text" },
+          { id: "ur-arrow", type: "arrow" },
+        ]),
+      );
     });
   });
 });
