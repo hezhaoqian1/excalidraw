@@ -2,7 +2,9 @@ import {
   getBoundTextElement,
   getBaseFontSize,
   getBaseFontSizeUpdate,
+  isStickyNoteElement,
   redrawTextBoundingBox,
+  updateBoundElements,
 } from "@excalidraw/element";
 import { hasBoundTextElement, isTextElement } from "@excalidraw/element";
 
@@ -47,7 +49,17 @@ const handleFontSizeChange: DragInputCallbackType<
   const origElement = originalElements[0];
   if (origElement) {
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement || !isTextElement(latestElement)) {
+    if (
+      !latestElement ||
+      !isTextElement(latestElement) ||
+      latestElement.locked
+    ) {
+      return;
+    }
+    const container = latestElement.containerId
+      ? elementsMap.get(latestElement.containerId) ?? null
+      : null;
+    if (container?.locked) {
       return;
     }
 
@@ -73,13 +85,22 @@ const handleFontSizeChange: DragInputCallbackType<
       scene.mutateElement(
         latestElement,
         getBaseFontSizeUpdate(latestElement, nextFontSize, elementsMap),
+        { informMutation: false, isDragging: false },
       );
       redrawTextBoundingBox(
         latestElement,
-        scene.getContainerElement(latestElement),
+        container,
         scene,
         app.renderEnvironment,
+        { informMutation: false },
       );
+      if (!container || !isStickyNoteElement(container)) {
+        updateBoundElements(container ?? latestElement, scene, {
+          renderEnvironment: app.renderEnvironment,
+          informMutation: false,
+        });
+      }
+      scene.triggerUpdate();
     }
   }
 };
@@ -105,6 +126,7 @@ const FontSize = ({ element, scene, appState, property }: FontSizeProps) => {
       }
       elements={[_element]}
       dragInputCallback={handleFontSizeChange}
+      editable={!element.locked && !_element.locked}
       icon={fontSizeIcon}
       appState={appState}
       scene={scene}

@@ -1595,4 +1595,660 @@ describe("bound arrows during Stats Inspector edits", () => {
     expect(distToRotatedRect(aStart, imgAfter)).toBeLessThanOrEqual(15);
     expect(distToRotatedRect(aEnd, targetAfter)).toBeLessThanOrEqual(15);
   });
+
+  it("scrubs bound elbow arrow X without crashing, and keeps co-selected bound arrows attached in MultiPosition (#84)", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "s84-r1",
+      x: 0,
+      y: 100,
+      width: 100,
+      height: 60,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "s84-r2",
+      x: 240,
+      y: 100,
+      width: 100,
+      height: 60,
+    });
+    const stationary = API.createElement({
+      type: "rectangle",
+      id: "s84-stat",
+      x: 0,
+      y: 300,
+      width: 100,
+      height: 60,
+    });
+    const elbow = API.createElement({
+      type: "arrow",
+      id: "s84-elbow",
+      elbowed: true,
+      x: 105,
+      y: 130,
+      width: 130,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(130, 0)],
+    }) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const extArrow = API.createElement({
+      type: "arrow",
+      id: "s84-ext",
+      x: 50,
+      y: 165,
+      width: 0,
+      height: 130,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 130)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([r1, r2, stationary, elbow, extArrow]);
+    act(() => {
+      const bindPair = (arrId: string, startId: string, endId: string) => {
+        const arr = h.scene.getNonDeletedElement(
+          arrId,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        bindBindingElement(
+          arr,
+          h.scene.getNonDeletedElement(
+            startId,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          h.scene,
+          DEFAULT_ZOOM,
+        );
+        bindBindingElement(
+          arr,
+          h.scene.getNonDeletedElement(
+            endId,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "end",
+          h.scene,
+          DEFAULT_ZOOM,
+        );
+        updateBoundArrow(arr, h.scene, h.scene.getNonDeletedElementsMap());
+      };
+      bindPair(elbow.id, r1.id, r2.id);
+      bindPair(extArrow.id, r1.id, stationary.id);
+    });
+
+    // 1. Multi-select [r1, r2, elbow] and scrub X by +60px:
+    //    must NOT crash or unbind elbow, and must keep extArrow attached to r1
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+      h.scene.getNonDeletedElement(elbow.id)!,
+    ]);
+    const xLabelMulti = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(xLabelMulti).toBeDefined();
+    act(() => {
+      fireEvent.pointerDown(xLabelMulti, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 60, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+
+    const mapAfterMulti = h.scene.getNonDeletedElementsMap();
+    const r1AfterMulti = mapAfterMulti.get(r1.id)!;
+    const r2AfterMulti = mapAfterMulti.get(r2.id)!;
+    const elbowAfterMulti = mapAfterMulti.get(
+      elbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const extAfterMulti = mapAfterMulti.get(
+      extArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    expect(r1AfterMulti.x).toBeCloseTo(60, 1);
+    expect(r2AfterMulti.x).toBeCloseTo(300, 1);
+    expect(elbowAfterMulti.startBinding?.elementId).toBe(r1.id);
+    expect(elbowAfterMulti.endBinding?.elementId).toBe(r2.id);
+    expect(
+      distToRotatedRect(
+        LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          extAfterMulti,
+          0,
+          mapAfterMulti,
+        ),
+        r1AfterMulti,
+      ),
+    ).toBeLessThanOrEqual(15);
+
+    // 2. Single bound elbow arrow scrubbed > DRAGGING_THRESHOLD on X:
+    //    must cleanly unbind live elbow (no invariant crash) and clear target boundElements
+    API.setSelectedElements([elbowAfterMulti]);
+    const xLabelSingle = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(xLabelSingle).toBeDefined();
+    const elbowXBefore = elbowAfterMulti.x;
+    act(() => {
+      fireEvent.pointerDown(xLabelSingle, {
+        clientX: 0,
+        clientY: 0,
+        button: 0,
+      });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 40, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+
+    const mapAfterSingle = h.scene.getNonDeletedElementsMap();
+    const elbowAfterSingle = mapAfterSingle.get(
+      elbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    const r1AfterSingle = mapAfterSingle.get(r1.id)!;
+    const r2AfterSingle = mapAfterSingle.get(r2.id)!;
+    expect(elbowAfterSingle.startBinding).toBeNull();
+    expect(elbowAfterSingle.endBinding).toBeNull();
+    expect(elbowAfterSingle.x).toBeCloseTo(elbowXBefore + 40, 1);
+    expect(
+      (r1AfterSingle.boundElements ?? []).some((b) => b.id === elbow.id),
+    ).toBe(false);
+    expect(
+      (r2AfterSingle.boundElements ?? []).some((b) => b.id === elbow.id),
+    ).toBe(false);
+  });
+
+  it("supports MultiPosition, MultiDimension, MultiAngle, and MultiFontSize while editing a group (#84)", () => {
+    const t1 = API.createElement({
+      type: "text",
+      id: "s84-eg-t1",
+      x: 100,
+      y: 100,
+      width: 60,
+      height: 25,
+      text: "one",
+      fontSize: 20,
+      groupIds: ["s84-g"],
+    });
+    const t2 = API.createElement({
+      type: "text",
+      id: "s84-eg-t2",
+      x: 100,
+      y: 200,
+      width: 60,
+      height: 25,
+      text: "two",
+      fontSize: 20,
+      groupIds: ["s84-g"],
+    });
+    const t3 = API.createElement({
+      type: "text",
+      id: "s84-eg-t3",
+      x: 300,
+      y: 100,
+      width: 60,
+      height: 25,
+      text: "three",
+      fontSize: 20,
+      groupIds: ["s84-g"],
+    });
+
+    API.setElements([t1, t2, t3]);
+    API.setSelectedElements([t1, t2], "s84-g");
+    expect(h.state.editingGroupId).toBe("s84-g");
+
+    const xInput = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const angleInput = UI.queryStatsProperty("A")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const fontInput = UI.queryStatsProperty("F")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(xInput?.value).toBe("100");
+    expect(angleInput?.value).toBe("0");
+    expect(fontInput?.value).toBe("20");
+
+    UI.updateInput(xInput, "180");
+    UI.updateInput(angleInput, "30");
+    UI.updateInput(fontInput, "32");
+
+    const map = h.scene.getNonDeletedElementsMap();
+    const t1After = map.get(t1.id) as ExcalidrawTextElement;
+    const t2After = map.get(t2.id) as ExcalidrawTextElement;
+    const t3After = map.get(t3.id) as ExcalidrawTextElement;
+    expect(t1After.x).toBeCloseTo(180, 1);
+    expect(t2After.x).toBeCloseTo(180, 1);
+    expect(t3After.x).toBeCloseTo(300, 1);
+    expect(t1After.angle).toBeCloseTo(degreesToRadians(30 as Degrees), 4);
+    expect(t2After.angle).toBeCloseTo(degreesToRadians(30 as Degrees), 4);
+    expect(t3After.angle).toBe(0);
+    expect(t1After.fontSize).toBe(32);
+    expect(t2After.fontSize).toBe(32);
+    expect(t3After.fontSize).toBe(20);
+  });
+
+  it("blocks editing locked elements in Stats for both single and mixed multi-selections (#84)", () => {
+    const lockedRect = API.createElement({
+      type: "rectangle",
+      id: "s84-locked",
+      x: 50,
+      y: 50,
+      width: 100,
+      height: 80,
+      locked: true,
+    });
+    const unlockedRect = API.createElement({
+      type: "rectangle",
+      id: "s84-unlocked",
+      x: 200,
+      y: 50,
+      width: 100,
+      height: 80,
+      locked: false,
+    });
+
+    API.setElements([lockedRect, unlockedRect]);
+    // Single locked selection (e.g. via right-click): all editable property inputs are hidden
+    API.setAppState({ selectedElementIds: { [lockedRect.id]: true } });
+    expect(UI.queryStatsProperty("X")).toBeNull();
+    expect(UI.queryStatsProperty("Y")).toBeNull();
+    expect(UI.queryStatsProperty("W")).toBeNull();
+    expect(UI.queryStatsProperty("H")).toBeNull();
+    expect(UI.queryStatsProperty("A")).toBeNull();
+
+    // Mixed selection [lockedRect, unlockedRect]: editing X/W/A affects ONLY unlockedRect
+    API.setAppState({
+      selectedElementIds: { [lockedRect.id]: true, [unlockedRect.id]: true },
+    });
+    const xInput = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const wInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const aInput = UI.queryStatsProperty("A")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(xInput).toBeDefined();
+    UI.updateInput(xInput, "320");
+    UI.updateInput(wInput, "150");
+    UI.updateInput(aInput, "45");
+
+    const map = h.scene.getNonDeletedElementsMap();
+    expect(map.get(lockedRect.id)?.x).toBe(50);
+    expect(map.get(lockedRect.id)?.width).toBe(100);
+    expect(map.get(lockedRect.id)?.angle).toBe(0);
+    expect(map.get(unlockedRect.id)?.x).toBeCloseTo(320, 1);
+    expect(map.get(unlockedRect.id)?.width).toBeCloseTo(150, 1);
+    expect(map.get(unlockedRect.id)?.angle).toBeCloseTo(
+      degreesToRadians(45 as Degrees),
+      4,
+    );
+  });
+
+  it("scales crop height scrub by naturalToUncroppedHeightRatio/MIN_HEIGHT, updates arrows on FontSize, and clamps MultiFontSize=0 (#84)", () => {
+    // 1. Crop height scrub: natural 1000x200 displayed at 200x100 (ratioW=5, ratioH=2)
+    const image = newElementWith(
+      API.createElement({
+        type: "image",
+        id: "s84-crop-img",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 100,
+        fileId: "s84-file" as FileId,
+        status: "saved",
+      }),
+      {
+        crop: {
+          x: 0,
+          y: 0,
+          width: 1000,
+          height: 200,
+          naturalWidth: 1000,
+          naturalHeight: 200,
+        },
+      },
+    );
+    API.setElements([image]);
+    API.setSelectedElements([image]);
+    API.setAppState({ croppingElementId: image.id });
+
+    const hLabel = UI.queryStatsProperty("H")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(hLabel).toBeDefined();
+    act(() => {
+      fireEvent.pointerDown(hLabel, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: -10, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    const imgAfterCrop = h.scene.getNonDeletedElement(image.id)!;
+    // -10 scene px on height: 100 -> 90 (NOT 95 from unscaled natural px!)
+    expect(imgAfterCrop.height).toBeCloseTo(90, 1);
+    // Further shrink below MIN_WIDTH (50) down to MINIMAL_CROP_SIZE (10) works via MIN_HEIGHT
+    act(() => {
+      fireEvent.pointerDown(hLabel, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: -75, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    expect(h.scene.getNonDeletedElement(image.id)!.height).toBeCloseTo(15, 1);
+
+    // 2. FontSize updates bound arrows & MultiFontSize typing 0 clamps to MIN_FONT_SIZE (4)
+    API.setAppState({ croppingElementId: null });
+    const txt1 = API.createElement({
+      type: "text",
+      id: "s84-txt1",
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 25,
+      text: "Hello",
+      fontSize: 20,
+    });
+    const txt2 = API.createElement({
+      type: "text",
+      id: "s84-txt2",
+      x: 0,
+      y: 120,
+      width: 40,
+      height: 25,
+      text: "World",
+      fontSize: 20,
+    });
+    const tgt = API.createElement({
+      type: "rectangle",
+      id: "s84-tgt",
+      x: 320,
+      y: 0,
+      width: 80,
+      height: 60,
+    });
+    const txtArrow = API.createElement({
+      type: "arrow",
+      id: "s84-txt-arrow",
+      x: 45,
+      y: 12,
+      width: 270,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(270, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([txt1, txt2, tgt, txtArrow]);
+    act(() => {
+      const liveArr = h.scene.getNonDeletedElement(
+        txtArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElement(
+        liveArr,
+        h.scene.getNonDeletedElement(
+          txt1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        liveArr,
+        h.scene.getNonDeletedElement(
+          tgt.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(liveArr, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+
+    API.setSelectedElements([h.scene.getNonDeletedElement(txt1.id)!]);
+    const singleFontInput = UI.queryStatsProperty("F")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const arrowVersionBefore = h.scene.getNonDeletedElement(
+      txtArrow.id,
+    )!.version;
+    UI.updateInput(singleFontInput, "60");
+    const mapAfterSingleFont = h.scene.getNonDeletedElementsMap();
+    const txt1AfterBig = mapAfterSingleFont.get(txt1.id)!;
+    const arrowAfterBig = mapAfterSingleFont.get(
+      txtArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    expect(arrowAfterBig.version).toBeGreaterThan(arrowVersionBefore);
+    expect(
+      distToRotatedRect(
+        LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          arrowAfterBig,
+          0,
+          mapAfterSingleFont,
+        ),
+        txt1AfterBig,
+      ),
+    ).toBeLessThanOrEqual(15);
+
+    // MultiFontSize: typing "0" clamps both texts to MIN_FONT_SIZE = 4 and updates arrow
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(txt1.id)!,
+      h.scene.getNonDeletedElement(txt2.id)!,
+    ]);
+    const multiFontInput = UI.queryStatsProperty("F")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(multiFontInput, "0");
+    const mapAfterZero = h.scene.getNonDeletedElementsMap();
+    expect((mapAfterZero.get(txt1.id) as ExcalidrawTextElement).fontSize).toBe(
+      4,
+    );
+    expect((mapAfterZero.get(txt2.id) as ExcalidrawTextElement).fontSize).toBe(
+      4,
+    );
+  });
+
+  it("translates co-selected arrows rigidly with rotated shapes, skips locked-group frames in handleDragFinished, and moves multi-frame arrows once (red-team #84)", () => {
+    // Blocker 1: rotated rect (fractional topLeftX) + start-bound / end-unbound arrow scrubbed together
+    const rotRect = API.createElement({
+      type: "rectangle",
+      id: "rt84-rot",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 60,
+      angle: (Math.PI / 6) as Radians,
+    });
+    const partArrow = API.createElement({
+      type: "arrow",
+      id: "rt84-arrow",
+      x: 100,
+      y: 30,
+      width: 120,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([rotRect, partArrow]);
+    act(() => {
+      const liveArr = h.scene.getNonDeletedElement(
+        partArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElement(
+        liveArr,
+        h.scene.getNonDeletedElement(
+          rotRect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(liveArr, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+
+    const endBefore = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      h.scene.getNonDeletedElement(
+        partArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>,
+      -1,
+      h.scene.getNonDeletedElementsMap(),
+    );
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(rotRect.id)!,
+      h.scene.getNonDeletedElement(partArrow.id)!,
+    ]);
+    const xLabel = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(xLabel).toBeDefined();
+    act(() => {
+      fireEvent.pointerDown(xLabel, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 60, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    const mapAfterRot = h.scene.getNonDeletedElementsMap();
+    const endAfter = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      mapAfterRot.get(partArrow.id) as NonDeleted<ExcalidrawArrowElement>,
+      -1,
+      mapAfterRot,
+    );
+    // Unbound arrow tip MUST move rigidly by +60px (not stranded behind!)
+    expect(endAfter[0] - endBefore[0]).toBeCloseTo(60, 1);
+
+    // Blocker 2: unlocked frame inside a group containing a locked sibling must NOT
+    // mutate frame membership in MultiDimension handleDragFinished on pointerUp
+    const frameInLockedGroup = API.createElement({
+      type: "frame",
+      id: "rt84-f1",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+      groupIds: ["rt84-lg"],
+    });
+    const lockedSibling = API.createElement({
+      type: "rectangle",
+      id: "rt84-rlocked",
+      x: 240,
+      y: 0,
+      width: 60,
+      height: 60,
+      locked: true,
+      groupIds: ["rt84-lg"],
+    });
+    const externalUnframed = API.createElement({
+      type: "rectangle",
+      id: "rt84-ext",
+      x: 40,
+      y: 40,
+      width: 50,
+      height: 50,
+      frameId: null,
+    });
+    const editableRect = API.createElement({
+      type: "rectangle",
+      id: "rt84-r2",
+      x: 400,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+
+    API.setElements([
+      frameInLockedGroup,
+      lockedSibling,
+      externalUnframed,
+      editableRect,
+    ]);
+    API.setSelectedElements([frameInLockedGroup, lockedSibling, editableRect]);
+    API.setAppState({ selectedGroupIds: { "rt84-lg": true } });
+    const wLabel = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(wLabel).toBeDefined();
+    act(() => {
+      fireEvent.pointerDown(wLabel, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 40, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    const mapAfterDim = h.scene.getNonDeletedElementsMap();
+    expect(mapAfterDim.get(editableRect.id)?.width).toBeCloseTo(140, 1);
+    expect(mapAfterDim.get(frameInLockedGroup.id)?.width).toBe(200);
+    expect(mapAfterDim.get(externalUnframed.id)?.frameId).toBeNull();
+
+    // P2 Polish: moving two frames together runs moveFrameArrows strictly once per arrow
+    const fA = API.createElement({
+      type: "frame",
+      id: "rt84-fa",
+      x: 0,
+      y: 0,
+      width: 150,
+      height: 150,
+    });
+    const fB = API.createElement({
+      type: "frame",
+      id: "rt84-fb",
+      x: 200,
+      y: 0,
+      width: 150,
+      height: 150,
+    });
+    const outsideTarget = API.createElement({
+      type: "rectangle",
+      id: "rt84-outside",
+      x: 0,
+      y: 260,
+      width: 80,
+      height: 60,
+    });
+    const frameArrow = API.createElement({
+      type: "arrow",
+      id: "rt84-farrow",
+      x: 50,
+      y: 80,
+      width: 0,
+      height: 175,
+      frameId: fA.id,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 175)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    API.setElements([fA, fB, outsideTarget, frameArrow]);
+    act(() => {
+      const liveFA = h.scene.getNonDeletedElement(
+        frameArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElement(
+        liveFA,
+        h.scene.getNonDeletedElement(
+          outsideTarget.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(liveFA, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+    const versionBeforeTwoFrames = h.scene.getNonDeletedElement(
+      frameArrow.id,
+    )!.version;
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(fA.id)!,
+      h.scene.getNonDeletedElement(fB.id)!,
+    ]);
+    const xLabelTwoFrames = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    act(() => {
+      fireEvent.pointerDown(xLabelTwoFrames, {
+        clientX: 0,
+        clientY: 0,
+        button: 0,
+      });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 40, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    // Single moveFrameArrows call on a simple arrow bumps version by 2
+    // (mutateElement + updateBoundArrow); double-running across [fA, fB] would bump by 4.
+    expect(h.scene.getNonDeletedElement(frameArrow.id)!.version).toBe(
+      versionBeforeTwoFrames + 2,
+    );
+  });
 });

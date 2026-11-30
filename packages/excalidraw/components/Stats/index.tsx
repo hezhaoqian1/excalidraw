@@ -462,7 +462,9 @@ export const StatsInner = memo(
       prev.appState.stats.panels === next.appState.stats.panels &&
       prev.gridModeEnabled === next.gridModeEnabled &&
       prev.appState.gridStep === next.appState.gridStep &&
-      prev.appState.croppingElementId === next.appState.croppingElementId
+      prev.appState.croppingElementId === next.appState.croppingElementId &&
+      prev.appState.editingGroupId === next.appState.editingGroupId &&
+      prev.appState.selectedGroupIds === next.appState.selectedGroupIds
     );
   },
 );

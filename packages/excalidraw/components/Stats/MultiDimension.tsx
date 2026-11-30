@@ -261,6 +261,11 @@ const handleDimensionChange: DragInputCallbackType<
       );
 
       if (elementsInUnit.length > 1) {
+        if (
+          elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+        ) {
+          continue;
+        }
         const latestElements = elementsInUnit.map((el) => el.latest!);
         const originalElements = elementsInUnit.map((el) => el.original!);
         const [x1, y1, x2, y2] = getCommonBounds(originalElements);
@@ -376,6 +381,11 @@ const handleDimensionChange: DragInputCallbackType<
     );
 
     if (elementsInUnit.length > 1) {
+      if (
+        elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+      ) {
+        continue;
+      }
       const latestElements = elementsInUnit.map((el) => el.latest!);
       const originalElements = elementsInUnit.map((el) => el.original!);
 
@@ -492,27 +502,44 @@ const handleDragFinished: DragFinishedCallbackType = ({
   originalElements,
   originalAppState,
 }) => {
+  if (!originalElements?.length) {
+    return;
+  }
   const elementsMap = app.scene.getNonDeletedElementsMap();
-  const origElement = originalElements?.[0];
-  const latestElement = origElement && elementsMap.get(origElement.id);
+  let updatedAnyFrame = false;
 
-  // Handle frame membership update for resized frames
-  if (latestElement && isFrameLikeElement(latestElement)) {
-    const nextElementsInFrame = getElementsInResizingFrame(
-      app.scene.getElementsIncludingDeleted(),
-      latestElement,
-      originalAppState,
-      app.scene.getNonDeletedElementsMap(),
-    );
+  // Handle frame membership update only for standalone unlocked frame units
+  // (matching handleDimensionChange, which skips locked/grouped frames).
+  for (const atomicUnit of getAtomicUnits(originalElements, originalAppState)) {
+    const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
+    if (elementsInUnit.length !== 1) {
+      continue;
+    }
+    const latestElement = elementsInUnit[0]?.latest;
+    if (
+      latestElement &&
+      isFrameLikeElement(latestElement) &&
+      isPropertyEditable(latestElement, "width")
+    ) {
+      const nextElementsInFrame = getElementsInResizingFrame(
+        app.scene.getElementsIncludingDeleted(),
+        latestElement,
+        originalAppState,
+        app.scene.getNonDeletedElementsMap(),
+      );
 
-    const updatedElements = replaceAllElementsInFrame(
-      app.scene.getElementsIncludingDeleted(),
-      nextElementsInFrame,
-      latestElement,
-    );
+      const updatedElements = replaceAllElementsInFrame(
+        app.scene.getElementsIncludingDeleted(),
+        nextElementsInFrame,
+        latestElement,
+      );
 
-    app.scene.replaceAllElements(updatedElements);
+      app.scene.replaceAllElements(updatedElements);
+      updatedAnyFrame = true;
+    }
+  }
 
+  if (updatedAnyFrame) {
     setAppState({
       elementsToHighlight: null,
     });
@@ -529,32 +556,50 @@ const MultiDimension = ({
 }: MultiDimensionProps) => {
   const sizes = useMemo(
     () =>
-      atomicUnits.map((atomicUnit) => {
-        const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
-
-        if (elementsInUnit.length > 1) {
-          const [x1, y1, x2, y2] = getCommonBounds(
-            elementsInUnit.map((el) => el.latest),
+      atomicUnits
+        .map((atomicUnit) => {
+          const elementsInUnit = getElementsInAtomicUnit(
+            atomicUnit,
+            elementsMap,
           );
+          if (elementsInUnit.length === 0) {
+            return null;
+          }
+
+          if (elementsInUnit.length > 1) {
+            const [x1, y1, x2, y2] = getCommonBounds(
+              elementsInUnit.map((el) => el.latest),
+            );
+            return (
+              Math.round((property === "width" ? x2 - x1 : y2 - y1) * 100) / 100
+            );
+          }
+          const [el] = elementsInUnit;
+
           return (
-            Math.round((property === "width" ? x2 - x1 : y2 - y1) * 100) / 100
+            Math.round(
+              (property === "width" ? el.latest.width : el.latest.height) * 100,
+            ) / 100
           );
-        }
-        const [el] = elementsInUnit;
-
-        return (
-          Math.round(
-            (property === "width" ? el.latest.width : el.latest.height) * 100,
-          ) / 100
-        );
-      }),
+        })
+        .filter((size): size is number => size !== null),
     [elementsMap, atomicUnits, property],
   );
 
   const value =
     new Set(sizes).size === 1 ? Math.round(sizes[0] * 100) / 100 : "Mixed";
 
-  const editable = sizes.length > 0;
+  const editable = useMemo(
+    () =>
+      atomicUnits.some((atomicUnit) => {
+        const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
+        return (
+          elementsInUnit.length > 0 &&
+          elementsInUnit.every((el) => isPropertyEditable(el.latest, property))
+        );
+      }),
+    [atomicUnits, elementsMap, property],
+  );
 
   return (
     <DragInput

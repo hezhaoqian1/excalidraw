@@ -4,7 +4,7 @@ import {
   getBoundTextElement,
   isArrowElement,
   isElbowArrow,
-  isInGroup,
+  isSelectedViaGroup,
   updateBindings,
   updateBoundElements,
 } from "@excalidraw/element";
@@ -40,6 +40,7 @@ const handleDegreeChange: DragInputCallbackType<
 > = ({
   accumulatedChange,
   originalElements,
+  originalAppState,
   shouldChangeByStepSize,
   nextValue,
   property,
@@ -54,7 +55,7 @@ const handleDegreeChange: DragInputCallbackType<
 
   for (const original of originalElements) {
     if (
-      isInGroup(original) ||
+      isSelectedViaGroup(originalAppState, original) ||
       isElbowArrow(original) ||
       !isPropertyEditable(original, property)
     ) {
@@ -63,7 +64,7 @@ const handleDegreeChange: DragInputCallbackType<
     const latest = elementsMap.get(original.id);
     if (
       latest &&
-      !isInGroup(latest) &&
+      !isSelectedViaGroup(originalAppState, latest) &&
       !isElbowArrow(latest) &&
       isPropertyEditable(latest, property)
     ) {
@@ -147,7 +148,9 @@ const MultiAngle = ({
 }: MultiAngleProps) => {
   const editableLatestIndividualElements = elements.filter(
     (el) =>
-      !isInGroup(el) && !isElbowArrow(el) && isPropertyEditable(el, "angle"),
+      !isSelectedViaGroup(appState, el) &&
+      !isElbowArrow(el) &&
+      isPropertyEditable(el, "angle"),
   );
   const angles = editableLatestIndividualElements.map(
     (el) => Math.round((radiansToDegrees(el.angle) % 360) * 100) / 100,

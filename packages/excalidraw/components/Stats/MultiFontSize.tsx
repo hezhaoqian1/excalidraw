@@ -2,15 +2,18 @@ import {
   getBoundTextElement,
   getBaseFontSize,
   getBaseFontSizeUpdate,
+  isSelectedViaGroup,
+  isStickyNoteElement,
   redrawTextBoundingBox,
+  updateBoundElements,
 } from "@excalidraw/element";
 import { hasBoundTextElement, isTextElement } from "@excalidraw/element";
-
-import { isInGroup } from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
   ExcalidrawTextElement,
+  NonDeleted,
+  NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
@@ -38,29 +41,39 @@ const STEP_SIZE = 4;
 const getApplicableTextElements = (
   elements: readonly (ExcalidrawElement | undefined)[],
   elementsMap: NonDeletedSceneElementsMap,
-) =>
-  elements.reduce(
-    (acc: ExcalidrawTextElement[], el) => {
-      if (!el || isInGroup(el)) {
-        return acc;
-      }
-      if (isTextElement(el)) {
-        acc.push(el);
-        return acc;
-      }
-      if (hasBoundTextElement(el)) {
-        const boundTextElement = getBoundTextElement(el, elementsMap);
-        if (boundTextElement) {
-          acc.push(boundTextElement);
-          return acc;
-        }
-      }
-
+  appState: AppState,
+) => {
+  const seenIds = new Set<ExcalidrawElement["id"]>();
+  return elements.reduce((acc: ExcalidrawTextElement[], el) => {
+    if (!el || el.locked || isSelectedViaGroup(appState, el)) {
       return acc;
-    },
+    }
+    if (isTextElement(el)) {
+      const container = el.containerId
+        ? elementsMap.get(el.containerId)
+        : undefined;
+      if (!container?.locked && !seenIds.has(el.id)) {
+        seenIds.add(el.id);
+        acc.push(el);
+      }
+      return acc;
+    }
+    if (hasBoundTextElement(el)) {
+      const boundTextElement = getBoundTextElement(el, elementsMap);
+      if (
+        boundTextElement &&
+        !boundTextElement.locked &&
+        !seenIds.has(boundTextElement.id)
+      ) {
+        seenIds.add(boundTextElement.id);
+        acc.push(boundTextElement);
+        return acc;
+      }
+    }
 
-    [],
-  );
+    return acc;
+  }, []);
+};
 
 const handleFontSizeChange: DragInputCallbackType<
   MultiFontSizeProps["property"],
@@ -74,39 +87,48 @@ const handleFontSizeChange: DragInputCallbackType<
   app,
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
-  const latestTextElements = originalElements.map((el) =>
-    elementsMap.get(el.id),
-  ) as ExcalidrawTextElement[];
+  const editablePairs: {
+    original: ExcalidrawTextElement;
+    latest: NonDeleted<ExcalidrawTextElement>;
+    container: NonDeletedExcalidrawElement | null;
+  }[] = [];
 
-  let nextFontSize;
-
-  if (nextValue) {
-    nextFontSize = Math.max(Math.round(nextValue), MIN_FONT_SIZE);
-
-    for (const textElement of latestTextElements) {
-      scene.mutateElement(
-        textElement,
-        getBaseFontSizeUpdate(textElement, nextFontSize, elementsMap),
-      );
-
-      redrawTextBoundingBox(
-        textElement,
-        scene.getContainerElement(textElement),
-        scene,
-        app.renderEnvironment,
-      );
+  for (const original of originalElements) {
+    const latest = elementsMap.get(original.id);
+    if (!latest || !isTextElement(latest) || latest.locked) {
+      continue;
     }
+    const container = latest.containerId
+      ? elementsMap.get(latest.containerId) ?? null
+      : null;
+    if (container?.locked) {
+      continue;
+    }
+    editablePairs.push({ original, latest, container });
+  }
 
-    scene.triggerUpdate();
+  if (editablePairs.length === 0) {
+    return;
+  }
+
+  if (nextValue !== undefined) {
+    const nextFontSize = Math.max(Math.round(nextValue), MIN_FONT_SIZE);
+
+    for (const { latest, container } of editablePairs) {
+      scene.mutateElement(
+        latest,
+        getBaseFontSizeUpdate(latest, nextFontSize, elementsMap),
+        { informMutation: false, isDragging: false },
+      );
+
+      redrawTextBoundingBox(latest, container, scene, app.renderEnvironment, {
+        informMutation: false,
+      });
+    }
   } else {
-    const originalTextElements = originalElements as ExcalidrawTextElement[];
-
-    for (let i = 0; i < latestTextElements.length; i++) {
-      const latestElement = latestTextElements[i];
-      const originalElement = originalTextElements[i];
-
+    for (const { original, latest, container } of editablePairs) {
       const originalFontSize = Math.round(
-        getBaseFontSize(originalElement, elementsMap),
+        getBaseFontSize(original, elementsMap),
       );
       const changeInFontSize = Math.round(accumulatedChange);
       let nextFontSize = Math.max(
@@ -117,20 +139,29 @@ const handleFontSizeChange: DragInputCallbackType<
         nextFontSize = getStepSizedValue(nextFontSize, STEP_SIZE);
       }
       scene.mutateElement(
-        latestElement,
-        getBaseFontSizeUpdate(latestElement, nextFontSize, elementsMap),
+        latest,
+        getBaseFontSizeUpdate(latest, nextFontSize, elementsMap),
+        { informMutation: false, isDragging: false },
       );
 
-      redrawTextBoundingBox(
-        latestElement,
-        scene.getContainerElement(latestElement),
-        scene,
-        app.renderEnvironment,
-      );
+      redrawTextBoundingBox(latest, container, scene, app.renderEnvironment, {
+        informMutation: false,
+      });
     }
-
-    scene.triggerUpdate();
   }
+
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  for (const { latest, container } of editablePairs) {
+    if (!container || !isStickyNoteElement(container)) {
+      updateBoundElements(container ?? latest, scene, {
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+        updatedArrowIds,
+      });
+    }
+  }
+
+  scene.triggerUpdate();
 };
 
 const MultiFontSize = ({
@@ -140,7 +171,11 @@ const MultiFontSize = ({
   property,
   elementsMap,
 }: MultiFontSizeProps) => {
-  const latestTextElements = getApplicableTextElements(elements, elementsMap);
+  const latestTextElements = getApplicableTextElements(
+    elements,
+    elementsMap,
+    appState,
+  );
 
   if (!latestTextElements.length) {
     return null;

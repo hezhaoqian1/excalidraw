@@ -11,19 +11,20 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
-import type { RenderEnvironment, Scene } from "@excalidraw/element";
+import type { Scene } from "@excalidraw/element";
 
 import StatsDragInput from "./DragInput";
 import {
   getAtomicUnits,
+  getElementsInAtomicUnit,
   getStepSizedValue,
   isPropertyEditable,
+  moveElementsWithBindings,
   STEP_SIZE,
 } from "./utils";
-import { getElementsInAtomicUnit, moveElement } from "./utils";
 
 import type { DragInputCallbackType } from "./DragInput";
-import type { AtomicUnit } from "./utils";
+import type { AtomicUnit, MoveTarget } from "./utils";
 import type { AppState } from "../../types";
 
 interface MultiPositionProps {
@@ -35,95 +36,46 @@ interface MultiPositionProps {
   appState: AppState;
 }
 
-const moveElements = (
-  property: MultiPositionProps["property"],
-  changeInTopX: number,
-  changeInTopY: number,
-  originalElements: readonly NonDeletedExcalidrawElement[],
-  originalElementsMap: ElementsMap,
-  scene: Scene,
-  appState: AppState,
-  renderEnvironment: RenderEnvironment,
-) => {
-  for (let i = 0; i < originalElements.length; i++) {
-    const origElement = originalElements[i];
-
-    const [cx, cy] = [
-      origElement.x + origElement.width / 2,
-      origElement.y + origElement.height / 2,
-    ];
-    const [topLeftX, topLeftY] = pointRotateRads(
-      pointFrom(origElement.x, origElement.y),
-      pointFrom(cx, cy),
-      origElement.angle,
-    );
-
-    const newTopLeftX =
-      property === "x" ? Math.round(topLeftX + changeInTopX) : topLeftX;
-
-    const newTopLeftY =
-      property === "y" ? Math.round(topLeftY + changeInTopY) : topLeftY;
-
-    moveElement(
-      newTopLeftX,
-      newTopLeftY,
-      origElement,
-      scene,
-      appState,
-      originalElementsMap,
-      false,
-      renderEnvironment,
-    );
-  }
+const getElementTopLeft = (element: NonDeletedExcalidrawElement) => {
+  const cx = element.x + element.width / 2;
+  const cy = element.y + element.height / 2;
+  return pointRotateRads(
+    pointFrom(element.x, element.y),
+    pointFrom(cx, cy),
+    element.angle,
+  );
 };
 
-const moveGroupTo = (
+const collectGroupTargets = (
   nextX: number,
   nextY: number,
   originalElements: readonly NonDeletedExcalidrawElement[],
-  originalElementsMap: ElementsMap,
-  scene: Scene,
-  appState: AppState,
-  renderEnvironment: RenderEnvironment,
-) => {
-  const elementsMap = scene.getNonDeletedElementsMap();
-  const [x1, y1, ,] = getCommonBounds(originalElements);
+  elementsMap: ElementsMap,
+): MoveTarget[] => {
+  const [x1, y1] = getCommonBounds(originalElements);
   const offsetX = nextX - x1;
   const offsetY = nextY - y1;
+  const targets: MoveTarget[] = [];
 
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
-
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement) {
+    if (!latestElement || latestElement.locked) {
       continue;
     }
 
     // bound texts are moved with their containers
     if (!isTextElement(latestElement) || !latestElement.containerId) {
-      const [cx, cy] = [
-        latestElement.x + latestElement.width / 2,
-        latestElement.y + latestElement.height / 2,
-      ];
-
-      const [topLeftX, topLeftY] = pointRotateRads(
-        pointFrom(latestElement.x, latestElement.y),
-        pointFrom(cx, cy),
-        latestElement.angle,
-      );
-
-      moveElement(
-        topLeftX + offsetX,
-        topLeftY + offsetY,
-        origElement,
-        scene,
-        appState,
-        originalElementsMap,
-        false,
-        renderEnvironment,
-      );
+      const [topLeftX, topLeftY] = getElementTopLeft(origElement);
+      targets.push({
+        originalElement: origElement,
+        newTopLeftX: topLeftX + offsetX,
+        newTopLeftY: topLeftY + offsetY,
+      });
     }
   }
+
+  return targets;
 };
 
 const handlePositionChange: DragInputCallbackType<
@@ -142,6 +94,7 @@ const handlePositionChange: DragInputCallbackType<
   const elementsMap = scene.getNonDeletedElementsMap();
 
   if (nextValue !== undefined) {
+    const moveTargets: MoveTarget[] = [];
     for (const atomicUnit of getAtomicUnits(
       originalElements,
       originalAppState,
@@ -153,20 +106,23 @@ const handlePositionChange: DragInputCallbackType<
       );
 
       if (elementsInUnit.length > 1) {
-        const [x1, y1, ,] = getCommonBounds(
-          elementsInUnit.map((el) => el.latest!),
-        );
+        if (
+          elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+        ) {
+          continue;
+        }
+        const unitOriginals = elementsInUnit.map((el) => el.original);
+        const [x1, y1] = getCommonBounds(unitOriginals);
         const newTopLeftX = property === "x" ? nextValue : x1;
         const newTopLeftY = property === "y" ? nextValue : y1;
 
-        moveGroupTo(
-          newTopLeftX,
-          newTopLeftY,
-          elementsInUnit.map((el) => el.original),
-          originalElementsMap,
-          scene,
-          app.state,
-          app.renderEnvironment,
+        moveTargets.push(
+          ...collectGroupTargets(
+            newTopLeftX,
+            newTopLeftY,
+            unitOriginals,
+            elementsMap,
+          ),
         );
       } else {
         const origElement = elementsInUnit[0]?.original;
@@ -176,55 +132,74 @@ const handlePositionChange: DragInputCallbackType<
           latestElement &&
           isPropertyEditable(latestElement, property)
         ) {
-          const [cx, cy] = [
-            origElement.x + origElement.width / 2,
-            origElement.y + origElement.height / 2,
-          ];
-          const [topLeftX, topLeftY] = pointRotateRads(
-            pointFrom(origElement.x, origElement.y),
-            pointFrom(cx, cy),
-            origElement.angle,
-          );
-
+          const [topLeftX, topLeftY] = getElementTopLeft(origElement);
           const newTopLeftX = property === "x" ? nextValue : topLeftX;
           const newTopLeftY = property === "y" ? nextValue : topLeftY;
-          moveElement(
+          moveTargets.push({
+            originalElement: origElement,
             newTopLeftX,
             newTopLeftY,
-            origElement,
-            scene,
-            app.state,
-            originalElementsMap,
-            false,
-            app.renderEnvironment,
-          );
+          });
         }
       }
     }
 
-    scene.triggerUpdate();
+    moveElementsWithBindings(
+      moveTargets,
+      scene,
+      app.state,
+      originalElementsMap,
+      true,
+      app.renderEnvironment,
+    );
     return;
   }
 
   const change = shouldChangeByStepSize
     ? getStepSizedValue(accumulatedChange, STEP_SIZE)
     : accumulatedChange;
+  const roundedChange = Math.round(change);
 
-  const changeInTopX = property === "x" ? change : 0;
-  const changeInTopY = property === "y" ? change : 0;
+  const changeInTopX = property === "x" ? roundedChange : 0;
+  const changeInTopY = property === "y" ? roundedChange : 0;
 
-  moveElements(
-    property,
-    changeInTopX,
-    changeInTopY,
-    originalElements,
-    originalElementsMap,
+  const moveTargets: MoveTarget[] = [];
+  for (const atomicUnit of getAtomicUnits(originalElements, originalAppState)) {
+    const elementsInUnit = getElementsInAtomicUnit(
+      atomicUnit,
+      elementsMap,
+      originalElementsMap,
+    );
+    if (
+      elementsInUnit.length === 0 ||
+      elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+    ) {
+      continue;
+    }
+    for (const {
+      original: origElement,
+      latest: latestElement,
+    } of elementsInUnit) {
+      if (isTextElement(latestElement) && latestElement.containerId) {
+        continue;
+      }
+      const [topLeftX, topLeftY] = getElementTopLeft(origElement);
+      moveTargets.push({
+        originalElement: origElement,
+        newTopLeftX: topLeftX + changeInTopX,
+        newTopLeftY: topLeftY + changeInTopY,
+      });
+    }
+  }
+
+  moveElementsWithBindings(
+    moveTargets,
     scene,
     app.state,
+    originalElementsMap,
+    true,
     app.renderEnvironment,
   );
-
-  scene.triggerUpdate();
 };
 
 const MultiPosition = ({
@@ -237,32 +212,52 @@ const MultiPosition = ({
 }: MultiPositionProps) => {
   const positions = useMemo(
     () =>
-      atomicUnits.map((atomicUnit) => {
-        const elementsInUnit = Object.keys(atomicUnit)
-          .map((id) => elementsMap.get(id))
-          .filter((el) => el !== undefined) as ExcalidrawElement[];
+      atomicUnits
+        .map((atomicUnit) => {
+          const elementsInUnit = Object.keys(atomicUnit)
+            .map((id) => elementsMap.get(id))
+            .filter((el) => el !== undefined) as ExcalidrawElement[];
+          if (elementsInUnit.length === 0) {
+            return null;
+          }
 
-        // we're dealing with a group
-        if (elementsInUnit.length > 1) {
-          const [x1, y1] = getCommonBounds(elementsInUnit);
-          return Math.round((property === "x" ? x1 : y1) * 100) / 100;
-        }
+          // we're dealing with a group
+          if (elementsInUnit.length > 1) {
+            const [x1, y1] = getCommonBounds(elementsInUnit);
+            return Math.round((property === "x" ? x1 : y1) * 100) / 100;
+          }
 
-        const [el] = elementsInUnit;
-        const [cx, cy] = [el.x + el.width / 2, el.y + el.height / 2];
+          const [el] = elementsInUnit;
+          const [cx, cy] = [el.x + el.width / 2, el.y + el.height / 2];
 
-        const [topLeftX, topLeftY] = pointRotateRads(
-          pointFrom(el.x, el.y),
-          pointFrom(cx, cy),
-          el.angle,
-        );
+          const [topLeftX, topLeftY] = pointRotateRads(
+            pointFrom(el.x, el.y),
+            pointFrom(cx, cy),
+            el.angle,
+          );
 
-        return Math.round((property === "x" ? topLeftX : topLeftY) * 100) / 100;
-      }),
+          return (
+            Math.round((property === "x" ? topLeftX : topLeftY) * 100) / 100
+          );
+        })
+        .filter((pos): pos is number => pos !== null),
     [atomicUnits, elementsMap, property],
   );
 
   const value = new Set(positions).size === 1 ? positions[0] : "Mixed";
+  const editable = useMemo(
+    () =>
+      atomicUnits.some((atomicUnit) => {
+        const elementsInUnit = Object.keys(atomicUnit)
+          .map((id) => elementsMap.get(id))
+          .filter((el) => el !== undefined) as ExcalidrawElement[];
+        return (
+          elementsInUnit.length > 0 &&
+          elementsInUnit.every((el) => isPropertyEditable(el, property))
+        );
+      }),
+    [atomicUnits, elementsMap, property],
+  );
 
   return (
     <StatsDragInput
@@ -270,6 +265,7 @@ const MultiPosition = ({
       elements={elements}
       dragInputCallback={handlePositionChange}
       value={value}
+      editable={editable}
       property={property}
       scene={scene}
       appState={appState}

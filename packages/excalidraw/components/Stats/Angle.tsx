@@ -40,7 +40,7 @@ const handleDegreeChange: DragInputCallbackType<AngleProps["property"]> = ({
   const origElement = originalElements[0];
   if (origElement && !isElbowArrow(origElement)) {
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement) {
+    if (!latestElement || !isPropertyEditable(latestElement, "angle")) {
       return;
     }
 

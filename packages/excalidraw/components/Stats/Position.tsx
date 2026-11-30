@@ -14,7 +14,12 @@ import type {
 import type { Scene } from "@excalidraw/element";
 
 import StatsDragInput from "./DragInput";
-import { getStepSizedValue, moveElement, STEP_SIZE } from "./utils";
+import {
+  getStepSizedValue,
+  isPropertyEditable,
+  moveElement,
+  STEP_SIZE,
+} from "./utils";
 
 import type { DragInputCallbackType } from "./DragInput";
 import type { AppState } from "../../types";
@@ -41,6 +46,13 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
   const origElement = originalElements[0];
+  if (!origElement) {
+    return;
+  }
+  const latestElement = elementsMap.get(origElement.id);
+  if (!latestElement || !isPropertyEditable(latestElement, property)) {
+    return;
+  }
   const [cx, cy] = [
     origElement.x + origElement.width / 2,
     origElement.y + origElement.height / 2,
@@ -52,9 +64,9 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   );
 
   if (originalAppState.croppingElementId === origElement.id) {
-    const element = elementsMap.get(origElement.id);
+    const element = latestElement;
 
-    if (!element || !isImageElement(element) || !element.crop) {
+    if (!isImageElement(element) || !element.crop) {
       return;
     }
 
@@ -64,11 +76,12 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
     const isFlippedByY = element.scale[1] === -1;
     const { width: uncroppedWidth, height: uncroppedHeight } =
       getUncroppedWidthAndHeight(element);
+    const naturalToUncroppedWidthRatio = crop.naturalWidth / uncroppedWidth;
+    const naturalToUncroppedHeightRatio = crop.naturalHeight / uncroppedHeight;
 
     if (nextValue !== undefined) {
       if (property === "x") {
-        const nextValueInNatural =
-          nextValue * (crop.naturalWidth / uncroppedWidth);
+        const nextValueInNatural = nextValue * naturalToUncroppedWidthRatio;
 
         if (isFlippedByX) {
           nextCrop = {
@@ -82,24 +95,29 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
         } else {
           nextCrop = {
             ...crop,
-            x: clamp(
-              nextValue * (crop.naturalWidth / uncroppedWidth),
-              0,
-              crop.naturalWidth - crop.width,
-            ),
+            x: clamp(nextValueInNatural, 0, crop.naturalWidth - crop.width),
           };
         }
       }
 
       if (property === "y") {
-        nextCrop = {
-          ...crop,
-          y: clamp(
-            nextValue * (crop.naturalHeight / uncroppedHeight),
-            0,
-            crop.naturalHeight - crop.height,
-          ),
-        };
+        const nextValueInNatural = nextValue * naturalToUncroppedHeightRatio;
+
+        if (isFlippedByY) {
+          nextCrop = {
+            ...crop,
+            y: clamp(
+              crop.naturalHeight - nextValueInNatural - crop.height,
+              0,
+              crop.naturalHeight - crop.height,
+            ),
+          };
+        } else {
+          nextCrop = {
+            ...crop,
+            y: clamp(nextValueInNatural, 0, crop.naturalHeight - crop.height),
+          };
+        }
       }
 
       scene.mutateElement(element, {
@@ -110,9 +128,13 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
     }
 
     const changeInX =
-      (property === "x" ? instantChange : 0) * (isFlippedByX ? -1 : 1);
+      (property === "x" ? instantChange : 0) *
+      naturalToUncroppedWidthRatio *
+      (isFlippedByX ? -1 : 1);
     const changeInY =
-      (property === "y" ? instantChange : 0) * (isFlippedByY ? -1 : 1);
+      (property === "y" ? instantChange : 0) *
+      naturalToUncroppedHeightRatio *
+      (isFlippedByY ? -1 : 1);
 
     nextCrop = {
       ...crop,
@@ -206,6 +228,7 @@ const Position = ({ property, element, scene, appState }: PositionProps) => {
       dragInputCallback={handlePositionChange}
       scene={scene}
       value={value}
+      editable={isPropertyEditable(element, property)}
       property={property}
       appState={appState}
     />

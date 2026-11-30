@@ -59,8 +59,12 @@ const handleDimensionChange: DragInputCallbackType<
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
   const origElement = originalElements[0];
-  const latestElement = elementsMap.get(origElement.id);
-  if (origElement && latestElement) {
+  const latestElement = origElement && elementsMap.get(origElement.id);
+  if (
+    origElement &&
+    latestElement &&
+    isPropertyEditable(latestElement, property)
+  ) {
     const keepAspectRatio =
       shouldKeepAspectRatio || _shouldKeepAspectRatio(origElement);
     const aspectRatio = origElement.width / origElement.height;
@@ -143,8 +147,12 @@ const handleDimensionChange: DragInputCallbackType<
         return;
       }
 
-      const changeInWidth = property === "width" ? instantChange : 0;
-      const changeInHeight = property === "height" ? instantChange : 0;
+      const changeInWidth =
+        (property === "width" ? instantChange : 0) *
+        naturalToUncroppedWidthRatio;
+      const changeInHeight =
+        (property === "height" ? instantChange : 0) *
+        naturalToUncroppedHeightRatio;
 
       const nextCropWidth = clamp(
         crop.width + changeInWidth,
@@ -154,7 +162,7 @@ const handleDimensionChange: DragInputCallbackType<
 
       const nextCropHeight = clamp(
         crop.height + changeInHeight,
-        MIN_WIDTH,
+        MIN_HEIGHT,
         MAX_POSSIBLE_HEIGHT,
       );
 
@@ -314,7 +322,11 @@ const handleDragFinished: DragFinishedCallbackType = ({
   const latestElement = origElement && elementsMap.get(origElement.id);
 
   // Handle frame membership update for resized frames
-  if (latestElement && isFrameLikeElement(latestElement)) {
+  if (
+    latestElement &&
+    !latestElement.locked &&
+    isFrameLikeElement(latestElement)
+  ) {
     const nextElementsInFrame = getElementsInResizingFrame(
       app.scene.getElementsIncludingDeleted(),
       latestElement,
