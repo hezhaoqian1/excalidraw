@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 15:58 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#87` 8/8 CLEAN + `#88` CJK IME safety + `:16573` byte-exact SHA-256 & fresh `HEAD` Frame-drag CPU Profile ALL VERIFIED)**
+> Updated: `2026-12-01 16:40 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#87` 8/8 CLEAN + `#88` CJK IME safety + `#89` `[P0]` linear loop-close fix LANDED · awaiting user pick on Frame-drag perf shot vs Wave 8)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#88`)
+## 1. Latest Landed Commits (`#20` -> `#89`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -153,8 +153,10 @@
 | `8ddb98c` | Recorded `#87` (`d099735`) text authoring & editing invariants in `HOURLY_BRIEF.md` | Local |
 | `ce101ff` (`#82b` **Full-Suite Alignment — `zindex.test.tsx` Non-Deleted Tombstone Expectation**) | Aligned upstream `zindex.test.tsx:1148` group-duplication test with `#82`'s non-deleted invariant (`duplicate.ts` skips cloning deleted tombstone `A` while preserving original `"A"` & exact clone z-order) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, `zindex.test.tsx` `24/24` + `duplicate.test.tsx` `79/79` = `103/103` PASS; **Full Monorepo `164/164` files, `3,037/3,037` active PASS**, 0 `.snap` diffs) |
 | `ddbdebe` (`#88` **`[P1]` CJK / Chinese IME Composition Safety — Mid-Edit Save, Blur, `Process/KeyS`, Alt-Tab Lockout & Value Overwrite — `textWysiwyg.tsx`, `App.tsx`**) | Tracked IME composition via `compositionstart`/`compositionend`/`compositioncancel` in `textWysiwyg.tsx` (with `removeEventListener` cleanup and window-blur `handleBlur` reset closing `c1bb5ec7` Round 1 Blocker #2 Alt-Tab lockout); added top-level `isComposing \|\| event.isComposing \|\| event.keyCode === 229` guards in `editable.onkeydown`, Frame rename `<input>` `onKeyDown` (with `isComposingFrameName` lifecycle reset across `resetEditingFrame`/`onFocus`/`onCompositionEnd`/`componentDidUpdate`), and `App.onKeyDown` (stopping bubbled `Escape` bypass) so `Escape`/`Enter`/`Tab`/`Ctrl+Enter` never submit, blur, or steal IME defaults while `Ctrl/Cmd+S` (`key?.toLowerCase() === KEYS.S \|\| code === CODES.S`, closing Blocker #1 Windows IME `key: "Process", code: "KeyS"` and CapsLock `"S"`) prevents native Save-As focus theft without saving; deferred `normalizeText` `.value` writeback and skipped `followsScene` remote overwrites mid-composition while normalizing inside `handleSubmit` (P2); added 3 TDD red-then-green suites in `textWysiwyg.test.tsx` (`168/168` active, 0 `act()` warnings) | Local (all RED -> GREEN confirmed incl. Blockers #1–#2 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`313/313` PASS** incl. `textWysiwyg.test.tsx` `168/168`, `frame.test.tsx` `54/54`, `history.test.tsx` `70/70`, `undoRedoStateMachine.fuzz.test.ts` `20/20`, `shortcuts.test.tsx` `1/1`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
+| `4ccedbf` + `e406583` | Recorded `#82b` (`ce101ff`), `#88` (`ddbdebe`), `:16573` `after_88` byte-exact SHA-256 (`6c1d7f13...`), Wave 7 + Chinese IME live check, and fresh `HEAD` Frame-drag CPU profile in `HOURLY_BRIEF.md` | Local |
+| `c0c783a` (`#89` **`[P0]` `LinearElementEditor.handlePointerUp` Loop-Close Polygon Invariants — 3-Point Collapse, Zoomed-Out Duplicate Vertex, `point[0]` Anchor Shift & Bound Self-Loop Guard — `linearElementEditor.ts`**) | Reordered `LinearElementEditor.handlePointerUp` loop closure to snap the dragged endpoint onto the stationary opposite endpoint via `movePoints` BEFORE conditionally mutating `polygon: true` (only when `isValidPolygon` holds, removing premature `toggleLinePolygonState`), eliminating 3-point open line collapse (`[[0,0],[100,0],[0,0],[0,0]]`), zoomed-out `0.25x` duplicate 5th vertex append, and `point[0]` stationary-anchor drift; guarded against elbow arrows, bound simple arrows (`startBinding`/`endBinding`, closing `c1bb5ec7` Round 1 Blocker #1 flowchart self-loops), co-dragged `[0, last]` endpoints (`hasStart !== hasEnd`), and already-closed valid polygons under a single scene update; added 4 TDD red-then-green suites in `linearElementEditor.test.tsx` (`66/66` active, 0 `act()` warnings) | Local (all RED -> GREEN confirmed incl. Blocker #1 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`278/278` PASS** incl. `linearElementEditor.test.tsx` `66/66`, `binding.test.tsx` `43/43`, `elbowAndBinding.fuzz.test.ts` `18/18`, `arrowBinding.test.tsx` `24/24`, `history.test.tsx` `70/70`, `bucketFill.test.ts` `57/57`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (150 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (153 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -238,10 +240,9 @@
   - **Perf-1 (`bounds.ts` translation-invariant `localBounds` cache)**: Eliminates per-frame `O(C × points)` bounds recalculation on dragged Frame children (`#1` JS fn `getBounds` in FD1, scales linearly with 50–200 child Frames).
   - **Perf-2 (`snapping.ts` 1-pass dense-rank counting sort + coarse-block target-pruned gap tree)**: Cuts `#1` JS file (`16.3%` FD2) & Step-1 spike.
   - **Perf-3 (`interactiveScene.ts` + `staticScene.ts`, Render Pipeline — gated on explicit user approval)**: Batch per-child `roundRect/clip`, remove 2,000/frame empty array allocations & empty background slab blit.
-- **Wave 8 Ranked `[P0]`/`[P1]` Bug Queue (`d1c64878`, zero render-pipeline touches)**:
-  1. **`#89` `[P0]`** `linearElementEditor.ts:764-801`: Loop-close polygon collapse (`[[0,0],[100,0],[0,0],[0,0]]`) & anchor shift on 3-point/zoomed-out/`point[0]` closures.
-  2. **`#90` `[P0]`** `Hyperlink.tsx` + `ElementLinkDialog.tsx` + `actionLink`/`actionElementLink`: Missing Undo capture, Trash-button link resurrection in edit mode, embeddable resize detaching bound arrows, locked/viewMode bypass.
-  3. **`#91` `[P0]`** Right-clicked locked element Delete/Cut/Flip/Zindex/PasteStyles/Panel bypass hardening.
-  4. **`#92` `[P1]`** `export.ts`: Unclipped framed arrows/labels & `frames.clip: false` bbox truncation + PNG `embedScene` tombstone filter.
-  5. **`#93` `[P1]`** `App.tsx` paste/library + `listMarker.ts`: Post-`redrawTextBoundingBox` bound-arrow sync.
+- **Wave 8 Ranked `[P0]`/`[P1]` Bug Queue (`d1c64878`, zero render-pipeline touches; `#89` LANDED)**:
+  1. **`#90` `[P0]`** `Hyperlink.tsx` + `ElementLinkDialog.tsx` + `actionLink`/`actionElementLink`: Missing Undo capture, Trash-button link resurrection in edit mode, embeddable resize detaching bound arrows, locked/viewMode bypass.
+  2. **`#91` `[P0]`** Right-clicked locked element Delete/Cut/Flip/Zindex/PasteStyles/Panel bypass hardening.
+  3. **`#92` `[P1]`** `export.ts`: Unclipped framed arrows/labels & `frames.clip: false` bbox truncation + PNG `embedScene` tombstone filter.
+  4. **`#93` `[P1]`** `App.tsx` paste/library + `listMarker.ts`: Post-`redrawTextBoundingBox` bound-arrow sync.
 - **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
