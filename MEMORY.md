@@ -1,6 +1,28 @@
 # Lab Operational Memory (`MEMORY.md`)
 
-> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 17:52 +08:00`
+> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 21:46 +08:00`
+
+---
+
+## 子代理交接 — `canvas-core-agent` 轮换（2026-12-01 21:46）
+
+- **轮换原因**：原 `canvas-core-agent`（`7bf88679`，488K tokens / step 755）在 `20:33` 遇到 TCP 断流挂起 70 分钟，按 `SUBAGENT_POLICY.md`（上下文吃紧 + 卡死）终止并交接给新的长期复用 `canvas-core-agent`。`reviewer-agent`（`5433775c`）状态健康，继续复用不轮换。
+- **已完成并本地提交（当前 `HEAD = 9b35b8c`，未推送）**：
+  - `#91a`（`a851935`）：锁定元素删/剪/翻/改图层 + 方向键 `keyDown`/`keyUp` + 右键菜单保护（290/290 PASS）。
+  - `#91b-1`（`5a0ed08`）：样式/属性面板/`showSelectedShapeActions`/便签/双路径 EyeDropper/CommandPalette 锁定与只读态保护（335/335 PASS）。
+  - `#91b-2`（`2d4adc7`）：绑定文本/`W` 包裹/编组解组/对齐分布/`Tab` 切形/`Ctrl+Arrow` 流程图/线性点复制锁定与只读态保护（465/465 PASS）。
+  - `#92`（`af64021`）：`export.ts` 未裁切框内箭头与 `frames.clip: false` 包围盒 + PNG `embedScene` 墓碑过滤（105/105 PASS）。
+- **未提交工作区现状（`#93` `[P1]` 进度 ~95%，5 个文件已写完，6 套定向单测过 5 套 359/365）**：
+  - 修改文件：`packages/element/src/listMarker.ts`、`packages/excalidraw/components/App.tsx`、`packages/excalidraw/wysiwyg/textWysiwyg.tsx`、`packages/excalidraw/actions/actionProperties.tsx`、`packages/element/tests/binding.test.tsx`。
+  - 仅剩 2 处失败待修（不要重写已完成部分）：
+    1. `packages/element/src/listMarker.ts:232`：`TypeError: (0 , isNonDeletedElement) is not a function`（`@excalidraw/element` 内部循环 barrel 导入 `./index` 所致，改从 `./typeChecks` 导入或直接判 `!target.isDeleted`）。
+    2. `packages/element/tests/binding.test.tsx:3075`（`actionChangeTextAlign`/`actionChangeVerticalAlign` Undo 用例）：`expect(r1Undone.height).toBe(30)` 收到 `110`——排查是测试初始化未 `CaptureUpdateAction.IMMEDIATELY` 落基线快照，还是 `applyTextAlignmentProperty` 里 `redrawTextBoundingBox` 仍有就地修改或 Undo 步数偏差，修干净并确保真测出 Undo 回退。
+- **后续顺序（`DECISIONS.md` 已锁）**：`#93` 合完 → 先录基线（微基准 + `:16573` 三轮无插桩 Frame 拖拽 + V8 CPU Profile + `.excalidraw` SHA-256）→ **Perf-1（`packages/element/src/bounds.ts` 平移不变 `localBounds` 缓存）** → 同场景复测 → **Perf-2（`packages/excalidraw/snapping.ts` 1 趟稠密计数排序）** → 同场景复测。
+- **核心边界铁律**：严禁 `git commit`/`git push`；禁改任何 `.snap`；禁动渲染管线；禁 `any`/`@ts-ignore`/`eslint-disable`/`.skip`；DOM API 用 `app.ownerDocument`/`app.ownerWindow`；Vitest 必带 `--minWorkers=1 --maxWorkers=1`（严禁并行重进程）；PowerShell 5.1 禁 `&&`。
+- **复现命令**：
+  ```powershell
+  .\node_modules\.bin\vitest.cmd run --minWorkers=1 --maxWorkers=1 packages/element/tests/binding.test.tsx
+  ```
 
 ---
 
