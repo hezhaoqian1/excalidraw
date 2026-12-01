@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 20:09 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 8 `#89`–`#91b-2` `[P0]` LANDED, advancing to `#92`)**
+> Updated: `2026-12-01 20:19 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 8 `#89`–`#92` LANDED, advancing to `#93`)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#91b-2`)
+## 1. Latest Landed Commits (`#20` -> `#92`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -167,7 +167,10 @@
 | `d90c77c` | Recorded `#91b-1` (`5a0ed08`) in `HOURLY_BRIEF.md` | Local |
 | `2d4adc7` (`#91b-2` **`[P0]` Bound Text, Wrap `W`, Group/Ungroup, Align/Distribute, Shape Switch `Tab`, Flowchart `Ctrl+Arrow` & Linear Duplicate-Points Lock + `viewModeEnabled` Hardening — 18 files**) | Hardened `actionBoundText.tsx` (`actionUnbindText`/`actionBindText`/`actionWrapTextInContainer`), `actionTextAutoResize.ts` (`Alt+W`), `actionToggleWrap.ts` + `App.wrap.ts` (all 6 wrap/unwrap/rewrap/frame-unwrap paths), `actionGroup.tsx` (`enableActionGroup` + `canUngroup` + `actionUngroup` arrow-unframe lock guard), `actionAlign.tsx`/`align.ts`, `actionDistribute.tsx`/`distribute.ts` (+ wired `distributeActionsPredicate` in `shapeActionPredicates.ts`), `actionToggleShapeSwitch.tsx` (`viewMode: false`, fixed selected-elements predicate) + `ConvertElementTypePopup.tsx` (`isConvertibleGenericElement`/`isEligibleLinearElement` generic guards) + `App.tsx` (`Tab` pre-`viewModeEnabled` guard) + `CommandPalette.tsx` (`shapeSwitch` + `libraryCommands.filter(isCommandAvailable)`), `App.flowchart.ts` (`Ctrl+Arrow` locked/`viewModeEnabled` & commit guards), and `actionDuplicateSelection.tsx` (`viewModeEnabled` + `isElementOrBoundTextLocked` on linear edit-mode point duplication — closing `5433775c` Round 1 Blocker #1), with **0** added/removed context-menu action keys (`0` `.snap` diffs); added 11 TDD red-then-green suites in `elementLocking.test.tsx` (`49/49`) & 2 in `viewMode.test.tsx` (`9/9`) | Local (13/13 RED -> GREEN confirmed incl. Blocker #1 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 12 suites **`465/465` active PASS** incl. `elementLocking.test.tsx` `49/49`, `viewMode.test.tsx` `9/9`, `contextmenu.test.tsx` `17/17`, `convertElementType.test.tsx` `10/10`, `wrap.test.tsx` `30/30`, `align.test.tsx` `54/54`, `distribute.test.tsx` `6/6`, `frame.test.tsx` `54/54`, `selection.test.tsx` `75/75`, `history.test.tsx` `70/70`, `onDuplicate.test.tsx` `25/25`, `linearElementEditor.test.tsx` `66/66`, 0 `.snap` diffs; `5433775c` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (163 commits) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+| `f2cc06c` | Recorded `#91b-2` (`2d4adc7`) in `HOURLY_BRIEF.md` | Local |
+| `af64021` (`#92` **`[P1]` Export Bounding-Box Clipping & PNG `embedScene` Tombstone/Invisible Filter — `export.ts`**) | Replaced `getRootElements` in `configExportDimension` with `getElementsForExportBounds(elementsForRender, exportingFrame, frameRendering, elementsForRenderMap)` (preserving hard single-frame clip for `exportingFrame`, including all children when `!frameRendering.enabled \|\| !frameRendering.clip`, and retaining unclippable framed arrows & arrow bound labels via `!isFrameClippable` under default `frames.clip: true`) and forwarded `elementsForRenderMap` into `getCanvasSize` -> `getCommonBounds` across both Canvas and SVG exports; extracted `exportToCanvasWithSceneData` so `exportToBlob` PNG `embedScene` embeds the exact restored, non-deleted, visible-only `elements` & `appState` from `configExportDimension` (100% parity with `exportToSvg` + `try/catch` rejection safety, zero render-pipeline edits); added 3 TDD red-then-green suites in `export.test.ts` (`35/35`) | Local (3/3 RED -> GREEN confirmed -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 4 suites **`105/105` active PASS** incl. `export.test.ts` `35/35`, `export.test.tsx` `9/9`, `roundtripSerialization.fuzz.test.ts` `7/7`, `frame.test.tsx` `54/54`, 0 `.snap` diffs; `5433775c` Round 1 **`VERDICT: APPROVE`**) |
+
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (165 commits) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -251,8 +254,7 @@
   - **Perf-1 (`bounds.ts` translation-invariant `localBounds` cache)**: Eliminates per-frame `O(C × points)` bounds recalculation on dragged Frame children (`#1` JS fn `getBounds` in FD1, scales linearly with 50–200 child Frames).
   - **Perf-2 (`snapping.ts` 1-pass dense-rank counting sort + coarse-block target-pruned gap tree)**: Cuts `#1` JS file (`16.3%` FD2) & Step-1 spike.
   - **Perf-3 (`interactiveScene.ts` + `staticScene.ts`, Render Pipeline — gated on explicit user approval)**: Batch per-child `roundRect/clip`, remove 2,000/frame empty array allocations & empty background slab blit.
-- **Wave 8 Ranked `[P0]`/`[P1]` Bug Queue (zero render-pipeline touches; `#89`–`#91b-2` ALL `[P0]` LANDED)**:
-  1. **`#92` `[P1]` (IN PROGRESS)** `export.ts`: Unclipped framed arrows/labels & `frames.clip: false` bbox truncation + PNG `embedScene` tombstone/invisible filter.
-  2. **`#93` `[P1]`** `App.tsx` paste/library + `listMarker.ts` + `textWysiwyg.tsx:handleSubmit` (+ `actionProperties` text-align): Post-`redrawTextBoundingBox` bound-arrow sync.
-  3. **Perf-1 (`bounds.ts`) -> Perf-2 (`snapping.ts`)** (locked before/after micro-benchmark + `:16573` 3-trial Frame drag + V8 CPU Profile + SHA-256 `6c1d7f13...`, right after `#93` per `DECISIONS.md`).
+- **Wave 8 Ranked `[P0]`/`[P1]` Bug Queue (zero render-pipeline touches; `#89`–`#92` LANDED)**:
+  1. **`#93` `[P1]` (IN PROGRESS)** `App.tsx` paste/library + `listMarker.ts` + `textWysiwyg.tsx:handleSubmit` + `actionProperties.tsx` text-align: Post-`redrawTextBoundingBox` bound-arrow sync.
+  2. **Perf-1 (`bounds.ts`) -> Perf-2 (`snapping.ts`)** (locked before/after micro-benchmark + `:16573` 3-trial Frame drag + V8 CPU Profile + SHA-256 `6c1d7f13...`, right after `#93` per `DECISIONS.md`).
 - **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
