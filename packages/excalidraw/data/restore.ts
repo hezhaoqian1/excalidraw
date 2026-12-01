@@ -65,9 +65,12 @@ import { detectLineHeight } from "@excalidraw/element";
 import {
   isArrowBoundToElement,
   isArrowElement,
+  isBindableElement,
   isElbowArrow,
+  isFrameLikeElement,
   isLinearElement,
   isLineElement,
+  isTextBindableContainer,
   isTextElement,
   isUsingAdaptiveRadius,
 } from "@excalidraw/element";
@@ -557,9 +560,31 @@ const restoreElementWithProperties = <
             : ROUNDNESS.PROPORTIONAL_RADIUS,
         }
       : null,
-    boundElements: element.boundElementIds
-      ? element.boundElementIds.map((id) => ({ type: "arrow", id }))
-      : element.boundElements ?? [],
+    boundElements: Array.isArray(element.boundElementIds)
+      ? element.boundElementIds.reduce<
+          Mutable<NonNullable<ExcalidrawElement["boundElements"]>>
+        >((acc, id) => {
+          if (typeof id === "string" && id) {
+            acc.push({ type: "arrow", id });
+          }
+          return acc;
+        }, [])
+      : Array.isArray(element.boundElements)
+      ? element.boundElements.filter(
+          (
+            binding,
+          ): binding is NonNullable<
+            ExcalidrawElement["boundElements"]
+          >[number] =>
+            Boolean(
+              binding &&
+                typeof binding === "object" &&
+                typeof binding.id === "string" &&
+                binding.id &&
+                (binding.type === "arrow" || binding.type === "text"),
+            ),
+        )
+      : [],
     updated: isFiniteNumber(element.updated)
       ? element.updated === 0
         ? 0
@@ -890,38 +915,55 @@ const repairContainerElement = (
 
     // dedupe bindings & fix boundElement.containerId if not set already
     const boundIds = new Set<ExcalidrawElement["id"]>();
+    let hasBoundText = false;
     container.boundElements = boundElements.reduce(
       (
         acc: Mutable<NonNullable<ExcalidrawElement["boundElements"]>>,
         binding,
       ) => {
         const boundElement = elementsMap.get(binding.id);
-        if (boundElement && !boundIds.has(binding.id)) {
-          boundIds.add(binding.id);
-
+        if (
+          boundElement &&
+          boundElement.id !== container.id &&
+          !boundIds.has(binding.id)
+        ) {
           if (container.isDeleted || boundElement.isDeleted) {
             return acc;
           }
 
-          if (
-            binding.type === "text" &&
-            isTextElement(boundElement) &&
-            boundElement.containerId &&
-            boundElement.containerId !== container.id
-          ) {
-            return acc;
-          }
+          if (binding.type === "text") {
+            if (
+              hasBoundText ||
+              !isTextBindableContainer(container, true) ||
+              !isTextElement(boundElement) ||
+              (boundElement.containerId &&
+                boundElement.containerId !== container.id)
+            ) {
+              return acc;
+            }
+            hasBoundText = true;
+            boundIds.add(binding.id);
+            acc.push(binding);
 
-          acc.push(binding);
-
-          if (
-            isTextElement(boundElement) &&
-            // being slightly conservative here, preserving existing containerId
-            // if defined, lest boundElements is stale
-            !boundElement.containerId
-          ) {
-            (boundElement as Mutable<typeof boundElement>).containerId =
-              container.id;
+            if (
+              // being slightly conservative here, preserving existing containerId
+              // if defined, lest boundElements is stale
+              !boundElement.containerId
+            ) {
+              (boundElement as Mutable<typeof boundElement>).containerId =
+                container.id;
+            }
+          } else if (binding.type === "arrow") {
+            if (
+              !isBindableElement(container, true) ||
+              !isArrowElement(boundElement) ||
+              (boundElement.startBinding?.elementId !== container.id &&
+                boundElement.endBinding?.elementId !== container.id)
+            ) {
+              return acc;
+            }
+            boundIds.add(binding.id);
+            acc.push(binding);
           }
         }
         return acc;
@@ -933,7 +975,7 @@ const repairContainerElement = (
 
 /**
  * Repairs target bound element's container's boundElements array,
- * or removes contaienrId if container does not exist.
+ * or removes containerId if container does not exist or cannot host bound text.
  *
  * NOTE mutates elements.
  */
@@ -945,8 +987,47 @@ const repairBoundElement = (
     ? elementsMap.get(boundElement.containerId)
     : null;
 
-  if (!container || (!boundElement.isDeleted && container.isDeleted)) {
+  if (
+    !container ||
+    container.id === boundElement.id ||
+    !isTextBindableContainer(container, true) ||
+    (!boundElement.isDeleted && container.isDeleted)
+  ) {
     boundElement.containerId = null;
+    if (boundElement.boundElements?.length) {
+      repairContainerElement(boundElement, elementsMap);
+    }
+    return;
+  }
+
+  if (boundElement.isDeleted) {
+    if (boundElement.boundElements?.length) {
+      boundElement.boundElements = [];
+    }
+    (boundElement as Mutable<typeof boundElement>).angle = (
+      isArrowElement(container) ? 0 : container.angle ?? 0
+    ) as Radians;
+    return;
+  }
+
+  const existingLiveBoundText = container.boundElements?.find((binding) => {
+    if (binding.type !== "text" || binding.id === boundElement.id) {
+      return false;
+    }
+    const other = elementsMap.get(binding.id);
+    return Boolean(
+      other &&
+        !other.isDeleted &&
+        isTextElement(other) &&
+        other.containerId === container.id,
+    );
+  });
+
+  if (existingLiveBoundText) {
+    boundElement.containerId = null;
+    if (boundElement.boundElements?.length) {
+      repairContainerElement(boundElement, elementsMap);
+    }
     return;
   }
 
@@ -954,18 +1035,17 @@ const repairBoundElement = (
     isArrowElement(container) ? 0 : container.angle ?? 0
   ) as Radians;
 
-  if (boundElement.isDeleted) {
-    return;
+  if (boundElement.boundElements?.length) {
+    boundElement.boundElements = [];
   }
 
   if (
-    container.boundElements &&
-    !container.boundElements.find((binding) => binding.id === boundElement.id)
+    !container.boundElements?.some(
+      (binding) => binding.type === "text" && binding.id === boundElement.id,
+    )
   ) {
     // copy because we're not cloning on restore, and we don't want to mutate upstream
-    const boundElements = (
-      container.boundElements || (container.boundElements = [])
-    ).slice();
+    const boundElements = (container.boundElements || []).slice();
     boundElements.push({ type: "text", id: boundElement.id });
     container.boundElements = boundElements;
   }
@@ -1011,7 +1091,13 @@ const repairFrameMembership = (
   if (element.frameId) {
     const containingFrame = elementsMap.get(element.frameId);
 
-    if (!containingFrame || (!element.isDeleted && containingFrame.isDeleted)) {
+    if (
+      !containingFrame ||
+      !isFrameLikeElement(containingFrame) ||
+      containingFrame.id === element.id ||
+      isFrameLikeElement(element) ||
+      (!element.isDeleted && containingFrame.isDeleted)
+    ) {
       element.frameId = null;
     }
   }
@@ -1115,16 +1201,15 @@ export const restoreElements = <T extends ExcalidrawElement>(
         migratedElement = null;
       }
       if (migratedElement) {
-        const localElement = existingElementsMap?.get(element.id);
+        const localElement = existingElementsMap?.get(migratedElement.id);
 
         const shouldMarkAsDeleted =
-          opts?.deleteInvisibleElements && isInvisiblySmallElement(element);
+          opts?.deleteInvisibleElements &&
+          !migratedElement.isDeleted &&
+          isInvisiblySmallElement(migratedElement);
 
         if (shouldMarkAsDeleted) {
           migratedElement = bumpVersion(migratedElement, localElement?.version);
-        }
-
-        if (shouldMarkAsDeleted) {
           migratedElement = { ...migratedElement, isDeleted: true };
         }
 
@@ -1185,28 +1270,55 @@ export const restoreElements = <T extends ExcalidrawElement>(
         ),
       );
     }
+  }
 
+  // Pass 3: validate linear-element bindings after Pass 2 finalizes text
+  // containerIds, and backfill missing arrow entries onto live bindable targets.
+  const ensureArrowBoundOnTarget = (
+    target: Mutable<ExcalidrawElement>,
+    arrowId: ExcalidrawElement["id"],
+  ) => {
+    if (
+      !target.boundElements?.some(
+        (binding) => binding.type === "arrow" && binding.id === arrowId,
+      )
+    ) {
+      const boundElements = (target.boundElements || []).slice();
+      boundElements.push({ type: "arrow", id: arrowId });
+      target.boundElements = boundElements;
+    }
+  };
+
+  for (const element of restoredElements) {
     if (isLinearElement(element)) {
       if (element.startBinding) {
         const startTarget = restoredElementsMap.get(
           element.startBinding.elementId,
         );
         if (
+          !isArrowElement(element) ||
           !startTarget ||
-          (!element.isDeleted && startTarget.isDeleted) ||
-          !isArrowElement(element)
+          startTarget.id === element.id ||
+          !isBindableElement(startTarget, true) ||
+          (!element.isDeleted && startTarget.isDeleted)
         ) {
           (element as Mutable<ExcalidrawLinearElement>).startBinding = null;
+        } else if (!element.isDeleted && !startTarget.isDeleted) {
+          ensureArrowBoundOnTarget(startTarget, element.id);
         }
       }
       if (element.endBinding) {
         const endTarget = restoredElementsMap.get(element.endBinding.elementId);
         if (
+          !isArrowElement(element) ||
           !endTarget ||
-          (!element.isDeleted && endTarget.isDeleted) ||
-          !isArrowElement(element)
+          endTarget.id === element.id ||
+          !isBindableElement(endTarget, true) ||
+          (!element.isDeleted && endTarget.isDeleted)
         ) {
           (element as Mutable<ExcalidrawLinearElement>).endBinding = null;
+        } else if (!element.isDeleted && !endTarget.isDeleted) {
+          ensureArrowBoundOnTarget(endTarget, element.id);
         }
       }
     }

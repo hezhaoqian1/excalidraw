@@ -13,10 +13,12 @@ import {
   STICKY_NOTE_MIN_FONT_SIZE,
 } from "@excalidraw/common";
 
-import { newElementWith } from "@excalidraw/element";
+import {
+  getStickyNoteLayout,
+  newElementWith,
+  validateFractionalIndices,
+} from "@excalidraw/element";
 import * as sizeHelpers from "@excalidraw/element";
-
-import { getStickyNoteLayout } from "@excalidraw/element";
 
 import type { LocalPoint } from "@excalidraw/math";
 
@@ -1656,4 +1658,672 @@ describe("restoreLibraryItems creation timestamps", () => {
       }
     },
   );
+});
+
+describe("Wave 10 #100: invisible element sanitization and binding/frame repair symmetry", () => {
+  it("runs isInvisiblySmallElement on migrated elements without crashing on missing points, soft-deletes NaN-to-0 zombies, and avoids bumping already-deleted tombstones", () => {
+    const missingPointsLine = {
+      ...API.createElement({
+        type: "line",
+        id: "r100-missing-pts-line",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 40,
+      }),
+      points: undefined,
+    } as unknown as ExcalidrawElement;
+
+    const stringPointsLine = {
+      ...API.createElement({
+        type: "line",
+        id: "r100-str-pts-line",
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+      }),
+      points: "not-an-array",
+    } as unknown as ExcalidrawElement;
+
+    const nullPointsFreedraw = {
+      ...API.createElement({
+        type: "freedraw",
+        id: "r100-null-pts-fd",
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+      }),
+      points: null,
+    } as unknown as ExcalidrawElement;
+
+    const nanRect = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "r100-nan-rect",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 80,
+      }),
+      width: Number.NaN,
+      height: Number.NaN,
+    } as ExcalidrawElement;
+
+    const nanArrow = {
+      ...API.createElement({
+        type: "arrow",
+        id: "r100-nan-arrow",
+        x: 10,
+        y: 20,
+        width: Number.NaN,
+        height: Number.NaN,
+      }),
+      points: [
+        [0, 0],
+        [Number.NaN, Number.NaN],
+      ],
+    } as unknown as ExcalidrawElement;
+
+    const nanFreedraw = {
+      ...API.createElement({
+        type: "freedraw",
+        id: "r100-nan-fd",
+        x: 10,
+        y: 20,
+      }),
+      points: [
+        [0, 0],
+        [Number.NaN, Number.NaN],
+      ],
+    } as unknown as ExcalidrawElement;
+
+    const deletedZeroTombstone = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "r100-deleted-zero",
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        isDeleted: true,
+        index: "a6" as FractionalIndex,
+      }),
+      version: 5,
+      versionNonce: 12345,
+    };
+
+    const existingLocalElements = [
+      {
+        ...deletedZeroTombstone,
+        version: 10,
+        versionNonce: 99999,
+      },
+    ];
+
+    const restored = restore.restoreElements(
+      [
+        missingPointsLine,
+        stringPointsLine,
+        nullPointsFreedraw,
+        nanRect,
+        nanArrow,
+        nanFreedraw,
+        deletedZeroTombstone,
+      ],
+      existingLocalElements,
+      { deleteInvisibleElements: true },
+    );
+
+    const byId = new Map(restored.map((el) => [el.id, el]));
+
+    // Missing/non-array points did not crash restoreElements
+    const rMissingLine = byId.get(
+      "r100-missing-pts-line",
+    ) as ExcalidrawLinearElement;
+    expect(rMissingLine).toBeDefined();
+    expect(rMissingLine.isDeleted).toBe(false);
+    expect(rMissingLine.points).toEqual([pointFrom(0, 0), pointFrom(100, 40)]);
+
+    expect(byId.get("r100-str-pts-line")).toBeDefined();
+    expect(byId.get("r100-null-pts-fd")?.isDeleted).toBe(true);
+
+    // NaN-corrupted 0x0 rectangle, degenerate NaN arrow, and 1-point freedraw are soft-deleted
+    expect(byId.get("r100-nan-rect")?.isDeleted).toBe(true);
+    expect(byId.get("r100-nan-arrow")?.isDeleted).toBe(true);
+    expect(byId.get("r100-nan-fd")?.isDeleted).toBe(true);
+
+    // Already-deleted 0x0 tombstone does NOT get its version bumped on restore
+    const rTombstone = byId.get("r100-deleted-zero")!;
+    expect(rTombstone.isDeleted).toBe(true);
+    expect(rTombstone.version).toBe(5);
+    expect(rTombstone.versionNonce).toBe(12345);
+  });
+
+  it("repairs bound text on null/corrupted boundElements (including locked & arrow containers) and enforces non-self, bindable-container, and 1:1 live text invariants", () => {
+    // 1. Unlocked rect, locked rect, and arrow with boundElements: null (plus corrupted non-array boundElements)
+    const unlockedRect = API.createElement({
+      type: "rectangle",
+      id: "r100-unlocked-rect",
+      boundElements: null,
+    });
+    const unlockedLabel = API.createElement({
+      type: "text",
+      id: "r100-unlocked-lbl",
+      text: "Unlocked",
+      containerId: unlockedRect.id,
+    });
+
+    const lockedRect = API.createElement({
+      type: "rectangle",
+      id: "r100-locked-rect",
+      locked: true,
+      boundElements: null,
+    });
+    const lockedLabel = API.createElement({
+      type: "text",
+      id: "r100-locked-lbl",
+      text: "Locked",
+      locked: true,
+      containerId: lockedRect.id,
+    });
+
+    const arrowContainer = API.createElement({
+      type: "arrow",
+      id: "r100-arrow-ctr",
+      boundElements: null,
+    });
+    const arrowLabel = API.createElement({
+      type: "text",
+      id: "r100-arrow-lbl",
+      text: "Arrow Label",
+      containerId: arrowContainer.id,
+    });
+
+    const corruptBoundRect = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "r100-corrupt-be-rect",
+      }),
+      boundElements: "",
+    } as unknown as ExcalidrawElement;
+    const corruptBoundLabel = API.createElement({
+      type: "text",
+      id: "r100-corrupt-be-lbl",
+      text: "Corrupt BE",
+      containerId: corruptBoundRect.id,
+    });
+
+    // 2. Self-bound text -> must detach
+    const selfBoundText = API.createElement({
+      type: "text",
+      id: "r100-self-text",
+      text: "Self",
+      containerId: "r100-self-text",
+    });
+
+    // 3. Text bound to non-text-bindable containers (image, frame, text) -> must detach & strip stale container entries
+    const imgContainer = API.createElement({
+      type: "image",
+      id: "r100-img-ctr",
+      boundElements: [{ type: "text", id: "r100-img-lbl" }],
+    });
+    const imgLabel = API.createElement({
+      type: "text",
+      id: "r100-img-lbl",
+      text: "Bad Image Label",
+      containerId: imgContainer.id,
+    });
+
+    const frameContainer = API.createElement({
+      type: "frame",
+      id: "r100-frame-ctr",
+      boundElements: [{ type: "text", id: "r100-frame-lbl" }],
+    });
+    const frameLabel = API.createElement({
+      type: "text",
+      id: "r100-frame-lbl",
+      text: "Bad Frame Label",
+      containerId: frameContainer.id,
+    });
+
+    const textContainer = API.createElement({
+      type: "text",
+      id: "r100-text-ctr",
+      text: "Host",
+      boundElements: [{ type: "text", id: "r100-text-lbl" }],
+    });
+    const textLabel = API.createElement({
+      type: "text",
+      id: "r100-text-lbl",
+      text: "Bad Text Label",
+      containerId: textContainer.id,
+    });
+
+    // 4. Duplicate live texts claiming the same container (both null boundElements & container-listed winner)
+    const dupRectA = API.createElement({
+      type: "rectangle",
+      id: "r100-dup-rect-a",
+      boundElements: null,
+    });
+    const dupTextA1 = API.createElement({
+      type: "text",
+      id: "r100-dup-a1",
+      text: "First",
+      containerId: dupRectA.id,
+    });
+    const dupTextA2 = API.createElement({
+      type: "text",
+      id: "r100-dup-a2",
+      text: "Second",
+      containerId: dupRectA.id,
+    });
+
+    const dupRectB = API.createElement({
+      type: "rectangle",
+      id: "r100-dup-rect-b",
+      boundElements: [{ type: "text", id: "r100-dup-b2" }],
+    });
+    const dupTextB1 = API.createElement({
+      type: "text",
+      id: "r100-dup-b1",
+      text: "Rogue First",
+      containerId: dupRectB.id,
+    });
+    const dupTextB2 = API.createElement({
+      type: "text",
+      id: "r100-dup-b2",
+      text: "Listed Winner",
+      containerId: dupRectB.id,
+    });
+
+    // 5. Stale boundElements pointing to mismatched element types or unbound arrows
+    const staleRect = API.createElement({
+      type: "rectangle",
+      id: "r100-stale-rect",
+      boundElements: [
+        { type: "text", id: unlockedRect.id },
+        { type: "arrow", id: unlockedRect.id },
+        { type: "arrow", id: "r100-unbound-arrow" },
+      ],
+    });
+    const unboundArrow = API.createElement({
+      type: "arrow",
+      id: "r100-unbound-arrow",
+      startBinding: null,
+      endBinding: null,
+    });
+
+    // 6. Wrong-type duplicate entry must not shadow a valid subsequent binding entry
+    const dupTypeRect = API.createElement({
+      type: "rectangle",
+      id: "r100-duptype-rect",
+      boundElements: [
+        { type: "arrow", id: "r100-duptype-lbl" },
+        { type: "text", id: "r100-duptype-lbl" },
+      ],
+    });
+    const dupTypeLabel = API.createElement({
+      type: "text",
+      id: "r100-duptype-lbl",
+      text: "Recovered",
+      containerId: null,
+    });
+
+    // 7. Soft-deleted bound text retains valid containerId but clears corrupt boundElements
+    const deletedBoundRect = API.createElement({
+      type: "rectangle",
+      id: "r100-delbound-rect",
+      boundElements: [{ type: "text", id: "r100-delbound-lbl" }],
+    });
+    const deletedBoundLabel = API.createElement({
+      type: "text",
+      id: "r100-delbound-lbl",
+      text: "Deleted Label",
+      isDeleted: true,
+      containerId: deletedBoundRect.id,
+      boundElements: [{ type: "arrow", id: unboundArrow.id }],
+    });
+
+    const restored = restore.restoreElements(
+      [
+        unlockedRect,
+        unlockedLabel,
+        lockedRect,
+        lockedLabel,
+        arrowContainer,
+        arrowLabel,
+        corruptBoundRect,
+        corruptBoundLabel,
+        selfBoundText,
+        imgContainer,
+        imgLabel,
+        frameContainer,
+        frameLabel,
+        textContainer,
+        textLabel,
+        dupRectA,
+        dupTextA1,
+        dupTextA2,
+        dupTextB1,
+        dupRectB,
+        dupTextB2,
+        staleRect,
+        unboundArrow,
+        dupTypeRect,
+        dupTypeLabel,
+        deletedBoundRect,
+        deletedBoundLabel,
+      ],
+      null,
+      { repairBindings: true },
+    );
+
+    const byId = new Map(restored.map((el) => [el.id, el]));
+
+    // Valid containers (unlocked, locked, arrow, corrupted-BE) all backfill boundElements
+    expect(byId.get(unlockedRect.id)?.boundElements).toEqual([
+      { type: "text", id: unlockedLabel.id },
+    ]);
+    expect(
+      (byId.get(unlockedLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBe(unlockedRect.id);
+
+    expect(byId.get(lockedRect.id)?.boundElements).toEqual([
+      { type: "text", id: lockedLabel.id },
+    ]);
+    expect(
+      (byId.get(lockedLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBe(lockedRect.id);
+
+    expect(byId.get(arrowContainer.id)?.boundElements).toEqual([
+      { type: "text", id: arrowLabel.id },
+    ]);
+    expect((byId.get(arrowLabel.id) as ExcalidrawTextElement).containerId).toBe(
+      arrowContainer.id,
+    );
+
+    expect(byId.get(corruptBoundRect.id)?.boundElements).toEqual([
+      { type: "text", id: corruptBoundLabel.id },
+    ]);
+    expect(
+      (byId.get(corruptBoundLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBe(corruptBoundRect.id);
+
+    // Self-bound & non-bindable containers detached
+    expect(
+      (byId.get(selfBoundText.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+    expect(
+      (byId.get(imgLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+    expect(byId.get(imgContainer.id)?.boundElements).toEqual([]);
+    expect(
+      (byId.get(frameLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+    expect(byId.get(frameContainer.id)?.boundElements).toEqual([]);
+    expect(
+      (byId.get(textLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+    expect(byId.get(textContainer.id)?.boundElements).toEqual([]);
+
+    // Strictly 1:1 live bound text per container
+    expect(byId.get(dupRectA.id)?.boundElements).toEqual([
+      { type: "text", id: dupTextA1.id },
+    ]);
+    expect((byId.get(dupTextA1.id) as ExcalidrawTextElement).containerId).toBe(
+      dupRectA.id,
+    );
+    expect(
+      (byId.get(dupTextA2.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+
+    expect(byId.get(dupRectB.id)?.boundElements).toEqual([
+      { type: "text", id: dupTextB2.id },
+    ]);
+    expect(
+      (byId.get(dupTextB1.id) as ExcalidrawTextElement).containerId,
+    ).toBeNull();
+    expect((byId.get(dupTextB2.id) as ExcalidrawTextElement).containerId).toBe(
+      dupRectB.id,
+    );
+
+    // Stale mismatched & unbound arrow entries stripped
+    expect(byId.get(staleRect.id)?.boundElements).toEqual([]);
+
+    // Wrong-type duplicate entry did not shadow valid text binding
+    expect(byId.get(dupTypeRect.id)?.boundElements).toEqual([
+      { type: "text", id: dupTypeLabel.id },
+    ]);
+    expect(
+      (byId.get(dupTypeLabel.id) as ExcalidrawTextElement).containerId,
+    ).toBe(dupTypeRect.id);
+
+    // Soft-deleted bound text preserves valid containerId while stripping stale boundElements
+    expect(byId.get(deletedBoundRect.id)?.boundElements).toEqual([]);
+    const restoredDeletedBoundLabel = byId.get(
+      deletedBoundLabel.id,
+    ) as ExcalidrawTextElement;
+    expect(restoredDeletedBoundLabel.containerId).toBe(deletedBoundRect.id);
+    expect(restoredDeletedBoundLabel.boundElements).toEqual([]);
+
+    expect(() =>
+      validateFractionalIndices(restored, {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      }),
+    ).not.toThrow();
+  });
+
+  it("repairs invalid frame membership and enforces arrow binding target/symmetry invariants", () => {
+    // 1. Frame membership: non-frame target, self-frame, nested frame-in-frame vs valid frame & magicframe children
+    const notAFrame = API.createElement({
+      type: "rectangle",
+      id: "r100-not-frame",
+    });
+    const badFrameChild = API.createElement({
+      type: "rectangle",
+      id: "r100-bad-frame-child",
+      frameId: notAFrame.id,
+    });
+    const selfFrame = API.createElement({
+      type: "frame",
+      id: "r100-self-frame",
+      frameId: "r100-self-frame",
+    });
+    const outerFrame = API.createElement({
+      type: "frame",
+      id: "r100-outer-frame",
+    });
+    const nestedFrame = API.createElement({
+      type: "frame",
+      id: "r100-nested-frame",
+      frameId: outerFrame.id,
+    });
+    const validFrameChild = API.createElement({
+      type: "rectangle",
+      id: "r100-valid-child",
+      frameId: outerFrame.id,
+    });
+    const magicFrame = API.createElement({
+      type: "magicframe",
+      id: "r100-magic-frame",
+    });
+    const validMagicChild = API.createElement({
+      type: "rectangle",
+      id: "r100-magic-child",
+      frameId: magicFrame.id,
+    });
+
+    // 2. Arrow bindings: self-bound, non-bindable targets (line, bound text), and valid targets needing backfill
+    const lineTarget = API.createElement({
+      type: "line",
+      id: "r100-line-target",
+    });
+    const hostRect = API.createElement({
+      type: "rectangle",
+      id: "r100-host-rect",
+      boundElements: [{ type: "text", id: "r100-bound-txt" }],
+    });
+    const boundTxtTarget = API.createElement({
+      type: "text",
+      id: "r100-bound-txt",
+      text: "Bound",
+      containerId: hostRect.id,
+    });
+    const badArrow = API.createElement({
+      type: "arrow",
+      id: "r100-bad-arrow",
+      startBinding: {
+        elementId: "r100-bad-arrow",
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: lineTarget.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      },
+    });
+    const arrowToBoundText = API.createElement({
+      type: "arrow",
+      id: "r100-arrow-to-bt",
+      startBinding: {
+        elementId: boundTxtTarget.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      },
+    });
+
+    // Valid targets with boundElements: null (unlocked shape, locked shape, freestanding text, self-loop shape)
+    const startTarget = API.createElement({
+      type: "rectangle",
+      id: "r100-start-target",
+      boundElements: null,
+    });
+    const lockedEndTarget = API.createElement({
+      type: "rectangle",
+      id: "r100-locked-end-target",
+      locked: true,
+      boundElements: null,
+    });
+    const validArrow = API.createElement({
+      type: "arrow",
+      id: "r100-valid-arrow",
+      startBinding: {
+        elementId: startTarget.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: lockedEndTarget.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      },
+    });
+
+    const freeTextTarget = API.createElement({
+      type: "text",
+      id: "r100-free-text-target",
+      text: "Endpoint",
+      containerId: null,
+      boundElements: null,
+    });
+    const loopShape = API.createElement({
+      type: "rectangle",
+      id: "r100-loop-shape",
+      boundElements: null,
+    });
+    const arrowToFreeText = API.createElement({
+      type: "arrow",
+      id: "r100-arrow-free-txt",
+      startBinding: {
+        elementId: freeTextTarget.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      },
+    });
+    const loopArrow = API.createElement({
+      type: "arrow",
+      id: "r100-loop-arrow",
+      startBinding: {
+        elementId: loopShape.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: loopShape.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+    });
+
+    const restored = restore.restoreElements(
+      [
+        notAFrame,
+        badFrameChild,
+        selfFrame,
+        outerFrame,
+        nestedFrame,
+        validFrameChild,
+        magicFrame,
+        validMagicChild,
+        lineTarget,
+        hostRect,
+        boundTxtTarget,
+        badArrow,
+        arrowToBoundText,
+        validArrow,
+        startTarget,
+        lockedEndTarget,
+        arrowToFreeText,
+        freeTextTarget,
+        loopArrow,
+        loopShape,
+      ],
+      null,
+      { repairBindings: true },
+    );
+
+    const byId = new Map(restored.map((el) => [el.id, el]));
+
+    // Frame repairs
+    expect(byId.get(badFrameChild.id)?.frameId).toBeNull();
+    expect(byId.get(selfFrame.id)?.frameId).toBeNull();
+    expect(byId.get(nestedFrame.id)?.frameId).toBeNull();
+    expect(byId.get(validFrameChild.id)?.frameId).toBe(outerFrame.id);
+    expect(byId.get(validMagicChild.id)?.frameId).toBe(magicFrame.id);
+
+    // Invalid arrow bindings cleared
+    const rBadArrow = byId.get(badArrow.id) as ExcalidrawArrowElement;
+    expect(rBadArrow.startBinding).toBeNull();
+    expect(rBadArrow.endBinding).toBeNull();
+    expect(
+      (byId.get(arrowToBoundText.id) as ExcalidrawArrowElement).startBinding,
+    ).toBeNull();
+
+    // Valid arrow bindings preserved & backfilled symmetrically (no duplicate on loop shape)
+    const rValidArrow = byId.get(validArrow.id) as ExcalidrawArrowElement;
+    expect(rValidArrow.startBinding?.elementId).toBe(startTarget.id);
+    expect(rValidArrow.endBinding?.elementId).toBe(lockedEndTarget.id);
+    expect(byId.get(startTarget.id)?.boundElements).toEqual([
+      { type: "arrow", id: validArrow.id },
+    ]);
+    expect(byId.get(lockedEndTarget.id)?.boundElements).toEqual([
+      { type: "arrow", id: validArrow.id },
+    ]);
+
+    expect(
+      (byId.get(arrowToFreeText.id) as ExcalidrawArrowElement).startBinding
+        ?.elementId,
+    ).toBe(freeTextTarget.id);
+    expect(byId.get(freeTextTarget.id)?.boundElements).toEqual([
+      { type: "arrow", id: arrowToFreeText.id },
+    ]);
+
+    expect(byId.get(loopShape.id)?.boundElements).toEqual([
+      { type: "arrow", id: loopArrow.id },
+    ]);
+  });
 });
