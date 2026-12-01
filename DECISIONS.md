@@ -179,12 +179,12 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
 2. **Fresh Ephemeral Subagents**: Retired the 3 old persistent subagent sessions (full handoff state archived in `MEMORY.md`). Spawn fresh ephemeral subagents (`Model: "inherit"`) per independent task — `DeepCoder` for code edits and `DeepInvestigator` (read-only) for investigations and mandatory pre-commit diff reviews (`VERDICT: APPROVE` before every commit + `git push github ai-lab/excalidraw-pro`), parallelizing independent tasks freely while keeping Host RAM Governance (1 heavy `tsc`/Vitest/Chromium process at a time).
 3. **Immediate Focus**: Complete Commit `#22` (Chrome CPU Profile bottlenecks `#2` Snapping, `#3` React drag `setState`, `#4` selection scan + `Renderer`/`sizeHelpers`/`distribute`, bundling `cullingAndSnapping.edge.test.ts`) and verify live on `:16573`: **p95 ≤ 16 ms, max ≤ 33 ms, byte-exact `.excalidraw` export SHA-256 (`6c1d7f13...`)**.
 
-## 2026-12-01 18:51 — Execution Order Lock & Before/After Perf Baseline Discipline (Human Director)
+## 2026-12-01 18:51 — Execution Order Lock & Before/After Perf Baseline Discipline (Human Director) — **COMPLETED**
 
-1. **Confirmed Execution Order**:
-   - Finish Wave 8 correctness queue first: `#91b-1` -> `#91b-2` -> `#92` (`export.ts` unclipped framed arrows/`frames.clip: false` bbox + PNG `embedScene` tombstone filter) -> `#93` (`redrawTextBoundingBox` post-growth bound-arrow sync).
-   - Then execute the two non-render Frame-drag performance small shots in order: **Perf-1** (`packages/element/src/bounds.ts` translation-invariant `localBounds` cache) -> **Perf-2** (`packages/excalidraw/snapping.ts` 1-pass dense-rank counting sort).
-2. **Mandatory Before/After Perf Baselines**:
-   - Before modifying any code for Perf-1 (`bounds.ts`) or Perf-2 (`snapping.ts`), lock clean before-baselines (micro-benchmark + live `:16573` 3-trial uninstrumented Frame drag + V8 CPU Profile + byte-exact `.excalidraw` SHA-256 `6c1d7f13...`), then re-measure after each shot on the exact same scenarios and record before/after deltas in `HOURLY_BRIEF.md`.
-3. **Unchanged Guardrails**: Zero render-pipeline modifications without explicit user sign-off; zero `.snap` diffs; local commits only until GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+1. **Confirmed Execution Order (`ALL LANDED & VERIFIED`)**:
+   - Wave 8 correctness queue: `#91b-1` (`5a0ed08`) -> `#91b-2` (`2d4adc7`) -> `#92` (`af64021`) -> `#93` (`9ba7a42`) — **ALL DONE**.
+   - Two non-render Frame-drag performance small shots: **Perf-1** (`4d53243`, `packages/element/src/bounds.ts` translation-invariant `localBounds` cache) -> **Perf-2** (`3978057`, `packages/excalidraw/snapping.ts` 1-pass dense-rank counting sort) — **BOTH DONE & `:16573` VERIFIED** (followed by `165/165` / `3,105/3,105` full monorepo sweep & `7/7` CLEAN audit).
+2. **Mandatory Before/After Perf Baselines (`COMPLETED`)**:
+   - Locked clean pre-Perf baseline at `ea135b3`, re-measured after Perf-1 (`4d53243`) and Perf-2 (`3978057`) on identical scenarios + live `:16573` 3-trial FD1/FD2 & V8 CPU Profile + byte-exact `.excalidraw` SHA-256 `6c1d7f13...`, recorded in `HOURLY_BRIEF.md`.
+3. **Unchanged Guardrails**: Zero render-pipeline modifications (`staticScene.ts` / `interactiveScene.ts` Perf-3 stays frozen without explicit user sign-off); zero `.snap` diffs; small topic-scoped commits (~1–4 prod files); local commits only until GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
 4. **Broadcast**: Synchronized to `canvas-core-agent` and `reviewer-agent`.

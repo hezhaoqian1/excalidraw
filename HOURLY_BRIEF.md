@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `Perf-2`)
+## 1. Latest Landed Commits (`#20` -> Wave 9 `#95b`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -179,7 +179,12 @@
 | `bdeb1a2` | Recorded Perf-1 (`4d53243`) metrics & `:16573` before/after profile in `HOURLY_BRIEF.md` | Local |
 | `3978057` (**Perf-2** **`snapping.ts` 1-Pass Dense-Rank Counting Sort in `buildDirectSoAGapIndexForAxis` — zero render-pipeline touches**) | Replaced 8-pass `radixSortFloat64Indices` in `buildDirectSoAGapIndexForAxis` (`packages/excalidraw/snapping.ts`) with pre-built O(G) dense-rank tables (`hMinXRank`/`hMinYRank`/`vMinXRank`, `xRankValues`/`yRankValues` computed in `cacheSnapData` BEFORE `vOrder` aliasing, `-0 -> +0` normalized), 4-byte `tmpOvRank: Int32Array` + inline `rankCounts` histogram, exclusive prefix sum, and 1-pass stable forward scatter into `order: Int32Array` (capped at `GAP_SCRATCH_MAX = 65536`, safe doubling growth to `99,999`, preserving sequential 9-array SoA gather and bit-exact `GapIntervalIndex` parity); added 4 bit-exact SoA oracle parity tests (incl. 200 fractional rotated els, heavy tie-breaking + `-0/+0`, 0/1/2-el scenes, and `> 65,536` / `99,999`-cap stress) in `cullingAndSnapping.edge.test.ts` (`51/51`) and Bench #8 (700 visible fractional/rotated els `SnapCache` cold build + 10 drags) in `largeCanvas.perf.test.ts` (`10/10`, Bench #8 `ovChecksum=1099341.84` bit-exact, `10.93 -> 10.01 ms` median / `9.58 -> 6.67 ms` min; `:16573` FD2 `radixSortFloat64Indices` **100% GONE** from Top 15, `buildDirectSoAGapIndexForAxis 5.13 -> 3.78 ms (-26.3%)`, `snapping.ts 22.87 -> 19.67 ms (-14.0% vs pre-Perf)`, FD1 `snapping.ts 13.27 -> 11.09 ms (-16.4%)` & `p50 10.18 -> 9.13 ms`, SHA-256 **byte-exact `6c1d7f13...`**, `0` errors, `0/0/0` >33ms, `PORT_16573_OPEN=False`) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`214/214` active PASS** incl. `largeCanvas.perf.test.ts` `10/10`, `cullingAndSnapping.edge.test.ts` `51/51`, `dragCreate.test.tsx` `19/19`, `move.test.tsx` `5/5`, `selection.test.tsx` `75/75`, `frame.test.tsx` `54/54`, 0 `.snap` diffs; `5433775c` Round 1 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (172 commits) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+| `9d54642` + `ba15054` + `df90970` | Recorded Perf-2 (`3978057`), full monorepo `165/165` (`3,105/3,105`) PASS + `7/7` CLEAN retrospective audit (`36/36` consecutive CLEAN), and `canvas-core-agent` rotation handoff (`b1883906 -> 476f6c04`) in `MEMORY.md` | Local |
+| `a5c27f2` (`#94` **`[P0]` Frame Actions & MagicFrame Lock / `viewModeEnabled` Hardening — `actionFrame.ts`, `App.tsx`**) | Added `hasLockedFrameChild` and hardened `actionSelectAllElementsInFrame`, `actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`, `unwrapFrame`, `wrapInFrame`, `canWrapElementsInFrame`, and standalone `getElementsFramedWithSelection` (preserving `wrap.test.tsx:637` grouped-member contract and 0 new action keys / 0 `.snap` diffs); guarded MagicFrame `"Convert to code"` canvas button (`!viewModeEnabled && !locked`), `onMagicFrameGenerate`, and `onMagicframeToolSelect` (viewMode/lock/boundText `frameId` sync) | Local (TDD RED->GREEN -> Prettier/`eslint`/`tsc` 0, 5 suites **`164/164` active PASS**, 0 `.snap` diffs; `5433775c` Round 2 **`VERDICT: APPROVE`**) |
+| `6757582` (`#95a` **`[P0]` Editor & Lock Action Hardening — `actionCropEditor.tsx`, `actionLinearEditor.tsx`, `actionLink.tsx`, `actionElementLock.ts`**) | Topic-split commit hardening crop editor (keeping `viewMode: true` for snapshot parity), linear editor (`isElementOrBoundTextLocked` + clean exit-edit), polygon toggle, hyperlink action/panel, and lock/unlockAll actions against locked frames (`isElementEffectivelyLocked`) and `viewModeEnabled` | Local (TDD RED->GREEN -> Prettier/`eslint`/`tsc` 0, 6 suites **`174/174` active PASS**, 0 `.snap` diffs; `5433775c` Round 2 **`VERDICT: APPROVE`**) |
+| `393c28c` (`#95b` **`[P0]` Canvas, History & Async Clipboard / Toast Hardening — `actionCanvas.tsx`, `actionHistory.tsx`, `actionClipboard.tsx`, `App.clipboard.ts`**) | Topic-split commit hardening canvas bg/clear, Undo/Redo execution & disabled panels, `actionPaste` (0 new keys, pre-/post-await & catch `viewModeEnabled` guards preventing stale state overwrite), `App.clipboard` entry + post-await Mermaid/image/`onPaste` guards, and `splitTextIntoLines`/`replaceTextLines` lock/viewMode/toast `splitOnPaste` guards | Local (TDD RED->GREEN -> Prettier/`eslint`/`tsc` 0, 5 suites **`198/198` active PASS**, 0 `.snap` diffs; `5433775c` Round 2 **`VERDICT: APPROVE`**) |
+
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -255,15 +260,10 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Awaiting User Pick: Frame-Drag Perf Small Shots vs Wave 8 `[P0]` Queue)
+## 3. Completed Perf-1 / Perf-2 Summary & Active Wave 9 Queue
 
-*(Waves 1–7 `#39`–`#87` + `#88` CJK IME safety: **ALL LANDED & 29/29 CONSECUTIVE COMMITS ACROSS WAVES 3–7 AUDITED CLEAN — 0 render-pipeline touches**.)*
+*(Waves 1–8 `#39`–`#93` + Non-Render Frame-Drag **Perf-1 `4d53243`** & **Perf-2 `3978057`**: **100% LANDED, `:16573` VERIFIED & 36/36 CONSECUTIVE COMMITS AUDITED CLEAN — 0 render-pipeline touches**.)*
 
-- **Frame-Drag Perf Non-Render Small Shots (zero render-pipeline touches)**:
-  - **Perf-1 (`bounds.ts` translation-invariant `localBounds` cache)**: Eliminates per-frame `O(C × points)` bounds recalculation on dragged Frame children (`#1` JS fn `getBounds` in FD1, scales linearly with 50–200 child Frames).
-  - **Perf-2 (`snapping.ts` 1-pass dense-rank counting sort + coarse-block target-pruned gap tree)**: Cuts `#1` JS file (`16.3%` FD2) & Step-1 spike.
-  - **Perf-3 (`interactiveScene.ts` + `staticScene.ts`, Render Pipeline — gated on explicit user approval)**: Batch per-child `roundRect/clip`, remove 2,000/frame empty array allocations & empty background slab blit.
-- **Wave 8 Bug Queue (`#89`–`#93`)**: **100% LANDED & RED-TEAM APPROVED (`0` render-pipeline touches, `0` `.snap` diffs)**!
 - **Non-Render Frame-Drag Performance Small Shots (`Perf-1` & `Perf-2`, per `DECISIONS.md` 2026-12-01) — ALL LANDED & MEASURED**:
   | Metric | Pre-Perf Baseline (`ea135b3`) | After Perf-1 `bounds.ts` (`4d53243`) | After Perf-2 `snapping.ts` (`3978057`) | Net Change |
   | --- | :-: | :-: | :-: | --- |
