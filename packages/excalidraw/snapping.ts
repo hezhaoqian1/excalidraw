@@ -213,8 +213,27 @@ let radixIdxScratchB = new Int32Array(0);
 const GAP_SCRATCH_MAX = 65536;
 let gapTmpStartScratch: Int32Array = new Int32Array(0);
 let gapTmpEndScratch: Int32Array = new Int32Array(0);
-let gapTmpOvStartScratch: Float64Array = new Float64Array(0);
+let gapTmpOvRankScratch: Int32Array = new Int32Array(0);
 let gapTmpOvEndScratch: Float64Array = new Float64Array(0);
+let gapOrderScratch: Int32Array = new Int32Array(0);
+let gapRankCountsScratch: Uint32Array = new Uint32Array(0);
+let gapHMinXRankScratch: Int32Array = new Int32Array(0);
+let gapHMinYRankScratch: Int32Array = new Int32Array(0);
+let gapVMinXRankScratch: Int32Array = new Int32Array(0);
+let gapXRankValuesScratch: Float64Array = new Float64Array(0);
+let gapYRankValuesScratch: Float64Array = new Float64Array(0);
+
+const nextScratchCap = (
+  currentLen: number,
+  needed: number,
+  maxCap: number,
+): number => {
+  let nextCap = currentLen || 256;
+  while (nextCap < needed) {
+    nextCap <<= 1;
+  }
+  return nextCap > maxCap ? maxCap : nextCap;
+};
 
 // Reusable stacks for synchronous iterative segment-tree queries (peak sp is
 // log2(leafOffset) + 1 <= 31 up to 2^30 leaves, well within 64).
@@ -684,6 +703,9 @@ const buildDirectSoAGapIndexForAxis = (
   gMaxY: Float64Array,
   groupCount: number,
   axis: 0 | 1,
+  overlapStartRanks: Int32Array,
+  rankValues: Float64Array,
+  numUniqueRanks: number,
 ): GapIntervalIndex => {
   let cap = Math.min(
     Math.max(groupCount * 4, 256),
@@ -691,33 +713,48 @@ const buildDirectSoAGapIndexForAxis = (
   );
   let tmpStart: Int32Array;
   let tmpEnd: Int32Array;
-  let tmpOvStart: Float64Array;
+  let tmpOvRank: Int32Array;
   let tmpOvEnd: Float64Array;
 
   if (cap <= GAP_SCRATCH_MAX) {
     if (gapTmpStartScratch.length < cap) {
-      let nextCap = gapTmpStartScratch.length || 256;
-      while (nextCap < cap) {
-        nextCap <<= 1;
-      }
-      if (nextCap > GAP_SCRATCH_MAX) {
-        nextCap = GAP_SCRATCH_MAX;
-      }
+      const nextCap = nextScratchCap(
+        gapTmpStartScratch.length,
+        cap,
+        GAP_SCRATCH_MAX,
+      );
       gapTmpStartScratch = new Int32Array(nextCap);
       gapTmpEndScratch = new Int32Array(nextCap);
-      gapTmpOvStartScratch = new Float64Array(nextCap);
+      gapTmpOvRankScratch = new Int32Array(nextCap);
       gapTmpOvEndScratch = new Float64Array(nextCap);
     }
     tmpStart = gapTmpStartScratch;
     tmpEnd = gapTmpEndScratch;
-    tmpOvStart = gapTmpOvStartScratch;
+    tmpOvRank = gapTmpOvRankScratch;
     tmpOvEnd = gapTmpOvEndScratch;
     cap = tmpStart.length;
   } else {
     tmpStart = new Int32Array(cap);
     tmpEnd = new Int32Array(cap);
-    tmpOvStart = new Float64Array(cap);
+    tmpOvRank = new Int32Array(cap);
     tmpOvEnd = new Float64Array(cap);
+  }
+
+  let rankCounts: Uint32Array;
+  if (numUniqueRanks <= GAP_SCRATCH_MAX) {
+    if (gapRankCountsScratch.length < numUniqueRanks) {
+      gapRankCountsScratch = new Uint32Array(
+        nextScratchCap(
+          gapRankCountsScratch.length,
+          numUniqueRanks,
+          GAP_SCRATCH_MAX,
+        ),
+      );
+    }
+    rankCounts = gapRankCountsScratch;
+    rankCounts.fill(0, 0, numUniqueRanks);
+  } else {
+    rankCounts = new Uint32Array(numUniqueRanks);
   }
 
   let gapCount = 0;
@@ -742,6 +779,7 @@ const buildDirectSoAGapIndexForAxis = (
 
       const startMinY = gMinY[i];
       const startMaxY = gMaxY[i];
+      const startRank = overlapStartRanks[i];
 
       for (let j = jStart; j < jEnd; j++) {
         const endMinY = gMinY[j];
@@ -751,28 +789,31 @@ const buildDirectSoAGapIndexForAxis = (
             const nextCap = Math.min(cap * 2, VISIBLE_GAPS_LIMIT_PER_AXIS);
             const nextStart = new Int32Array(nextCap);
             const nextEnd = new Int32Array(nextCap);
-            const nextOvStart = new Float64Array(nextCap);
+            const nextOvRank = new Int32Array(nextCap);
             const nextOvEnd = new Float64Array(nextCap);
             nextStart.set(tmpStart);
             nextEnd.set(tmpEnd);
-            nextOvStart.set(tmpOvStart);
+            nextOvRank.set(tmpOvRank);
             nextOvEnd.set(tmpOvEnd);
             tmpStart = nextStart;
             tmpEnd = nextEnd;
-            tmpOvStart = nextOvStart;
+            tmpOvRank = nextOvRank;
             tmpOvEnd = nextOvEnd;
             cap = nextCap;
             if (nextCap <= GAP_SCRATCH_MAX) {
               gapTmpStartScratch = tmpStart;
               gapTmpEndScratch = tmpEnd;
-              gapTmpOvStartScratch = tmpOvStart;
+              gapTmpOvRankScratch = tmpOvRank;
               gapTmpOvEndScratch = tmpOvEnd;
             }
           }
+          const endRank = overlapStartRanks[j];
+          const ovRank = startRank >= endRank ? startRank : endRank;
           tmpStart[gapCount] = i;
           tmpEnd[gapCount] = j;
-          tmpOvStart[gapCount] = startMinY >= endMinY ? startMinY : endMinY;
+          tmpOvRank[gapCount] = ovRank;
           tmpOvEnd[gapCount] = startMaxY <= endMaxY ? startMaxY : endMaxY;
+          rankCounts[ovRank]++;
           gapCount++;
         }
       }
@@ -796,6 +837,7 @@ const buildDirectSoAGapIndexForAxis = (
 
       const startMinX = gMinX[i];
       const startMaxX = gMaxX[i];
+      const startRank = overlapStartRanks[i];
 
       for (let j = jStart; j < jEnd; j++) {
         const endMinX = gMinX[j];
@@ -805,28 +847,31 @@ const buildDirectSoAGapIndexForAxis = (
             const nextCap = Math.min(cap * 2, VISIBLE_GAPS_LIMIT_PER_AXIS);
             const nextStart = new Int32Array(nextCap);
             const nextEnd = new Int32Array(nextCap);
-            const nextOvStart = new Float64Array(nextCap);
+            const nextOvRank = new Int32Array(nextCap);
             const nextOvEnd = new Float64Array(nextCap);
             nextStart.set(tmpStart);
             nextEnd.set(tmpEnd);
-            nextOvStart.set(tmpOvStart);
+            nextOvRank.set(tmpOvRank);
             nextOvEnd.set(tmpOvEnd);
             tmpStart = nextStart;
             tmpEnd = nextEnd;
-            tmpOvStart = nextOvStart;
+            tmpOvRank = nextOvRank;
             tmpOvEnd = nextOvEnd;
             cap = nextCap;
             if (nextCap <= GAP_SCRATCH_MAX) {
               gapTmpStartScratch = tmpStart;
               gapTmpEndScratch = tmpEnd;
-              gapTmpOvStartScratch = tmpOvStart;
+              gapTmpOvRankScratch = tmpOvRank;
               gapTmpOvEndScratch = tmpOvEnd;
             }
           }
+          const endRank = overlapStartRanks[j];
+          const ovRank = startRank >= endRank ? startRank : endRank;
           tmpStart[gapCount] = i;
           tmpEnd[gapCount] = j;
-          tmpOvStart[gapCount] = startMinX >= endMinX ? startMinX : endMinX;
+          tmpOvRank[gapCount] = ovRank;
           tmpOvEnd[gapCount] = startMaxX <= endMaxX ? startMaxX : endMaxX;
+          rankCounts[ovRank]++;
           gapCount++;
         }
       }
@@ -861,7 +906,32 @@ const buildDirectSoAGapIndexForAxis = (
     };
   }
 
-  const order = radixSortFloat64Indices(tmpOvStart, gapCount);
+  // 1-pass stable dense-rank counting sort into a single Int32Array permutation
+  // (`order`) to avoid 9-way scatter cache thrashing while preserving exact
+  // `origIdx` order on ties.
+  let sum = 0;
+  for (let r = 0; r < numUniqueRanks; r++) {
+    const cnt = rankCounts[r];
+    rankCounts[r] = sum;
+    sum += cnt;
+  }
+
+  let order: Int32Array;
+  if (gapCount <= GAP_SCRATCH_MAX) {
+    if (gapOrderScratch.length < gapCount) {
+      gapOrderScratch = new Int32Array(
+        nextScratchCap(gapOrderScratch.length, gapCount, GAP_SCRATCH_MAX),
+      );
+    }
+    order = gapOrderScratch;
+  } else {
+    order = new Int32Array(gapCount);
+  }
+
+  for (let origIdx = 0; origIdx < gapCount; origIdx++) {
+    order[rankCounts[tmpOvRank[origIdx]]++] = origIdx;
+  }
+
   const origIndices = new Int32Array(gapCount);
   const overlapStarts = new Float64Array(gapCount);
   const startMins = new Float64Array(gapCount);
@@ -878,7 +948,7 @@ const buildDirectSoAGapIndexForAxis = (
       const eIdx = tmpEnd[origIdx];
       const sMaxX = gMaxX[sIdx];
       origIndices[k] = origIdx;
-      overlapStarts[k] = tmpOvStart[origIdx];
+      overlapStarts[k] = rankValues[tmpOvRank[origIdx]];
       startMins[k] = gMinX[sIdx];
       startSideCoords[k] = sMaxX;
       endMaxs[k] = gMaxX[eIdx];
@@ -894,7 +964,7 @@ const buildDirectSoAGapIndexForAxis = (
       const eIdx = tmpEnd[origIdx];
       const sMaxY = gMaxY[sIdx];
       origIndices[k] = origIdx;
-      overlapStarts[k] = tmpOvStart[origIdx];
+      overlapStarts[k] = rankValues[tmpOvRank[origIdx]];
       startMins[k] = gMinY[sIdx];
       startSideCoords[k] = sMaxY;
       endMaxs[k] = gMaxY[eIdx];
@@ -1322,6 +1392,64 @@ export class SnapCache {
           hMaxY[i] = rawMaxY![srcIdx];
         }
 
+        // Build dense-rank maps for both axes from the already-sorted orders
+        // BEFORE calling buildDirectSoAGapIndexForAxis (`vOrder` aliases
+        // radix scratch storage and is consumed in full right below).
+        let hMinXRank: Int32Array;
+        let hMinYRank: Int32Array;
+        let vMinXRank: Int32Array;
+        let xRankValues: Float64Array;
+        let yRankValues: Float64Array;
+        if (groupCount === 0) {
+          hMinXRank = EMPTY_INT32_ARRAY;
+          hMinYRank = EMPTY_INT32_ARRAY;
+          vMinXRank = EMPTY_INT32_ARRAY;
+          xRankValues = EMPTY_FLOAT64_ARRAY;
+          yRankValues = EMPTY_FLOAT64_ARRAY;
+        } else if (groupCount <= GAP_SCRATCH_MAX) {
+          if (gapHMinXRankScratch.length < groupCount) {
+            const nextCap = nextScratchCap(
+              gapHMinXRankScratch.length,
+              groupCount,
+              GAP_SCRATCH_MAX,
+            );
+            gapHMinXRankScratch = new Int32Array(nextCap);
+            gapHMinYRankScratch = new Int32Array(nextCap);
+            gapVMinXRankScratch = new Int32Array(nextCap);
+            gapXRankValuesScratch = new Float64Array(nextCap);
+            gapYRankValuesScratch = new Float64Array(nextCap);
+          }
+          hMinXRank = gapHMinXRankScratch;
+          hMinYRank = gapHMinYRankScratch;
+          vMinXRank = gapVMinXRankScratch;
+          xRankValues = gapXRankValuesScratch;
+          yRankValues = gapYRankValuesScratch;
+        } else {
+          hMinXRank = new Int32Array(groupCount);
+          hMinYRank = new Int32Array(groupCount);
+          vMinXRank = new Int32Array(groupCount);
+          xRankValues = new Float64Array(groupCount);
+          yRankValues = new Float64Array(groupCount);
+        }
+
+        let numUniqueX = 0;
+        if (groupCount > 0) {
+          let xRank = 0;
+          let prevX = hMinX[0] === 0 ? 0 : hMinX[0];
+          hMinXRank[0] = 0;
+          xRankValues[0] = prevX;
+          for (let i = 1; i < groupCount; i++) {
+            const curX = hMinX[i] === 0 ? 0 : hMinX[i];
+            if (curX !== prevX) {
+              xRank++;
+              prevX = curX;
+              xRankValues[xRank] = curX;
+            }
+            hMinXRank[i] = xRank;
+          }
+          numUniqueX = xRank + 1;
+        }
+
         // Sort vertically by minY starting from horizontallySorted order
         // (matches in-place `referenceBounds.sort(x)` -> `.sort(y)` tie-breaks)
         const vOrder = radixSortFloat64Indices(hMinY, groupCount);
@@ -1329,12 +1457,38 @@ export class SnapCache {
         const vMinY = new Float64Array(groupCount);
         const vMaxX = new Float64Array(groupCount);
         const vMaxY = new Float64Array(groupCount);
-        for (let i = 0; i < groupCount; i++) {
-          const srcIdx = vOrder[i];
-          vMinX[i] = hMinX[srcIdx];
-          vMinY[i] = hMinY[srcIdx];
-          vMaxX[i] = hMaxX[srcIdx];
-          vMaxY[i] = hMaxY[srcIdx];
+        let numUniqueY = 0;
+        if (groupCount > 0) {
+          const firstSrc = vOrder[0];
+          vMinX[0] = hMinX[firstSrc];
+          const firstY = hMinY[firstSrc];
+          const firstNormY = firstY === 0 ? 0 : firstY;
+          vMinY[0] = firstY;
+          vMaxX[0] = hMaxX[firstSrc];
+          vMaxY[0] = hMaxY[firstSrc];
+          vMinXRank[0] = hMinXRank[firstSrc];
+          hMinYRank[firstSrc] = 0;
+          yRankValues[0] = firstNormY;
+
+          let yRank = 0;
+          let prevY = firstNormY;
+          for (let i = 1; i < groupCount; i++) {
+            const srcIdx = vOrder[i];
+            vMinX[i] = hMinX[srcIdx];
+            const curY = hMinY[srcIdx];
+            vMinY[i] = curY;
+            vMaxX[i] = hMaxX[srcIdx];
+            vMaxY[i] = hMaxY[srcIdx];
+            vMinXRank[i] = hMinXRank[srcIdx];
+            const normY = curY === 0 ? 0 : curY;
+            if (normY !== prevY) {
+              yRank++;
+              prevY = normY;
+              yRankValues[yRank] = normY;
+            }
+            hMinYRank[srcIdx] = yRank;
+          }
+          numUniqueY = yRank + 1;
         }
 
         SnapCache.horizontalGapIndex = buildDirectSoAGapIndexForAxis(
@@ -1344,6 +1498,9 @@ export class SnapCache {
           hMaxY,
           groupCount,
           0,
+          hMinYRank,
+          yRankValues,
+          numUniqueY,
         );
         SnapCache.verticalGapIndex = buildDirectSoAGapIndexForAxis(
           vMinX,
@@ -1352,6 +1509,9 @@ export class SnapCache {
           vMaxY,
           groupCount,
           1,
+          vMinXRank,
+          xRankValues,
+          numUniqueX,
         );
       }
     }

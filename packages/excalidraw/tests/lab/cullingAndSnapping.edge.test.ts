@@ -8032,4 +8032,362 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       }
     });
   });
+
+  describe("19. Perf-2 — Dense-Rank 1-Pass Counting Sort Gap Index Parity & Edge Cases", () => {
+    const createSeededRand = (initialSeed: number) => {
+      let state = initialSeed | 0;
+      return () => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    const assertGapIndexBitExact = (
+      actual: ReturnType<typeof SnapCache.getHorizontalGapIndex>,
+      oracle: ReturnType<typeof SnapCache.getHorizontalGapIndex>,
+      label: string,
+    ) => {
+      expect(actual).not.toBeNull();
+      expect(oracle).not.toBeNull();
+      expect(actual!.count).toBe(oracle!.count);
+      expect(actual!.leafOffset).toBe(oracle!.leafOffset);
+      for (let i = 0; i < actual!.count; i++) {
+        if (actual!.origIndices[i] !== oracle!.origIndices[i]) {
+          throw new Error(
+            `${label}: origIndices[${i}] actual=${
+              actual!.origIndices[i]
+            } !== oracle=${oracle!.origIndices[i]}`,
+          );
+        }
+        if (
+          !Object.is(actual!.overlapStarts[i], oracle!.overlapStarts[i]) ||
+          actual!.startMins[i] !== oracle!.startMins[i] ||
+          actual!.startSideCoords[i] !== oracle!.startSideCoords[i] ||
+          actual!.endMaxs[i] !== oracle!.endMaxs[i] ||
+          actual!.lengths[i] !== oracle!.lengths[i]
+        ) {
+          throw new Error(
+            `${label}: SoA mismatch at k=${i}: ovStart=${
+              actual!.overlapStarts[i]
+            } vs ${oracle!.overlapStarts[i]}`,
+          );
+        }
+      }
+      for (let i = 1; i < actual!.maxOverlapEndTree.length; i++) {
+        if (actual!.maxOverlapEndTree[i] !== oracle!.maxOverlapEndTree[i]) {
+          throw new Error(
+            `${label}: maxOverlapEndTree[${i}] actual=${
+              actual!.maxOverlapEndTree[i]
+            } !== oracle=${oracle!.maxOverlapEndTree[i]}`,
+          );
+        }
+      }
+    };
+
+    const assertDirectMatchesOracle = (
+      elements: readonly NonDeletedExcalidrawElement[],
+      dragged: NonDeletedExcalidrawElement,
+      appState: AppState,
+      offsets: readonly { x: number; y: number }[],
+      label: string,
+    ) => {
+      const map = arrayToMap(elements);
+      const app = createMockApp(appState);
+      const evt: KeyboardModifiersObject = {
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      };
+
+      // Oracle: legacy getReferenceSnapPointsAndVisibleGaps -> setVisibleGaps (uses radixSortFloat64Indices)
+      SnapCache.destroy();
+      const { referenceSnapPoints: oraclePoints, visibleGaps: oracleGaps } =
+        getReferenceSnapPointsAndVisibleGaps(
+          elements,
+          [dragged],
+          appState,
+          map,
+        );
+      SnapCache.setReferenceSnapPoints(oraclePoints);
+      SnapCache.setVisibleGaps(oracleGaps);
+      const oracleH = SnapCache.getHorizontalGapIndex();
+      const oracleV = SnapCache.getVerticalGapIndex();
+      const oracleSnaps = offsets.map((off) =>
+        snapDraggedElements([dragged], { ...off }, app, evt, map),
+      );
+
+      // Direct SoA path: SnapCache.cacheSnapData (uses dense-rank counting sort)
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(elements, [dragged], appState, map);
+      const directH = SnapCache.getHorizontalGapIndex();
+      const directV = SnapCache.getVerticalGapIndex();
+
+      assertGapIndexBitExact(directH, oracleH, `${label}.horizontal`);
+      assertGapIndexBitExact(directV, oracleV, `${label}.vertical`);
+
+      for (let i = 0; i < offsets.length; i++) {
+        const actualSnap = snapDraggedElements(
+          [dragged],
+          { ...offsets[i] },
+          app,
+          evt,
+          map,
+        );
+        expect(actualSnap).toEqual(oracleSnaps[i]);
+      }
+
+      // Lazy materialization parity
+      const materialized = SnapCache.getVisibleGaps();
+      expect(materialized).toEqual(oracleGaps);
+      SnapCache.destroy();
+
+      return {
+        hCount: directH!.count,
+        vCount: directV!.count,
+      };
+    };
+
+    it("matches oracle GapIntervalIndex & snapDraggedElements bit-for-bit on 200 fractional rotated elements (high cardinality)", () => {
+      const rand = createSeededRand(9921);
+      const dragged = newElement({
+        type: "rectangle",
+        x: 120.5,
+        y: 120.25,
+        width: 55,
+        height: 38,
+      });
+      const elements: NonDeletedExcalidrawElement[] = [dragged];
+
+      for (let i = 0; i < 200; i++) {
+        const type =
+          i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse";
+        elements.push(
+          newElement({
+            type,
+            x: -240 + rand() * 1600,
+            y: -180 + rand() * 1100,
+            width: 30 + rand() * 90,
+            height: 24 + rand() * 75,
+            angle: (rand() * Math.PI * 2) as Radians,
+          }),
+        );
+      }
+
+      const appState = createAppState({
+        width: 2400,
+        height: 1800,
+        scrollX: 400,
+        scrollY: 300,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+
+      const offsets = Array.from({ length: 20 }, (_, i) => ({
+        x: -200 + i * 67.35,
+        y: -150 + ((i * 5) % 13) * 74.2,
+      }));
+
+      const counts = assertDirectMatchesOracle(
+        elements,
+        dragged,
+        appState,
+        offsets,
+        "200-fractional-rotated",
+      );
+      expect(counts.hCount).toBeGreaterThan(500);
+      expect(counts.vCount).toBeGreaterThan(500);
+    });
+
+    it("preserves exact original-order stability under heavy duplicate minY/minX rows & columns and -0/+0 negative coords", () => {
+      const dragged = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 30,
+      });
+      const elements: NonDeletedExcalidrawElement[] = [dragged];
+
+      // 6 rows x 15 cols with deliberately scrambled input order + explicit -0 / +0 / negative values
+      const rowYs = [-0, 0, -120.5, -120.5, 80.25, 80.25];
+      const colXs = [
+        240, -0, 0, -160.75, 480, 120, 360, -80.25, 600, 720, -240, 840, 960,
+        1080, 1200,
+      ];
+      for (let r = 0; r < rowYs.length; r++) {
+        for (let c = 0; c < colXs.length; c++) {
+          elements.push(
+            newElement({
+              type: "rectangle",
+              x: colXs[(c * 7 + r * 3) % colXs.length],
+              y: rowYs[r],
+              width: 32,
+              height: 28,
+            }),
+          );
+        }
+      }
+
+      const appState = createAppState({
+        width: 2400,
+        height: 1400,
+        scrollX: 400,
+        scrollY: 300,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+
+      const offsets = [
+        { x: -500, y: -500 },
+        { x: -460, y: -620.5 },
+        { x: -340, y: -419.75 },
+        { x: -200, y: -500 },
+        { x: 100, y: -419.75 },
+      ];
+
+      const counts = assertDirectMatchesOracle(
+        elements,
+        dragged,
+        appState,
+        offsets,
+        "heavy-ties-neg-zero",
+      );
+      expect(counts.hCount).toBeGreaterThan(200);
+      expect(counts.vCount).toBeGreaterThan(200);
+
+      // Verify zero -0 in overlapStarts
+      SnapCache.cacheSnapData(
+        elements,
+        [dragged],
+        appState,
+        arrayToMap(elements),
+      );
+      const hIdx = SnapCache.getHorizontalGapIndex()!;
+      const vIdx = SnapCache.getVerticalGapIndex()!;
+      for (let k = 0; k < hIdx.count; k++) {
+        expect(Object.is(hIdx.overlapStarts[k], -0)).toBe(false);
+      }
+      for (let k = 0; k < vIdx.count; k++) {
+        expect(Object.is(vIdx.overlapStarts[k], -0)).toBe(false);
+      }
+      SnapCache.destroy();
+    });
+
+    it("handles empty (0 ref), 1-element, and 2-element scenes cleanly without OOB reads", () => {
+      const dragged = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 50,
+        height: 40,
+      });
+      const ref1 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 10,
+        width: 50,
+        height: 40,
+      });
+      const ref2 = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 15,
+        width: 50,
+        height: 40,
+      });
+
+      const appState = createAppState({
+        width: 1000,
+        height: 800,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+
+      // 0 reference elements
+      const c0 = assertDirectMatchesOracle(
+        [dragged],
+        dragged,
+        appState,
+        [{ x: 20, y: 0 }],
+        "empty-0-ref",
+      );
+      expect(c0).toEqual({ hCount: 0, vCount: 0 });
+
+      // 1 reference element
+      const c1 = assertDirectMatchesOracle(
+        [dragged, ref1],
+        dragged,
+        appState,
+        [{ x: 20, y: 0 }],
+        "single-1-ref",
+      );
+      expect(c1).toEqual({ hCount: 0, vCount: 0 });
+
+      // 2 reference elements -> exactly 1 horizontal gap, 0 vertical gaps
+      const c2 = assertDirectMatchesOracle(
+        [dragged, ref1, ref2],
+        dragged,
+        appState,
+        [{ x: 180, y: 2 }],
+        "pair-2-ref",
+      );
+      expect(c2).toEqual({ hCount: 1, vCount: 0 });
+    });
+
+    it("grows tmpOvRank & order past GAP_SCRATCH_MAX (65,536) and preserves bit-exact parity at the 99,999-pair cap", () => {
+      // 460 tall narrow bars staggered horizontally and vertically so nearly every pair
+      // overlaps in Y and is separated in X -> produces > 70,000 horizontal gaps and hits
+      // the 99,999 pair-count cutoff (crossing GAP_SCRATCH_MAX = 65,536!).
+      const dragged = newElement({
+        type: "rectangle",
+        x: -200,
+        y: 100,
+        width: 20,
+        height: 40,
+      });
+      const elements: NonDeletedExcalidrawElement[] = [dragged];
+      for (let i = 0; i < 460; i++) {
+        elements.push(
+          newElement({
+            type: "rectangle",
+            x: i * 10,
+            y: (i % 97) * 0.5,
+            width: 5,
+            height: 200,
+          }),
+        );
+      }
+
+      const appState = createAppState({
+        width: 6000,
+        height: 1000,
+        scrollX: 300,
+        scrollY: 100,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: { [dragged.id]: true },
+      });
+
+      const counts = assertDirectMatchesOracle(
+        elements,
+        dragged,
+        appState,
+        [
+          { x: 250, y: 10 },
+          { x: 500, y: 40 },
+        ],
+        "spike-over-65536-and-99999-cap",
+      );
+      expect(counts.hCount).toBeGreaterThan(65536);
+      expect(counts.hCount).toBeLessThanOrEqual(99999);
+    });
+  });
 });

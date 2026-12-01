@@ -3499,4 +3499,122 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       }, ticks=${dragTicks}, checksum=${boundsChecksum.toFixed(2)}`,
     );
   });
+
+  it("8. High-Cardinality SnapCache Cold Build: 700 visible fractional/rotated elements + 10 drags", () => {
+    const rand = createMulberry32(9808);
+    const dragged = newElement({
+      type: "rectangle",
+      x: 420.5,
+      y: 310.25,
+      width: 72,
+      height: 48,
+      seed: 9801,
+      version: 1,
+      versionNonce: 9801,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    dragged.id = "perf2-snap-dragged";
+
+    const elements: NonDeletedExcalidrawElement[] = [dragged];
+    for (let i = 0; i < 700; i++) {
+      const col = i % 25;
+      const row = Math.floor(i / 25);
+      const type =
+        i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse";
+      const el = newElement({
+        type,
+        x: col * 64 + (rand() - 0.5) * 18.75,
+        y: row * 64 + (rand() - 0.5) * 18.5,
+        width: 42 + rand() * 120,
+        height: 42 + rand() * 120,
+        angle: (i % 2 === 0 ? 0 : (rand() - 0.5) * 1.2) as Radians,
+        seed: 9810 + i,
+        version: 1,
+        versionNonce: 9810 + i,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `perf2-snap-el-${i}`;
+      elements.push(el);
+    }
+
+    const elementsMap = arrayToMap(elements) as ElementsMap;
+    const appState = createFullAppState({
+      width: 2400,
+      height: 2400,
+      scrollX: 200,
+      scrollY: 200,
+      zoom: { value: 1 as NormalizedZoomValue },
+      objectsSnapModeEnabled: true,
+      selectedElementIds: { [dragged.id]: true },
+    });
+    const app = createSnappingApp(appState);
+    const snapEvent: KeyboardModifiersObject = {
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+    };
+    const dragOffsets = Array.from({ length: 10 }, (_, idx) => ({
+      x: -180 + idx * 93.5,
+      y: -120 + ((idx * 3) % 7) * 64.25,
+    }));
+
+    let lastHGaps = 0;
+    let lastVGaps = 0;
+    let lastSnapLinesCount = 0;
+    let lastOverlapChecksum = 0;
+
+    const bench = measureBenchmark(
+      "8. High-Cardinality SnapCache Cold Build (700 visible fractional/rotated els + 10 drags)",
+      1,
+      5,
+      () => {
+        SnapCache.destroy();
+        SnapCache.cacheSnapData(elements, [dragged], appState, elementsMap);
+        const hIdx = SnapCache.getHorizontalGapIndex();
+        const vIdx = SnapCache.getVerticalGapIndex();
+        lastHGaps = hIdx?.count ?? 0;
+        lastVGaps = vIdx?.count ?? 0;
+
+        let ovSum = 0;
+        if (hIdx) {
+          for (let k = 0; k < hIdx.count; k += 17) {
+            ovSum += hIdx.overlapStarts[k];
+          }
+        }
+        if (vIdx) {
+          for (let k = 0; k < vIdx.count; k += 17) {
+            ovSum += vIdx.overlapStarts[k];
+          }
+        }
+        lastOverlapChecksum = ovSum;
+
+        let lineCount = 0;
+        for (let i = 0; i < dragOffsets.length; i++) {
+          const res = snapDraggedElements(
+            [dragged],
+            { ...dragOffsets[i] },
+            app,
+            snapEvent,
+            elementsMap,
+          );
+          lineCount += res.snapLines.length;
+        }
+        lastSnapLinesCount = lineCount;
+      },
+    );
+
+    expect(bench.medianMs).toBeGreaterThanOrEqual(0);
+    expect(lastHGaps).toBeGreaterThan(10_000);
+    expect(lastVGaps).toBeGreaterThan(10_000);
+    expect(Number.isFinite(lastOverlapChecksum)).toBe(true);
+    expect(lastSnapLinesCount).toBeGreaterThan(0);
+
+    SnapCache.destroy();
+    console.info(
+      `[BENCH-DETAIL] High-Cardinality SnapCache (700 els): hGaps=${lastHGaps}, vGaps=${lastVGaps}, snapLines(10 drags)=${lastSnapLinesCount}, ovChecksum=${lastOverlapChecksum.toFixed(
+        2,
+      )}`,
+    );
+  });
 });
