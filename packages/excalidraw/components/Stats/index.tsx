@@ -464,7 +464,8 @@ export const StatsInner = memo(
       prev.appState.gridStep === next.appState.gridStep &&
       prev.appState.croppingElementId === next.appState.croppingElementId &&
       prev.appState.editingGroupId === next.appState.editingGroupId &&
-      prev.appState.selectedGroupIds === next.appState.selectedGroupIds
+      prev.appState.selectedGroupIds === next.appState.selectedGroupIds &&
+      prev.appState.viewModeEnabled === next.appState.viewModeEnabled
     );
   },
 );

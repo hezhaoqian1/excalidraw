@@ -94,6 +94,15 @@ const StatsDragInput = <
   const inputRef = useRef<HTMLInputElement>(null);
   const labelRef = useRef<HTMLDivElement>(null);
 
+  const isEditingBlocked = () =>
+    appState.viewModeEnabled ||
+    app.state.viewModeEnabled ||
+    !app.isInteractionEnabled();
+  const isViewMode = isEditingBlocked();
+  const canEdit = editable && !isViewMode;
+  const isEditingBlockedRef = useRef(isEditingBlocked);
+  isEditingBlockedRef.current = isEditingBlocked;
+
   const [inputValue, setInputValue] = useState(value.toString());
 
   const stateRef = useRef<{
@@ -122,6 +131,10 @@ const StatsDragInput = <
     elements: readonly E[],
     appState: AppState,
   ) => {
+    if (isEditingBlocked()) {
+      stateRef.current.updatePending = false;
+      return false;
+    }
     if (!stateRef.current.updatePending) {
       return false;
     }
@@ -184,6 +197,17 @@ const StatsDragInput = <
   >({});
   callbacksRef.current.handleInputValue = handleInputValue;
 
+  useEffect(() => {
+    if (isViewMode) {
+      stateRef.current.updatePending = false;
+      setInputValue(value.toString());
+      if (labelRef.current) {
+        labelRef.current.style.cursor = "";
+      }
+      callbacksRef.current.cancelScrub?.(true);
+    }
+  }, [isViewMode, value]);
+
   // make sure that clicking on canvas (which umounts the component)
   // updates current input value (blur isn't triggered)
   useEffect(() => {
@@ -191,12 +215,14 @@ const StatsDragInput = <
     const callbacks = callbacksRef.current;
     return () => {
       const nextValue = input?.value;
-      if (nextValue) {
+      if (nextValue && !isEditingBlockedRef.current()) {
         callbacks.handleInputValue?.(
           nextValue,
           stateRef.current.originalElements,
           stateRef.current.originalAppState,
         );
+      } else {
+        stateRef.current.updatePending = false;
       }
 
       // Tear down any active label scrub so window listeners, cursor class,
@@ -220,7 +246,7 @@ const StatsDragInput = <
 
   return (
     <div
-      className={clsx("drag-input-container", !editable && "disabled")}
+      className={clsx("drag-input-container", !canEdit && "disabled")}
       data-testid={label}
     >
       <div
@@ -228,12 +254,14 @@ const StatsDragInput = <
         ref={labelRef}
         onPointerDown={(event) => {
           if (
-            event.button !== POINTER_BUTTON.MAIN &&
-            event.button !== POINTER_BUTTON.TOUCH
+            !canEdit ||
+            isEditingBlocked() ||
+            (event.button !== POINTER_BUTTON.MAIN &&
+              event.button !== POINTER_BUTTON.TOUCH)
           ) {
             return;
           }
-          if (inputRef.current && editable) {
+          if (inputRef.current) {
             // Finish any previous active scrub before adding the resize cursor
             // class and snapshotting originalElementsMap for the new scrub.
             app.cancelStatsInputScrub?.(true);
@@ -268,6 +296,10 @@ const StatsDragInput = <
             let ended = false;
 
             const onPointerMove = (event: PointerEvent) => {
+              if (isEditingBlockedRef.current()) {
+                finishScrub(didScrub, false);
+                return;
+              }
               if (
                 lastPointer &&
                 originalElementsMap !== null &&
@@ -366,11 +398,15 @@ const StatsDragInput = <
             };
 
             const onPointerUp = () => {
+              if (isEditingBlockedRef.current()) {
+                finishScrub(didScrub, false);
+                return;
+              }
               finishScrub(true, true);
             };
 
             const onPointerCancel = () => {
-              finishScrub(true, false);
+              finishScrub(didScrub, false);
             };
 
             app.beginStatsInputScrub?.(cancelScrub);
@@ -391,7 +427,8 @@ const StatsDragInput = <
         }}
         onPointerEnter={() => {
           if (labelRef.current) {
-            labelRef.current.style.cursor = "ew-resize";
+            labelRef.current.style.cursor =
+              canEdit && !isEditingBlocked() ? "ew-resize" : "";
           }
         }}
       >
@@ -402,7 +439,7 @@ const StatsDragInput = <
         autoComplete="off"
         spellCheck="false"
         onKeyDown={(event) => {
-          if (editable) {
+          if (canEdit && !isEditingBlocked()) {
             const eventTarget = event.currentTarget;
             if (
               eventTarget instanceof ownerWindow.HTMLInputElement &&
@@ -416,18 +453,29 @@ const StatsDragInput = <
         ref={inputRef}
         value={inputValue}
         onChange={(event) => {
+          if (!canEdit || isEditingBlocked()) {
+            return;
+          }
           stateRef.current.updatePending = true;
           setInputValue(event.target.value);
         }}
         onFocus={(event) => {
+          if (!canEdit || isEditingBlocked()) {
+            return;
+          }
           event.target.select();
           stateRef.current.originalElements = elements;
           stateRef.current.originalAppState = cloneJSON(appState);
         }}
         onBlur={(event) => {
+          if (!canEdit || isEditingBlocked()) {
+            stateRef.current.updatePending = false;
+            setInputValue(value.toString());
+            return;
+          }
           if (!inputValue) {
             setInputValue(value.toString());
-          } else if (editable) {
+          } else {
             handleInputValue(
               event.target.value,
               stateRef.current.originalElements,
@@ -435,7 +483,7 @@ const StatsDragInput = <
             );
           }
         }}
-        disabled={!editable}
+        disabled={!canEdit}
       />
     </div>
   );

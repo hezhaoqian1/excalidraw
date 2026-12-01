@@ -46,8 +46,12 @@ import {
   restoreOriginalGetBoundingClientRect,
 } from "../../tests/test-utils";
 
+import { useApp, useExcalidrawAppState } from "../App";
+
 import { handleDimensionChange } from "./Dimension";
 import { getStepSizedValue } from "./utils";
+
+import { StatsInner } from "./index";
 
 const { h } = window;
 const mouse = new Pointer("mouse");
@@ -2911,5 +2915,729 @@ describe("zero-dimension NaN/Infinity guards and degenerate crop clamping (#99)"
     expect(liveValid.width).toBeCloseTo(120, 2);
     expect(liveValid.crop.width).toBeCloseTo(120, 2);
     expect(liveValid.crop.x).toBeCloseTo(40, 2);
+  });
+});
+
+describe("Stats panel viewModeEnabled & unmount-commit hardening (#103a)", () => {
+  beforeAll(() => {
+    mockBoundingClientRect();
+  });
+
+  afterAll(() => {
+    restoreOriginalGetBoundingClientRect();
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    renderStaticScene.mockClear();
+    reseed(7);
+    setDateTimeForTests("201933152653");
+  });
+
+  it("does not commit uncommitted draft edits on unmount when viewModeEnabled or interaction={false} activates", async () => {
+    const { rerender } = await render(
+      <Excalidraw handleKeyboardGlobally={true} gridModeEnabled={true} />,
+    );
+
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "vm103a-rect",
+      x: 20,
+      y: 30,
+      width: 100,
+      height: 80,
+      angle: 0 as Radians,
+    });
+    const text = API.createElement({
+      type: "text",
+      id: "vm103a-text",
+      x: 200,
+      y: 40,
+      width: 120,
+      height: 30,
+      fontSize: 20,
+      text: "hello",
+    });
+    API.setElements([rect, text]);
+    API.setSelectedElements([rect]);
+    API.setAppState({
+      stats: { ...h.state.stats, open: true },
+      gridModeEnabled: true,
+      gridStep: 5,
+    });
+
+    // 1. Mid-edit draft in W -> toggle viewModeEnabled: true unmounts Stats without committing
+    const rectBeforeW = h.scene.getNonDeletedElement(rect.id)!;
+    const rectVersionBeforeW = rectBeforeW.version;
+    const undoBeforeW = API.getUndoStack().length;
+
+    const wInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(wInput).not.toBeNull();
+    act(() => {
+      fireEvent.focus(wInput);
+      fireEvent.change(wInput, { target: { value: "555" } });
+    });
+    expect(wInput.value).toBe("555");
+
+    API.setAppState({ viewModeEnabled: true });
+    expect(UI.queryStats()).toBeNull();
+
+    const rectAfterW = h.scene.getNonDeletedElement(rect.id)!;
+    expect(rectAfterW.width).toBe(100);
+    expect(rectAfterW.version).toBe(rectVersionBeforeW);
+    expect(API.getUndoStack().length).toBe(undoBeforeW);
+
+    // 2. Mid-edit draft in F (text fontSize) -> toggle viewModeEnabled: true does not commit
+    API.setAppState({
+      viewModeEnabled: false,
+      stats: { ...h.state.stats, open: true },
+    });
+    API.setSelectedElements([text]);
+    const textBeforeF = h.scene.getNonDeletedElement(
+      text.id,
+    ) as ExcalidrawTextElement;
+    const textVersionBeforeF = textBeforeF.version;
+    const undoBeforeF = API.getUndoStack().length;
+
+    const fInput = UI.queryStatsProperty("F")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(fInput).not.toBeNull();
+    act(() => {
+      fireEvent.focus(fInput);
+      fireEvent.change(fInput, { target: { value: "48" } });
+    });
+
+    API.setAppState({ viewModeEnabled: true });
+    expect(UI.queryStats()).toBeNull();
+
+    const textAfterF = h.scene.getNonDeletedElement(
+      text.id,
+    ) as ExcalidrawTextElement;
+    expect(textAfterF.fontSize).toBe(20);
+    expect(textAfterF.version).toBe(textVersionBeforeF);
+    expect(API.getUndoStack().length).toBe(undoBeforeF);
+
+    // 3. Mid-edit draft in Grid step -> toggle viewModeEnabled: true does not commit gridStep
+    API.setAppState({
+      viewModeEnabled: false,
+      stats: { ...h.state.stats, open: true },
+      gridModeEnabled: true,
+      gridStep: 5,
+    });
+    const undoBeforeGrid = API.getUndoStack().length;
+    const gridInput = UI.queryStats()?.querySelector(
+      '.drag-input-container[data-testid="Grid step"] .drag-input',
+    ) as HTMLInputElement;
+    expect(gridInput).not.toBeNull();
+    act(() => {
+      fireEvent.focus(gridInput);
+      fireEvent.change(gridInput, { target: { value: "9" } });
+    });
+
+    API.setAppState({ viewModeEnabled: true });
+    expect(UI.queryStats()).toBeNull();
+    expect(h.state.gridStep).toBe(5);
+    expect(API.getUndoStack().length).toBe(undoBeforeGrid);
+
+    // 4. Mid-edit draft in X -> switching interaction={false} does not commit
+    API.setAppState({
+      viewModeEnabled: false,
+      stats: { ...h.state.stats, open: true },
+    });
+    API.setSelectedElements([rect]);
+    const rectBeforeX = h.scene.getNonDeletedElement(rect.id)!;
+    const rectVersionBeforeX = rectBeforeX.version;
+    const undoBeforeX = API.getUndoStack().length;
+
+    const xInput = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(xInput).not.toBeNull();
+    act(() => {
+      fireEvent.focus(xInput);
+      fireEvent.change(xInput, { target: { value: "777" } });
+    });
+
+    rerender(
+      <Excalidraw
+        handleKeyboardGlobally={true}
+        gridModeEnabled={true}
+        interaction={false}
+      />,
+    );
+
+    const rectAfterX = h.scene.getNonDeletedElement(rect.id)!;
+    expect(rectAfterX.x).toBe(20);
+    expect(rectAfterX.version).toBe(rectVersionBeforeX);
+    expect(API.getUndoStack().length).toBe(undoBeforeX);
+  });
+
+  it("re-renders StatsInner on viewModeEnabled toggle and blocks all typing/Enter/blur/scrubbing across X/Y/W/H/A/F and Grid step", async () => {
+    const text = API.createElement({
+      type: "text",
+      id: "vm103a-direct-text",
+      x: 10,
+      y: 20,
+      width: 120,
+      height: 40,
+      angle: 0 as Radians,
+      fontSize: 20,
+      text: "readonly",
+    });
+    // Keep a stable selectedElements array reference so StatsInner's memo
+    // comparator MUST depend on appState.viewModeEnabled to re-render.
+    const stableSelectedElements: readonly NonDeletedExcalidrawElement[] = [
+      text,
+    ];
+    let setOverrideViewMode: React.Dispatch<
+      React.SetStateAction<boolean>
+    > | null = null;
+
+    const DirectStatsHost = () => {
+      const app = useApp();
+      const liveAppState = useExcalidrawAppState();
+      const [overrideViewMode, _setOverrideViewMode] = React.useState(false);
+      setOverrideViewMode = _setOverrideViewMode;
+
+      return (
+        <div data-testid="direct-stats-host">
+          <StatsInner
+            app={app}
+            onClose={() => {}}
+            renderCustomStats={undefined}
+            selectedElements={stableSelectedElements}
+            appState={{
+              ...liveAppState,
+              viewModeEnabled: overrideViewMode || liveAppState.viewModeEnabled,
+            }}
+            sceneNonce={1}
+            gridModeEnabled={true}
+          />
+        </div>
+      );
+    };
+
+    const { container } = await render(
+      <Excalidraw handleKeyboardGlobally={true} gridModeEnabled={true}>
+        <DirectStatsHost />
+      </Excalidraw>,
+    );
+
+    API.setElements([text]);
+    API.setAppState({ gridModeEnabled: true, gridStep: 5 });
+
+    const ownerDocument = h.app.ownerDocument;
+    const ownerWindow = h.app.ownerWindow;
+    const hostRoot = queryByTestId(container, "direct-stats-host")!;
+    expect(hostRoot).not.toBeNull();
+
+    const getDirectProperty = (label: string) =>
+      hostRoot.querySelector(
+        `.drag-input-container[data-testid="${label}"]`,
+      ) as HTMLElement;
+
+    // 1. Start typing a draft & hover label in Edit Mode, then flip ONLY
+    //    appState.viewModeEnabled on StatsInner (identical selectedElements & sceneNonce)
+    const xContainer = getDirectProperty("X");
+    const xLabel = xContainer.querySelector(".drag-input-label") as HTMLElement;
+    const xInput = xContainer.querySelector(".drag-input") as HTMLInputElement;
+    expect(xInput.disabled).toBe(false);
+
+    act(() => {
+      fireEvent.pointerEnter(xLabel);
+      fireEvent.focus(xInput);
+      fireEvent.change(xInput, { target: { value: "999" } });
+    });
+    expect(xLabel.style.cursor).toBe("ew-resize");
+    expect(xInput.value).toBe("999");
+
+    const textBefore = h.scene.getNonDeletedElement(
+      text.id,
+    ) as ExcalidrawTextElement;
+    const initialVersion = textBefore.version;
+    const undoBefore = API.getUndoStack().length;
+
+    act(() => {
+      setOverrideViewMode?.(true);
+    });
+
+    // StatsInner MUST have re-rendered: inputs disabled, container marked disabled,
+    // uncommitted draft discarded, cursor cleared, zero mutations/Undo entries.
+    const allLabels = ["X", "Y", "W", "H", "A", "F", "Grid step"] as const;
+    for (const label of allLabels) {
+      const propEl = getDirectProperty(label);
+      expect(propEl).not.toBeNull();
+      expect(propEl.classList.contains("disabled")).toBe(true);
+      const inputEl = propEl.querySelector(".drag-input") as HTMLInputElement;
+      expect(inputEl.disabled).toBe(true);
+    }
+    expect(xInput.value).toBe("10");
+    expect(xLabel.style.cursor).toBe("");
+    expect(h.scene.getNonDeletedElement(text.id)!.x).toBe(10);
+    expect(h.scene.getNonDeletedElement(text.id)!.version).toBe(initialVersion);
+    expect(API.getUndoStack().length).toBe(undoBefore);
+
+    // 2. While viewModeEnabled is true, typing + Enter, blur, pointerEnter, and
+    //    label pointer-scrubbing on EVERY property MUST NOT mutate or push Undo.
+    for (const label of allLabels) {
+      const propEl = getDirectProperty(label);
+      const propLabel = propEl.querySelector(
+        ".drag-input-label",
+      ) as HTMLElement;
+      const propInput = propEl.querySelector(".drag-input") as HTMLInputElement;
+
+      act(() => {
+        fireEvent.focus(propInput);
+        fireEvent.change(propInput, { target: { value: "420" } });
+        fireEvent.keyDown(propInput, { key: "Enter" });
+        fireEvent.blur(propInput);
+        fireEvent.pointerEnter(propLabel);
+      });
+      expect(propLabel.style.cursor).not.toBe("ew-resize");
+
+      act(() => {
+        fireEvent.pointerDown(propLabel, {
+          button: 0,
+          clientX: 100,
+          clientY: 100,
+        });
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointermove", {
+            bubbles: true,
+            clientX: 100,
+            clientY: 100,
+          }),
+        );
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointermove", {
+            bubbles: true,
+            clientX: 180,
+            clientY: 100,
+          }),
+        );
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointerup", {
+            bubbles: true,
+            clientX: 180,
+            clientY: 100,
+          }),
+        );
+      });
+
+      expect(
+        ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+      ).toBe(false);
+      expect(h.app.isScrubbingStatsInput()).toBe(false);
+    }
+
+    const textAfter = h.scene.getNonDeletedElement(
+      text.id,
+    ) as ExcalidrawTextElement;
+    expect(textAfter.x).toBe(10);
+    expect(textAfter.y).toBe(20);
+    expect(textAfter.width).toBe(120);
+    expect(textAfter.height).toBe(40);
+    expect(textAfter.angle).toBe(0);
+    expect(textAfter.fontSize).toBe(20);
+    expect(textAfter.version).toBe(initialVersion);
+    expect(h.state.gridStep).toBe(5);
+    expect(API.getUndoStack().length).toBe(undoBefore);
+
+    // 3. Re-enabling Edit Mode restores full Stats editing cleanly
+    act(() => {
+      setOverrideViewMode?.(false);
+    });
+    expect(xInput.disabled).toBe(false);
+    act(() => {
+      fireEvent.focus(xInput);
+      fireEvent.change(xInput, { target: { value: "55" } });
+      fireEvent.keyDown(xInput, { key: "Enter" });
+    });
+    expect(h.scene.getNonDeletedElement(text.id)!.x).toBe(55);
+  });
+
+  it("aborts an active label scrub cleanly when viewModeEnabled flips to true mid-scrub", async () => {
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "vm103a-scrub-rect",
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 80,
+    });
+    const frame = API.createElement({
+      type: "frame",
+      id: "vm103a-scrub-frame",
+      x: 200,
+      y: 10,
+      width: 150,
+      height: 150,
+    });
+    const childOutside = API.createElement({
+      type: "rectangle",
+      id: "vm103a-scrub-child",
+      x: 220,
+      y: 20,
+      width: 40,
+      height: 40,
+      frameId: null,
+    });
+
+    let setTargetElement: React.Dispatch<
+      React.SetStateAction<NonDeletedExcalidrawElement>
+    > | null = null;
+    let setOverrideViewMode: React.Dispatch<
+      React.SetStateAction<boolean>
+    > | null = null;
+
+    const ScrubStatsHost = () => {
+      const app = useApp();
+      const liveAppState = useExcalidrawAppState();
+      const [targetEl, _setTargetEl] =
+        React.useState<NonDeletedExcalidrawElement>(rect);
+      const [overrideViewMode, _setOverrideViewMode] = React.useState(false);
+      setTargetElement = _setTargetEl;
+      setOverrideViewMode = _setOverrideViewMode;
+
+      return (
+        <div data-testid="scrub-stats-host">
+          <StatsInner
+            app={app}
+            onClose={() => {}}
+            renderCustomStats={undefined}
+            selectedElements={[targetEl]}
+            appState={{
+              ...liveAppState,
+              viewModeEnabled: overrideViewMode || liveAppState.viewModeEnabled,
+            }}
+            sceneNonce={1}
+            gridModeEnabled={false}
+          />
+        </div>
+      );
+    };
+
+    const { container } = await render(
+      <Excalidraw handleKeyboardGlobally={true}>
+        <ScrubStatsHost />
+      </Excalidraw>,
+    );
+
+    API.setElements([rect, frame, childOutside]);
+    const ownerDocument = h.app.ownerDocument;
+    const ownerWindow = h.app.ownerWindow;
+    const hostRoot = queryByTestId(container, "scrub-stats-host")!;
+
+    const getWLabel = () =>
+      hostRoot.querySelector(
+        '.drag-input-container[data-testid="W"] .drag-input-label',
+      ) as HTMLElement;
+
+    // 1. Mid-scrub (didScrub === false) when appState.viewModeEnabled toggles via re-render:
+    //    must tear down cursor/listeners with zero mutation and zero Undo push.
+    const rectVersionBefore = h.scene.getNonDeletedElement(rect.id)!.version;
+    const undoBefore = API.getUndoStack().length;
+
+    act(() => {
+      fireEvent.pointerDown(getWLabel(), {
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+      });
+    });
+    expect(
+      ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+    ).toBe(true);
+    expect(h.app.isScrubbingStatsInput()).toBe(true);
+
+    act(() => {
+      setOverrideViewMode?.(true);
+    });
+    expect(
+      ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+    ).toBe(false);
+    expect(h.app.isScrubbingStatsInput()).toBe(false);
+
+    // Subsequent pointermove & pointerup in view mode must be completely ignored
+    act(() => {
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 200,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 200,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.scene.getNonDeletedElement(rect.id)!.width).toBe(100);
+    expect(h.scene.getNonDeletedElement(rect.id)!.version).toBe(
+      rectVersionBefore,
+    );
+    expect(API.getUndoStack().length).toBe(undoBefore);
+
+    // 2. Synchronous mid-scrub abort BEFORE React effect flush (didScrub === false) on a Frame:
+    //    even if pointermove / pointerup arrives right as viewModeEnabled turns true,
+    //    neither dragInputCallback nor dragFinishedCallback (frame membership sync) may run.
+    act(() => {
+      setOverrideViewMode?.(false);
+      setTargetElement?.(frame);
+    });
+    const childVersionBefore = h.scene.getNonDeletedElement(
+      childOutside.id,
+    )!.version;
+    const frameVersionBefore = h.scene.getNonDeletedElement(frame.id)!.version;
+    const undoBeforeFrame = API.getUndoStack().length;
+
+    act(() => {
+      fireEvent.pointerDown(getWLabel(), {
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+      });
+      // Establish lastPointer without mutating (instantChange = 0)
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.app.isScrubbingStatsInput()).toBe(true);
+
+    // Flip live app.isInteractionEnabled() before dispatching pointermove/pointerup
+    // (simulates synchronous race before terminateActiveInteraction / passive effect runs)
+    const interactionSpy = vi
+      .spyOn(h.app, "isInteractionEnabled")
+      .mockReturnValue(false);
+    try {
+      act(() => {
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointermove", {
+            bubbles: true,
+            clientX: 180,
+            clientY: 100,
+          }),
+        );
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointerup", {
+            bubbles: true,
+            clientX: 180,
+            clientY: 100,
+          }),
+        );
+      });
+    } finally {
+      interactionSpy.mockRestore();
+    }
+
+    expect(
+      ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+    ).toBe(false);
+    expect(h.app.isScrubbingStatsInput()).toBe(false);
+    expect(h.scene.getNonDeletedElement(frame.id)!.width).toBe(150);
+    expect(h.scene.getNonDeletedElement(frame.id)!.version).toBe(
+      frameVersionBefore,
+    );
+    expect(h.scene.getNonDeletedElement(childOutside.id)!.frameId).toBeNull();
+    expect(h.scene.getNonDeletedElement(childOutside.id)!.version).toBe(
+      childVersionBefore,
+    );
+    expect(API.getUndoStack().length).toBe(undoBeforeFrame);
+
+    // 3. Direct pointerup (no intervening pointermove) when editing becomes blocked
+    //    must NOT invoke forceCommit / dragFinishedCallback (frame membership sync).
+    act(() => {
+      fireEvent.pointerDown(getWLabel(), {
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+      });
+    });
+    expect(h.app.isScrubbingStatsInput()).toBe(true);
+
+    const interactionSpyUp = vi
+      .spyOn(h.app, "isInteractionEnabled")
+      .mockReturnValue(false);
+    try {
+      act(() => {
+        ownerWindow.dispatchEvent(
+          new ownerWindow.PointerEvent("pointerup", {
+            bubbles: true,
+            clientX: 100,
+            clientY: 100,
+          }),
+        );
+      });
+    } finally {
+      interactionSpyUp.mockRestore();
+    }
+
+    expect(
+      ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+    ).toBe(false);
+    expect(h.app.isScrubbingStatsInput()).toBe(false);
+    expect(h.scene.getNonDeletedElement(frame.id)!.width).toBe(150);
+    expect(h.scene.getNonDeletedElement(childOutside.id)!.frameId).toBeNull();
+    expect(h.scene.getNonDeletedElement(childOutside.id)!.version).toBe(
+      childVersionBefore,
+    );
+    expect(API.getUndoStack().length).toBe(undoBeforeFrame);
+  });
+
+  it("preserves Edit Mode typing + Enter, blur-commit, unmount-commit, label scrubbing, and CanvasGrid edits", async () => {
+    await render(
+      <Excalidraw handleKeyboardGlobally={true} gridModeEnabled={true} />,
+    );
+
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "vm103a-edit-rect",
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 80,
+    });
+    API.setElements([rect]);
+    API.setSelectedElements([rect]);
+    API.setAppState({
+      stats: { ...h.state.stats, open: true },
+      gridModeEnabled: true,
+      gridStep: 5,
+    });
+
+    const ownerDocument = h.app.ownerDocument;
+    const ownerWindow = h.app.ownerWindow;
+
+    // 1. Typing + Enter on X
+    const xInput = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    act(() => {
+      fireEvent.focus(xInput);
+      fireEvent.change(xInput, { target: { value: "45" } });
+      fireEvent.keyDown(xInput, { key: "Enter" });
+    });
+    expect(h.scene.getNonDeletedElement(rect.id)!.x).toBe(45);
+
+    // 2. Typing + blur on W
+    const wInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(wInput, "140");
+    expect(h.scene.getNonDeletedElement(rect.id)!.width).toBe(140);
+
+    // 3. Unmount auto-commit in Edit Mode (typing Y without blur/Enter, then deselecting)
+    const yInput = UI.queryStatsProperty("Y")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    act(() => {
+      fireEvent.focus(yInput);
+      fireEvent.change(yInput, { target: { value: "75" } });
+    });
+    API.setSelectedElements([]);
+    expect(h.scene.getNonDeletedElement(rect.id)!.y).toBe(75);
+
+    // 4. Label pointer-scrubbing on W in Edit Mode + Undo
+    API.setSelectedElements([h.scene.getNonDeletedElement(rect.id)!]);
+    const wLabel = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    act(() => {
+      fireEvent.pointerDown(wLabel, { button: 0, clientX: 100, clientY: 100 });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 130,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 130,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(
+      ownerDocument.body.classList.contains("excalidraw-cursor-resize"),
+    ).toBe(false);
+    expect(h.app.isScrubbingStatsInput()).toBe(false);
+    expect(h.scene.getNonDeletedElement(rect.id)!.width).toBe(170);
+
+    Keyboard.undo();
+    expect(h.scene.getNonDeletedElement(rect.id)!.width).toBe(140);
+
+    // 5. CanvasGrid (Grid step) typing + Enter and label scrubbing in Edit Mode
+    const gridContainer = UI.queryStats()?.querySelector(
+      '.drag-input-container[data-testid="Grid step"]',
+    ) as HTMLElement;
+    expect(gridContainer).not.toBeNull();
+    const gridInput = gridContainer.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    act(() => {
+      fireEvent.focus(gridInput);
+      fireEvent.change(gridInput, { target: { value: "8" } });
+      fireEvent.keyDown(gridInput, { key: "Enter" });
+    });
+    expect(h.state.gridStep).toBe(8);
+
+    const gridLabel = gridContainer.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    act(() => {
+      fireEvent.pointerDown(gridLabel, {
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+      });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 116,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 116,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.state.gridStep).toBe(10);
   });
 });
