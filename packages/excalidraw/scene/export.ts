@@ -35,7 +35,7 @@ import {
   getElementsOverlappingFrame,
   getFrameLikeElements,
   getFrameLikeTitle,
-  getRootElements,
+  isFrameClippable,
 } from "@excalidraw/element";
 
 import { syncInvalidIndices } from "@excalidraw/element";
@@ -47,6 +47,8 @@ import { newTextElement } from "@excalidraw/element";
 import type { RenderEnvironment } from "@excalidraw/element";
 
 import type {
+  ElementsMap,
+  ExcalidrawElement,
   ExcalidrawFrameLikeElement,
   ExcalidrawTextElement,
   NonDeleted,
@@ -706,8 +708,17 @@ const configExportDimension = async ({
   // scale the output further.
   let exportScale = 1;
 
+  const elementsForRenderMap: ElementsMap =
+    arrayToMap<ExcalidrawElement>(elementsForRender);
+
   const origCanvasSize = getCanvasSize(
-    exportingFrame ? [exportingFrame] : getRootElements(elementsForRender),
+    getElementsForExportBounds(
+      elementsForRender,
+      exportingFrame,
+      frameRendering,
+      elementsForRenderMap,
+    ),
+    elementsForRenderMap,
   );
 
   // variables for original content bounding box
@@ -871,7 +882,7 @@ const configExportDimension = async ({
 // exportToCanvas
 // ---------------------------------------------------------------------------
 
-const exportToCanvas = async ({
+const exportToCanvasWithSceneData = async ({
   data,
   config,
 }: {
@@ -964,6 +975,14 @@ const exportToCanvas = async ({
     },
   });
 
+  return { canvas, elements, appState };
+};
+
+const exportToCanvas = async (opts: {
+  data: ExportSceneData;
+  config?: ExportSceneConfig;
+}) => {
+  const { canvas } = await exportToCanvasWithSceneData(opts);
   return canvas;
 };
 
@@ -1292,11 +1311,35 @@ export const decodeSvgBase64Payload = ({ svg }: { svg: string }) => {
 // getCanvasSize
 // ---------------------------------------------------------------------------
 
+const getElementsForExportBounds = (
+  elementsForRender: readonly NonDeletedExcalidrawElement[],
+  exportingFrame: NonDeleted<ExcalidrawFrameLikeElement> | null | undefined,
+  frameRendering: AppState["frameRendering"],
+  elementsMap: ElementsMap,
+): readonly NonDeletedExcalidrawElement[] => {
+  if (exportingFrame) {
+    return [exportingFrame];
+  }
+  if (!frameRendering.enabled || !frameRendering.clip) {
+    return elementsForRender;
+  }
+
+  const frameElements = arrayToMap(getFrameLikeElements(elementsForRender));
+  return elementsForRender.filter(
+    (element) =>
+      frameElements.has(element.id) ||
+      !element.frameId ||
+      !frameElements.has(element.frameId) ||
+      !isFrameClippable(element, elementsMap),
+  );
+};
+
 // calculate smallest area to fit the contents in
 const getCanvasSize = (
   elements: readonly NonDeletedExcalidrawElement[],
+  elementsMap?: ElementsMap,
 ): [x: number, y: number, width: number, height: number] => {
-  const [minX, minY, maxX, maxY] = getCommonBounds(elements);
+  const [minX, minY, maxX, maxY] = getCommonBounds(elements, elementsMap);
   const width = distance(minX, maxX);
   const height = distance(minY, maxY);
 
@@ -1343,7 +1386,10 @@ const exportToBlob = async (
     config = { ...config, canvasBackgroundColor: undefined };
   }
 
-  const canvas = await exportToCanvas({ data, config });
+  const { canvas, elements, appState } = await exportToCanvasWithSceneData({
+    data,
+    config,
+  });
 
   return new Promise((resolve, reject) => {
     canvas.toBlob(
@@ -1352,18 +1398,19 @@ const exportToBlob = async (
           return reject(new Error("couldn't export to blob"));
         }
         if (opts.type === "png" && opts.config?.embedScene) {
-          blob = await encodePngMetadata({
-            blob,
-            metadata: serializeAsJSON(
-              // NOTE as long as we're using the Scene hack, we need to ensure
-              // we pass the original, uncloned elements when serializing
-              // so that we keep ids stable (restoring keeps the ids)
-              restoreElements(data.elements, null),
-              data.appState ?? {},
-              data.files || {},
-              "local",
-            ),
-          });
+          try {
+            blob = await encodePngMetadata({
+              blob,
+              metadata: serializeAsJSON(
+                elements,
+                appState,
+                data.files || {},
+                "local",
+              ),
+            });
+          } catch (error: unknown) {
+            return reject(error);
+          }
         }
         resolve(blob);
       },

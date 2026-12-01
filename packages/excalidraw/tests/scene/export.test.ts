@@ -9,6 +9,7 @@ import {
 import { pointFrom } from "@excalidraw/math";
 
 import type {
+  ExcalidrawElement,
   ExcalidrawTextElement,
   FractionalIndex,
   NonDeleted,
@@ -18,8 +19,9 @@ import type {
 import type { LocalPoint } from "@excalidraw/math";
 
 import { getDefaultAppState } from "../../appState";
+import { decodePngMetadata } from "../../data/image";
 import * as staticSceneModule from "../../renderer/staticScene";
-import { exportScene } from "../../scene/export";
+import { decodeSvgBase64Payload, exportScene } from "../../scene/export";
 
 import { prepareElementsForExport } from "../../data";
 import {
@@ -1095,6 +1097,256 @@ describe("exporting frames", () => {
 
       expect(svg.getAttribute("width")).toBe(frame1.width.toString());
       expect(svg.getAttribute("height")).toBe(frame1.height.toString());
+    });
+  });
+
+  describe("export bounding-box clipping & PNG embedScene parity (#92)", () => {
+    it("expands Canvas and SVG export bounds to include overflowing framed children when frames.clip is false (and when frames decorations/clip are disabled), while clipping regular children when clip is true", async () => {
+      const frame = API.createElement({
+        type: "frame",
+        id: "clip-frame",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+      const overflowingChild = API.createElement({
+        type: "rectangle",
+        id: "clip-overflow-rect",
+        x: 50,
+        y: 20,
+        width: 250,
+        height: 200,
+        frameId: frame.id,
+      });
+      const elements = [overflowingChild, frame];
+
+      // 1. Default frames.clip === true clips regular rectangle child to frame bounds
+      const clippedCanvas = await exportScene({
+        type: "canvas",
+        data: { elements, appState: {}, files: null },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      const clippedSvg = await exportScene({
+        type: "svg",
+        data: { elements, appState: {}, files: null },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      expect(clippedCanvas.width).toBe(100);
+      expect(clippedCanvas.height).toBe(100 + getFrameNameHeight("canvas"));
+      expect(Number(clippedSvg.getAttribute("width"))).toBe(100);
+      expect(Number(clippedSvg.getAttribute("height"))).toBe(
+        100 + getFrameNameHeight("svg"),
+      );
+
+      // 2. frames.clip === false includes the overflowing child in BOTH Canvas and SVG bounds
+      const unclippedCanvas = await exportScene({
+        type: "canvas",
+        data: { elements, appState: {}, files: null },
+        config: { padding: 0, frames: { clip: false } },
+      });
+      const unclippedSvg = await exportScene({
+        type: "svg",
+        data: { elements, appState: {}, files: null },
+        config: { padding: 0, frames: { clip: false } },
+      });
+      // child spans x: 50..300 (width 300 from frame x=0), y: 20..220 (plus frame label above y=0)
+      expect(unclippedCanvas.width).toBe(300);
+      expect(unclippedCanvas.height).toBe(220 + getFrameNameHeight("canvas"));
+      expect(Number(unclippedSvg.getAttribute("width"))).toBe(300);
+      expect(Number(unclippedSvg.getAttribute("height"))).toBe(
+        220 + getFrameNameHeight("svg"),
+      );
+
+      // 3. All frame decorations disabled (what getExportConfigFromAppState emits when frameRendering.enabled === false)
+      const disabledFramesCanvas = await exportScene({
+        type: "canvas",
+        data: { elements, appState: {}, files: null },
+        config: {
+          padding: 0,
+          frames: { name: false, outline: false, clip: false },
+        },
+      });
+      const disabledFramesSvg = await exportScene({
+        type: "svg",
+        data: { elements, appState: {}, files: null },
+        config: {
+          padding: 0,
+          frames: { name: false, outline: false, clip: false },
+        },
+      });
+      expect(disabledFramesCanvas.width).toBe(300);
+      expect(disabledFramesCanvas.height).toBe(220);
+      expect(Number(disabledFramesSvg.getAttribute("width"))).toBe(300);
+      expect(Number(disabledFramesSvg.getAttribute("height"))).toBe(220);
+    });
+
+    it("expands Canvas and SVG export bounds for framed arrows and framed arrow bound labels extending outside the frame even when frames.clip is true", async () => {
+      const frame = API.createElement({
+        type: "frame",
+        id: "arrow-frame",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+
+      // Part A: framed arrow extending past frame right edge (x: 20..260)
+      const framedArrow = API.createElement({
+        type: "arrow",
+        id: "framed-ext-arrow",
+        x: 20,
+        y: 50,
+        width: 240,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+        frameId: frame.id,
+      });
+
+      const arrowCanvas = await exportScene({
+        type: "canvas",
+        data: { elements: [framedArrow, frame], appState: {}, files: null },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      const arrowSvg = await exportScene({
+        type: "svg",
+        data: { elements: [framedArrow, frame], appState: {}, files: null },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      expect(arrowCanvas.width).toBeGreaterThanOrEqual(260);
+      expect(Number(arrowSvg.getAttribute("width"))).toBeGreaterThanOrEqual(
+        260,
+      );
+
+      // Part B: framed vertical arrow near frame right edge whose bound text label extends well outside frame right edge
+      const labeledArrow = API.createElement({
+        type: "arrow",
+        id: "framed-lbl-arrow",
+        x: 90,
+        y: 10,
+        width: 0,
+        height: 80,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 80)],
+        frameId: frame.id,
+        boundElements: [{ id: "framed-arrow-lbl", type: "text" }],
+      });
+      const arrowLabel = API.createElement({
+        type: "text",
+        id: "framed-arrow-lbl",
+        x: 0,
+        y: 40,
+        width: 220,
+        height: 24,
+        text: "wide arrow label outside frame",
+        containerId: labeledArrow.id,
+        frameId: frame.id,
+      });
+      // Label is centered on arrow midpoint x=90 => spans x: 90-110=-20 .. 90+110=200 (width 220)
+      const labelCanvas = await exportScene({
+        type: "canvas",
+        data: {
+          elements: [labeledArrow, arrowLabel, frame],
+          appState: {},
+          files: null,
+        },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      const labelSvg = await exportScene({
+        type: "svg",
+        data: {
+          elements: [labeledArrow, arrowLabel, frame],
+          appState: {},
+          files: null,
+        },
+        config: { padding: 0, frames: { clip: true } },
+      });
+      expect(labelCanvas.width).toBeGreaterThanOrEqual(220);
+      expect(Number(labelSvg.getAttribute("width"))).toBeGreaterThanOrEqual(
+        220,
+      );
+    });
+
+    it("PNG embedScene strips isDeleted tombstones and invisible zero-size elements with exact SVG embedScene parity", async () => {
+      const liveRect = API.createElement({
+        type: "rectangle",
+        id: "embed-live-rect",
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 80,
+      });
+      const deletedTombstone = API.createElement({
+        type: "rectangle",
+        id: "embed-deleted-tombstone",
+        x: 150,
+        y: 10,
+        width: 100,
+        height: 80,
+        isDeleted: true,
+      });
+      const invisibleZeroSize = API.createElement({
+        type: "rectangle",
+        id: "embed-invisible-zero",
+        x: 300,
+        y: 10,
+        width: 0,
+        height: 0,
+      });
+
+      const rawElements = [
+        liveRect,
+        deletedTombstone,
+        invisibleZeroSize,
+      ] as unknown as readonly NonDeletedExcalidrawElement[];
+
+      const validPngBlob = await API.loadFile("./fixtures/smiley.png");
+      const createCanvasWithValidPng = () => {
+        const canvas = document.createElement("canvas");
+        canvas.toBlob = (callback) => {
+          callback(validPngBlob);
+        };
+        return canvas;
+      };
+
+      const [pngBlob, svg] = await Promise.all([
+        exportScene({
+          type: "png",
+          data: {
+            elements: rawElements,
+            appState: { viewBackgroundColor: "#ffffff" },
+            files: {},
+          },
+          config: {
+            embedScene: true,
+            environment: { createCanvas: createCanvasWithValidPng },
+          },
+        }),
+        exportScene({
+          type: "svg",
+          data: {
+            elements: rawElements,
+            appState: { viewBackgroundColor: "#ffffff" },
+            files: {},
+          },
+          config: { embedScene: true },
+        }),
+      ]);
+
+      const decodedPng = JSON.parse(await decodePngMetadata(pngBlob)) as {
+        elements: ExcalidrawElement[];
+      };
+      const decodedSvg = JSON.parse(
+        decodeSvgBase64Payload({ svg: svg.outerHTML }),
+      ) as {
+        elements: ExcalidrawElement[];
+      };
+
+      expect(decodedPng.elements.map((el) => el.id)).toEqual([liveRect.id]);
+      expect(decodedSvg.elements.map((el) => el.id)).toEqual([liveRect.id]);
+      expect(decodedPng.elements.every((el) => !el.isDeleted)).toBe(true);
+      expect(decodedPng.elements.map((el) => el.id)).toEqual(
+        decodedSvg.elements.map((el) => el.id),
+      );
     });
   });
 });
