@@ -1,6 +1,9 @@
 import { CURSOR_TYPE, KEYS } from "@excalidraw/common";
 
-import { isTextElement } from "@excalidraw/element";
+import {
+  getUnboundArrowEndpointAtPoint,
+  isTextElement,
+} from "@excalidraw/element";
 
 import { pointFrom } from "@excalidraw/math";
 
@@ -979,6 +982,88 @@ describe("binding text to an arrow endpoint", () => {
       expect(h.elements.filter((element) => !element.isDeleted)).toHaveLength(
         1,
       );
+    });
+
+    it("ignores unbound endpoints of arrows inside a locked frame while keeping unlocked-frame arrows bindable (#102)", async () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "lf-ep-102",
+        x: 40,
+        y: 40,
+        width: 220,
+        height: 300,
+        locked: true,
+      });
+      const arrowInLockedFrame = createArrow(
+        "arrow-in-lf-102",
+        [120, 280],
+        [120, 100],
+        {
+          frameId: lockedFrame.id,
+          locked: false,
+        },
+      );
+      const unlockedFrame = API.createElement({
+        type: "frame",
+        id: "uf-ep-102",
+        x: 340,
+        y: 40,
+        width: 220,
+        height: 300,
+        locked: false,
+      });
+      const arrowInUnlockedFrame = createArrow(
+        "arrow-in-uf-102",
+        [440, 280],
+        [440, 100],
+        {
+          frameId: unlockedFrame.id,
+          locked: false,
+        },
+      );
+
+      API.setElements([
+        arrowInLockedFrame,
+        lockedFrame,
+        arrowInUnlockedFrame,
+        unlockedFrame,
+      ]);
+
+      // Direct helper returns null for locked-frame arrow endpoint
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom(120, 100),
+          h.scene.getNonDeletedElements(),
+          h.scene.getNonDeletedElementsMap(),
+          h.state.zoom,
+        ),
+      ).toBeNull();
+
+      // Text tool hover & click over locked-frame arrow endpoint must not bind
+      const lfArrowVersionBefore = getArrow(arrowInLockedFrame.id).version;
+      UI.clickTool("text");
+      mouse.moveTo(120, 100);
+      expect(h.state.textToolHover).toBeNull();
+
+      const editorLf = await bindTextAt(120, 100, "plain");
+      Keyboard.exitTextEditor(editorLf);
+      expect(getArrow(arrowInLockedFrame.id).endBinding).toBeNull();
+      expect(getArrow(arrowInLockedFrame.id).version).toBe(
+        lfArrowVersionBefore,
+      );
+
+      // Positive control: arrow inside unlocked frame still hovers and binds normally
+      UI.clickTool("text");
+      mouse.moveTo(440, 100);
+      expect(h.state.textToolHover).toEqual({
+        type: "arrow",
+        elementId: arrowInUnlockedFrame.id,
+        anchor: "end",
+      });
+
+      const editorUf = await bindTextAt(440, 100, "bound");
+      Keyboard.exitTextEditor(editorUf);
+      expect(getArrow(arrowInUnlockedFrame.id).endBinding).not.toBeNull();
     });
   });
 });

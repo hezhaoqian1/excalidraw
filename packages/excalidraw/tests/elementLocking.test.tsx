@@ -28,7 +28,7 @@ import {
 import { pointFrom } from "@excalidraw/math";
 import { vi } from "vitest";
 
-import type { LocalPoint } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 import type {
   ExcalidrawArrowElement,
   ExcalidrawElbowArrowElement,
@@ -5690,6 +5690,996 @@ describe("element locking", () => {
       API.setSelectedElements([h.scene.getNonDeletedElement(freeText.id)!]);
       Keyboard.keyPress(KEYS.ENTER);
       expect(h.state.editingTextElement?.id).toBe(freeText.id);
+    });
+  });
+
+  describe("Wave 10 #102: direct canvas resize/rotate handles, mixed-selection drag, linear editor pointers, and locked arrow-label drag", () => {
+    it("blocks dragging a locked bound text label on an unlocked arrow and any label on an arrow inside a locked frame, while keeping unlocked arrow labels draggable", () => {
+      const unlockedArrow = API.createElement({
+        type: "arrow",
+        id: "lbl102-unlocked-arrow",
+        x: 60,
+        y: 120,
+        width: 240,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+        boundElements: [{ id: "lbl102-locked-text", type: "text" }],
+        locked: false,
+      });
+      const lockedLabel = {
+        ...API.createElement({
+          type: "text",
+          id: "lbl102-locked-text",
+          x: 102,
+          y: 105,
+          width: 60,
+          height: 30,
+          text: "locked",
+          containerId: unlockedArrow.id,
+          locked: true,
+        }),
+        labelPosition: 0.3,
+      };
+
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "lbl102-locked-frame",
+        x: 40,
+        y: 220,
+        width: 300,
+        height: 120,
+        locked: true,
+      });
+      const arrowInLockedFrame = API.createElement({
+        type: "arrow",
+        id: "lbl102-lf-arrow",
+        x: 60,
+        y: 280,
+        width: 240,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+        frameId: lockedFrame.id,
+        boundElements: [{ id: "lbl102-lf-text", type: "text" }],
+        locked: false,
+      });
+      const unlockedLabelInLf = {
+        ...API.createElement({
+          type: "text",
+          id: "lbl102-lf-text",
+          x: 102,
+          y: 265,
+          width: 60,
+          height: 30,
+          text: "framed",
+          containerId: arrowInLockedFrame.id,
+          frameId: null,
+          locked: false,
+        }),
+        labelPosition: 0.3,
+      };
+
+      const freeArrow = API.createElement({
+        type: "arrow",
+        id: "lbl102-free-arrow",
+        x: 60,
+        y: 420,
+        width: 240,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+        boundElements: [{ id: "lbl102-free-text", type: "text" }],
+        locked: false,
+      });
+      const freeLabel = {
+        ...API.createElement({
+          type: "text",
+          id: "lbl102-free-text",
+          x: 102,
+          y: 405,
+          width: 60,
+          height: 30,
+          text: "free",
+          containerId: freeArrow.id,
+          locked: false,
+        }),
+        labelPosition: 0.3,
+      };
+
+      API.updateScene({
+        elements: [
+          unlockedArrow,
+          lockedLabel,
+          arrowInLockedFrame,
+          lockedFrame,
+          unlockedLabelInLf,
+          freeArrow,
+          freeLabel,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const hasElementHistorySince = (startLen: number) =>
+        API.getUndoStack()
+          .slice(startLen)
+          .some((delta) => !delta.elements.isEmpty());
+
+      const undoLenBefore = API.getUndoStack().length;
+      const elementsMap = h.scene.getNonDeletedElementsMap();
+
+      // 1. Unlocked arrow with locked bound text: pre-populate selectedLinearElement and drag across label
+      const liveUnlockedArrow = h.scene.getNonDeletedElement(unlockedArrow.id);
+      if (!liveUnlockedArrow || !isArrowElement(liveUnlockedArrow)) {
+        throw new Error("Expected unlocked arrow element");
+      }
+      const liveLockedLabel = h.scene.getNonDeletedElement(lockedLabel.id)!;
+      const lockedLabelXBefore = liveLockedLabel.x;
+      const lockedLabelYBefore = liveLockedLabel.y;
+      const lockedLabelVerBefore = liveLockedLabel.version;
+
+      expect(
+        h.app.arrowText.isBoundTextGrabbable(liveUnlockedArrow, 132, 120),
+      ).toBe(false);
+
+      API.setAppState({
+        selectedElementIds: { [liveUnlockedArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveUnlockedArrow,
+          elementsMap,
+        ),
+      });
+
+      mouse.downAt(132, 120);
+      mouse.moveTo(260, 120);
+      mouse.upAt(260, 120);
+
+      const lockedLabelAfter = h.scene.getNonDeletedElement(lockedLabel.id);
+      if (!lockedLabelAfter || !isTextElement(lockedLabelAfter)) {
+        throw new Error("Expected locked label text element");
+      }
+      expect(lockedLabelAfter.labelPosition).toBe(0.3);
+      expect(lockedLabelAfter.x).toBe(lockedLabelXBefore);
+      expect(lockedLabelAfter.y).toBe(lockedLabelYBefore);
+      expect(lockedLabelAfter.version).toBe(lockedLabelVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 2. Unlocked arrow inside locked frame: drag across its label must not mutate
+      const liveLfArrow = h.scene.getNonDeletedElement(arrowInLockedFrame.id);
+      if (!liveLfArrow || !isArrowElement(liveLfArrow)) {
+        throw new Error("Expected locked-frame arrow element");
+      }
+      const liveLfLabel = h.scene.getNonDeletedElement(unlockedLabelInLf.id)!;
+      const lfLabelVerBefore = liveLfLabel.version;
+
+      expect(h.app.arrowText.isBoundTextGrabbable(liveLfArrow, 132, 280)).toBe(
+        false,
+      );
+
+      API.setAppState({
+        selectedElementIds: { [liveLfArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveLfArrow,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+      });
+
+      mouse.downAt(132, 280);
+      mouse.moveTo(260, 280);
+      mouse.upAt(260, 280);
+
+      const lfLabelAfter = h.scene.getNonDeletedElement(unlockedLabelInLf.id);
+      if (!lfLabelAfter || !isTextElement(lfLabelAfter)) {
+        throw new Error("Expected framed arrow label");
+      }
+      expect(lfLabelAfter.labelPosition).toBe(0.3);
+      expect(lfLabelAfter.version).toBe(lfLabelVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 3. Positive control: dragging unlocked label along free unlocked arrow succeeds
+      const liveFreeArrow = h.scene.getNonDeletedElement(freeArrow.id);
+      if (!liveFreeArrow || !isArrowElement(liveFreeArrow)) {
+        throw new Error("Expected free arrow element");
+      }
+      expect(
+        h.app.arrowText.isBoundTextGrabbable(liveFreeArrow, 132, 420),
+      ).toBe(true);
+
+      API.setAppState({
+        selectedElementIds: { [liveFreeArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveFreeArrow,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+      });
+
+      mouse.downAt(132, 420);
+      mouse.moveTo(260, 420);
+      mouse.upAt(260, 420);
+
+      const freeLabelAfter = h.scene.getNonDeletedElement(freeLabel.id);
+      if (!freeLabelAfter || !isTextElement(freeLabelAfter)) {
+        throw new Error("Expected free arrow label");
+      }
+      expect(freeLabelAfter.labelPosition).toBeGreaterThan(0.6);
+    });
+
+    it("blocks resize/rotate transform handles and mixed-selection drag for locked-frame children, containers with locked bound text, and unlocked frames with locked children", () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "tr102-locked-frame",
+        x: 20,
+        y: 20,
+        width: 240,
+        height: 200,
+        locked: true,
+      });
+      const rectInLockedFrame = API.createElement({
+        type: "rectangle",
+        id: "tr102-lf-rect",
+        x: 60,
+        y: 60,
+        width: 100,
+        height: 80,
+        backgroundColor: "blue",
+        fillStyle: "solid",
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+
+      const ctrWithLockedText = API.createElement({
+        type: "rectangle",
+        id: "tr102-ctr-lbt",
+        x: 340,
+        y: 60,
+        width: 120,
+        height: 80,
+        backgroundColor: "green",
+        fillStyle: "solid",
+        boundElements: [{ id: "tr102-lbt", type: "text" }],
+        locked: false,
+      });
+      const lockedBoundText = API.createElement({
+        type: "text",
+        id: "tr102-lbt",
+        x: 370,
+        y: 85,
+        width: 60,
+        height: 30,
+        text: "stay",
+        containerId: ctrWithLockedText.id,
+        locked: true,
+      });
+
+      const freeRect = API.createElement({
+        type: "rectangle",
+        id: "tr102-free-rect",
+        x: 340,
+        y: 240,
+        width: 100,
+        height: 80,
+        backgroundColor: "red",
+        fillStyle: "solid",
+        locked: false,
+      });
+
+      const unlockedFrameWithLockedChild = API.createElement({
+        type: "frame",
+        id: "tr102-uf",
+        x: 20,
+        y: 280,
+        width: 220,
+        height: 160,
+        locked: false,
+      });
+      const lockedChildInUf = API.createElement({
+        type: "rectangle",
+        id: "tr102-uf-locked-child",
+        x: 60,
+        y: 320,
+        width: 80,
+        height: 60,
+        frameId: unlockedFrameWithLockedChild.id,
+        locked: true,
+      });
+
+      API.updateScene({
+        elements: [
+          rectInLockedFrame,
+          lockedFrame,
+          ctrWithLockedText,
+          lockedBoundText,
+          freeRect,
+          lockedChildInUf,
+          unlockedFrameWithLockedChild,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const hasElementHistorySince = (startLen: number) =>
+        API.getUndoStack()
+          .slice(startLen)
+          .some((delta) => !delta.elements.isEmpty());
+
+      const undoLenBefore = API.getUndoStack().length;
+
+      // 1. Resize & rotate handles on unlocked rect inside locked frame are blocked
+      const liveLfRect = h.scene.getNonDeletedElement(rectInLockedFrame.id)!;
+      const lfVerBefore = liveLfRect.version;
+      expect(
+        h.app.selectionTool.getTransformHandleAt(
+          [liveLfRect],
+          liveLfRect.x + liveLfRect.width + 6,
+          liveLfRect.y + liveLfRect.height + 6,
+          "mouse",
+        ),
+      ).toBeNull();
+      UI.resize(liveLfRect, "se", [60, 40]);
+      UI.rotate(liveLfRect, [50, 30]);
+
+      const lfAfterHandle = h.scene.getNonDeletedElement(rectInLockedFrame.id)!;
+      expect(lfAfterHandle.x).toBe(60);
+      expect(lfAfterHandle.y).toBe(60);
+      expect(lfAfterHandle.width).toBe(100);
+      expect(lfAfterHandle.height).toBe(80);
+      expect(lfAfterHandle.angle).toBe(0);
+      expect(lfAfterHandle.version).toBe(lfVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 2. Resize & rotate handles on unlocked container with locked bound text are blocked
+      const liveCtr = h.scene.getNonDeletedElement(ctrWithLockedText.id)!;
+      const liveLbt = h.scene.getNonDeletedElement(lockedBoundText.id)!;
+      const ctrVerBefore = liveCtr.version;
+      const lbtVerBefore = liveLbt.version;
+
+      expect(
+        h.app.selectionTool.getTransformHandleAt(
+          [liveCtr],
+          liveCtr.x + liveCtr.width + 6,
+          liveCtr.y + liveCtr.height + 6,
+          "mouse",
+        ),
+      ).toBeNull();
+      UI.resize(liveCtr, "se", [60, 40]);
+      UI.rotate(liveCtr, [50, 30]);
+
+      const ctrAfter = h.scene.getNonDeletedElement(ctrWithLockedText.id)!;
+      const lbtAfter = h.scene.getNonDeletedElement(lockedBoundText.id)!;
+      expect(ctrAfter.width).toBe(120);
+      expect(ctrAfter.height).toBe(80);
+      expect(ctrAfter.angle).toBe(0);
+      expect(ctrAfter.version).toBe(ctrVerBefore);
+      expect(lbtAfter.version).toBe(lbtVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 3. Mixed-selection drag & resize [rectInLockedFrame, freeRect] are blocked
+      const liveFree = h.scene.getNonDeletedElement(freeRect.id)!;
+      const freeVerBefore = liveFree.version;
+
+      API.setSelectedElements([liveLfRect, liveFree]);
+      mouse.downAt(390, 280);
+      mouse.moveTo(450, 330);
+      mouse.upAt(450, 330);
+
+      UI.resize([liveLfRect, liveFree], "se", [50, 40]);
+
+      const lfAfterMixed = h.scene.getNonDeletedElement(rectInLockedFrame.id)!;
+      const freeAfterMixed = h.scene.getNonDeletedElement(freeRect.id)!;
+      expect(lfAfterMixed.x).toBe(60);
+      expect(lfAfterMixed.y).toBe(60);
+      expect(lfAfterMixed.width).toBe(100);
+      expect(lfAfterMixed.frameId).toBe(lockedFrame.id);
+      expect(lfAfterMixed.version).toBe(lfVerBefore);
+      expect(freeAfterMixed.x).toBe(340);
+      expect(freeAfterMixed.y).toBe(240);
+      expect(freeAfterMixed.width).toBe(100);
+      expect(freeAfterMixed.version).toBe(freeVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 4. Dragging unlocked frame containing locked child is blocked
+      const liveUf = h.scene.getNonDeletedElement(
+        unlockedFrameWithLockedChild.id,
+      )!;
+      const liveUfChild = h.scene.getNonDeletedElement(lockedChildInUf.id)!;
+      const ufVerBefore = liveUf.version;
+      const ufChildVerBefore = liveUfChild.version;
+
+      API.setSelectedElements([liveUf]);
+      mouse.downAt(120, 280);
+      mouse.moveTo(180, 330);
+      mouse.upAt(180, 330);
+
+      expect(
+        h.scene.getNonDeletedElement(unlockedFrameWithLockedChild.id)!.x,
+      ).toBe(20);
+      expect(
+        h.scene.getNonDeletedElement(unlockedFrameWithLockedChild.id)!.version,
+      ).toBe(ufVerBefore);
+      expect(h.scene.getNonDeletedElement(lockedChildInUf.id)!.x).toBe(60);
+      expect(h.scene.getNonDeletedElement(lockedChildInUf.id)!.version).toBe(
+        ufChildVerBefore,
+      );
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 4b. Resizing unlockedFrameWithLockedChild (alone and mixed with freeRect) is blocked
+      //     and never mutates lockedChildInUf.frameId or version
+      expect(
+        h.app.selectionTool.getTransformHandleAt(
+          [liveUf],
+          liveUf.x + liveUf.width + 6,
+          liveUf.y + liveUf.height + 6,
+          "mouse",
+        ),
+      ).toBeNull();
+      UI.resize(liveUf, "se", [-120, -100]);
+
+      const ufAfterResize = h.scene.getNonDeletedElement(
+        unlockedFrameWithLockedChild.id,
+      )!;
+      const ufChildAfterResize = h.scene.getNonDeletedElement(
+        lockedChildInUf.id,
+      )!;
+      expect(ufAfterResize.width).toBe(220);
+      expect(ufAfterResize.height).toBe(160);
+      expect(ufAfterResize.version).toBe(ufVerBefore);
+      expect(ufChildAfterResize.frameId).toBe(unlockedFrameWithLockedChild.id);
+      expect(ufChildAfterResize.version).toBe(ufChildVerBefore);
+
+      // Mixed [unlockedFrameWithLockedChild, freeRect] resize is also blocked
+      expect(
+        h.app.selectionTool.getTransformHandleAt(
+          [liveUf, liveFree],
+          liveFree.x + liveFree.width + 6,
+          liveUf.y + liveUf.height + 6,
+          "mouse",
+        ),
+      ).toBeNull();
+      UI.resize([liveUf, liveFree], "se", [60, 40]);
+
+      expect(
+        h.scene.getNonDeletedElement(unlockedFrameWithLockedChild.id)!.version,
+      ).toBe(ufVerBefore);
+      expect(h.scene.getNonDeletedElement(lockedChildInUf.id)!.frameId).toBe(
+        unlockedFrameWithLockedChild.id,
+      );
+      expect(h.scene.getNonDeletedElement(lockedChildInUf.id)!.version).toBe(
+        ufChildVerBefore,
+      );
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.width).toBe(100);
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.version).toBe(
+        freeVerBefore,
+      );
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 5. Positive controls: dragging, resizing, and rotating freeRect alone all work
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeRect.id)!]);
+      mouse.downAt(390, 280);
+      mouse.moveTo(430, 300);
+      mouse.upAt(430, 300);
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.x).toBe(380);
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.y).toBe(260);
+
+      UI.resize(h.scene.getNonDeletedElement(freeRect.id)!, "se", [40, 20]);
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.width).toBeGreaterThan(
+        100,
+      );
+
+      UI.rotate(h.scene.getNonDeletedElement(freeRect.id)!, [50, 30]);
+      expect(h.scene.getNonDeletedElement(freeRect.id)!.angle).not.toBe(0);
+    });
+
+    it("blocks linear editor pointer entry points, point/midpoint/elbow/focus-point drags, and elbow normalization on locked-frame arrows and arrows with locked bound text", async () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "lin102-lf",
+        x: 20,
+        y: 20,
+        width: 460,
+        height: 360,
+        locked: true,
+      });
+      const arrowInLf = API.createElement({
+        type: "arrow",
+        id: "lin102-lf-arrow",
+        x: 60,
+        y: 80,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const elbowInLf = API.createElement({
+        type: "arrow",
+        id: "lin102-lf-elbow",
+        x: 60,
+        y: 200,
+        width: 200,
+        height: 100,
+        elbowed: true,
+        roundness: null,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 100),
+          pointFrom<LocalPoint>(200, 100),
+        ],
+        fixedSegments: [
+          {
+            index: 2,
+            start: pointFrom<LocalPoint>(100, 0),
+            end: pointFrom<LocalPoint>(100, 100),
+          },
+        ],
+        frameId: lockedFrame.id,
+        locked: false,
+      }) as ExcalidrawElbowArrowElement;
+
+      const arrowWithLockedLabel = API.createElement({
+        type: "arrow",
+        id: "lin102-lbt-arrow",
+        x: 60,
+        y: 440,
+        width: 240,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+        boundElements: [{ id: "lin102-lbt-text", type: "text" }],
+        locked: false,
+      });
+      const lockedLabel = API.createElement({
+        type: "text",
+        id: "lin102-lbt-text",
+        x: 150,
+        y: 425,
+        width: 60,
+        height: 30,
+        text: "pin",
+        containerId: arrowWithLockedLabel.id,
+        locked: true,
+      });
+
+      const boundTargetInLf = API.createElement({
+        type: "rectangle",
+        id: "lin102-lf-target",
+        x: 340,
+        y: 60,
+        width: 100,
+        height: 80,
+        frameId: lockedFrame.id,
+        boundElements: [{ id: "lin102-lf-bound-arrow", type: "arrow" }],
+        locked: false,
+      });
+      const boundArrowInLf = API.createElement({
+        type: "arrow",
+        id: "lin102-lf-bound-arrow",
+        x: 280,
+        y: 100,
+        width: 60,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 0)],
+        endBinding: {
+          elementId: boundTargetInLf.id,
+          mode: "inside",
+          fixedPoint: [0.5, 0.5],
+        },
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+
+      const freeArrow = API.createElement({
+        type: "arrow",
+        id: "lin102-free-arrow",
+        x: 60,
+        y: 540,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [
+          arrowInLf,
+          elbowInLf,
+          boundTargetInLf,
+          boundArrowInLf,
+          lockedFrame,
+          arrowWithLockedLabel,
+          lockedLabel,
+          freeArrow,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const hasElementHistorySince = (startLen: number) =>
+        API.getUndoStack()
+          .slice(startLen)
+          .some((delta) => !delta.elements.isEmpty());
+
+      const undoLenBefore = API.getUndoStack().length;
+
+      // 1. Clicking & hovering arrowInLf must not enter edit mode or highlight handles/midpoints
+      mouse.clickAt(160, 80);
+      mouse.moveTo(160, 80);
+      mouse.moveTo(260, 80);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(h.state.selectedLinearElement?.hoverPointIndex ?? -1).toBe(-1);
+      expect(
+        h.state.selectedLinearElement?.segmentMidPointHoveredCoords ?? null,
+      ).toBeNull();
+
+      // 2. Pre-populated selectedLinearElement on arrowInLf: dragging endpoint & midpoint is blocked
+      const liveLfArrow = h.scene.getNonDeletedElement(arrowInLf.id);
+      if (!liveLfArrow || !isArrowElement(liveLfArrow)) {
+        throw new Error("Expected locked-frame arrow element");
+      }
+      const lfArrowVerBefore = liveLfArrow.version;
+      const lfPointsBefore = liveLfArrow.points.map((p) => [...p]);
+
+      API.setAppState({
+        selectedElementIds: { [liveLfArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveLfArrow,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+      });
+
+      // Drag end point (260, 80) -> (320, 120)
+      mouse.downAt(260, 80);
+      mouse.moveTo(320, 120);
+      mouse.upAt(320, 120);
+
+      // Drag midpoint (160, 80) -> (160, 130)
+      mouse.downAt(160, 80);
+      mouse.moveTo(160, 130);
+      mouse.upAt(160, 130);
+
+      const lfArrowAfter = h.scene.getNonDeletedElement(arrowInLf.id);
+      if (!lfArrowAfter || !isLinearElement(lfArrowAfter)) {
+        throw new Error("Expected locked-frame arrow");
+      }
+      expect(lfArrowAfter.points).toEqual(lfPointsBefore);
+      expect(lfArrowAfter.version).toBe(lfArrowVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 3. Pre-populated selectedLinearElement on elbowInLf: dragging fixed segment & pointerup must not mutate or bump version
+      const liveLfElbow = h.scene.getNonDeletedElement(elbowInLf.id);
+      if (!liveLfElbow || !isElbowArrow(liveLfElbow)) {
+        throw new Error("Expected locked-frame elbow arrow element");
+      }
+      const lfElbowVerBefore = liveLfElbow.version;
+      const lfElbowPointsBefore = liveLfElbow.points.map((p) => [...p]);
+
+      const elbowEditor = new LinearElementEditor(
+        liveLfElbow,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      API.setAppState({
+        selectedElementIds: { [liveLfElbow.id]: true },
+        selectedLinearElement: {
+          ...elbowEditor,
+          initialState: {
+            ...elbowEditor.initialState,
+            segmentMidpoint: {
+              value: pointFrom<GlobalPoint>(160, 250),
+              index: 2,
+              added: false,
+            },
+          },
+        },
+      });
+
+      mouse.downAt(160, 250);
+      mouse.moveTo(210, 250);
+      mouse.upAt(210, 250);
+
+      const lfElbowAfter = h.scene.getNonDeletedElement(elbowInLf.id);
+      if (!lfElbowAfter || !isElbowArrow(lfElbowAfter)) {
+        throw new Error("Expected locked-frame elbow arrow");
+      }
+      expect(lfElbowAfter.points).toEqual(lfElbowPointsBefore);
+      expect(lfElbowAfter.version).toBe(lfElbowVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 4. Arrow with locked bound text: clicking/hovering does not expose point handles,
+      //    and dragging endpoint with pre-populated editor does not mutate arrow or locked label
+      API.setAppState({ selectedElementIds: {}, selectedLinearElement: null });
+      mouse.clickAt(80, 440);
+      mouse.moveTo(300, 440);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(h.state.selectedLinearElement?.hoverPointIndex ?? -1).toBe(-1);
+
+      const liveLbtArrow = h.scene.getNonDeletedElement(
+        arrowWithLockedLabel.id,
+      );
+      if (!liveLbtArrow || !isArrowElement(liveLbtArrow)) {
+        throw new Error("Expected arrow with locked label element");
+      }
+      const lbtArrowVerBefore = liveLbtArrow.version;
+      const lbtTextVerBefore = h.scene.getNonDeletedElement(
+        lockedLabel.id,
+      )!.version;
+
+      API.setAppState({
+        selectedElementIds: { [liveLbtArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveLbtArrow,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+      });
+
+      mouse.downAt(300, 440);
+      mouse.moveTo(380, 490);
+      mouse.upAt(380, 490);
+
+      const lbtArrowAfter = h.scene.getNonDeletedElement(
+        arrowWithLockedLabel.id,
+      );
+      if (!lbtArrowAfter || !isArrowElement(lbtArrowAfter)) {
+        throw new Error("Expected arrow with locked label");
+      }
+      expect(lbtArrowAfter.version).toBe(lbtArrowVerBefore);
+      expect(h.scene.getNonDeletedElement(lockedLabel.id)!.version).toBe(
+        lbtTextVerBefore,
+      );
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 4b. Pre-populated focus-point drag on boundArrowInLf does not mutate endBinding or version
+      const liveBoundArrowInLf = h.scene.getNonDeletedElement(
+        boundArrowInLf.id,
+      );
+      if (!liveBoundArrowInLf || !isArrowElement(liveBoundArrowInLf)) {
+        throw new Error("Expected bound arrow inside locked frame");
+      }
+      const boundArrowVerBefore = liveBoundArrowInLf.version;
+      const boundArrowEditor = new LinearElementEditor(
+        liveBoundArrowInLf,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      API.setAppState({
+        selectedElementIds: { [liveBoundArrowInLf.id]: true },
+        selectedLinearElement: {
+          ...boundArrowEditor,
+          hoveredFocusPointBinding: "end",
+          draggedFocusPointBinding: "end",
+        },
+      });
+      mouse.downAt(390, 100);
+      mouse.moveTo(420, 120);
+      mouse.upAt(420, 120);
+
+      const boundArrowAfter = h.scene.getNonDeletedElement(boundArrowInLf.id);
+      if (!boundArrowAfter || !isArrowElement(boundArrowAfter)) {
+        throw new Error("Expected bound arrow inside locked frame");
+      }
+      expect(boundArrowAfter.endBinding?.fixedPoint).toEqual([0.5, 0.5]);
+      expect(boundArrowAfter.version).toBe(boundArrowVerBefore);
+      expect(hasElementHistorySince(undoLenBefore)).toBe(false);
+
+      // 4c. Mid-drag lock and viewModeEnabled toggle clear all transient selectedLinearElement
+      //     fields & suggestedBinding on pointerUp (both edit mode and non-edit mode)
+      const liveFreeArrowBeforeMidDrag = h.scene.getNonDeletedElement(
+        freeArrow.id,
+      );
+      if (
+        !liveFreeArrowBeforeMidDrag ||
+        !isArrowElement(liveFreeArrowBeforeMidDrag)
+      ) {
+        throw new Error("Expected free arrow element");
+      }
+      const midDragEditorBase = new LinearElementEditor(
+        liveFreeArrowBeforeMidDrag,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      const suggestedTarget = h.scene.getNonDeletedElement(boundTargetInLf.id);
+      if (!suggestedTarget || suggestedTarget.type !== "rectangle") {
+        throw new Error("Expected suggested target rectangle");
+      }
+
+      // (i) Edit mode locked mid-drag: pointerUp resets transient editor state & suggestedBinding
+      API.setAppState({
+        selectedElementIds: { [liveFreeArrowBeforeMidDrag.id]: true },
+        selectedLinearElement: {
+          ...midDragEditorBase,
+          isEditing: true,
+        },
+      });
+      mouse.downAt(260, 540);
+      mouse.moveTo(275, 540);
+      await act(async () => {
+        await new Promise((resolve) =>
+          h.app.ownerWindow.requestAnimationFrame(resolve),
+        );
+      });
+      // Simulate mid-drag transient state right before the arrow is locked remotely
+      API.setAppState({
+        suggestedBinding: { element: suggestedTarget },
+        selectedLinearElement: {
+          ...h.state.selectedLinearElement!,
+          isEditing: true,
+          isDragging: true,
+          selectedPointsIndices: [1],
+          hoverPointIndex: 1,
+          segmentMidPointHoveredCoords: pointFrom<GlobalPoint>(160, 540),
+          hoveredFocusPointBinding: "end",
+          draggedFocusPointBinding: null,
+          initialState: {
+            ...h.state.selectedLinearElement!.initialState,
+            lastClickedPoint: 1,
+            segmentMidpoint: {
+              value: pointFrom<GlobalPoint>(160, 540),
+              index: 1,
+              added: false,
+            },
+          },
+        },
+      });
+      act(() => {
+        h.scene.mutateElement(h.scene.getNonDeletedElement(freeArrow.id)!, {
+          locked: true,
+        });
+      });
+      mouse.upAt(275, 540);
+
+      expect(h.state.suggestedBinding).toBeNull();
+      expect(h.state.selectedLinearElement).not.toBeNull();
+      expect(h.state.selectedLinearElement!.isDragging).toBe(false);
+      expect(h.state.selectedLinearElement!.isEditing).toBe(false);
+      expect(h.state.selectedLinearElement!.selectedPointsIndices).toBeNull();
+      expect(h.state.selectedLinearElement!.initialState.lastClickedPoint).toBe(
+        -1,
+      );
+      expect(
+        h.state.selectedLinearElement!.initialState.segmentMidpoint.index,
+      ).toBeNull();
+      expect(
+        h.state.selectedLinearElement!.hoveredFocusPointBinding,
+      ).toBeNull();
+      expect(h.state.selectedLinearElement!.hoverPointIndex).toBe(-1);
+      expect(
+        h.state.selectedLinearElement!.segmentMidPointHoveredCoords,
+      ).toBeNull();
+
+      // Unlock freeArrow for next check
+      act(() => {
+        h.scene.mutateElement(h.scene.getNonDeletedElement(freeArrow.id)!, {
+          locked: false,
+        });
+      });
+
+      // (ii) Non-edit mode locked mid-drag (even when isDragging is false):
+      //      pointerUp still clears suggestedBinding and all transient editor fields
+      const liveFreeArrowForNonEdit = h.scene.getNonDeletedElement(
+        freeArrow.id,
+      );
+      if (
+        !liveFreeArrowForNonEdit ||
+        !isArrowElement(liveFreeArrowForNonEdit)
+      ) {
+        throw new Error("Expected free arrow element");
+      }
+      const nonEditEditorBase = new LinearElementEditor(
+        liveFreeArrowForNonEdit,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      API.setAppState({
+        selectedElementIds: { [liveFreeArrowForNonEdit.id]: true },
+        selectedLinearElement: nonEditEditorBase,
+      });
+      const nonEditEndX =
+        liveFreeArrowForNonEdit.x + liveFreeArrowForNonEdit.points[1][0];
+      const nonEditEndY =
+        liveFreeArrowForNonEdit.y + liveFreeArrowForNonEdit.points[1][1];
+      mouse.downAt(nonEditEndX, nonEditEndY);
+      mouse.moveTo(nonEditEndX + 15, nonEditEndY);
+      await act(async () => {
+        await new Promise((resolve) =>
+          h.app.ownerWindow.requestAnimationFrame(resolve),
+        );
+      });
+      expect(h.state.selectedLinearElement?.isDragging).toBe(true);
+      API.setAppState({
+        suggestedBinding: { element: suggestedTarget },
+        selectedLinearElement: {
+          ...h.state.selectedLinearElement!,
+          isEditing: false,
+          isDragging: false,
+          hoverPointIndex: 1,
+          segmentMidPointHoveredCoords: pointFrom<GlobalPoint>(160, 540),
+          hoveredFocusPointBinding: "end",
+          draggedFocusPointBinding: null,
+          initialState: {
+            ...h.state.selectedLinearElement!.initialState,
+            lastClickedPoint: 1,
+            segmentMidpoint: {
+              value: pointFrom<GlobalPoint>(160, 540),
+              index: 2,
+              added: false,
+            },
+          },
+        },
+      });
+      act(() => {
+        h.scene.mutateElement(h.scene.getNonDeletedElement(freeArrow.id)!, {
+          locked: true,
+        });
+      });
+      mouse.upAt(nonEditEndX + 15, nonEditEndY);
+
+      expect(h.state.suggestedBinding).toBeNull();
+      expect(h.state.selectedLinearElement).not.toBeNull();
+      expect(h.state.selectedLinearElement!.isDragging).toBe(false);
+      expect(h.state.selectedLinearElement!.isEditing).toBe(false);
+      expect(h.state.selectedLinearElement!.initialState.lastClickedPoint).toBe(
+        -1,
+      );
+      expect(
+        h.state.selectedLinearElement!.initialState.segmentMidpoint.index,
+      ).toBeNull();
+      expect(
+        h.state.selectedLinearElement!.hoveredFocusPointBinding,
+      ).toBeNull();
+      expect(h.state.selectedLinearElement!.hoverPointIndex).toBe(-1);
+      expect(
+        h.state.selectedLinearElement!.segmentMidPointHoveredCoords,
+      ).toBeNull();
+
+      // (iii) Toggling viewModeEnabled mid-drag clears selectedLinearElement & suggestedBinding
+      act(() => {
+        h.scene.mutateElement(h.scene.getNonDeletedElement(freeArrow.id)!, {
+          locked: false,
+        });
+      });
+      const liveFreeArrowForVm = h.scene.getNonDeletedElement(freeArrow.id);
+      if (!liveFreeArrowForVm || !isArrowElement(liveFreeArrowForVm)) {
+        throw new Error("Expected free arrow element");
+      }
+      API.setAppState({
+        selectedElementIds: { [liveFreeArrowForVm.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          liveFreeArrowForVm,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+      });
+      const vmEndX = liveFreeArrowForVm.x + liveFreeArrowForVm.points[1][0];
+      const vmEndY = liveFreeArrowForVm.y + liveFreeArrowForVm.points[1][1];
+      mouse.downAt(vmEndX, vmEndY);
+      mouse.moveTo(vmEndX + 15, vmEndY);
+      await act(async () => {
+        await new Promise((resolve) =>
+          h.app.ownerWindow.requestAnimationFrame(resolve),
+        );
+      });
+      API.setAppState({
+        viewModeEnabled: true,
+        suggestedBinding: { element: suggestedTarget },
+      });
+      mouse.upAt(vmEndX + 15, vmEndY);
+
+      expect(h.state.suggestedBinding).toBeNull();
+      expect(h.state.selectedLinearElement).toBeNull();
+
+      API.setAppState({ viewModeEnabled: false });
+
+      // 5. Positive control: dragging endpoint of free unlocked arrow updates points
+      API.setAppState({ selectedElementIds: {}, selectedLinearElement: null });
+      const liveFreeForPos = h.scene.getNonDeletedElement(freeArrow.id);
+      if (!liveFreeForPos || !isArrowElement(liveFreeForPos)) {
+        throw new Error("Expected free arrow");
+      }
+      const posEndX = liveFreeForPos.x + liveFreeForPos.points[1][0];
+      const posEndY = liveFreeForPos.y + liveFreeForPos.points[1][1];
+      const prevPointX = liveFreeForPos.points[1][0];
+      mouse.clickAt(liveFreeForPos.x + 100, liveFreeForPos.y);
+      expect(h.state.selectedLinearElement?.elementId).toBe(freeArrow.id);
+
+      mouse.downAt(posEndX, posEndY);
+      mouse.moveTo(posEndX + 60, posEndY + 50);
+      mouse.upAt(posEndX + 60, posEndY + 50);
+
+      const freeArrowAfter = h.scene.getNonDeletedElement(freeArrow.id);
+      if (!freeArrowAfter || !isArrowElement(freeArrowAfter)) {
+        throw new Error("Expected free arrow");
+      }
+      expect(freeArrowAfter.points[1][0]).toBeGreaterThan(prevPointX);
+      expect(freeArrowAfter.points[1][1]).toBeGreaterThan(0);
     });
   });
 });

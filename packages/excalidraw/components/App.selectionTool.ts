@@ -72,7 +72,10 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionToggleLinearEditor } from "../actions";
-import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "../actions/actionDeleteSelected";
 import { getElementsWithinSelection } from "../scene";
 
 import {
@@ -86,6 +89,38 @@ import { getSelectionStateForElements } from "./App.selection";
 import type React from "react";
 import type { AppState, PointerDownState } from "../types";
 import type App from "./App";
+
+export const hasLockedElementOrFrameDescendant = (
+  elements: readonly ExcalidrawElement[],
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  let frameIds: Set<ExcalidrawElement["id"]> | null = null;
+  for (const element of elements) {
+    if (isElementOrBoundTextLocked(element, elementsMap)) {
+      return true;
+    }
+    if (isFrameLikeElement(element)) {
+      if (!frameIds) {
+        frameIds = new Set();
+      }
+      frameIds.add(element.id);
+    }
+  }
+  if (!frameIds) {
+    return false;
+  }
+  for (const child of elementsMap.values()) {
+    if (
+      !child.isDeleted &&
+      child.frameId &&
+      frameIds.has(child.frameId) &&
+      isElementOrBoundTextLocked(child, elementsMap)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 
 /**
  * The selection tool's (and the lasso's) selection: what a pointer down
@@ -171,63 +206,77 @@ export class AppSelectionTool {
       } else {
         if (this.app.state.selectedLinearElement) {
           const linearElementEditor = this.app.state.selectedLinearElement;
-          const ret = LinearElementEditor.handlePointerDown(
-            event,
-            this.app,
-            this.app.store,
-            pointerDownState.origin,
-            linearElementEditor,
-            this.app.scene,
-          );
-
-          if (ret.hitElement) {
-            pointerDownState.hit.element = ret.hitElement;
-          }
-          pointerDownState.hit.arrowLabel = ret.hitBoundText;
-          if (ret.linearElementEditor) {
-            this.app.setState({
-              selectedLinearElement: ret.linearElementEditor,
-            });
-          }
-          if (ret.didAddPoint) {
-            return true;
-          }
-
-          // Also check at current pointer position if focus point is being hovered
-          // (in case we're clicking directly without a prior move event)
-          const elementsMap = this.app.scene.getNonDeletedElementsMap();
-          const arrow = LinearElementEditor.getElement(
+          const linearElement = LinearElementEditor.getElement(
             linearElementEditor.elementId,
             elementsMap,
-          ) as any;
-
-          if (arrow && isBindingElement(arrow)) {
-            const {
-              hitFocusPoint,
-              pointerOffset,
-              arrowOtherEndpointInitialBinding,
-            } = handleFocusPointPointerDown(
-              arrow,
-              pointerDownState,
-              elementsMap,
-              this.app.state,
+          );
+          if (
+            !this.app.state.viewModeEnabled &&
+            linearElement &&
+            !isElementOrBoundTextLocked(linearElement, elementsMap)
+          ) {
+            const ret = LinearElementEditor.handlePointerDown(
+              event,
+              this.app,
+              this.app.store,
+              pointerDownState.origin,
+              linearElementEditor,
+              this.app.scene,
             );
 
-            // If focus point is hit, update state and prevent element selection
-            if (hitFocusPoint) {
+            if (ret.hitElement) {
+              pointerDownState.hit.element = ret.hitElement;
+            }
+            pointerDownState.hit.arrowLabel = ret.hitBoundText;
+            if (ret.linearElementEditor) {
               this.app.setState({
-                selectedLinearElement: {
-                  ...linearElementEditor,
-                  hoveredFocusPointBinding: hitFocusPoint,
-                  draggedFocusPointBinding: hitFocusPoint,
-                  pointerOffset,
-                  initialState: {
-                    ...linearElementEditor.initialState,
-                    arrowOtherEndpointInitialBinding,
-                  },
-                },
+                selectedLinearElement: ret.linearElementEditor,
               });
-              return false;
+            }
+            if (ret.didAddPoint) {
+              return true;
+            }
+
+            // Also check at current pointer position if focus point is being hovered
+            // (in case we're clicking directly without a prior move event)
+            const latestElementsMap = this.app.scene.getNonDeletedElementsMap();
+            const arrow = LinearElementEditor.getElement(
+              linearElementEditor.elementId,
+              latestElementsMap,
+            );
+
+            if (
+              arrow &&
+              isBindingElement(arrow) &&
+              !isElementOrBoundTextLocked(arrow, latestElementsMap)
+            ) {
+              const {
+                hitFocusPoint,
+                pointerOffset,
+                arrowOtherEndpointInitialBinding,
+              } = handleFocusPointPointerDown(
+                arrow,
+                pointerDownState,
+                latestElementsMap,
+                this.app.state,
+              );
+
+              // If focus point is hit, update state and prevent element selection
+              if (hitFocusPoint) {
+                this.app.setState({
+                  selectedLinearElement: {
+                    ...linearElementEditor,
+                    hoveredFocusPointBinding: hitFocusPoint,
+                    draggedFocusPointBinding: hitFocusPoint,
+                    pointerOffset,
+                    initialState: {
+                      ...linearElementEditor.initialState,
+                      arrowOtherEndpointInitialBinding,
+                    },
+                  },
+                });
+                return false;
+              }
             }
           }
         }
@@ -593,7 +642,15 @@ export class AppSelectionTool {
       return this.maybeHandleCrop(pointerDownState, event);
     }
 
+    if (this.app.state.viewModeEnabled) {
+      return false;
+    }
+
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const selectedElements = this.app.scene.getSelectedElements(this.app.state);
+    if (hasLockedElementOrFrameDescendant(selectedElements, elementsMap)) {
+      return false;
+    }
     const selectedFrames = selectedElements.filter(isFrameLikeElement);
 
     const transformHandleType = pointerDownState.resize.handleType;
@@ -790,11 +847,18 @@ export class AppSelectionTool {
       const selectedElements = this.app.scene.getSelectedElements(
         this.app.state,
       );
+      const selectedElementsWithDescendants =
+        this.app.scene.getSelectedElements({
+          selectedElementIds: this.app.state.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        });
       if (
-        selectedElements.length > 0 &&
-        selectedElements.every((element) =>
-          isElementEffectivelyLocked(element, elementsMap),
-        )
+        this.app.state.viewModeEnabled ||
+        (selectedElements.length > 0 &&
+          selectedElementsWithDescendants.some((element) =>
+            isElementEffectivelyLocked(element, elementsMap),
+          ))
       ) {
         return true;
       }
@@ -1249,6 +1313,20 @@ export class AppSelectionTool {
       frameToHighlight !== this.app.state.frameToHighlight
         ? { ...this.app.state, frameToHighlight }
         : this.app.state;
+    const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
+    const selectedElementsWithDescendants = this.app.scene.getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    });
+    if (
+      appState.viewModeEnabled ||
+      selectedElementsWithDescendants.some((element) =>
+        isElementEffectivelyLocked(element, nonDeletedElementsMap),
+      )
+    ) {
+      return;
+    }
     const sceneCoords = viewportCoordsToSceneCoords(childEvent, appState);
     // update the relationships between selected elements and frames
     const selectedElements = this.app.scene.getSelectedElements(appState);
@@ -1428,7 +1506,12 @@ export class AppSelectionTool {
     transformHandleType: TransformHandleType;
   } | null {
     const { state, editorInterface } = this.app;
-    if (state.openDialog?.name === "elementLinkSelector") {
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    if (
+      state.viewModeEnabled ||
+      state.openDialog?.name === "elementLinkSelector" ||
+      hasLockedElementOrFrameDescendant(selectedElements, elementsMap)
+    ) {
       return null;
     }
 

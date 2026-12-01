@@ -76,6 +76,17 @@ export const getUnboundArrowEndpointAtPoint = (
       continue;
     }
 
+    const containingFrame = element.frameId
+      ? elementsMap.get(element.frameId)
+      : null;
+    if (
+      containingFrame &&
+      !containingFrame.isDeleted &&
+      containingFrame.locked
+    ) {
+      continue;
+    }
+
     // prefer the end (arrowhead) over the start when both are within range
     for (const startOrEnd of ["end", "start"] as const) {
       if (element[startOrEnd === "start" ? "startBinding" : "endBinding"]) {

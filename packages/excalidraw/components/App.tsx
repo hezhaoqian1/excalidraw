@@ -406,7 +406,10 @@ import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "./App.selection";
-import { AppSelectionTool } from "./App.selectionTool";
+import {
+  AppSelectionTool,
+  hasLockedElementOrFrameDescendant,
+} from "./App.selectionTool";
 import { AppWrap } from "./App.wrap";
 import BraveMeasureTextError from "./BraveMeasureTextError";
 import { ContextMenu, CONTEXT_MENU_SEPARATOR } from "./ContextMenu";
@@ -595,6 +598,34 @@ const gesture: Gesture = {
   initialDistance: null,
   initialScale: null,
 };
+
+const resetLinearElementEditorTransientState = (
+  editor: LinearElementEditor,
+): LinearElementEditor => ({
+  ...editor,
+  isEditing: false,
+  isDragging: false,
+  selectedPointsIndices: null,
+  hoverPointIndex: -1,
+  segmentMidPointHoveredCoords: null,
+  hoveredFocusPointBinding: null,
+  draggedFocusPointBinding: null,
+  pointerOffset: { x: 0, y: 0 },
+  customLineAngle: null,
+  initialState: {
+    prevSelectedPointsIndices: null,
+    lastClickedPoint: -1,
+    origin: null,
+    segmentMidpoint: {
+      value: null,
+      index: null,
+      added: false,
+    },
+    arrowStartIsInside: false,
+    altFocusPoint: null,
+    arrowOtherEndpointInitialBinding: null,
+  },
+});
 
 class App extends React.Component<AppProps, AppState> {
   canvas: AppClassProperties["canvas"];
@@ -8553,30 +8584,41 @@ class App extends React.Component<AppProps, AppState> {
     }
 
     if (
+      !this.state.viewModeEnabled &&
       this.state.selectedLinearElement?.isEditing &&
       !this.state.selectedLinearElement.isDragging
     ) {
-      const editingLinearElement = this.state.newElement
-        ? null
-        : LinearElementEditor.handlePointerMoveInEditMode(
-            event,
-            scenePointerX,
-            scenePointerY,
-            this,
-          );
-
+      const elementsMap = this.scene.getNonDeletedElementsMap();
+      const linearElement = LinearElementEditor.getElement(
+        this.state.selectedLinearElement.elementId,
+        elementsMap,
+      );
       if (
-        editingLinearElement &&
-        editingLinearElement !== this.state.selectedLinearElement
+        linearElement &&
+        !isElementOrBoundTextLocked(linearElement, elementsMap)
       ) {
-        // Since we are reading from previous state which is not possible with
-        // automatic batching in React 18 hence using flush sync to synchronously
-        // update the state. Check https://github.com/excalidraw/excalidraw/pull/5508 for more details.
-        flushSync(() => {
-          this.setState({
-            selectedLinearElement: editingLinearElement,
+        const editingLinearElement = this.state.newElement
+          ? null
+          : LinearElementEditor.handlePointerMoveInEditMode(
+              event,
+              scenePointerX,
+              scenePointerY,
+              this,
+            );
+
+        if (
+          editingLinearElement &&
+          editingLinearElement !== this.state.selectedLinearElement
+        ) {
+          // Since we are reading from previous state which is not possible with
+          // automatic batching in React 18 hence using flush sync to synchronously
+          // update the state. Check https://github.com/excalidraw/excalidraw/pull/5508 for more details.
+          flushSync(() => {
+            this.setState({
+              selectedLinearElement: editingLinearElement,
+            });
           });
-        });
+        }
       }
     }
 
@@ -9009,7 +9051,12 @@ class App extends React.Component<AppProps, AppState> {
     );
 
     // (editing text deselects the element)
-    if (!element || this.state.editingTextElement) {
+    if (
+      !element ||
+      this.state.editingTextElement ||
+      this.state.viewModeEnabled ||
+      isElementOrBoundTextLocked(element, elementsMap)
+    ) {
       return;
     }
     if (this.state.selectedLinearElement) {
@@ -10651,6 +10698,19 @@ class App extends React.Component<AppProps, AppState> {
         this.state.selectedLinearElement.elbowed &&
         this.state.selectedLinearElement.initialState.segmentMidpoint.index
       ) {
+        const elbowElementsMap = this.scene.getNonDeletedElementsMap();
+        const elbowElement = LinearElementEditor.getElement(
+          this.state.selectedLinearElement.elementId,
+          elbowElementsMap,
+        );
+        if (
+          this.state.viewModeEnabled ||
+          !elbowElement ||
+          isElementOrBoundTextLocked(elbowElement, elbowElementsMap)
+        ) {
+          return;
+        }
+
         const [gridX, gridY] = getGridPoint(
           pointerCoords.x,
           pointerCoords.y,
@@ -10754,9 +10814,26 @@ class App extends React.Component<AppProps, AppState> {
 
       if (this.state.selectedLinearElement) {
         const linearElementEditor = this.state.selectedLinearElement;
+        const linearElement = LinearElementEditor.getElement(
+          linearElementEditor.elementId,
+          elementsMap,
+        );
 
-        // Handle focus point dragging if needed
-        if (linearElementEditor.draggedFocusPointBinding) {
+        if (
+          this.state.viewModeEnabled ||
+          !linearElement ||
+          isElementOrBoundTextLocked(linearElement, elementsMap)
+        ) {
+          if (
+            linearElementEditor.draggedFocusPointBinding ||
+            pointerDownState.hit.arrowLabel ||
+            linearElementEditor.initialState.lastClickedPoint > -1 ||
+            linearElementEditor.initialState.segmentMidpoint.value !== null
+          ) {
+            return;
+          }
+        } else if (linearElementEditor.draggedFocusPointBinding) {
+          // Handle focus point dragging if needed
           handleFocusPointDrag(
             linearElementEditor,
             elementsMap,
@@ -10778,9 +10855,7 @@ class App extends React.Component<AppProps, AppState> {
             },
           });
           return;
-        }
-
-        if (
+        } else if (
           this.arrowText.maybeDragLabel(
             linearElementEditor,
             pointerDownState,
@@ -10788,9 +10863,7 @@ class App extends React.Component<AppProps, AppState> {
           )
         ) {
           return;
-        }
-
-        if (
+        } else if (
           LinearElementEditor.shouldAddMidpoint(
             this.state.selectedLinearElement,
             pointerCoords,
@@ -10834,10 +10907,7 @@ class App extends React.Component<AppProps, AppState> {
         ) {
           return;
         } else if (linearElementEditor.initialState.lastClickedPoint > -1) {
-          const element = LinearElementEditor.getElement(
-            linearElementEditor.elementId,
-            elementsMap,
-          );
+          const element = linearElement;
 
           if (element?.isDeleted) {
             return;
@@ -11245,6 +11315,7 @@ class App extends React.Component<AppProps, AppState> {
       });
 
       if (
+        !this.state.viewModeEnabled &&
         pointerDownState.drag.hasOccurred &&
         pointerDownState.hit?.element?.id
       ) {
@@ -11256,7 +11327,7 @@ class App extends React.Component<AppProps, AppState> {
             .map((e) => elementsMap.get(e.id))
             .filter((e) => isElbowArrow(e))
             .forEach((e) => {
-              if (e) {
+              if (e && !isElementOrBoundTextLocked(e, elementsMap)) {
                 this.scene.mutateElement(e, {});
               }
             });
@@ -11270,7 +11341,27 @@ class App extends React.Component<AppProps, AppState> {
         !this.state.newElement &&
         this.state.selectedLinearElement.draggedFocusPointBinding === null
       ) {
-        if (
+        const linearElement = LinearElementEditor.getElement(
+          this.state.selectedLinearElement.elementId,
+          elementsMap,
+        );
+        const isLinearEditingBlocked =
+          this.state.viewModeEnabled ||
+          !linearElement ||
+          isElementOrBoundTextLocked(linearElement, elementsMap);
+        if (isLinearEditingBlocked) {
+          this.setState({
+            selectedLinearElement:
+              !pointerDownState.boxSelection.hasOccurred &&
+              pointerDownState.hit?.element?.id !==
+                this.state.selectedLinearElement.elementId
+                ? null
+                : resetLinearElementEditorTransientState(
+                    this.state.selectedLinearElement,
+                  ),
+            suggestedBinding: null,
+          });
+        } else if (
           !pointerDownState.boxSelection.hasOccurred &&
           pointerDownState.hit?.element?.id !==
             this.state.selectedLinearElement.elementId &&
@@ -11300,44 +11391,70 @@ class App extends React.Component<AppProps, AppState> {
           }
         }
       } else if (this.state.selectedLinearElement) {
-        // Normalize elbow arrow points, remove close parallel segments
-        if (this.state.selectedLinearElement.elbowed) {
-          const element = LinearElementEditor.getElement(
-            this.state.selectedLinearElement.elementId,
-            this.scene.getNonDeletedElementsMap(),
-          );
-          if (element) {
+        const linearElementsMap = this.scene.getNonDeletedElementsMap();
+        const linearElement = LinearElementEditor.getElement(
+          this.state.selectedLinearElement.elementId,
+          linearElementsMap,
+        );
+        const isLinearEditingBlocked =
+          this.state.viewModeEnabled ||
+          !linearElement ||
+          isElementOrBoundTextLocked(linearElement, linearElementsMap);
+
+        if (isLinearEditingBlocked) {
+          const selectedElements = this.scene.getSelectedElements(this.state);
+          this.setState({
+            selectedLinearElement:
+              pointerDownState.hit?.element?.id !==
+                this.state.selectedLinearElement.elementId &&
+              selectedElements.length > 1
+                ? null
+                : resetLinearElementEditorTransientState(
+                    this.state.selectedLinearElement,
+                  ),
+            suggestedBinding: null,
+          });
+        } else {
+          // Normalize elbow arrow points, remove close parallel segments
+          if (this.state.selectedLinearElement.elbowed && linearElement) {
             this.scene.mutateElement(
-              element as ExcalidrawElbowArrowElement,
+              linearElement as ExcalidrawElbowArrowElement,
               {},
             );
           }
-        }
 
-        if (this.state.selectedLinearElement.draggedFocusPointBinding) {
-          handleFocusPointPointerUp(
-            this.state.selectedLinearElement,
-            this.scene,
-          );
-          this.setState({
-            selectedLinearElement: {
-              ...this.state.selectedLinearElement,
-              draggedFocusPointBinding: null,
-              isDragging: false,
-              initialState: {
-                ...this.state.selectedLinearElement.initialState,
-                arrowOtherEndpointInitialBinding: null,
+          if (this.state.selectedLinearElement.draggedFocusPointBinding) {
+            handleFocusPointPointerUp(
+              this.state.selectedLinearElement,
+              this.scene,
+            );
+            this.setState({
+              selectedLinearElement: {
+                ...this.state.selectedLinearElement,
+                draggedFocusPointBinding: null,
+                isDragging: false,
+                initialState: {
+                  ...this.state.selectedLinearElement.initialState,
+                  arrowOtherEndpointInitialBinding: null,
+                },
               },
-            },
-          });
-        } else if (
-          pointerDownState.hit?.element?.id !==
-          this.state.selectedLinearElement.elementId
-        ) {
-          const selectedELements = this.scene.getSelectedElements(this.state);
-          // set selectedLinearElement to null if there is more than one element selected since we don't want to show linear element handles
-          if (selectedELements.length > 1) {
-            this.setState({ selectedLinearElement: null });
+            });
+          } else if (
+            pointerDownState.hit?.element?.id !==
+            this.state.selectedLinearElement.elementId
+          ) {
+            const selectedELements = this.scene.getSelectedElements(this.state);
+            // set selectedLinearElement to null if there is more than one element selected since we don't want to show linear element handles
+            if (selectedELements.length > 1) {
+              this.setState({ selectedLinearElement: null });
+            } else if (this.state.selectedLinearElement.isDragging) {
+              this.setState({
+                selectedLinearElement: {
+                  ...this.state.selectedLinearElement,
+                  isDragging: false,
+                },
+              });
+            }
           } else if (this.state.selectedLinearElement.isDragging) {
             this.setState({
               selectedLinearElement: {
@@ -11345,19 +11462,12 @@ class App extends React.Component<AppProps, AppState> {
                 isDragging: false,
               },
             });
+            this.actionManager.executeAction(actionFinalize, "ui", {
+              event: childEvent,
+              sceneCoords,
+              hitBoundText: pointerDownState.hit.arrowLabel,
+            });
           }
-        } else if (this.state.selectedLinearElement.isDragging) {
-          this.setState({
-            selectedLinearElement: {
-              ...this.state.selectedLinearElement,
-              isDragging: false,
-            },
-          });
-          this.actionManager.executeAction(actionFinalize, "ui", {
-            event: childEvent,
-            sceneCoords,
-            hitBoundText: pointerDownState.hit.arrowLabel,
-          });
         }
 
         if (
@@ -11716,7 +11826,12 @@ class App extends React.Component<AppProps, AppState> {
           if (linearElement?.frameId) {
             const frame = getContainingFrame(linearElement, elementsMap);
 
-            if (frame && linearElement) {
+            if (
+              frame &&
+              linearElement &&
+              !this.state.viewModeEnabled &&
+              !isElementOrBoundTextLocked(linearElement, elementsMap)
+            ) {
               if (
                 !elementOverlapsWithFrame(
                   linearElement,
@@ -11769,7 +11884,14 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       // handle frame membership for resizing frames and/or selected elements
-      if (pointerDownState.resize.isResizing) {
+      if (
+        pointerDownState.resize.isResizing &&
+        !this.state.viewModeEnabled &&
+        !hasLockedElementOrFrameDescendant(
+          this.scene.getSelectedElements(this.state),
+          elementsMap,
+        )
+      ) {
         let nextElements = updateFrameMembershipOfSelectedElements(
           this.scene.getElementsIncludingDeleted(),
           this.state,
@@ -11800,8 +11922,10 @@ class App extends React.Component<AppProps, AppState> {
       // drag or added to selection on pointer down phase.
       const hitElement = pointerDownState.hit.element;
       if (
+        !this.state.viewModeEnabled &&
         this.state.selectedLinearElement?.elementId !== hitElement?.id &&
-        isLinearElement(hitElement)
+        isLinearElement(hitElement) &&
+        !isElementOrBoundTextLocked(hitElement, elementsMap)
       ) {
         const selectedElements = this.scene.getSelectedElements(this.state);
         // set selectedLinearElement when no other element selected except

@@ -3,6 +3,7 @@ import { CURSOR_TYPE, DRAGGING_THRESHOLD } from "@excalidraw/common";
 import {
   bindBindingElementToFixedPoint,
   dragNewTextElement,
+  getBoundTextElement,
   getEndpointBoundTextDragAnchor,
   getTextBindingForArrowEndpoint,
   getUnboundArrowEndpointAtPoint,
@@ -24,6 +25,8 @@ import type {
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
+
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 
 import type App from "./App";
 import type { PointerDownState } from "../types";
@@ -50,18 +53,19 @@ export class AppArrowText {
    * other one — holding it makes the text tool drop plain text instead.
    */
   getBindableEndpointAtPosition(x: number, y: number): ArrowEndpoint | null {
-    if (!isBindingEnabled(this.app.state)) {
+    if (this.app.state.viewModeEnabled || !isBindingEnabled(this.app.state)) {
       return null;
     }
 
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const endpoint = getUnboundArrowEndpointAtPoint(
       pointFrom(x, y),
       this.app.scene.getNonDeletedElements(),
-      this.app.scene.getNonDeletedElementsMap(),
+      elementsMap,
       this.app.state.zoom,
     );
 
-    if (!endpoint) {
+    if (!endpoint || isElementEffectivelyLocked(endpoint.arrow, elementsMap)) {
       return null;
     }
 
@@ -170,13 +174,17 @@ export class AppArrowText {
     x: number,
     y: number,
   ): boolean {
+    if (this.app.state.viewModeEnabled || !isArrowElement(element)) {
+      return false;
+    }
+
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const boundTextElement = getBoundTextElement(element, elementsMap);
     if (
-      !isArrowElement(element) ||
-      !hitElementBoundText(
-        pointFrom(x, y),
-        element,
-        this.app.scene.getNonDeletedElementsMap(),
-      )
+      !boundTextElement ||
+      isElementEffectivelyLocked(element, elementsMap) ||
+      isElementEffectivelyLocked(boundTextElement, elementsMap) ||
+      !hitElementBoundText(pointFrom(x, y), element, elementsMap)
     ) {
       return false;
     }
@@ -204,6 +212,25 @@ export class AppArrowText {
   ): boolean {
     if (!pointerDownState.hit.arrowLabel) {
       return false;
+    }
+
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const arrowElement = LinearElementEditor.getElement(
+      linearElementEditor.elementId,
+      elementsMap,
+    );
+    const boundTextElement = arrowElement
+      ? getBoundTextElement(arrowElement, elementsMap)
+      : null;
+
+    if (
+      this.app.state.viewModeEnabled ||
+      !arrowElement ||
+      !boundTextElement ||
+      isElementEffectivelyLocked(arrowElement, elementsMap) ||
+      isElementEffectivelyLocked(boundTextElement, elementsMap)
+    ) {
+      return true;
     }
 
     this.app.cursor.set(CURSOR_TYPE.GRABBING);
