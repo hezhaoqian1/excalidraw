@@ -26,6 +26,9 @@ const shouldLock = (elements: readonly ExcalidrawElement[]) =>
   elements.every((el) => !el.locked);
 
 const canToggleElementLock = (appState: AppState, app: AppClassProperties) => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(appState);
   if (selectedElements.length === 0) {
@@ -225,6 +228,9 @@ export const actionUnlockAllElements = register({
   viewMode: false,
   icon: UnlockedIcon,
   predicate: (elements, appState) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = getSelectedElements(elements, appState);
     return (
       selectedElements.length === 0 &&
@@ -232,7 +238,13 @@ export const actionUnlockAllElements = register({
     );
   },
   perform: (elements, appState) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const lockedElements = elements.filter((el) => !el.isDeleted && el.locked);
+    if (lockedElements.length === 0) {
+      return false;
+    }
 
     const nextElements = elements.map((element) => {
       if (!element.isDeleted && element.locked) {

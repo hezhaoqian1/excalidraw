@@ -6,6 +6,7 @@ import {
   CaptureUpdateAction,
   LinearElementEditor,
   isFrameLikeElement,
+  isLineElement,
   isLinearElement,
   isTextElement,
 } from "@excalidraw/element";
@@ -24,6 +25,7 @@ import {
   actionDuplicateSelection,
   actionGroup,
   actionPasteStyles,
+  actionToggleElementLock,
   actionToggleWrap,
   actionUnbindText,
   actionUngroup,
@@ -31,12 +33,19 @@ import {
   distributeVertically,
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
+import { actionToggleCropEditor } from "../actions/actionCropEditor";
+import { actionUnlockAllElements } from "../actions/actionElementLock";
 import {
   actionRemoveAllElementsFromFrame,
   actionSelectAllElementsInFrame,
   actionWrapSelectionInFrame,
   unwrapFrame,
 } from "../actions/actionFrame";
+import {
+  actionToggleLinearEditor,
+  actionTogglePolygon,
+} from "../actions/actionLinearEditor";
+import { actionLink } from "../actions/actionLink";
 import { actionIncreaseFontSize } from "../actions/actionProperties";
 import { actionTextAutoResize } from "../actions/actionTextAutoResize";
 import { actionToggleShapeSwitch } from "../actions/actionToggleShapeSwitch";
@@ -840,5 +849,153 @@ describe("view mode", () => {
 
     expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(countBefore);
     expect(API.getUndoStack().length).toBe(undoLenBefore);
+  });
+
+  it("blocks lock/unlockAll and editor panels (link, crop, linear, polygon) when viewModeEnabled is true (#95a)", () => {
+    const unlockedRect = API.createElement({
+      type: "rectangle",
+      id: "vm95a-unlocked-rect",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      locked: false,
+    });
+    const lockedRect = API.createElement({
+      type: "rectangle",
+      id: "vm95a-locked-rect",
+      x: 150,
+      y: 0,
+      width: 100,
+      height: 80,
+      locked: true,
+    });
+    const unlockedImage = API.createElement({
+      type: "image",
+      id: "vm95a-unlocked-image",
+      x: 0,
+      y: 120,
+      width: 100,
+      height: 80,
+      locked: false,
+    });
+    const unlockedPolygon = API.createElement({
+      type: "line",
+      id: "vm95a-unlocked-poly",
+      x: 150,
+      y: 120,
+      width: 100,
+      height: 100,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(100, 0),
+        pointFrom<LocalPoint>(100, 100),
+        pointFrom<LocalPoint>(0, 0),
+      ],
+      polygon: true,
+      locked: false,
+    });
+
+    API.updateScene({
+      elements: [unlockedRect, lockedRect, unlockedImage, unlockedPolygon],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setAppState({ viewModeEnabled: true });
+
+    // 1. actionToggleElementLock and actionLink blocked in viewMode
+    API.setSelectedElements([h.scene.getNonDeletedElement(unlockedRect.id)!]);
+    expect(h.app.actionManager.isActionEnabled(actionToggleElementLock)).toBe(
+      false,
+    );
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleElementLock, "api");
+    });
+    Keyboard.withModifierKeys({ ctrl: true, shift: true }, () => {
+      Keyboard.keyPress(KEYS.L);
+    });
+    expect(h.scene.getNonDeletedElement(unlockedRect.id)!.locked).toBe(false);
+
+    expect(
+      actionLink.PanelComponent!({
+        elements: h.elements,
+        appState: h.state,
+        updateData: vi.fn(),
+        appProps: h.app.props,
+        app: h.app,
+        renderAction: h.app.actionManager.renderAction,
+      }),
+    ).toBeNull();
+
+    // 2. actionToggleCropEditor blocked in viewMode
+    API.setSelectedElements([h.scene.getNonDeletedElement(unlockedImage.id)!]);
+    expect(h.app.actionManager.isActionEnabled(actionToggleCropEditor)).toBe(
+      false,
+    );
+    expect(
+      actionToggleCropEditor.PanelComponent!({
+        elements: h.elements,
+        appState: h.state,
+        updateData: vi.fn(),
+        appProps: h.app.props,
+        app: h.app,
+        renderAction: h.app.actionManager.renderAction,
+      }),
+    ).toBeNull();
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleCropEditor, "api");
+    });
+    expect(h.state.croppingElementId).toBeNull();
+
+    // 3. actionToggleLinearEditor and actionTogglePolygon blocked in viewMode
+    const livePoly = h.scene.getNonDeletedElement(unlockedPolygon.id)!;
+    const polyVerBefore = livePoly.version;
+    API.setSelectedElements([livePoly]);
+    expect(h.app.actionManager.isActionEnabled(actionToggleLinearEditor)).toBe(
+      false,
+    );
+    expect(
+      actionToggleLinearEditor.PanelComponent!({
+        elements: h.elements,
+        appState: h.state,
+        updateData: vi.fn(),
+        appProps: h.app.props,
+        app: h.app,
+        renderAction: h.app.actionManager.renderAction,
+      }),
+    ).toBeNull();
+    expect(h.app.actionManager.isActionEnabled(actionTogglePolygon)).toBe(
+      false,
+    );
+    expect(
+      actionTogglePolygon.PanelComponent!({
+        elements: h.elements,
+        appState: h.state,
+        updateData: vi.fn(),
+        appProps: h.app.props,
+        app: h.app,
+        renderAction: h.app.actionManager.renderAction,
+      }),
+    ).toBeNull();
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleLinearEditor, "api");
+      h.app.actionManager.executeAction(actionTogglePolygon, "api");
+    });
+    expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+    const polyAfter = h.scene.getNonDeletedElement(unlockedPolygon.id);
+    if (!polyAfter || !isLineElement(polyAfter)) {
+      throw new Error("Expected line element");
+    }
+    expect(polyAfter.polygon).toBe(true);
+    expect(polyAfter.version).toBe(polyVerBefore);
+
+    // 4. actionUnlockAllElements blocked in viewMode
+    API.setSelectedElements([]);
+    expect(h.app.actionManager.isActionEnabled(actionUnlockAllElements)).toBe(
+      false,
+    );
+    act(() => {
+      h.app.actionManager.executeAction(actionUnlockAllElements, "api");
+    });
+    expect(h.scene.getNonDeletedElement(lockedRect.id)!.locked).toBe(true);
   });
 });

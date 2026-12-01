@@ -15,6 +15,7 @@ import {
   distributeElements,
   isArrowElement,
   isFrameLikeElement,
+  isLineElement,
   isLinearElement,
   isMagicFrameElement,
   isTextElement,
@@ -57,6 +58,7 @@ import {
   distributeVertically,
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
+import { actionToggleCropEditor } from "../actions/actionCropEditor";
 import {
   actionRemoveAllElementsFromFrame,
   actionSelectAllElementsInFrame,
@@ -65,6 +67,11 @@ import {
   getFrameToUnwrap,
   unwrapFrame,
 } from "../actions/actionFrame";
+import {
+  actionToggleLinearEditor,
+  actionTogglePolygon,
+} from "../actions/actionLinearEditor";
+import { actionLink } from "../actions/actionLink";
 import {
   actionChangeArrowType,
   actionChangeArrowhead,
@@ -4633,6 +4640,359 @@ describe("element locking", () => {
         newMfId,
       );
       expect(generate).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("crop, linear editor, polygon & link locking (#95a)", () => {
+    it("actionToggleCropEditor blocks unlocked images inside locked frames while allowing free unlocked images", () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "crop95-locked-frame",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 180,
+        locked: true,
+      });
+      const imageInLockedFrame = API.createElement({
+        type: "image",
+        id: "crop95-img-in-lf",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const freeImage = API.createElement({
+        type: "image",
+        id: "crop95-free-img",
+        x: 300,
+        y: 20,
+        width: 100,
+        height: 80,
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [imageInLockedFrame, lockedFrame, freeImage],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const undoLenBefore = API.getUndoStack().length;
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(imageInLockedFrame.id)!,
+      ]);
+
+      expect(h.app.actionManager.isActionEnabled(actionToggleCropEditor)).toBe(
+        false,
+      );
+      expect(
+        actionToggleCropEditor.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleCropEditor, "api");
+      });
+      expect(h.state.croppingElementId).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // Positive control: free unlocked image enters crop editor cleanly
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeImage.id)!]);
+      expect(h.app.actionManager.isActionEnabled(actionToggleCropEditor)).toBe(
+        true,
+      );
+      expect(
+        actionToggleCropEditor.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).not.toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleCropEditor, "api");
+      });
+      expect(h.state.croppingElementId).toBe(freeImage.id);
+    });
+
+    it("actionToggleLinearEditor and actionTogglePolygon block locked-frame children and arrows with locked bound text while allowing edit exit", () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "lin95-locked-frame",
+        x: 0,
+        y: 0,
+        width: 260,
+        height: 200,
+        locked: true,
+      });
+      const polygonInLockedFrame = API.createElement({
+        type: "line",
+        id: "lin95-poly-in-lf",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 100),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+        polygon: true,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const arrowWithLockedLabel = API.createElement({
+        type: "arrow",
+        id: "lin95-arrow-lbt",
+        x: 320,
+        y: 40,
+        width: 140,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+        locked: false,
+        boundElements: [{ id: "lin95-arrow-lbt-txt", type: "text" }],
+      });
+      const lockedArrowLabel = API.createElement({
+        type: "text",
+        id: "lin95-arrow-lbt-txt",
+        x: 370,
+        y: 30,
+        text: "locked",
+        containerId: arrowWithLockedLabel.id,
+        locked: true,
+      });
+      const freeLine = API.createElement({
+        type: "line",
+        id: "lin95-free-line",
+        x: 320,
+        y: 120,
+        width: 100,
+        height: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 100),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+        polygon: false,
+        locked: false,
+      });
+      const freeArrow = API.createElement({
+        type: "arrow",
+        id: "lin95-free-arrow",
+        x: 500,
+        y: 40,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [
+          polygonInLockedFrame,
+          lockedFrame,
+          arrowWithLockedLabel,
+          lockedArrowLabel,
+          freeLine,
+          freeArrow,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const undoLenBefore = API.getUndoStack().length;
+
+      // 1. Unlocked polygon line inside locked frame: both toggleLinearEditor and togglePolygon blocked
+      const livePoly = h.scene.getNonDeletedElement(polygonInLockedFrame.id)!;
+      const polyVerBefore = livePoly.version;
+      API.setSelectedElements([livePoly]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionToggleLinearEditor),
+      ).toBe(false);
+      expect(
+        actionToggleLinearEditor.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      expect(h.app.actionManager.isActionEnabled(actionTogglePolygon)).toBe(
+        false,
+      );
+      expect(
+        actionTogglePolygon.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor, "api");
+        h.app.actionManager.executeAction(actionTogglePolygon, "api");
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      const polyAfter = h.scene.getNonDeletedElement(polygonInLockedFrame.id);
+      if (!polyAfter || !isLineElement(polyAfter)) {
+        throw new Error("Expected line element");
+      }
+      expect(polyAfter.polygon).toBe(true);
+      expect(polyAfter.version).toBe(polyVerBefore);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 2. Unlocked arrow with locked bound text: cannot enter linear editor
+      const liveArrowLbt = h.scene.getNonDeletedElement(
+        arrowWithLockedLabel.id,
+      );
+      if (!liveArrowLbt || !isArrowElement(liveArrowLbt)) {
+        throw new Error("Expected arrow element");
+      }
+      API.setSelectedElements([liveArrowLbt]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionToggleLinearEditor),
+      ).toBe(false);
+      expect(
+        actionToggleLinearEditor.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor, "api");
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 2b. If already editing when locked, actionToggleLinearEditor still cleanly exits edit mode
+      API.setAppState({
+        selectedElementIds: { [liveArrowLbt.id]: true },
+        selectedLinearElement: {
+          ...new LinearElementEditor(
+            liveArrowLbt,
+            h.scene.getNonDeletedElementsMap(),
+          ),
+          isEditing: true,
+        },
+      });
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor, "api");
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+
+      // 3. Positive controls: free unlocked line & arrow still work
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeLine.id)!]);
+      expect(h.app.actionManager.isActionEnabled(actionTogglePolygon)).toBe(
+        true,
+      );
+      act(() => {
+        h.app.actionManager.executeAction(actionTogglePolygon, "api");
+      });
+      const freeLineAfter = h.scene.getNonDeletedElement(freeLine.id);
+      if (!freeLineAfter || !isLineElement(freeLineAfter)) {
+        throw new Error("Expected free line element");
+      }
+      expect(freeLineAfter.polygon).toBe(true);
+
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeArrow.id)!]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionToggleLinearEditor),
+      ).toBe(true);
+      act(() => {
+        h.app.actionManager.executeAction(actionToggleLinearEditor, "api");
+      });
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+    });
+
+    it("actionLink blocks unlocked elements inside locked frames while allowing free unlocked elements", () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "lnk95-locked-frame",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: true,
+      });
+      const rectInLockedFrame = API.createElement({
+        type: "rectangle",
+        id: "lnk95-rect-in-lf",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 60,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const freeRect = API.createElement({
+        type: "rectangle",
+        id: "lnk95-free-rect",
+        x: 300,
+        y: 20,
+        width: 80,
+        height: 60,
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [rectInLockedFrame, lockedFrame, freeRect],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(rectInLockedFrame.id)!,
+      ]);
+      expect(h.app.actionManager.isActionEnabled(actionLink)).toBe(false);
+      expect(
+        actionLink.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionLink, "api");
+      });
+      expect(h.state.showHyperlinkPopup).not.toBe("editor");
+
+      // Positive control: free unlocked rectangle opens hyperlink editor
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeRect.id)!]);
+      expect(h.app.actionManager.isActionEnabled(actionLink)).toBe(true);
+      expect(
+        actionLink.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).not.toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionLink, "api");
+      });
+      expect(h.state.showHyperlinkPopup).toBe("editor");
     });
   });
 });

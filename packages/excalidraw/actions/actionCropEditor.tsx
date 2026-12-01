@@ -8,6 +8,7 @@ import { IconButton } from "../components/IconButton";
 import { cropIcon } from "../components/icons";
 import { t } from "../i18n";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionToggleCropEditor = register({
@@ -25,11 +26,12 @@ export const actionToggleCropEditor = register({
       return false;
     }
 
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
     if (
       selectedElements.length !== 1 ||
       !isImageElement(selectedElements[0]) ||
-      selectedElements[0].locked
+      isElementEffectivelyLocked(selectedElements[0], elementsMap)
     ) {
       return false;
     }
@@ -49,12 +51,13 @@ export const actionToggleCropEditor = register({
     if (appState.viewModeEnabled) {
       return false;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
     if (
       !appState.croppingElementId &&
       selectedElements.length === 1 &&
       isImageElement(selectedElements[0]) &&
-      !selectedElements[0].locked
+      !isElementEffectivelyLocked(selectedElements[0], elementsMap)
     ) {
       return true;
     }
@@ -64,11 +67,12 @@ export const actionToggleCropEditor = register({
     if (appState.viewModeEnabled) {
       return null;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
     if (
       selectedElements.length !== 1 ||
       !isImageElement(selectedElements[0]) ||
-      selectedElements[0].locked
+      isElementEffectivelyLocked(selectedElements[0], elementsMap)
     ) {
       return null;
     }

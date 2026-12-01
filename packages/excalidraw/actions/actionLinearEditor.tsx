@@ -23,6 +23,10 @@ import { t } from "../i18n";
 
 import { newElementWith } from "../../element/src/mutateElement";
 
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionToggleLinearEditor = register({
@@ -45,12 +49,13 @@ export const actionToggleLinearEditor = register({
     if (appState.viewModeEnabled) {
       return false;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
     if (
       selectedElements.length === 1 &&
       isLinearElement(selectedElements[0]) &&
       !isElbowArrow(selectedElements[0]) &&
-      !selectedElements[0].locked &&
+      !isElementOrBoundTextLocked(selectedElements[0], elementsMap) &&
       (!appState.selectedLinearElement?.isEditing ||
         appState.selectedLinearElement.elementId !== selectedElements[0].id)
     ) {
@@ -59,13 +64,14 @@ export const actionToggleLinearEditor = register({
     return false;
   },
   perform(elements, appState, _, app) {
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
     const singleSelectedEditableLinear =
       !appState.viewModeEnabled &&
       selectedElements.length === 1 &&
       isLinearElement(selectedElements[0]) &&
       !isElbowArrow(selectedElements[0]) &&
-      !selectedElements[0].locked
+      !isElementOrBoundTextLocked(selectedElements[0], elementsMap)
         ? selectedElements[0]
         : null;
 
@@ -126,11 +132,19 @@ export const actionToggleLinearEditor = register({
     if (appState.viewModeEnabled) {
       return null;
     }
-    const selectedElement = app.scene.getSelectedElements({
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
-    })[0] as ExcalidrawLinearElement | undefined;
+    });
+    const selectedElement =
+      selectedElements.length === 1 ? selectedElements[0] : undefined;
 
-    if (!selectedElement || selectedElement.locked) {
+    if (
+      !selectedElement ||
+      !isLinearElement(selectedElement) ||
+      isElbowArrow(selectedElement) ||
+      isElementOrBoundTextLocked(selectedElement, elementsMap)
+    ) {
       return null;
     }
 
@@ -176,6 +190,7 @@ export const actionTogglePolygon = register({
     if (appState.viewModeEnabled) {
       return false;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
     });
@@ -185,7 +200,7 @@ export const actionTogglePolygon = register({
       selectedElements.every(
         (element) =>
           isLineElement(element) &&
-          !element.locked &&
+          !isElementEffectivelyLocked(element, elementsMap) &&
           element.points.length >= 4,
       )
     );
@@ -194,12 +209,15 @@ export const actionTogglePolygon = register({
     if (appState.viewModeEnabled) {
       return false;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
 
     if (
       selectedElements.length === 0 ||
       selectedElements.some(
-        (element) => !isLineElement(element) || element.locked,
+        (element) =>
+          !isLineElement(element) ||
+          isElementEffectivelyLocked(element, elementsMap),
       )
     ) {
       return false;
@@ -233,6 +251,7 @@ export const actionTogglePolygon = register({
     if (appState.viewModeEnabled) {
       return null;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
     });
@@ -242,7 +261,7 @@ export const actionTogglePolygon = register({
       selectedElements.some(
         (element) =>
           !isLineElement(element) ||
-          element.locked ||
+          isElementEffectivelyLocked(element, elementsMap) ||
           // only show polygon button if every selected element is already
           // a polygon, effectively showing this button only to allow for
           // disabling the polygon state

@@ -3,7 +3,7 @@ import {
   isEmbeddableElement,
 } from "@excalidraw/element";
 
-import { KEYS } from "@excalidraw/common";
+import { KEYS, arrayToMap } from "@excalidraw/common";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
@@ -14,6 +14,7 @@ import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 import { getShortcutKey } from "../shortcut";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionLink = register({
@@ -26,11 +27,18 @@ export const actionLink = register({
       return false;
     }
 
-    const selectedElements =
-      app && elements === app.scene.getElementsIncludingDeleted()
-        ? app.scene.getSelectedElements(appState)
-        : getSelectedElements(elements, appState);
-    if (selectedElements.length !== 1 || selectedElements[0].locked) {
+    const isSceneElements =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap = isSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+    if (
+      selectedElements.length !== 1 ||
+      isElementEffectivelyLocked(selectedElements[0], elementsMap)
+    ) {
       return false;
     }
 
@@ -50,18 +58,37 @@ export const actionLink = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements =
-      app && elements === app.scene.getElementsIncludingDeleted()
-        ? app.scene.getSelectedElements(appState)
-        : getSelectedElements(elements, appState);
-    return selectedElements.length === 1 && !selectedElements[0].locked;
-  },
-  PanelComponent: ({ elements, appState, updateData, app }) => {
     const isSceneElements =
-      elements === app.scene.getElementsIncludingDeleted();
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap = isSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
     const selectedElements = isSceneElements
       ? app.scene.getSelectedElements(appState)
       : getSelectedElements(elements, appState);
+    return (
+      selectedElements.length === 1 &&
+      !isElementEffectivelyLocked(selectedElements[0], elementsMap)
+    );
+  },
+  PanelComponent: ({ elements, appState, updateData, app }) => {
+    if (appState.viewModeEnabled) {
+      return null;
+    }
+    const isSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap = isSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+    if (
+      selectedElements.length !== 1 ||
+      isElementEffectivelyLocked(selectedElements[0], elementsMap)
+    ) {
+      return null;
+    }
     const nonDeletedElements = isSceneElements
       ? app.scene.getNonDeletedElements()
       : getNonDeletedElements(elements);
