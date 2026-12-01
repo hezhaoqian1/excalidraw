@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 15:52 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#87` 8/8 CLEAN + `#88` CJK IME safety LANDED — running live `:16573` export SHA-256 + interactive feel + fresh `HEAD` Frame-drag CPU Profile)**
+> Updated: `2026-12-01 15:58 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#87` 8/8 CLEAN + `#88` CJK IME safety + `:16573` byte-exact SHA-256 & fresh `HEAD` Frame-drag CPU Profile ALL VERIFIED)**
 
 ---
 
@@ -158,15 +158,23 @@
 
 ---
 
-## 2. Live `:16573` Large-Canvas, Full Monorepo Sweep (`after_81` `bd96a20`) & Hands-On Feel Playtest
+## 2. Live `:16573` Large-Canvas, Full Monorepo Sweep (`after_88` `4ccedbf`) & Fresh `HEAD` Frame-Drag CPU Profile
 
-- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-`#81`, with `history.test.tsx` solo-confirmed `70/70` after 1 worker-contention image `waitFor` timeout)**: **`164/164` test files PASS**, **`3,017/3,017` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+31` new Wave 6 regression tests since `#76`, `+138` since `#43`).
-- **Read-Only Retrospective Quality Audit (`#77`–`#81` by `d1c64878`)**: **ALL 5/5 commits (`f5556b8`, `3a51a5f`, `f6d4bc0`, `0985356`, `fc0ea4d`) verified CLEAN** across Undo/Redo, Bound Arrows/Labels/Frames, Export/Serialization, and Drag/Selection Performance (**21/21 consecutive commits across Waves 3–6 CLEAN**, `0` `[P0]`/`[P1]` regressions).
-- **Live `:16573` Standard 2,000-Element Verification (`after_81_t1` @ `bd96a20`)**:
-  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#81`; `2,000` elements).
+- **Full Monorepo Vitest (`--minWorkers=1 --maxWorkers=2`, post-Wave-7 + `#82b` `ce101ff`)**: **`164/164` test files PASS**, **`3,037/3,037` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs** — `+20` new Wave 7 regression tests since `#81`, plus `+3` `#88` IME tests verified `313/313` PASS).
+- **Read-Only Retrospective Quality Audit (`#82`–`#87` by `d1c64878`)**: **ALL 8/8 Wave 7 commits verified CLEAN** (`R-87` candidate TDD-verified false positive because `isTextBindableContainer(el, false)` already excludes `locked: true` -> **29/29 consecutive commits across Waves 3–7 CLEAN**, `0` `[P0]`/`[P1]` regressions).
+- **Live `:16573` Standard 2,000-Element Verification (`after_88_t1` @ `4ccedbf`)**:
+  - **`.excalidraw` Export SHA-256**: `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc` (**100% byte-for-byte identical** across baseline through `#88`; `2,000` elements).
   - **Errors, LongTasks & Dropped Frames**: `0` Console errors, `0` Page errors, `0` HTTP errors, **`0 / 0 / 0` LongTasks**, **`0 / 0 / 0` frames > 50ms / > 100ms** (`1 / 0 / 0` frames > 33ms); `PORT_16573_OPEN=False`.
-  - **Frame Timing (`after_81_t1`)**: Phase 1 `p50 12.32 ms` (`p95 46.91 ms`, `rAF p50 8.3 ms`, `rAF max 50.0 ms`), Phase 2 `p50 11.43 ms` (`p95 26.56 ms`, `rAF p50 8.3 ms`, `rAF max 16.7 ms`), Phase 3 `p50 13.61 ms` (`p95 24.72 ms`, `rAF p50 8.3 ms`, `rAF max 25.1 ms`).
-  - **Visual Check**: `verify_16573_large_canvas_after_81_t1.png` visually inspected — pixel-clean, 0 visual regressions.
+  - **Frame Timing (`after_88_t1`)**: Phase 1 `p50 10.41 ms` (`p95 34.84 ms`, `rAF p50 8.3 ms`, `rAF max 33.3 ms`), Phase 2 `p50 9.20 ms` (`p95 28.74 ms`, `rAF max 8.5 ms`), Phase 3 `p50 11.64 ms` (`p95 35.38 ms`, `rAF max 23.4 ms`).
+  - **Visual & Interactive Live Check**: `verify_16573_large_canvas_after_88_t1.png` & `verify_16573_wave7_ime_after_88.png` visually inspected pixel-clean; live Chromium verified `checkA_autoshrink` (`367.5px -> 200px` PASS), `checkB_imeText` (`Esc` & `Ctrl+S` `Process/KeyS` ignored while composing, `"你好世界"` committed PASS), `checkC_imeFrame` (`Enter` & `Ctrl+S` `Process/KeyS` ignored while composing, `"框架标题"` committed PASS), `checkD_midDragEsc` (`deltaX = 120` PASS), `0` console/page errors.
+- **Fresh `HEAD` (`4ccedbf`) Populated Frame Drag V8 CPU Profile (`frame_drag_after_88`)**:
+  - **Uninstrumented 3 trials**: **FD1** (`zoom=1`, 20-child Frame, 30 steps) `pointerMove p50 = 10.49 / 8.79 / 9.32 ms`, `rAF max = 9.2 / 8.6 / 8.6 ms`, **`0/0/0` >33ms & `0/0/0` LongTasks**; **FD2** (`zoom=0.35`, ~700 visible els, 25 steps) `pointerMove p50 = 10.66 / 11.19 / 11.27 ms`, `p95 = 25.78 / 25.31 / 27.20 ms`, `rAF max = 16.5 / 16.6 / 16.7 ms`, **`0/0/0` >33ms & `0/0/0` LongTasks**.
+  - **Active JS (`108.48 ms` = `3.62 ms/step` FD1; `110.05 ms` = `4.40 ms/step` FD2) vs Chromium C++/Skia `programMs` (`619.87 ms` FD1 / `484.17 ms` FD2)**:
+    - **#1 Non-Render JS File**: `packages/excalidraw/snapping.ts` (`14.35 ms` = `13.2%` FD1 / `17.99 ms` = `16.3%` FD2; bucket `14.8%` / `18.8%`; `buildDirectSoAGapIndexForAxis 5.10 ms`, `collectHorizontalGapSnaps 3.23 ms`, `cacheSnapData 2.77 ms`, `radixSortFloat64Indices 2.45 ms`).
+    - **#2 Non-Render JS File**: `packages/element/src/bounds.ts` (`11.66 ms` = `10.7%` FD1 / `9.10 ms` = `8.3%` FD2; `getBounds 4.09 ms` #1 JS fn in FD1 + `getElementAbsoluteCoords 2.96 ms`), followed by `Renderer.ts` (`getVisibleCanvasElements 5.00 ms` FD2) and `dragElements.ts` (`3.55 ms` FD1 / `2.43 ms` FD2).
+    - **Render Pipeline (gated on user sign-off)**: `staticScene.ts` (`7.12 ms` / `8.59 ms`), `interactiveScene.ts` (`2.64 ms` / `1.75 ms`), `renderElement.ts` (`1.77 ms` / `3.13 ms`), plus native `drawImage` (`3.36 ms` / `8.05 ms`) & `roundRect` (`2.44 ms` FD1).
+
+*(Previous `after_81` `bd96a20` sweep & baseline progression retained below.)*
 
 ### Live `:16573` Hands-On Interactive Playtest ("实机拖画手感测试", 2 Passes across 12 Real-User Gestures)
 - **Overall Feel & Smoothness**:
@@ -222,10 +230,18 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Post-Wave-7 Verification, Frame-Drag Profiling & Wave 8)
+## 3. Next Single-Shot Priorities (Awaiting User Pick: Frame-Drag Perf Small Shots vs Wave 8 `[P0]` Queue)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, Wave 5 `#72`–`#76`, Wave 6 `#77`–`#81`, AND Wave 7 `#82`–`#87`: **ALL LANDED — 0 render-pipeline touches across Waves 3–7**.)*
+*(Waves 1–7 `#39`–`#87` + `#88` CJK IME safety: **ALL LANDED & 29/29 CONSECUTIVE COMMITS ACROSS WAVES 3–7 AUDITED CLEAN — 0 render-pipeline touches**.)*
 
-1. **Post-Wave-7 Full Regression & Audit (In Progress)**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`), read-only Wave 7 retrospective audit (`#82`–`#87`) + Wave 8 adversarial hunt (`d1c64878`), and read-only large-canvas Frame-drag bottleneck analysis (`c2071c07`).
-2. **Live `:16573` Verification & Fresh V8 CPU Profile (After Vitest)**: Run `verify_16573_large_canvas_drag.mjs` (`after_87_t1`, byte-exact `.excalidraw` SHA-256 `6c1d7f13...`), live interactive click-through of Wave 7 feel fixes (`#82`–`#87`), and fresh `profile_16573_frame_drag.mjs` on `HEAD` to isolate the #1 real Frame-drag bottleneck.
-3. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+- **Frame-Drag Perf Non-Render Small Shots (zero render-pipeline touches)**:
+  - **Perf-1 (`bounds.ts` translation-invariant `localBounds` cache)**: Eliminates per-frame `O(C × points)` bounds recalculation on dragged Frame children (`#1` JS fn `getBounds` in FD1, scales linearly with 50–200 child Frames).
+  - **Perf-2 (`snapping.ts` 1-pass dense-rank counting sort + coarse-block target-pruned gap tree)**: Cuts `#1` JS file (`16.3%` FD2) & Step-1 spike.
+  - **Perf-3 (`interactiveScene.ts` + `staticScene.ts`, Render Pipeline — gated on explicit user approval)**: Batch per-child `roundRect/clip`, remove 2,000/frame empty array allocations & empty background slab blit.
+- **Wave 8 Ranked `[P0]`/`[P1]` Bug Queue (`d1c64878`, zero render-pipeline touches)**:
+  1. **`#89` `[P0]`** `linearElementEditor.ts:764-801`: Loop-close polygon collapse (`[[0,0],[100,0],[0,0],[0,0]]`) & anchor shift on 3-point/zoomed-out/`point[0]` closures.
+  2. **`#90` `[P0]`** `Hyperlink.tsx` + `ElementLinkDialog.tsx` + `actionLink`/`actionElementLink`: Missing Undo capture, Trash-button link resurrection in edit mode, embeddable resize detaching bound arrows, locked/viewMode bypass.
+  3. **`#91` `[P0]`** Right-clicked locked element Delete/Cut/Flip/Zindex/PasteStyles/Panel bypass hardening.
+  4. **`#92` `[P1]`** `export.ts`: Unclipped framed arrows/labels & `frames.clip: false` bbox truncation + PNG `embedScene` tombstone filter.
+  5. **`#93` `[P1]`** `App.tsx` paste/library + `listMarker.ts`: Post-`redrawTextBoundingBox` bound-arrow sync.
+- **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
