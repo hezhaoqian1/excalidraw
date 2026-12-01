@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-02 02:41 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 9 `#94`–`#98b` 7/7 commits ALL LANDED & red-team APPROVED -> running full monorepo sweep, retrospective audit & Wave 10 scout)**
+> Updated: `2026-12-02 02:58 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 9 `165/165` / `3,126/3,126` PASS · 7/7 Wave 9 audit CLEAN -> 43/43 consecutive CLEAN · advancing to Wave 10 `#99`)**
 
 ---
 
@@ -286,5 +286,13 @@
   5. **`#97` `[P1]` (`d3ee6c0`, LANDED & Red-Team Round 2 `APPROVE`)**: `packages/element/src/cropElement.ts` zero/degenerate/out-of-bounds dimension guards & flipped-crop signed-offset parity (4 suites **95/95 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs).
   6. **`#98a` `[P1]` (`e6762c5`, LANDED & Red-Team Round 2 `APPROVE`)**: Topic-split Link effective-lock (`Hyperlink.tsx`, `ElementLinkDialog.tsx`, `actionElementLink.ts` — 3 suites **80/80 PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs).
   7. **`#98b` `[P1]` (`e8c6923`, LANDED & Red-Team Round 2 `APPROVE`)**: Topic-split Direct Canvas effective-lock & async image/file-drop `viewModeEnabled` (`App.tsx`, `App.text.ts`, `App.selectionTool.ts` — 7 suites **415/415 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs).
-- **Large-Canvas Performance Track**: Handed off to partner `oss-excalidraw-2` (`D:\oss-labs\excalidraw-2`, `ai-lab/excalidraw-perf`) via `D:\oss-labs\excalidraw-board\SYNC.md` (currently executing Perf Shot #1 `snapping.ts` Block-32 compact SoA; zero file overlap with Wave 9/10 correctness work).
+- **Post-Wave-9 Full Monorepo Regression Sweep (`a7d72ea`, `--minWorkers=1 --maxWorkers=1`)**: **`165/165` test files PASS, `3,126/3,126` active tests PASS** (`+21` Wave 9 tests since `3978057`, `47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**); Read-Only Wave 9 Retrospective Audit (`5433775c`) verified **7/7 Wave 9 commits CLEAN** (**43/43 consecutive commits CLEAN**, `0` render-pipeline touches).
+- **Wave 10 Ranked `[P0]`/`[P1]` Correctness Queue (`5433775c`, 0 overlap with `oss-excalidraw-2` perf files, 0 `.snap` diffs, 0 UI buttons)**:
+  1. **`#99` `[P0]` (IN PROGRESS)**: Stats panel zero-dimension `NaN`/`Infinity` scene corruption & degenerate crop clamping (`Stats/MultiDimension.tsx`, `Stats/Dimension.tsx`, `Stats/Position.tsx` — 3 prod files).
+  2. **`#100` `[P0]`**: `data/restore.ts` raw-element `isInvisiblySmallElement` crash/`NaN` bypass, dead `boundElements: null` text repair, & frame/arrow repair symmetry (1 prod file).
+  3. **`#101` `[P0]`**: Eraser tool effective-lock hardening (`eraser/index.ts`, `App.tsx` — 2 prod files).
+  4. **`#102` `[P0]`**: Direct canvas resize/rotate handles, linear editor pointer entry points, & locked arrow-label drag effective-lock hardening (`App.selectionTool.ts`, `App.tsx`, `App.arrowText.ts`, `arrowEndpointText.ts`).
+  5. **`#103` `[P1]`**: Stats panel `viewModeEnabled` & effective-lock hardening (`Stats/*`).
+  6. **`#104` `[P1]`**: Bucket Fill & AutoShape locked-frame / effective-lock hardening (`App.bucketFill.ts`, `convertToShape.ts`, + `data/blob.ts:51` `"text" in Blob` fix).
+- **Large-Canvas Performance Track**: Handed off to partner `oss-excalidraw-2` (`D:\oss-labs\excalidraw-2`, `ai-lab/excalidraw-perf`) via `D:\oss-labs\excalidraw-board\SYNC.md` (zero file overlap with Wave 10 correctness work).
 - **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
