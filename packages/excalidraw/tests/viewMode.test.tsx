@@ -2,18 +2,46 @@ import React from "react";
 import { vi } from "vitest";
 
 import { CURSOR_TYPE, FONT_FAMILY, FONT_SIZES, KEYS } from "@excalidraw/common";
-import { CaptureUpdateAction, isTextElement } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  LinearElementEditor,
+  isLinearElement,
+  isTextElement,
+} from "@excalidraw/element";
+import { pointFrom } from "@excalidraw/math";
+
+import type { LocalPoint } from "@excalidraw/math";
 
 import {
+  actionAlignLeft,
+  actionBindText,
   actionChangeBackgroundColor,
   actionChangeFontFamily,
   actionChangeFontSize,
   actionChangeStrokeColor,
   actionCopyStyles,
+  actionDuplicateSelection,
+  actionGroup,
   actionPasteStyles,
+  actionToggleWrap,
+  actionUnbindText,
+  actionUngroup,
+  distributeHorizontally,
+  distributeVertically,
 } from "../actions";
+import { actionWrapTextInContainer } from "../actions/actionBoundText";
 import { actionIncreaseFontSize } from "../actions/actionProperties";
-import { Excalidraw } from "../index";
+import { actionTextAutoResize } from "../actions/actionTextAutoResize";
+import { actionToggleShapeSwitch } from "../actions/actionToggleShapeSwitch";
+import {
+  convertElementTypePopupAtom,
+  convertElementTypes,
+} from "../components/ConvertElementTypePopup";
+import { getShapeActionPredicates } from "../components/shapeActionPredicates";
+import { libraryItemsAtom } from "../data/library";
+import { editorJotaiStore } from "../editor-jotai";
+import { t } from "../i18n";
+import { CommandPalette, Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
 import { Keyboard, Pointer, UI } from "./helpers/ui";
@@ -283,5 +311,357 @@ describe("view mode", () => {
     expect(afterText.fontFamily).toBe(FONT_FAMILY.Excalifont);
     expect(afterText.version).toBe(textVersionBefore);
     expect(API.getUndoStack().length).toBe(undoLenBefore);
+  });
+
+  it("blocks bound text, auto-resize, toggleWrap, group/ungroup, align/distribute, shape switch, flowchart, and duplicate in viewModeEnabled (#91b-2)", () => {
+    const labeledRect = API.createElement({
+      type: "rectangle",
+      id: "vm-labeled-rect",
+      x: 0,
+      y: 0,
+      width: 120,
+      height: 80,
+      boundElements: [{ id: "vm-labeled-txt", type: "text" }],
+    });
+    const labeledTxt = API.createElement({
+      type: "text",
+      id: "vm-labeled-txt",
+      x: 20,
+      y: 25,
+      text: "label",
+      containerId: labeledRect.id,
+    });
+    const freeRect = API.createElement({
+      type: "rectangle",
+      id: "vm-free-rect",
+      x: 160,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+    const freeRect2 = API.createElement({
+      type: "rectangle",
+      id: "vm-free-rect-2",
+      x: 340,
+      y: 60,
+      width: 100,
+      height: 80,
+    });
+    const freeText = {
+      ...API.createElement({
+        type: "text",
+        id: "vm-free-txt",
+        x: 160,
+        y: 120,
+        width: 80,
+        text: "free text wrapping",
+      }),
+      autoResize: false,
+    };
+    const groupedA = API.createElement({
+      type: "rectangle",
+      id: "vm-grp-a",
+      x: 0,
+      y: 220,
+      width: 60,
+      height: 60,
+      groupIds: ["vm-g1"],
+    });
+    const groupedB = API.createElement({
+      type: "rectangle",
+      id: "vm-grp-b",
+      x: 80,
+      y: 220,
+      width: 60,
+      height: 60,
+      groupIds: ["vm-g1"],
+    });
+    const line = API.createElement({
+      type: "line",
+      id: "vm-line",
+      x: 200,
+      y: 220,
+      width: 100,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+    });
+
+    API.updateScene({
+      elements: [
+        labeledRect,
+        labeledTxt,
+        freeRect,
+        freeRect2,
+        freeText,
+        groupedA,
+        groupedB,
+        line,
+      ],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    // Enable viewMode FIRST so terminateActiveInteraction does not clear test selection
+    API.setAppState({ viewModeEnabled: true });
+
+    const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+    const undoLenBefore = API.getUndoStack().length;
+
+    // 1. actionUnbindText & actionToggleWrap on labeledRect
+    API.setSelectedElements([h.scene.getNonDeletedElement(labeledRect.id)!]);
+    expect(API.getSelectedElements().length).toBeGreaterThan(0);
+    expect(h.app.actionManager.isActionEnabled(actionUnbindText)).toBe(false);
+    expect(h.app.actionManager.isActionEnabled(actionToggleWrap)).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionUnbindText, "api");
+      h.app.actionManager.executeAction(actionToggleWrap, "api");
+    });
+    Keyboard.keyPress(KEYS.W);
+    const liveLbl = h.scene.getNonDeletedElement(labeledTxt.id);
+    if (!liveLbl || !isTextElement(liveLbl)) {
+      throw new Error("Expected bound text");
+    }
+    expect(liveLbl.containerId).toBe(labeledRect.id);
+
+    // 2. actionBindText on [freeText, freeRect]
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(freeText.id)!,
+      h.scene.getNonDeletedElement(freeRect.id)!,
+    ]);
+    expect(API.getSelectedElements().length).toBe(2);
+    expect(h.app.actionManager.isActionEnabled(actionBindText)).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionBindText, "api");
+    });
+    const liveFreeTxt = h.scene.getNonDeletedElement(freeText.id);
+    if (!liveFreeTxt || !isTextElement(liveFreeTxt)) {
+      throw new Error("Expected free text");
+    }
+    expect(liveFreeTxt.containerId).toBeNull();
+
+    // 3. actionWrapTextInContainer & actionTextAutoResize on [freeText]
+    API.setSelectedElements([h.scene.getNonDeletedElement(freeText.id)!]);
+    expect(API.getSelectedElements().length).toBe(1);
+    expect(h.app.actionManager.isActionEnabled(actionWrapTextInContainer)).toBe(
+      false,
+    );
+    expect(h.app.actionManager.isActionEnabled(actionTextAutoResize)).toBe(
+      false,
+    );
+    act(() => {
+      h.app.actionManager.executeAction(actionWrapTextInContainer, "api");
+      h.app.actionManager.executeAction(actionTextAutoResize, "api");
+    });
+    Keyboard.withModifierKeys({ alt: true }, () => {
+      Keyboard.keyPress(KEYS.W);
+    });
+    const liveFreeTxtAfter = h.scene.getNonDeletedElement(freeText.id);
+    if (!liveFreeTxtAfter || !isTextElement(liveFreeTxtAfter)) {
+      throw new Error("Expected free text");
+    }
+    expect(liveFreeTxtAfter.autoResize).toBe(false);
+    expect(liveFreeTxtAfter.containerId).toBeNull();
+
+    // 4. actionGroup, actionAlignLeft, distributeHorizontally/Vertically, shapeActionPredicates.distribute
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(labeledRect.id)!,
+      h.scene.getNonDeletedElement(freeRect.id)!,
+      h.scene.getNonDeletedElement(freeRect2.id)!,
+    ]);
+    expect(API.getSelectedElements().length).toBe(3);
+    expect(h.app.actionManager.isActionEnabled(actionGroup)).toBe(false);
+    expect(h.app.actionManager.isActionEnabled(actionAlignLeft)).toBe(false);
+    expect(h.app.actionManager.isActionEnabled(distributeHorizontally)).toBe(
+      false,
+    );
+    expect(h.app.actionManager.isActionEnabled(distributeVertically)).toBe(
+      false,
+    );
+    expect(
+      getShapeActionPredicates(
+        h.state,
+        [
+          h.scene.getNonDeletedElement(labeledRect.id)!,
+          h.scene.getNonDeletedElement(freeRect.id)!,
+          h.scene.getNonDeletedElement(freeRect2.id)!,
+        ],
+        h.scene.getNonDeletedElementsMap(),
+        h.app,
+      ).distribute,
+    ).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionGroup, "api");
+      h.app.actionManager.executeAction(actionAlignLeft, "api");
+      h.app.actionManager.executeAction(distributeHorizontally, "api");
+      h.app.actionManager.executeAction(distributeVertically, "api");
+    });
+    expect(h.scene.getNonDeletedElement(freeRect.id)).toMatchObject({
+      x: 160,
+      y: 0,
+      groupIds: [],
+    });
+    expect(h.scene.getNonDeletedElement(freeRect2.id)).toMatchObject({
+      x: 340,
+      y: 60,
+      groupIds: [],
+    });
+
+    // 5. actionUngroup on [groupedA, groupedB]
+    API.setAppState({
+      selectedElementIds: { [groupedA.id]: true, [groupedB.id]: true },
+      selectedGroupIds: { "vm-g1": true },
+    });
+    expect(API.getSelectedElements().length).toBe(2);
+    expect(h.app.actionManager.isActionEnabled(actionUngroup)).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionUngroup, "api");
+    });
+    expect(h.scene.getNonDeletedElement(groupedA.id)!.groupIds).toEqual([
+      "vm-g1",
+    ]);
+
+    // 6. Shape switch (actionToggleShapeSwitch, convertElementTypes, Tab) & Flowchart (Ctrl+Arrow) & Duplicate
+    API.setSelectedElements([h.scene.getNonDeletedElement(freeRect.id)!]);
+    expect(API.getSelectedElements().length).toBe(1);
+    expect(h.app.actionManager.isActionEnabled(actionToggleShapeSwitch)).toBe(
+      false,
+    );
+    act(() => {
+      h.app.actionManager.executeAction(actionToggleShapeSwitch, "api");
+    });
+    expect(editorJotaiStore.get(convertElementTypePopupAtom)).toBeNull();
+    expect(
+      convertElementTypes(h.app, {
+        conversionType: "generic",
+        nextType: "diamond",
+      }),
+    ).toBe(false);
+    h.app.focusContainer();
+    Keyboard.keyPress(KEYS.TAB);
+    Keyboard.keyPress(KEYS.TAB);
+    expect(editorJotaiStore.get(convertElementTypePopupAtom)).toBeNull();
+    expect(h.scene.getNonDeletedElement(freeRect.id)!.type).toBe("rectangle");
+
+    // Flowchart Ctrl+Arrow
+    Keyboard.withModifierKeys({ ctrl: true }, () => {
+      Keyboard.keyDown(KEYS.ARROW_RIGHT);
+      Keyboard.keyUp(KEYS.ARROW_RIGHT);
+    });
+    Keyboard.keyUp("Control");
+    expect(h.scene.getNonDeletedElement(freeRect.id)!.boundElements).toBeNull();
+
+    // Duplicate selection (normal)
+    act(() => {
+      h.app.actionManager.executeAction(actionDuplicateSelection, "api");
+    });
+
+    // Duplicate selection (linear point editing)
+    const liveLine = h.scene.getNonDeletedElement(line.id);
+    if (!liveLine || !isLinearElement(liveLine)) {
+      throw new Error("Expected linear element");
+    }
+    API.setAppState({
+      selectedElementIds: { [liveLine.id]: true },
+      selectedLinearElement: {
+        ...new LinearElementEditor(
+          liveLine,
+          h.scene.getNonDeletedElementsMap(),
+        ),
+        isEditing: true,
+        selectedPointsIndices: [0],
+      },
+    });
+    act(() => {
+      h.app.actionManager.executeAction(actionDuplicateSelection, "api");
+    });
+    const lineAfter = h.scene.getNonDeletedElement(line.id);
+    if (!lineAfter || !isLinearElement(lineAfter)) {
+      throw new Error("Expected linear element");
+    }
+    expect(lineAfter.points).toHaveLength(2);
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(countBefore);
+    expect(API.getUndoStack().length).toBe(undoLenBefore);
+  });
+
+  it("CommandPalette hides shapeSwitch and libraryCommands when viewModeEnabled is true (#91b-2)", async () => {
+    await render(
+      <Excalidraw handleKeyboardGlobally={true}>
+        <CommandPalette />
+      </Excalidraw>,
+    );
+
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "vm-cp-rect",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+    API.setElements([rect]);
+
+    const libRect = API.createElement({
+      type: "rectangle",
+      id: "vm-lib-rect",
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 50,
+    });
+    const prevLibraryState = editorJotaiStore.get(libraryItemsAtom);
+
+    try {
+      act(() => {
+        editorJotaiStore.set(libraryItemsAtom, {
+          status: "loaded",
+          isInitialized: true,
+          libraryItems: [
+            {
+              id: "vm-lib-item-1",
+              status: "unpublished",
+              created: Date.now(),
+              name: "AlphaWidget",
+              elements: [libRect],
+            },
+          ],
+        });
+      });
+
+      // Enable viewMode FIRST, then select rect and open CommandPalette
+      API.setAppState({ viewModeEnabled: true });
+      API.setSelectedElements([h.scene.getNonDeletedElement(rect.id)!]);
+      expect(API.getSelectedElements().length).toBe(1);
+      API.setAppState({ openDialog: { name: "commandPalette" } });
+
+      const initialLabels = await waitFor(() => {
+        const items = Array.from(
+          h.app.ownerDocument.querySelectorAll(".command-item .name"),
+        ).map((el) => el.textContent?.trim() ?? "");
+        expect(items.length).toBeGreaterThan(0);
+        return items;
+      });
+      expect(initialLabels).not.toContain(t("labels.shapeSwitch"));
+
+      // Search (> 1 chars) to trigger the libraryCommands branch in CommandPalette
+      const searchInput =
+        h.app.ownerDocument.querySelector<HTMLInputElement>(
+          ".command-search-input input",
+        ) ??
+        h.app.ownerDocument.querySelector<HTMLInputElement>(
+          ".command-palette-dialog input",
+        );
+      expect(searchInput).not.toBeNull();
+      fireEvent.change(searchInput!, { target: { value: "AlphaWidget" } });
+
+      await waitFor(() => {
+        const items = Array.from(
+          h.app.ownerDocument.querySelectorAll(".command-item .name"),
+        ).map((el) => el.textContent?.trim() ?? "");
+        expect(items).not.toContain("AlphaWidget");
+      });
+    } finally {
+      act(() => {
+        editorJotaiStore.set(libraryItemsAtom, prevLibraryState);
+      });
+    }
   });
 });

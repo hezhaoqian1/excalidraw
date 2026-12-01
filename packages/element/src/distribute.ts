@@ -22,6 +22,54 @@ export interface Distribution {
   axis: "x" | "y";
 }
 
+const isInLockedFrame = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): boolean => {
+  if (!element.frameId) {
+    return false;
+  }
+  const frame = elementsMap.get(element.frameId);
+  return Boolean(frame && !frame.isDeleted && frame.locked);
+};
+
+const isElementEffectivelyLocked = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): boolean => {
+  if (element.locked || isInLockedFrame(element, elementsMap)) {
+    return true;
+  }
+  if (isTextElement(element) && element.containerId) {
+    const container = elementsMap.get(element.containerId);
+    if (
+      container &&
+      !container.isDeleted &&
+      (container.locked || isInLockedFrame(container, elementsMap))
+    ) {
+      return true;
+    }
+  }
+  const boundTextRef = element.boundElements?.find((b) => b.type === "text");
+  if (boundTextRef) {
+    const boundText = elementsMap.get(boundTextRef.id);
+    if (
+      boundText &&
+      !boundText.isDeleted &&
+      (boundText.locked || isInLockedFrame(boundText, elementsMap))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isGroupLocked = (
+  group: readonly ExcalidrawElement[],
+  elementsMap: ElementsMap,
+): boolean =>
+  group.some((element) => isElementEffectivelyLocked(element, elementsMap));
+
 const getLiveBoundTargetId = (
   binding: ExcalidrawArrowElement["startBinding"],
   elementsMap: ElementsMap,
@@ -118,6 +166,7 @@ const applyGroupTranslations = (
   }[],
   dependentElements: readonly NonDeletedExcalidrawElement[],
   unbindOnMoveArrowIds: ReadonlySet<string>,
+  elementsMap: ElementsMap,
   scene: Scene,
   renderEnvironment?: RenderEnvironment,
 ): NonDeletedExcalidrawElement[] => {
@@ -130,9 +179,11 @@ const applyGroupTranslations = (
   // bound-arrow re-routes or observer updates, and unbind arrows moved away
   // from stationary unselected targets.
   for (const { group, translation } of groupTranslations) {
-    const hasMoved = translation.x !== 0 || translation.y !== 0;
+    const hasMoved =
+      (translation.x !== 0 || translation.y !== 0) &&
+      !isGroupLocked(group, elementsMap);
     for (const element of group) {
-      if (hasMoved) {
+      if (hasMoved && !isElementEffectivelyLocked(element, elementsMap)) {
         const updatedEle = scene.mutateElement(
           element,
           {
@@ -278,6 +329,7 @@ export const distributeElements = (
       groupTranslations,
       dependentElements,
       unbindOnMoveArrowIds,
+      elementsMap,
       scene,
       renderEnvironment,
     );
@@ -305,6 +357,7 @@ export const distributeElements = (
     groupTranslations,
     dependentElements,
     unbindOnMoveArrowIds,
+    elementsMap,
     scene,
     renderEnvironment,
   );

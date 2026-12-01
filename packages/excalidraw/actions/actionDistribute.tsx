@@ -28,20 +28,35 @@ import { isSomeElementSelected } from "../scene";
 
 import { getShortcutKey } from "../shortcut";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState, UIAppState } from "../types";
 
-const enableActionGroup = (appState: UIAppState, app: AppClassProperties) => {
+export const distributeActionsPredicate = (
+  appState: UIAppState,
+  app: AppClassProperties,
+) => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
+  const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(appState);
-  return (
-    getSelectedElementsByGroup(
-      selectedElements,
-      app.scene.getNonDeletedElementsMap(),
-      appState,
-    ).length > 2 &&
+  if (
+    getSelectedElementsByGroup(selectedElements, elementsMap, appState)
+      .length <= 2 ||
     // TODO enable distributing frames when implemented properly
-    !selectedElements.some((el) => isFrameLikeElement(el))
+    selectedElements.some((el) => isFrameLikeElement(el))
+  ) {
+    return false;
+  }
+  const expandedSelected = app.scene.getSelectedElements({
+    selectedElementIds: appState.selectedElementIds,
+    includeBoundTextElement: true,
+    includeElementsInFrames: true,
+  });
+  return !expandedSelected.some((el) =>
+    isElementEffectivelyLocked(el, elementsMap),
   );
 };
 
@@ -76,9 +91,9 @@ export const distributeHorizontally = register({
   label: "labels.distributeHorizontally",
   trackEvent: { category: "element" },
   predicate: (_elements, appState, _appProps, app) =>
-    enableActionGroup(appState, app),
+    distributeActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
-    if (!enableActionGroup(appState, app)) {
+    if (!distributeActionsPredicate(appState, app)) {
       return false;
     }
     return {
@@ -95,10 +110,10 @@ export const distributeHorizontally = register({
     !event.shiftKey &&
     event.altKey &&
     event.code === CODES.H &&
-    enableActionGroup(appState, app),
+    distributeActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
-      hidden={!enableActionGroup(appState, app)}
+      hidden={!distributeActionsPredicate(appState, app)}
       type="button"
       icon={DistributeHorizontallyIcon}
       onClick={() => updateData(null)}
@@ -116,9 +131,9 @@ export const distributeVertically = register({
   label: "labels.distributeVertically",
   trackEvent: { category: "element" },
   predicate: (_elements, appState, _appProps, app) =>
-    enableActionGroup(appState, app),
+    distributeActionsPredicate(appState, app),
   perform: (elements, appState, _, app) => {
-    if (!enableActionGroup(appState, app)) {
+    if (!distributeActionsPredicate(appState, app)) {
       return false;
     }
     return {
@@ -135,10 +150,10 @@ export const distributeVertically = register({
     !event.shiftKey &&
     event.altKey &&
     event.code === CODES.V &&
-    enableActionGroup(appState, app),
+    distributeActionsPredicate(appState, app),
   PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
-      hidden={!enableActionGroup(appState, app)}
+      hidden={!distributeActionsPredicate(appState, app)}
       type="button"
       icon={DistributeVerticallyIcon}
       onClick={() => updateData(null)}

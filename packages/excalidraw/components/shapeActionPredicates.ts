@@ -23,6 +23,7 @@ import type {
 
 import { alignActionsPredicate } from "../actions/actionAlign";
 import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
+import { distributeActionsPredicate } from "../actions/actionDistribute";
 import {
   canChangeRoundness,
   canHaveArrowheads,
@@ -193,7 +194,7 @@ export const getShapeActionPredicates = (
         rawSelectedElements.some((element) => element.type === "freedraw")),
     align:
       !isSingleElementBoundContainer && alignActionsPredicate(appState, app),
-    distribute: targetElements.length > 2,
+    distribute: distributeActionsPredicate(appState, app),
 
     // per-element actions
     // NOTE: the full panel treats a bound container as linkable; the compact /

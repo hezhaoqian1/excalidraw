@@ -32,6 +32,7 @@ import {
 import { wrapText } from "@excalidraw/element";
 
 import {
+  arrayToMap,
   assertNever,
   CLASSES,
   getFontString,
@@ -76,7 +77,6 @@ import type {
   ExcalidrawTextContainer,
   ExcalidrawTextElementWithContainer,
   FixedSegment,
-  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -84,6 +84,7 @@ import type { Scene } from "@excalidraw/element";
 
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
+import { isElementOrBoundTextLocked } from "../actions/actionDeleteSelected";
 import { trackEvent } from "../analytics";
 import { atom } from "../editor-jotai";
 
@@ -223,28 +224,32 @@ const evictStaleLinearConversionCache = (element: ExcalidrawLinearElement) => {
 
 const ConvertElementTypePopup = ({ app }: { app: App }) => {
   const selectedElements = app.scene.getSelectedElements(app.state);
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const conversionType = app.state.viewModeEnabled
+    ? null
+    : getConversionTypeFromElements(selectedElements, elementsMap);
   const elementsCategoryRef = useRef<ConversionType>(null);
 
-  // close shape switch panel if selecting different "types" of elements
+  // close shape switch panel if view mode is enabled or selecting
+  // locked / non-convertible / different "types" of elements
   useEffect(() => {
-    if (selectedElements.length === 0) {
+    if (app.state.viewModeEnabled || selectedElements.length === 0) {
       app.updateEditorAtom(convertElementTypePopupAtom, null);
+      elementsCategoryRef.current = null;
       return;
     }
-
-    const conversionType = getConversionTypeFromElements(selectedElements);
 
     if (conversionType && !elementsCategoryRef.current) {
       elementsCategoryRef.current = conversionType;
     } else if (
-      (elementsCategoryRef.current && !conversionType) ||
+      !conversionType ||
       (elementsCategoryRef.current &&
         conversionType !== elementsCategoryRef.current)
     ) {
       app.updateEditorAtom(convertElementTypePopupAtom, null);
       elementsCategoryRef.current = null;
     }
-  }, [selectedElements, app]);
+  }, [selectedElements, conversionType, app, app.state.viewModeEnabled]);
 
   useEffect(() => {
     return () => {
@@ -253,6 +258,10 @@ const ConvertElementTypePopup = ({ app }: { app: App }) => {
       LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.clear();
     };
   }, []);
+
+  if (!conversionType) {
+    return null;
+  }
 
   return <Panel app={app} elements={selectedElements} />;
 };
@@ -264,18 +273,19 @@ const Panel = ({
   app: App;
   elements: readonly NonDeletedExcalidrawElement[];
 }) => {
-  const conversionType = getConversionTypeFromElements(elements);
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const conversionType = getConversionTypeFromElements(elements, elementsMap);
 
   const genericElements = useMemo(() => {
     return conversionType === "generic"
-      ? filterGenericConvetibleElements(elements)
+      ? filterGenericConvetibleElements(elements, elementsMap)
       : [];
-  }, [conversionType, elements]);
+  }, [conversionType, elements, elementsMap]);
   const linearElements = useMemo(() => {
     return conversionType === "linear"
-      ? filterLinearConvertibleElements(elements)
+      ? filterLinearConvertibleElements(elements, elementsMap)
       : [];
-  }, [conversionType, elements]);
+  }, [conversionType, elements, elementsMap]);
 
   const sameType =
     conversionType === "generic"
@@ -580,11 +590,20 @@ export const convertElementTypes = (
     direction?: "left" | "right";
   },
 ): boolean => {
-  if (!conversionType) {
+  if (app.state.viewModeEnabled || !conversionType) {
     return false;
   }
 
+  const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(app.state);
+
+  if (
+    selectedElements.some((element) =>
+      isElementOrBoundTextLocked(element, elementsMap),
+    )
+  ) {
+    return false;
+  }
 
   const selectedElementIds = selectedElements.reduce(
     (acc, element) => ({ ...acc, [element.id]: true }),
@@ -594,8 +613,10 @@ export const convertElementTypes = (
   const advancement = direction === "right" ? 1 : -1;
 
   if (conversionType === "generic") {
-    const convertibleGenericElements =
-      filterGenericConvetibleElements(selectedElements);
+    const convertibleGenericElements = filterGenericConvetibleElements(
+      selectedElements,
+      elementsMap,
+    );
 
     if (convertibleGenericElements.length === 0) {
       return false;
@@ -717,8 +738,10 @@ export const convertElementTypes = (
   }
 
   if (conversionType === "linear") {
-    const convertibleLinearElements =
-      filterLinearConvertibleElements(selectedElements);
+    const convertibleLinearElements = filterLinearConvertibleElements(
+      selectedElements,
+      elementsMap,
+    );
 
     if (convertibleLinearElements.length === 0) {
       return false;
@@ -855,6 +878,7 @@ export const convertElementTypes = (
 
     const convertedSelectedLinearElements = filterLinearConvertibleElements(
       app.scene.getSelectedElements(app.state),
+      app.scene.getNonDeletedElementsMap(),
     );
 
     app.setState((prevState) => ({
@@ -879,8 +903,16 @@ export const convertElementTypes = (
 
 export const getConversionTypeFromElements = (
   elements: readonly ExcalidrawElement[],
+  elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
 ): ConversionType => {
   if (elements.length === 0) {
+    return null;
+  }
+
+  const resolvedMap = elementsMap ?? arrayToMap(elements);
+  if (
+    elements.some((element) => isElementOrBoundTextLocked(element, resolvedMap))
+  ) {
     return null;
   }
 
@@ -902,7 +934,19 @@ export const getConversionTypeFromElements = (
   return null;
 };
 
-const isEligibleLinearElement = (element: ExcalidrawElement) => {
+type ConvertibleGenericElement =
+  | ExcalidrawRectangleElement
+  | ExcalidrawDiamondElement
+  | ExcalidrawEllipseElement;
+
+const isConvertibleGenericElement = <T extends ExcalidrawElement>(
+  element: T,
+): element is T & ConvertibleGenericElement =>
+  isConvertibleGenericType(element.type);
+
+const isEligibleLinearElement = <T extends ExcalidrawElement>(
+  element: T,
+): element is T & ExcalidrawLinearElement => {
   return (
     isLinearElement(element) &&
     (!isArrowElement(element) ||
@@ -919,28 +963,31 @@ const toCacheKey = (
 
 const filterGenericConvetibleElements = <T extends ExcalidrawElement>(
   elements: readonly T[],
-) =>
-  elements.filter((element) => isConvertibleGenericType(element.type)) as Array<
-    T extends NonDeletedExcalidrawElement
-      ? NonDeleted<
-          | ExcalidrawRectangleElement
-          | ExcalidrawDiamondElement
-          | ExcalidrawEllipseElement
-        >
-      :
-          | ExcalidrawRectangleElement
-          | ExcalidrawDiamondElement
-          | ExcalidrawEllipseElement
-  >;
+  elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): (T & ConvertibleGenericElement)[] => {
+  const resolvedMap = elementsMap ?? arrayToMap(elements);
+  if (
+    elements.some((element) => isElementOrBoundTextLocked(element, resolvedMap))
+  ) {
+    return [];
+  }
+
+  return elements.filter(isConvertibleGenericElement);
+};
 
 const filterLinearConvertibleElements = <T extends ExcalidrawElement>(
   elements: readonly T[],
-) =>
-  elements.filter((element) =>
-    isEligibleLinearElement(element),
-  ) as (T extends NonDeletedExcalidrawElement
-    ? NonDeleted<ExcalidrawLinearElement>
-    : ExcalidrawLinearElement)[];
+  elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): (T & ExcalidrawLinearElement)[] => {
+  const resolvedMap = elementsMap ?? arrayToMap(elements);
+  if (
+    elements.some((element) => isElementOrBoundTextLocked(element, resolvedMap))
+  ) {
+    return [];
+  }
+
+  return elements.filter(isEligibleLinearElement);
+};
 
 const THRESHOLD = 20;
 const isVert = (a: LocalPoint, b: LocalPoint) => a[0] === b[0];

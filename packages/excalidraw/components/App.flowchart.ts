@@ -20,6 +20,8 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
+
 import type React from "react";
 import type App from "./App";
 import type { PendingExcalidrawElements } from "../types";
@@ -82,6 +84,9 @@ export class AppFlowchart {
         return true;
       }
       case "committed": {
+        if (this.app.state.viewModeEnabled) {
+          return true;
+        }
         if (operation.nodes.length) {
           const elementsMap = this.app.scene.getNonDeletedElementsMap();
           const arrowsByStartId = new Map<
@@ -95,12 +100,16 @@ export class AppFlowchart {
               !node.frameId ||
               (() => {
                 const frame = elementsMap.get(node.frameId);
-                return !!frame && isFrameLikeElement(frame);
+                return !!frame && isFrameLikeElement(frame) && !frame.locked;
               })();
 
             if (isArrowElement(node) && node.startBinding) {
               const startElement = elementsMap.get(node.startBinding.elementId);
-              if (startElement && isBindableElement(startElement)) {
+              if (
+                startElement &&
+                isBindableElement(startElement) &&
+                !isElementEffectivelyLocked(startElement, elementsMap)
+              ) {
                 const list = arrowsByStartId.get(startElement.id);
                 if (list) {
                   list.push(node);
@@ -126,7 +135,11 @@ export class AppFlowchart {
 
           for (const [startId, arrows] of arrowsByStartId) {
             const startElement = elementsMap.get(startId);
-            if (!startElement || !isBindableElement(startElement)) {
+            if (
+              !startElement ||
+              !isBindableElement(startElement) ||
+              isElementEffectivelyLocked(startElement, elementsMap)
+            ) {
               continue;
             }
             const existingIds = new Set(
@@ -160,7 +173,9 @@ export class AppFlowchart {
         return true;
       }
       case "navigationEnded":
-        this.captureUpdate();
+        if (!this.app.state.viewModeEnabled) {
+          this.captureUpdate();
+        }
         return true;
     }
   };
@@ -181,14 +196,17 @@ export class AppFlowchart {
       }
 
       if (event[KEYS.CTRL_OR_CMD] && !event.shiftKey) {
-        const selectedElements = getSelectedElements(
-          app.scene.getNonDeletedElementsMap(),
-          app.state,
-        );
+        if (app.state.viewModeEnabled) {
+          creator.clear();
+          return { type: "none" };
+        }
+        const elementsMap = app.scene.getNonDeletedElementsMap();
+        const selectedElements = getSelectedElements(elementsMap, app.state);
 
         if (
           selectedElements.length === 1 &&
-          isFlowchartNodeElement(selectedElements[0])
+          isFlowchartNodeElement(selectedElements[0]) &&
+          !isElementEffectivelyLocked(selectedElements[0], elementsMap)
         ) {
           creator.createNodes(
             selectedElements[0],
@@ -196,9 +214,10 @@ export class AppFlowchart {
             AppFlowchart.getLinkDirectionFromKey(event.key),
             app.scene,
           );
+          return { type: "creating", pending: creator.pendingNodes ?? [] };
         }
 
-        return { type: "creating", pending: creator.pendingNodes ?? [] };
+        return { type: "none" };
       }
 
       if (event.altKey) {

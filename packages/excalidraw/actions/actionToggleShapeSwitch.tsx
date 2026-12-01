@@ -1,7 +1,5 @@
 import { CaptureUpdateAction } from "@excalidraw/element";
 
-import type { ExcalidrawElement } from "@excalidraw/element/types";
-
 import {
   getConversionTypeFromElements,
   convertElementTypePopupAtom,
@@ -14,13 +12,22 @@ export const actionToggleShapeSwitch = register({
   name: "toggleShapeSwitch",
   label: "labels.shapeSwitch",
   icon: () => null,
-  viewMode: true,
+  viewMode: false,
   trackEvent: {
     category: "shape_switch",
     action: "toggle",
   },
   keywords: ["change", "switch", "swap"],
   perform(elements, appState, _, app) {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = app.scene.getSelectedElements(appState);
+    if (getConversionTypeFromElements(selectedElements, elementsMap) === null) {
+      return false;
+    }
+
     editorJotaiStore.set(convertElementTypePopupAtom, {
       type: "panel",
     });
@@ -30,6 +37,14 @@ export const actionToggleShapeSwitch = register({
     };
   },
   checked: (appState) => appState.gridModeEnabled,
-  predicate: (elements, appState, props) =>
-    getConversionTypeFromElements(elements as ExcalidrawElement[]) !== null,
+  predicate: (elements, appState, _props, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = app.scene.getSelectedElements(appState);
+    return (
+      getConversionTypeFromElements(selectedElements, elementsMap) !== null
+    );
+  },
 });

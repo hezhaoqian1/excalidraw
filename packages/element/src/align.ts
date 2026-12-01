@@ -23,6 +23,54 @@ export interface Alignment {
   axis: "x" | "y";
 }
 
+const isInLockedFrame = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): boolean => {
+  if (!element.frameId) {
+    return false;
+  }
+  const frame = elementsMap.get(element.frameId);
+  return Boolean(frame && !frame.isDeleted && frame.locked);
+};
+
+const isElementEffectivelyLocked = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): boolean => {
+  if (element.locked || isInLockedFrame(element, elementsMap)) {
+    return true;
+  }
+  if (isTextElement(element) && element.containerId) {
+    const container = elementsMap.get(element.containerId);
+    if (
+      container &&
+      !container.isDeleted &&
+      (container.locked || isInLockedFrame(container, elementsMap))
+    ) {
+      return true;
+    }
+  }
+  const boundTextRef = element.boundElements?.find((b) => b.type === "text");
+  if (boundTextRef) {
+    const boundText = elementsMap.get(boundTextRef.id);
+    if (
+      boundText &&
+      !boundText.isDeleted &&
+      (boundText.locked || isInLockedFrame(boundText, elementsMap))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isGroupLocked = (
+  group: readonly ExcalidrawElement[],
+  elementsMap: ElementsMap,
+): boolean =>
+  group.some((element) => isElementEffectivelyLocked(element, elementsMap));
+
 const getLiveBoundTargetId = (
   binding: ExcalidrawArrowElement["startBinding"],
   elementsMap: ElementsMap,
@@ -140,7 +188,12 @@ export const alignElements = (
 
   const groupTranslations = layoutGroups.map((group) => ({
     group,
-    translation: calculateTranslation(group, selectionBoundingBox, alignment),
+    translation: calculateTranslation(
+      group,
+      selectionBoundingBox,
+      alignment,
+      elementsMap,
+    ),
   }));
 
   const updatedElements: NonDeletedExcalidrawElement[] = [];
@@ -152,9 +205,11 @@ export const alignElements = (
   // bound-arrow re-routes or observer updates, and unbind arrows moved away
   // from stationary unselected targets.
   for (const { group, translation } of groupTranslations) {
-    const hasMoved = translation.x !== 0 || translation.y !== 0;
+    const hasMoved =
+      (translation.x !== 0 || translation.y !== 0) &&
+      !isGroupLocked(group, elementsMap);
     for (const element of group) {
-      if (hasMoved) {
+      if (hasMoved && !isElementEffectivelyLocked(element, elementsMap)) {
         const updatedEle = scene.mutateElement(
           element,
           {
@@ -223,13 +278,18 @@ const calculateTranslation = (
   group: readonly ExcalidrawElement[],
   selectionBoundingBox: BoundingBox,
   { axis, position }: Alignment,
+  elementsMap: ElementsMap,
 ): { x: number; y: number } => {
+  const noTranslation = { x: 0, y: 0 };
+  if (isGroupLocked(group, elementsMap)) {
+    return noTranslation;
+  }
+
   const groupBoundingBox = getCommonBoundingBox(group);
 
   const [min, max]: ["minX" | "minY", "maxX" | "maxY"] =
     axis === "x" ? ["minX", "maxX"] : ["minY", "maxY"];
 
-  const noTranslation = { x: 0, y: 0 };
   if (position === "start") {
     return {
       ...noTranslation,

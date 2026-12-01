@@ -260,7 +260,11 @@ function CommandPaletteInner({
           category: "Library",
           order: getCategoryOrder("Library"),
           haystack: deburr(libraryItem.name),
+          viewMode: false,
           perform: () => {
+            if (app.state.viewModeEnabled) {
+              return;
+            }
             app.onInsertElements(
               distributeLibraryItemsOnSquareGrid([libraryItem]),
             );
@@ -520,6 +524,8 @@ function CommandPaletteInner({
           label: t("labels.shapeSwitch"),
           category: DEFAULT_CATEGORIES.elements,
           icon: boltIcon,
+          viewMode: false,
+          predicate: actionToggleShapeSwitch.predicate,
           perform: () => {
             actionManager.executeAction(actionToggleShapeSwitch);
           },
@@ -911,7 +917,7 @@ function CommandPaletteInner({
             ...allCommands
               .filter(isCommandAvailable)
               .sort((a, b) => a.order - b.order),
-            ...libraryCommands,
+            ...libraryCommands.filter(isCommandAvailable),
           ]
         : allCommands
             .filter(isCommandAvailable)

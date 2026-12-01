@@ -28,6 +28,7 @@ import { useStylesPanelMode } from "../components/App";
 
 import { getSelectionStateForElements } from "../components/App.selection";
 
+import { isElementOrBoundTextLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionDuplicateSelection = register({
@@ -36,12 +37,23 @@ export const actionDuplicateSelection = register({
   icon: DuplicateIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, formData, app) => {
-    if (appState.selectedElementsAreBeingDragged) {
+    if (appState.viewModeEnabled || appState.selectedElementsAreBeingDragged) {
       return false;
     }
 
     // duplicate selected point(s) if editing a line
     if (appState.selectedLinearElement?.isEditing) {
+      const elementsMap = app.scene.getNonDeletedElementsMap();
+      const linearElement = LinearElementEditor.getElement(
+        appState.selectedLinearElement.elementId,
+        elementsMap,
+      );
+      if (
+        !linearElement ||
+        isElementOrBoundTextLocked(linearElement, elementsMap)
+      ) {
+        return false;
+      }
       // TODO: Invariants should be checked here instead of duplicateSelectedPoints()
       try {
         const newAppState = LinearElementEditor.duplicateSelectedPoints(

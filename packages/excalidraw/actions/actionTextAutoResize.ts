@@ -23,10 +23,12 @@ import type { GlobalPoint } from "@excalidraw/math";
 import type {
   ExcalidrawElement,
   ExcalidrawTextElement,
+  OrderedExcalidrawElement,
 } from "@excalidraw/element/types";
 
 import { getSelectedElements } from "../scene";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState } from "../types";
@@ -35,9 +37,16 @@ import type { AppClassProperties, AppState } from "../types";
 const getSelectedFreeTexts = (
   elements: readonly ExcalidrawElement[],
   appState: Readonly<AppState>,
+  elementsMap: ReadonlyMap<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  > = arrayToMap(elements),
 ) =>
   getSelectedElements(elements, appState).filter(
-    (element) => isTextElement(element) && !isBoundToContainer(element),
+    (element) =>
+      isTextElement(element) &&
+      !isBoundToContainer(element) &&
+      !isElementEffectivelyLocked(element, elementsMap),
   );
 
 /**
@@ -126,29 +135,47 @@ export const actionTextAutoResize = register({
   icon: null,
   trackEvent: { category: "element" },
   predicate: (elements, appState, _: unknown) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = getSelectedElements(elements, appState);
-    return (
-      selectedElements.length === 1 &&
-      isTextElement(selectedElements[0]) &&
-      !selectedElements[0].autoResize
-    );
+    if (
+      selectedElements.length !== 1 ||
+      !isTextElement(selectedElements[0]) ||
+      isBoundToContainer(selectedElements[0]) ||
+      selectedElements[0].autoResize
+    ) {
+      return false;
+    }
+    const elementsMap = arrayToMap(elements);
+    return !isElementEffectivelyLocked(selectedElements[0], elementsMap);
   },
   /**
    * Toggles auto-resizing of the given text (e.g. the one being edited), or
    * else of the selected free texts: on if any of them wraps, else off.
    */
   perform: (elements, appState, targetElement, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = arrayToMap(elements);
     const targetIds = new Set(
       (isExcalidrawElement(targetElement) &&
       isTextElement(targetElement) &&
       !isBoundToContainer(targetElement)
         ? [targetElement]
-        : getSelectedFreeTexts(elements, appState)
-      ).map((element) => element.id),
+        : getSelectedFreeTexts(elements, appState, elementsMap)
+      )
+        .filter((element) => !isElementEffectivelyLocked(element, elementsMap))
+        .map((element) => element.id),
     );
     const targets = elements.filter(
-      (element) => targetIds.has(element.id) && isTextElement(element),
-    ) as ExcalidrawTextElement[];
+      (element): element is OrderedExcalidrawElement & ExcalidrawTextElement =>
+        targetIds.has(element.id) &&
+        isTextElement(element) &&
+        !element.isDeleted &&
+        !isElementEffectivelyLocked(element, elementsMap),
+    );
 
     if (!targets.length) {
       return false;
@@ -237,6 +264,7 @@ export const actionTextAutoResize = register({
     };
   },
   keyTest: (event, appState, elements) =>
+    !appState.viewModeEnabled &&
     isTextAutoResizeShortcut(event) &&
     getSelectedFreeTexts(elements, appState).length > 0,
 });

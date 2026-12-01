@@ -11,6 +11,7 @@ import {
 import {
   elementOverlapsWithFrame,
   frameAndChildrenSelectedTogether,
+  getFrameChildren,
   getRootElements,
   isArrowEndInFrame,
 } from "@excalidraw/element";
@@ -46,6 +47,7 @@ import { getShortcutKey } from "../shortcut";
 
 import { getSelectionStateForElements } from "../components/App.selection";
 
+import { isElementOrBoundTextLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, UIAppState } from "../types";
@@ -72,16 +74,39 @@ const allElementsInSameGroup = (
 };
 
 const enableActionGroup = (appState: UIAppState, app: AppClassProperties) => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
+  const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements({
     selectedElementIds: appState.selectedElementIds,
     includeBoundTextElement: false,
   });
 
-  return (
-    selectedElements.length >= 2 &&
-    !allElementsInSameGroup(selectedElements, appState.editingGroupId) &&
-    !frameAndChildrenSelectedTogether(selectedElements)
-  );
+  if (
+    selectedElements.length < 2 ||
+    allElementsInSameGroup(selectedElements, appState.editingGroupId) ||
+    frameAndChildrenSelectedTogether(selectedElements)
+  ) {
+    return false;
+  }
+
+  for (const element of selectedElements) {
+    if (isElementOrBoundTextLocked(element, elementsMap)) {
+      return false;
+    }
+    if (
+      isFrameLikeElement(element) &&
+      getFrameChildren(elementsMap, element.id).some(
+        (child) =>
+          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+      )
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 };
 
 export const actionGroup = register({
@@ -368,11 +393,12 @@ const canUngroup = (
     return false;
   }
   const groupIdSet = new Set(groupIds);
+  const elementsMap = arrayToMap(elements);
   for (const element of elements) {
     if (
       !element.isDeleted &&
-      element.locked &&
-      element.groupIds.some((gid) => groupIdSet.has(gid))
+      element.groupIds.some((gid) => groupIdSet.has(gid)) &&
+      isElementOrBoundTextLocked(element, elementsMap)
     ) {
       return false;
     }
@@ -517,12 +543,19 @@ export const actionUngroup = register({
 
     for (const arrowId of candidateArrowIds) {
       const arrow = postUnframeMap.get(arrowId);
-      if (!arrow || !isArrowElement(arrow) || !arrow.frameId) {
+      if (
+        !arrow ||
+        !isArrowElement(arrow) ||
+        !arrow.frameId ||
+        arrow.locked ||
+        isElementOrBoundTextLocked(arrow, postUnframeMap)
+      ) {
         continue;
       }
       const frame = postUnframeMap.get(arrow.frameId);
       if (
         frame &&
+        !frame.locked &&
         isFrameLikeElement(frame) &&
         !isArrowEndInFrame(arrow, frame, postUnframeMap)
       ) {

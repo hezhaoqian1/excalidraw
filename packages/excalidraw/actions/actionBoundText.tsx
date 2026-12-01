@@ -26,7 +26,6 @@ import {
 } from "@excalidraw/element";
 
 import {
-  hasBoundTextElement,
   isArrowElement,
   isBindableElement,
   isNonDeletedElement,
@@ -45,6 +44,7 @@ import { newElement } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
+  ElementsMap,
   ExcalidrawElement,
   ExcalidrawTextContainer,
   ExcalidrawTextElement,
@@ -60,10 +60,75 @@ import type { Radians } from "@excalidraw/math";
 import { getDefaultAppState } from "../appState";
 import { getSelectionStateForElements } from "../components/App.selection";
 
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { ActionResult } from "./types";
-import type { AppClassProperties, AppState } from "../types";
+import type { AppClassProperties, AppState, UIAppState } from "../types";
+
+const canUnbindElement = (
+  element: ExcalidrawElement,
+  elementsMap: ElementsMap,
+): boolean =>
+  !isElementOrBoundTextLocked(element, elementsMap) &&
+  getBoundTextElement(element, elementsMap) !== null;
+
+const getBindTextTargets = (
+  appState: UIAppState,
+  app: AppClassProperties,
+): {
+  textElement: NonDeleted<ExcalidrawTextElement>;
+  container: NonDeleted<ExcalidrawTextContainer>;
+} | null => {
+  if (appState.viewModeEnabled) {
+    return null;
+  }
+  const selectedElements = app.scene.getSelectedElements(appState);
+  if (selectedElements.length !== 2) {
+    return null;
+  }
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  if (
+    selectedElements.some((element) =>
+      isElementEffectivelyLocked(element, elementsMap),
+    )
+  ) {
+    return null;
+  }
+
+  const [first, second] = selectedElements;
+  let textElement: NonDeleted<ExcalidrawTextElement> | null = null;
+  let container: NonDeleted<ExcalidrawTextContainer> | null = null;
+
+  if (
+    isTextElement(first) &&
+    !isBoundToContainer(first) &&
+    isTextBindableContainer(second)
+  ) {
+    textElement = first;
+    container = second;
+  } else if (
+    isTextElement(second) &&
+    !isBoundToContainer(second) &&
+    isTextBindableContainer(first)
+  ) {
+    textElement = second;
+    container = first;
+  }
+
+  if (
+    !textElement ||
+    !container ||
+    getBoundTextElement(container, elementsMap) !== null
+  ) {
+    return null;
+  }
+
+  return { textElement, container };
+};
 
 /**
  * Frees the container's text as it rendered (wrapped the same, at a fixed
@@ -149,17 +214,29 @@ export const actionUnbindText = register({
   label: "labels.unbindText",
   trackEvent: { category: "element" },
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
 
-    return selectedElements.some((element) => hasBoundTextElement(element));
+    return selectedElements.some((element) =>
+      canUnbindElement(element, elementsMap),
+    );
   },
   perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = app.scene.getSelectedElements(appState);
     const elementsMap = app.scene.getNonDeletedElementsMap();
     const freedTextElements: NonDeletedExcalidrawElement[] = [];
     const resizedContainers: NonDeletedExcalidrawElement[] = [];
 
     selectedElements.forEach((element) => {
+      if (isElementOrBoundTextLocked(element, elementsMap)) {
+        return;
+      }
       const boundTextElement = getBoundTextElement(element, elementsMap);
       if (boundTextElement) {
         freedTextElements.push(boundTextElement);
@@ -182,6 +259,10 @@ export const actionUnbindText = register({
         }
       }
     });
+
+    if (freedTextElements.length === 0) {
+      return false;
+    }
 
     const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
     for (const container of resizedContainers) {
@@ -212,51 +293,21 @@ export const actionBindText = register({
   name: "bindText",
   label: "labels.bindText",
   trackEvent: { category: "element" },
-  predicate: (elements, appState, _, app) => {
-    const selectedElements = app.scene.getSelectedElements(appState);
-
-    if (selectedElements.length === 2) {
-      const textElement =
-        isTextElement(selectedElements[0]) ||
-        isTextElement(selectedElements[1]);
-
-      let bindingContainer;
-      if (isTextBindableContainer(selectedElements[0])) {
-        bindingContainer = selectedElements[0];
-      } else if (isTextBindableContainer(selectedElements[1])) {
-        bindingContainer = selectedElements[1];
-      }
-      if (
-        textElement &&
-        bindingContainer &&
-        getBoundTextElement(
-          bindingContainer,
-          app.scene.getNonDeletedElementsMap(),
-        ) === null
-      ) {
-        return true;
-      }
-    }
-    return false;
-  },
+  predicate: (elements, appState, _, app) =>
+    getBindTextTargets(appState, app) !== null,
   perform: (elements, appState, _, app) => {
-    const selectedElements = app.scene.getSelectedElements(appState);
-
-    let textElement: ExcalidrawTextElement;
-    let container: NonDeleted<ExcalidrawTextContainer>;
-
-    if (
-      isTextElement(selectedElements[0]) &&
-      isTextBindableContainer(selectedElements[1])
-    ) {
-      textElement = selectedElements[0];
-      container = selectedElements[1];
-    } else {
-      textElement = selectedElements[1] as ExcalidrawTextElement;
-      container = selectedElements[0] as NonDeleted<ExcalidrawTextContainer>;
+    const targets = getBindTextTargets(appState, app);
+    if (!targets) {
+      return false;
     }
 
-    return bindTextToContainer(elements, appState, textElement, container, app);
+    return bindTextToContainer(
+      elements,
+      appState,
+      targets.textElement,
+      targets.container,
+      app,
+    );
   },
 });
 
@@ -554,24 +605,36 @@ export const actionWrapTextInContainer = register({
   label: "labels.createContainerFromText",
   trackEvent: { category: "element" },
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const selectedElements = app.scene.getSelectedElements(appState);
-    const someTextElements = selectedElements.some(
-      (el) => isTextElement(el) && !isBoundToContainer(el),
+    return selectedElements.some(
+      (el) =>
+        isTextElement(el) &&
+        !isBoundToContainer(el) &&
+        !isElementEffectivelyLocked(el, elementsMap),
     );
-    return selectedElements.length > 0 && someTextElements;
   },
-  perform: (elements, appState, _, app) =>
-    wrapTextsInContainers(
-      elements,
-      appState,
-      app.scene
-        .getSelectedElements(appState)
-        .filter(
-          (element): element is NonDeleted<ExcalidrawTextElement> =>
-            isTextElement(element) && !isBoundToContainer(element),
-        ),
-      app,
-    ),
+  perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const eligibleTexts = app.scene
+      .getSelectedElements(appState)
+      .filter(
+        (element): element is NonDeleted<ExcalidrawTextElement> =>
+          isTextElement(element) &&
+          !isBoundToContainer(element) &&
+          !isElementEffectivelyLocked(element, elementsMap),
+      );
+    if (eligibleTexts.length === 0) {
+      return false;
+    }
+    return wrapTextsInContainers(elements, appState, eligibleTexts, app);
+  },
 });
 
 /** wraps each (unbound) text in a new container, selecting the containers */

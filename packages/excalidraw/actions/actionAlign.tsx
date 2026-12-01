@@ -32,6 +32,7 @@ import { isSomeElementSelected } from "../scene";
 
 import { getShortcutKey } from "../shortcut";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState, UIAppState } from "../types";
@@ -40,15 +41,29 @@ export const alignActionsPredicate = (
   appState: UIAppState,
   app: AppClassProperties,
 ) => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
+  const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(appState);
-  return (
+  if (
     getSelectedElementsByGroup(
       selectedElements,
-      app.scene.getNonDeletedElementsMap(),
+      elementsMap,
       appState as Readonly<AppState>,
-    ).length > 1 &&
+    ).length <= 1 ||
     // TODO enable aligning frames when implemented properly
-    !selectedElements.some((el) => isFrameLikeElement(el))
+    selectedElements.some((el) => isFrameLikeElement(el))
+  ) {
+    return false;
+  }
+  const expandedSelected = app.scene.getSelectedElements({
+    selectedElementIds: appState.selectedElementIds,
+    includeBoundTextElement: true,
+    includeElementsInFrames: true,
+  });
+  return !expandedSelected.some((el) =>
+    isElementEffectivelyLocked(el, elementsMap),
   );
 };
 

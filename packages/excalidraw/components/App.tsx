@@ -6365,6 +6365,7 @@ class App extends React.Component<AppProps, AppState> {
           this.focusContainer();
           return;
         } else if (
+          !this.state.viewModeEnabled &&
           event.key === KEYS.TAB &&
           (this.ownerDocument.activeElement ===
             this.excalidrawContainerRef?.current ||
@@ -6374,8 +6375,10 @@ class App extends React.Component<AppProps, AppState> {
         ) {
           event.preventDefault();
 
-          const conversionType =
-            getConversionTypeFromElements(selectedElements);
+          const conversionType = getConversionTypeFromElements(
+            selectedElements,
+            this.scene.getNonDeletedElementsMap(),
+          );
 
           if (
             editorJotaiStore.get(convertElementTypePopupAtom)?.type === "panel"
@@ -6393,6 +6396,8 @@ class App extends React.Component<AppProps, AppState> {
             this.updateEditorAtom(convertElementTypePopupAtom, {
               type: "panel",
             });
+          } else if (editorJotaiStore.get(convertElementTypePopupAtom)) {
+            this.updateEditorAtom(convertElementTypePopupAtom, null);
           }
         }
 

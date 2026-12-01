@@ -2,6 +2,7 @@ import {
   CaptureUpdateAction,
   fixBindingsAfterDeletion,
   getBoundTextElement,
+  getFrameChildren,
   getNonDeletedElements,
   hasBoundTextElement,
   isArrowElement,
@@ -36,6 +37,10 @@ import {
   wrapTextsInContainers,
 } from "../actions/actionBoundText";
 import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "../actions/actionDeleteSelected";
+import {
   canWrapElementsInFrame,
   getFrameToUnwrap,
   unwrapFrame,
@@ -45,7 +50,7 @@ import {
 import { getSelectionStateForElements } from "./App.selection";
 
 import type { ActionResult } from "../actions/types";
-import type { AppState } from "../types";
+import type { AppState, UIAppState } from "../types";
 import type App from "./App";
 
 /** a container unwrapping freed the text of, and how the text sat in it */
@@ -122,26 +127,50 @@ export class AppWrap {
 
   constructor(private app: App) {}
 
-  toggle = (
-    elements: readonly ExcalidrawElement[],
-    appState: Readonly<AppState>,
-  ): ActionResult => {
+  private canRewrap(unwrapped: readonly UnwrappedContainer[]): boolean {
+    const allElementsMap = this.app.scene.getElementsMapIncludingDeleted();
+    for (const entry of unwrapped) {
+      const container = allElementsMap.get(entry.containerId);
+      const text = allElementsMap.get(entry.textId);
+      if (
+        !container ||
+        container.isDeleted !== entry.isRemoved ||
+        !isTextBindableContainer(container) ||
+        hasBoundTextElement(container) ||
+        isElementEffectivelyLocked(container, allElementsMap) ||
+        !text ||
+        text.isDeleted ||
+        !isTextElement(text) ||
+        text.containerId ||
+        isElementEffectivelyLocked(text, allElementsMap)
+      ) {
+        return false;
+      }
+    }
+    return unwrapped.length > 0;
+  }
+
+  canToggle = (appState: Readonly<UIAppState>): boolean => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const last =
       this.last?.selectedElementIds === appState.selectedElementIds
         ? this.last
         : null;
-    this.last = null;
-
-    if (last?.unwrapped) {
-      const rewrapped = this.rewrap(elements, appState, last.unwrapped);
-      if (rewrapped) {
-        return rewrapped;
-      }
+    if (last?.unwrapped && this.canRewrap(last.unwrapped)) {
+      return true;
     }
 
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const selectedElements = this.app.scene
       .getSelectedElements(appState)
       .filter((element) => !isBoundToContainer(element));
+
+    if (selectedElements.length === 0) {
+      return false;
+    }
+
     const texts = selectedElements.filter(
       (
         element,
@@ -160,6 +189,99 @@ export class AppWrap {
         isTextBindableContainer(container) &&
         !hasBoundTextElement(container)
       ) {
+        return (
+          !isElementEffectivelyLocked(texts[0], elementsMap) &&
+          !isElementEffectivelyLocked(container, elementsMap)
+        );
+      }
+    }
+
+    if (
+      texts.length &&
+      texts.length + labeledContainers.length === selectedElements.length
+    ) {
+      return texts.some(
+        (element) => !isElementEffectivelyLocked(element, elementsMap),
+      );
+    }
+
+    if (labeledContainers.length === selectedElements.length) {
+      return labeledContainers.some(
+        (element) =>
+          !isElementOrBoundTextLocked(element, elementsMap) &&
+          getBoundTextElement(element, elementsMap) !== null,
+      );
+    }
+
+    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    if (frameToUnwrap) {
+      return !getFrameChildren(elementsMap, frameToUnwrap.id).some(
+        (child) =>
+          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+      );
+    }
+
+    return (
+      canWrapElementsInFrame(selectedElements, elementsMap) &&
+      !selectedElements.some((element) =>
+        isElementOrBoundTextLocked(element, elementsMap),
+      )
+    );
+  };
+
+  toggle = (
+    elements: readonly ExcalidrawElement[],
+    appState: Readonly<AppState>,
+  ): ActionResult => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const last =
+      this.last?.selectedElementIds === appState.selectedElementIds
+        ? this.last
+        : null;
+    this.last = null;
+
+    if (last?.unwrapped) {
+      const rewrapped = this.rewrap(elements, appState, last.unwrapped);
+      if (rewrapped) {
+        return rewrapped;
+      }
+    }
+
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const selectedElements = this.app.scene
+      .getSelectedElements(appState)
+      .filter((element) => !isBoundToContainer(element));
+
+    if (selectedElements.length === 0) {
+      return false;
+    }
+
+    const texts = selectedElements.filter(
+      (
+        element,
+      ): element is NonDeletedExcalidrawElement & ExcalidrawTextElement =>
+        isTextElement(element),
+    );
+    const labeledContainers = selectedElements.filter((element) =>
+      hasBoundTextElement(element),
+    );
+
+    if (selectedElements.length === 2 && texts.length === 1) {
+      const container = selectedElements.find(
+        (element) => element !== texts[0],
+      )!;
+      if (
+        isTextBindableContainer(container) &&
+        !hasBoundTextElement(container)
+      ) {
+        if (
+          isElementEffectivelyLocked(texts[0], elementsMap) ||
+          isElementEffectivelyLocked(container, elementsMap)
+        ) {
+          return false;
+        }
         return bindTextToContainer(
           elements,
           appState,
@@ -174,7 +296,18 @@ export class AppWrap {
       texts.length &&
       texts.length + labeledContainers.length === selectedElements.length
     ) {
-      const result = wrapTextsInContainers(elements, appState, texts, this.app);
+      const unlockedTexts = texts.filter(
+        (element) => !isElementEffectivelyLocked(element, elementsMap),
+      );
+      if (unlockedTexts.length === 0) {
+        return false;
+      }
+      const result = wrapTextsInContainers(
+        elements,
+        appState,
+        unlockedTexts,
+        this.app,
+      );
       if (!result) {
         return result;
       }
@@ -195,16 +328,43 @@ export class AppWrap {
     }
 
     if (labeledContainers.length === selectedElements.length) {
-      return this.unwrap(elements, appState, labeledContainers, last?.created);
+      const unlockedLabeledContainers = labeledContainers.filter(
+        (element) =>
+          !isElementOrBoundTextLocked(element, elementsMap) &&
+          getBoundTextElement(element, elementsMap) !== null,
+      );
+      if (unlockedLabeledContainers.length === 0) {
+        return false;
+      }
+      return this.unwrap(
+        elements,
+        appState,
+        unlockedLabeledContainers,
+        last?.created,
+      );
     }
 
-    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
     if (frameToUnwrap) {
+      const hasLockedFrameChild = getFrameChildren(
+        elementsMap,
+        frameToUnwrap.id,
+      ).some(
+        (child) =>
+          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+      );
+      if (hasLockedFrameChild) {
+        return false;
+      }
       return unwrapFrame(elements, appState, frameToUnwrap, this.app);
     }
 
-    if (canWrapElementsInFrame(selectedElements, elementsMap)) {
+    if (
+      canWrapElementsInFrame(selectedElements, elementsMap) &&
+      !selectedElements.some((element) =>
+        isElementOrBoundTextLocked(element, elementsMap),
+      )
+    ) {
       return wrapInFrame(elements, appState, selectedElements, this.app);
     }
 
@@ -230,6 +390,9 @@ export class AppWrap {
     const textsWithTransferredArrows: NonDeletedExcalidrawElement[] = [];
 
     for (const container of containers) {
+      if (isElementOrBoundTextLocked(container, elementsMap)) {
+        continue;
+      }
       const text = getBoundTextElement(container, elementsMap);
       if (!text) {
         continue;
@@ -353,6 +516,10 @@ export class AppWrap {
       freed.push(text);
     }
 
+    if (unwrapped.length === 0) {
+      return false;
+    }
+
     fixBindingsAfterDeletion(elements, removed);
 
     if (textsWithTransferredArrows.length) {
@@ -406,10 +573,12 @@ export class AppWrap {
         container.isDeleted !== entry.isRemoved ||
         !isTextBindableContainer(container) ||
         hasBoundTextElement(container) ||
+        isElementEffectivelyLocked(container, allElementsMap) ||
         !text ||
         text.isDeleted ||
         !isTextElement(text) ||
-        text.containerId
+        text.containerId ||
+        isElementEffectivelyLocked(text, allElementsMap)
       ) {
         return null;
       }
