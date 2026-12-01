@@ -14,7 +14,9 @@ import {
   alignElements,
   distributeElements,
   isArrowElement,
+  isElbowArrow,
   isFrameLikeElement,
+  isImageElement,
   isLineElement,
   isLinearElement,
   isMagicFrameElement,
@@ -27,7 +29,12 @@ import { pointFrom } from "@excalidraw/math";
 import { vi } from "vitest";
 
 import type { LocalPoint } from "@excalidraw/math";
-import type { ExcalidrawArrowElement } from "@excalidraw/element/types";
+import type {
+  ExcalidrawArrowElement,
+  ExcalidrawElbowArrowElement,
+  ExcalidrawImageElement,
+  FileId,
+} from "@excalidraw/element/types";
 
 import {
   actionAlignBottom,
@@ -5258,6 +5265,431 @@ describe("element locking", () => {
         name: "elementLinkSelector",
         sourceElementId: freeRect.id,
       });
+    });
+  });
+
+  describe("direct canvas entry-point effective-lock hardening (#98b)", () => {
+    it("direct Enter, double-click, and text-tool paths block effectively locked images, lines, elbow fixedSegments, containers, and texts without leaking Undo entries", async () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "dir98-locked-frame",
+        x: 0,
+        y: 0,
+        width: 480,
+        height: 420,
+        locked: true,
+      });
+      const imgInLockedFrame: ExcalidrawImageElement = {
+        ...API.createElement({
+          type: "image",
+          id: "dir98-img-in-lf",
+          x: 20,
+          y: 20,
+          width: 100,
+          height: 80,
+          fileId: "dir98-img-file" as FileId,
+          status: "saved",
+          frameId: lockedFrame.id,
+          locked: false,
+        }),
+        crop: {
+          x: 20,
+          y: 20,
+          width: 100,
+          height: 80,
+          naturalWidth: 200,
+          naturalHeight: 160,
+        },
+      };
+      const lineInLockedFrame = API.createElement({
+        type: "line",
+        id: "dir98-line-in-lf",
+        x: 160,
+        y: 30,
+        width: 100,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 40),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const elbowInLockedFrame: ExcalidrawElbowArrowElement = {
+        ...(API.createElement({
+          type: "arrow",
+          id: "dir98-elbow-in-lf",
+          x: 20,
+          y: 160,
+          width: 120,
+          height: 80,
+          elbowed: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(60, 0),
+            pointFrom<LocalPoint>(60, 80),
+            pointFrom<LocalPoint>(120, 80),
+          ],
+          frameId: lockedFrame.id,
+          locked: false,
+        }) as ExcalidrawElbowArrowElement),
+        fixedSegments: [
+          {
+            index: 2,
+            start: pointFrom<LocalPoint>(60, 0),
+            end: pointFrom<LocalPoint>(60, 80),
+          },
+        ],
+      };
+      const rectInLockedFrame = API.createElement({
+        type: "rectangle",
+        id: "dir98-rect-in-lf",
+        x: 200,
+        y: 160,
+        width: 120,
+        height: 80,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const textInLockedFrame = API.createElement({
+        type: "text",
+        id: "dir98-text-in-lf",
+        x: 20,
+        y: 300,
+        width: 120,
+        height: 30,
+        text: "Locked Frame Text",
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const arrowWithLockedLabel = API.createElement({
+        type: "arrow",
+        id: "dir98-arrow-lbt",
+        x: 520,
+        y: 40,
+        width: 140,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+        locked: false,
+        boundElements: [{ id: "dir98-arrow-lbt-txt", type: "text" }],
+      });
+      const lockedArrowLabel = API.createElement({
+        type: "text",
+        id: "dir98-arrow-lbt-txt",
+        x: 570,
+        y: 30,
+        text: "Locked Arrow Label",
+        containerId: arrowWithLockedLabel.id,
+        locked: true,
+      });
+      const freeImg = API.createElement({
+        type: "image",
+        id: "dir98-free-img",
+        x: 520,
+        y: 120,
+        width: 100,
+        height: 80,
+        fileId: "dir98-free-file" as FileId,
+        status: "saved",
+        locked: false,
+      });
+      const freeLine = API.createElement({
+        type: "line",
+        id: "dir98-free-line",
+        x: 520,
+        y: 240,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        locked: false,
+      });
+      const freeText = API.createElement({
+        type: "text",
+        id: "dir98-free-text",
+        x: 520,
+        y: 300,
+        width: 100,
+        height: 25,
+        text: "Free Text",
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [
+          imgInLockedFrame,
+          lineInLockedFrame,
+          elbowInLockedFrame,
+          rectInLockedFrame,
+          textInLockedFrame,
+          lockedFrame,
+          arrowWithLockedLabel,
+          lockedArrowLabel,
+          freeImg,
+          freeLine,
+          freeText,
+        ],
+        appState: { width: 1000, height: 800 },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const undoLenBefore = API.getUndoStack().length;
+
+      // 1. Unlocked image inside locked frame: Enter, dblclick, failsafe, and maybeUncropSides all blocked
+      const liveImgInLf = h.scene.getNonDeletedElement(imgInLockedFrame.id);
+      if (!liveImgInLf || !isImageElement(liveImgInLf)) {
+        throw new Error("Expected image element");
+      }
+      const imgVerBefore = liveImgInLf.version;
+      API.setSelectedElements([liveImgInLf]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.croppingElementId).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      mouse.doubleClickOn(liveImgInLf);
+      expect(h.state.croppingElementId).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      API.setAppState({ croppingElementId: liveImgInLf.id });
+      expect(h.state.croppingElementId).toBeNull();
+      expect(
+        h.app.selectionTool.maybeUncropSides(
+          liveImgInLf,
+          liveImgInLf.x + liveImgInLf.width,
+          liveImgInLf.y + liveImgInLf.height,
+          false,
+        ),
+      ).toBe(false);
+      expect(h.scene.getNonDeletedElement(imgInLockedFrame.id)!.version).toBe(
+        imgVerBefore,
+      );
+
+      // 2. Unlocked line inside locked frame: Enter & dblclick blocked with zero Undo leak
+      const liveLineInLf = h.scene.getNonDeletedElement(lineInLockedFrame.id)!;
+      API.setSelectedElements([liveLineInLf]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      mouse.doubleClickOn(liveLineInLf);
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 3. Unlocked arrow with locked bound text: Ctrl+Enter & Enter blocked with zero scheduleCapture() leak
+      const liveArrowLbt = h.scene.getNonDeletedElement(
+        arrowWithLockedLabel.id,
+      )!;
+      API.setSelectedElements([liveArrowLbt]);
+      Keyboard.withModifierKeys({ ctrl: true }, () => {
+        Keyboard.keyPress(KEYS.ENTER);
+      });
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 4. Unlocked elbow arrow inside locked frame: dblclick on fixedSegment midpoint does NOT deleteFixedSegment
+      const liveElbow = h.scene.getNonDeletedElement(elbowInLockedFrame.id);
+      if (!liveElbow || !isElbowArrow(liveElbow)) {
+        throw new Error("Expected elbow arrow element");
+      }
+      const elbowVerBefore = liveElbow.version;
+      const elbowMap = h.scene.getNonDeletedElementsMap();
+      const midPoints = LinearElementEditor.getEditorMidPoints(
+        liveElbow,
+        elbowMap,
+        h.state,
+      );
+      const fixedMidpoint = midPoints.find((pt) => pt !== null);
+      expect(fixedMidpoint).toBeDefined();
+      API.setAppState({
+        selectedElementIds: { [liveElbow.id]: true },
+        selectedLinearElement: new LinearElementEditor(liveElbow, elbowMap),
+      });
+      mouse.doubleClickAt(fixedMidpoint![0], fixedMidpoint![1]);
+      const elbowAfter = h.scene.getNonDeletedElement(elbowInLockedFrame.id);
+      if (!elbowAfter || !isElbowArrow(elbowAfter)) {
+        throw new Error("Expected elbow arrow");
+      }
+      expect(elbowAfter.fixedSegments).toHaveLength(1);
+      expect(elbowAfter.version).toBe(elbowVerBefore);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 5. Unlocked rectangle & text inside locked frame: Enter & dblclick when selected blocked
+      const liveRectInLf = h.scene.getNonDeletedElement(rectInLockedFrame.id)!;
+      const rectVerBefore = liveRectInLf.version;
+      API.setAppState({
+        selectedElementIds: { [liveRectInLf.id]: true },
+        selectedLinearElement: null,
+      });
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.editingTextElement).toBeNull();
+      mouse.doubleClickOn(liveRectInLf);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(rectInLockedFrame.id)!.boundElements,
+      ).toBeNull();
+      expect(h.scene.getNonDeletedElement(rectInLockedFrame.id)!.version).toBe(
+        rectVerBefore,
+      );
+
+      const liveTextInLf = h.scene.getNonDeletedElement(textInLockedFrame.id)!;
+      API.setSelectedElements([liveTextInLf]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.editingTextElement).toBeNull();
+      mouse.doubleClickOn(liveTextInLf);
+      expect(h.state.editingTextElement).toBeNull();
+
+      // 5a. Single-clicking an already-selected unlocked text inside a locked frame must NOT create a phantom text element
+      const countBeforeTextClick = h.elements.filter(
+        (el) => !el.isDeleted,
+      ).length;
+      API.setSelectedElements([liveTextInLf]);
+      mouse.clickOn(liveTextInLf);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBeforeTextClick,
+      );
+
+      // 5a-2. Dragging a selected unlocked cropped image inside a locked frame (and mid-drag crop-region pan when frame locks) must NOT mutate x/y or crop
+      const fakeImgEl = new Image();
+      Object.defineProperty(fakeImgEl, "naturalWidth", { value: 200 });
+      Object.defineProperty(fakeImgEl, "naturalHeight", { value: 160 });
+      h.app.imageCache.set(liveImgInLf.fileId!, {
+        image: fakeImgEl,
+        mimeType: "image/png",
+      });
+      const imgXBeforeDrag = liveImgInLf.x;
+      const imgYBeforeDrag = liveImgInLf.y;
+      const imgCropBeforeDrag = { ...liveImgInLf.crop! };
+      API.setSelectedElements([liveImgInLf]);
+      mouse.downAt(liveImgInLf.x + 30, liveImgInLf.y + 30);
+      mouse.moveTo(liveImgInLf.x + 70, liveImgInLf.y + 60);
+      mouse.up();
+      const imgAfterDrag = h.scene.getNonDeletedElement(imgInLockedFrame.id);
+      if (!imgAfterDrag || !isImageElement(imgAfterDrag)) {
+        throw new Error("Expected image element");
+      }
+      expect(imgAfterDrag.x).toBe(imgXBeforeDrag);
+      expect(imgAfterDrag.y).toBe(imgYBeforeDrag);
+      expect(imgAfterDrag.crop).toEqual(imgCropBeforeDrag);
+
+      // Mid-drag crop-region pan: start cropping an unlocked image inside an unlocked frame, lock the frame mid-drag, then move pointer
+      const tempFrame = API.createElement({
+        type: "frame",
+        id: "dir98-temp-frame",
+        x: 680,
+        y: 20,
+        width: 220,
+        height: 180,
+        locked: false,
+      });
+      const croppedInTempFrame: ExcalidrawImageElement = {
+        ...API.createElement({
+          type: "image",
+          id: "dir98-crop-pan-img",
+          x: 700,
+          y: 40,
+          width: 100,
+          height: 80,
+          fileId: liveImgInLf.fileId!,
+          status: "saved",
+          frameId: tempFrame.id,
+          locked: false,
+        }),
+        crop: {
+          x: 20,
+          y: 20,
+          width: 100,
+          height: 80,
+          naturalWidth: 200,
+          naturalHeight: 160,
+        },
+      };
+      API.setElements([...h.elements, croppedInTempFrame, tempFrame]);
+      const liveTempImg = h.scene.getNonDeletedElement(croppedInTempFrame.id);
+      if (!liveTempImg || !isImageElement(liveTempImg)) {
+        throw new Error("Expected temp cropped image");
+      }
+      API.setSelectedElements([liveTempImg]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.croppingElementId).toBe(liveTempImg.id);
+
+      const panXBefore = liveTempImg.x;
+      const panYBefore = liveTempImg.y;
+      const panCropBefore = { ...liveTempImg.crop! };
+      act(() => {
+        mouse.downAt(liveTempImg.x + 40, liveTempImg.y + 40);
+        // Lock the parent frame mid-drag while croppingElementId is still active
+        const liveTempFrame = h.scene.getNonDeletedElement(tempFrame.id)!;
+        h.scene.mutateElement(liveTempFrame, { locked: true });
+        expect(h.state.croppingElementId).toBe(liveTempImg.id);
+        mouse.moveTo(liveTempImg.x + 80, liveTempImg.y + 70);
+        mouse.up();
+      });
+      const tempImgAfterPan = h.scene.getNonDeletedElement(
+        croppedInTempFrame.id,
+      );
+      if (!tempImgAfterPan || !isImageElement(tempImgAfterPan)) {
+        throw new Error("Expected temp cropped image");
+      }
+      expect(tempImgAfterPan.x).toBe(panXBefore);
+      expect(tempImgAfterPan.y).toBe(panYBefore);
+      expect(tempImgAfterPan.crop).toEqual(panCropBefore);
+      API.setAppState({ croppingElementId: null, isCropping: false });
+
+      // 5b. Text tool click over unselected rect/text inside locked frame does NOT bind/edit them
+      //     (creates freestanding text outside the locked frame instead)
+      API.setSelectedElements([]);
+      UI.clickTool("text");
+      mouse.clickAt(
+        liveRectInLf.x + liveRectInLf.width / 2,
+        liveRectInLf.y + liveRectInLf.height / 2,
+      );
+      const createdOverRect = h.state.editingTextElement;
+      expect(createdOverRect).not.toBeNull();
+      expect(createdOverRect!.containerId).toBeNull();
+      expect(createdOverRect!.frameId).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(rectInLockedFrame.id)!.boundElements,
+      ).toBeNull();
+      const editorOverRect = await getTextEditor();
+      expect(editorOverRect).not.toBeNull();
+      fireEvent.keyDown(editorOverRect!, { key: KEYS.ESCAPE });
+      expect(h.state.editingTextElement).toBeNull();
+
+      UI.clickTool("text");
+      mouse.clickAt(
+        liveTextInLf.x + liveTextInLf.width / 2,
+        liveTextInLf.y + liveTextInLf.height / 2,
+      );
+      const createdOverText = h.state.editingTextElement;
+      expect(createdOverText).not.toBeNull();
+      expect(createdOverText!.id).not.toBe(liveTextInLf.id);
+      expect(createdOverText!.frameId).toBeNull();
+      const editorOverText = await getTextEditor();
+      expect(editorOverText).not.toBeNull();
+      fireEvent.keyDown(editorOverText!, { key: KEYS.ESCAPE });
+      expect(h.state.editingTextElement).toBeNull();
+
+      // 6. Positive controls: free unlocked image, line, and text still enter editors via Enter
+      UI.clickTool("selection");
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeImg.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.croppingElementId).toBe(freeImg.id);
+      Keyboard.keyPress(KEYS.ESCAPE);
+      expect(h.state.croppingElementId).toBeNull();
+
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeLine.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+      Keyboard.keyPress(KEYS.ESCAPE);
+
+      API.setSelectedElements([h.scene.getNonDeletedElement(freeText.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.editingTextElement?.id).toBe(freeText.id);
     });
   });
 });

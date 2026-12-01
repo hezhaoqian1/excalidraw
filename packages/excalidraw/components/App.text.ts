@@ -67,6 +67,10 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "../actions/actionDeleteSelected";
 import { actionTextAutoResize } from "../actions/actionTextAutoResize";
 import { withBatchedUpdates } from "../reactUtils";
 import { SnapCache, snapResizingElements } from "../snapping";
@@ -486,9 +490,12 @@ export class AppText {
     }
 
     const selectedElement = selectedElements[0]!;
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
 
     if (isTextElement(selectedElement)) {
-      return selectedElement.locked ? null : selectedElement;
+      return isElementEffectivelyLocked(selectedElement, elementsMap)
+        ? null
+        : selectedElement;
     }
 
     if (!container) {
@@ -497,9 +504,11 @@ export class AppText {
 
     const boundText = getBoundTextElement(
       selectedElement,
-      this.app.scene.getNonDeletedElementsMap(),
+      elementsMap,
     ) as NonDeleted<ExcalidrawTextElement> | null;
-    return boundText && !boundText.locked ? boundText : null;
+    return boundText && !isElementEffectivelyLocked(boundText, elementsMap)
+      ? boundText
+      : null;
   }
 
   public getSelectedTextEditingContainerAtPosition(
@@ -546,20 +555,13 @@ export class AppText {
     const element = this.app.getElementAtPosition(x, y, {
       includeBoundTextElement: true,
     });
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     if (
       element &&
       isTextElement(element) &&
       !element.isDeleted &&
-      !element.locked
+      !isElementEffectivelyLocked(element, elementsMap)
     ) {
-      if (element.containerId) {
-        const container = this.app.scene
-          .getNonDeletedElementsMap()
-          .get(element.containerId);
-        if (container?.locked) {
-          return null;
-        }
-      }
       return element;
     }
     return null;
@@ -887,7 +889,10 @@ export class AppText {
       ) {
         continue;
       }
-      if (isTextBindableContainer(element, false)) {
+      if (
+        isTextBindableContainer(element, false) &&
+        !isElementEffectivelyLocked(element, elementsMap)
+      ) {
         hits.push({
           container: element,
           area: isArrow ? 0 : (x2 - x1) * (y2 - y1),
@@ -969,11 +974,13 @@ export class AppText {
      */
     textElement?: NonDeleted<ExcalidrawTextElement> | null;
   }) => {
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     if (
       this.app.state.viewModeEnabled ||
-      container?.locked ||
-      textElement?.locked ||
-      arrowEndpoint?.arrow.locked
+      (container && isElementOrBoundTextLocked(container, elementsMap)) ||
+      (textElement && isElementEffectivelyLocked(textElement, elementsMap)) ||
+      (arrowEndpoint &&
+        isElementOrBoundTextLocked(arrowEndpoint.arrow, elementsMap))
     ) {
       return;
     }
@@ -1001,11 +1008,13 @@ export class AppText {
       sceneY = arrowEndpointBinding.anchor[1];
     }
 
-    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const boundTextElementToContainer = container
       ? getBoundTextElement(container, elementsMap)
       : null;
-    if (boundTextElementToContainer?.locked) {
+    if (
+      boundTextElementToContainer &&
+      isElementEffectivelyLocked(boundTextElementToContainer, elementsMap)
+    ) {
       return;
     }
 
@@ -1030,10 +1039,10 @@ export class AppText {
           : null) ||
         this.getTextElementAtPosition(sceneX, sceneY);
 
-    const existingTextContainer = existingTextElement?.containerId
-      ? elementsMap.get(existingTextElement.containerId)
-      : null;
-    if (existingTextElement?.locked || existingTextContainer?.locked) {
+    if (
+      existingTextElement &&
+      isElementEffectivelyLocked(existingTextElement, elementsMap)
+    ) {
       return;
     }
 
