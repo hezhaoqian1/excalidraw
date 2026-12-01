@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-02 00:08 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 9 `#94` `a5c27f2` LANDED & red-team APPROVED -> advancing to Wave 9 `#95`)**
+> Updated: `2026-12-02 00:54 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 9 `#94` `a5c27f2` + `#95a` `6757582` + `#95b` `393c28c` LANDED & red-team APPROVED -> advancing to Wave 9 `#96`)**
 
 ---
 
@@ -276,8 +276,10 @@
 - **Full Monorepo Regression Sweep (`3978057`, `--minWorkers=1 --maxWorkers=2`)**: **`165/165` test files PASS, `3,105/3,105` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**, `+68` active tests since `ce101ff`); Read-Only Retrospective Audit (`5433775c`) verified **7/7 session commits CLEAN** (**36/36 consecutive commits CLEAN**, `0` render-pipeline touches).
 - **Wave 9 Ranked `[P0]`/`[P1]` Bug Queue (`5433775c`, zero render-pipeline touches, `0` `.snap` diffs)**:
   1. **`#94` `[P0]` (`a5c27f2`, LANDED & Red-Team Round 2 `APPROVE`)**: Hardened `actionFrame.ts` (`hasLockedFrameChild`, `actionSelectAllElementsInFrame`, `actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`, `unwrapFrame`, `wrapInFrame`, `canWrapElementsInFrame`, `getElementsFramedWithSelection` preserving `wrap.test.tsx:637`) and `App.tsx` (MagicFrame `"Convert to code"` canvas button `!viewModeEnabled && !locked`, `onMagicFrameGenerate`, `onMagicframeToolSelect` viewMode/lock/boundText sync). Verified 5 suites **164/164 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs.
-  2. **`#95` `[P0]` (`#91c`, IN PROGRESS)**: Remaining `viewModeEnabled` & locked-element bypasses (`actionCanvas.tsx`, `actionElementLock.ts`, `actionClipboard.tsx` + `App.clipboard.ts` paste & paste-split toast, `actionHistory.tsx`, `actionCropEditor.tsx`, `actionLinearEditor.tsx`, `actionLink.tsx`).
-  3. **`#96` `[P1]`**: `data/index.ts` UI PNG `exportCanvas` & `resaveAsImageWithScene` invisible-element / `embedScene` parity with `#92`.
-  4. **`#97` `[P1]`**: `packages/element/src/cropElement.ts` zero-dimension `NaN`/`Infinity` guard & flipped-crop `adjustCropPosition` parity.
+  2. **`#95a` `[P0]` (`6757582`, LANDED & Red-Team Round 2 `APPROVE`)**: Topic-split Editor & Lock actions (`actionCropEditor.tsx` keeping `viewMode: true`, `actionLinearEditor.tsx`, `actionLink.tsx`, `actionElementLock.ts`) hardened against locked frames (`isElementEffectivelyLocked` / `isElementOrBoundTextLocked`) and `viewModeEnabled`. Independently verified 6 suites **174/174 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs.
+  3. **`#95b` `[P0]` (`393c28c`, LANDED & Red-Team Round 2 `APPROVE`)**: Topic-split Canvas, History & Async Clipboard (`actionCanvas.tsx`, `actionHistory.tsx`, `actionClipboard.tsx` without adding snapshotted keys, `App.clipboard.ts` entry + post-await Mermaid/image/onPaste `viewModeEnabled` + `splitTextIntoLines`/`replaceTextLines` lock/viewMode guards). Independently verified 5 suites **198/198 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs.
+  4. **`#96` `[P1]` (IN PROGRESS)**: `packages/excalidraw/data/index.ts` UI PNG `exportCanvas` & `resaveAsImageWithScene` invisible-element / `embedScene` parity with `#92`.
+  5. **`#97` `[P1]`**: `packages/element/src/cropElement.ts` zero-dimension `NaN`/`Infinity` guard & flipped-crop `adjustCropPosition` parity.
+  6. **`#98` `[P1]` (Scouted during `#95` red-team)**: Direct non-action effective-lock & async-viewMode paths (`Hyperlink.tsx` popup buttons, `App.tsx` direct Enter/double-click crop/linear/elbow/text/container handlers & `insertImages` post-await `viewModeEnabled`).
   - *(Render-Pipeline Perf-3 `staticScene.ts` + `interactiveScene.ts` remains strictly gated on explicit user approval.)*
 - **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
