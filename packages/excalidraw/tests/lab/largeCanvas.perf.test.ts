@@ -1,4 +1,11 @@
-import { DEFAULT_FONT_FAMILY, ROUNDNESS, arrayToMap } from "@excalidraw/common";
+import { vi } from "vitest";
+
+import {
+  DEFAULT_FONT_FAMILY,
+  ROUNDNESS,
+  arrayToMap,
+  toBrandedType,
+} from "@excalidraw/common";
 import {
   ElementsDelta,
   LinearElementEditor,
@@ -44,7 +51,7 @@ import {
   segmentsIntersectAt,
 } from "@excalidraw/math";
 
-import type { Bounds } from "@excalidraw/common";
+import type { Bounds, EditorInterface } from "@excalidraw/common";
 import type { Mutable } from "@excalidraw/common/utility-types";
 import type {
   ElementsMap,
@@ -60,6 +67,7 @@ import type {
   ExcalidrawRectangleElement,
   FillStyle,
   FontFamilyValues,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
   OrderedExcalidrawElement,
@@ -76,9 +84,17 @@ import {
   isSnappingEnabled,
   snapDraggedElements,
 } from "../../snapping";
+import * as RendererHelpers from "../../renderer/helpers";
+import { renderInteractiveScene } from "../../renderer/interactiveScene";
 import { Renderer } from "../../scene/Renderer";
+import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
 
+import type {
+  InteractiveCanvasRenderConfig,
+  RenderableElementsMap,
+  ScrollBars,
+} from "../../scene/types";
 import type {
   Gap,
   GapSnap,
@@ -87,13 +103,14 @@ import type {
   SnapLine,
   Snaps,
 } from "../../snapping";
-
 import type {
   AppClassProperties,
   AppState,
+  Collaborator,
   KeyboardModifiersObject,
   NormalizedZoomValue,
   PointerDownState,
+  SocketId,
 } from "../../types";
 
 const SCENE_SEED = 42;
@@ -4098,6 +4115,844 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}, snapLines(30 ticks)=${lastTotalSnapLines}, coordChecksum=${lastCoordChecksum.toFixed(
         2,
       )}, breakdown={miss:${lastMissCount}, zeroXY:${lastBothZeroHitCount}, zeroX:${lastZeroXNonZeroYCount}, zeroY:${lastNonZeroXZeroYCount}, nonZeroXY:${lastBothNonZeroHitCount}}`,
+    );
+  });
+
+  it("10. Interactive Scene & ScrollBars (5,000 els): 60 frames of solo drag, pan/zoom, multi-group selection & remote selection", () => {
+    const rand = createMulberry32(10010);
+    const VIEWPORT_W = 1440;
+    const VIEWPORT_H = 900;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = VIEWPORT_W;
+    canvas.height = VIEWPORT_H;
+
+    const rawElements: NonDeletedExcalidrawElement[] = [];
+
+    // 1. 10 frames spread across the canvas
+    for (let f = 0; f < 10; f++) {
+      const seed = 100_000 + f;
+      const frame = newFrameElement({
+        x: (f % 5) * 2_000,
+        y: Math.floor(f / 5) * 1_800,
+        width: 900,
+        height: 650,
+        name: `Perf10 Frame ${f}`,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `perf10-frame-${f}`;
+      rawElements.push(frame);
+    }
+
+    // 2. 20 groups of 10 elements each (200 grouped elements)
+    const GROUP_COUNT = 20;
+    const GROUP_SIZE = 10;
+    const groupMemberIds: string[][] = [];
+    for (let g = 0; g < GROUP_COUNT; g++) {
+      const groupId = `perf10-group-${g}` as GroupId;
+      const memberIds: string[] = [];
+      const baseX = 120 + (g % 5) * 480;
+      const baseY = 120 + Math.floor(g / 5) * 400;
+
+      for (let m = 0; m < GROUP_SIZE; m++) {
+        const idx = g * GROUP_SIZE + m;
+        const seed = 110_000 + idx;
+        const id = `perf10-grp-${g}-${m}`;
+        memberIds.push(id);
+        const x = baseX + (m % 5) * 76 + rand() * 14;
+        const y = baseY + Math.floor(m / 5) * 72 + rand() * 14;
+        const w = 52 + rand() * 24;
+        const h = 40 + rand() * 20;
+        const angle = (m % 3 === 0 ? 0.25 : 0) as Radians;
+        const kind = idx % 5;
+
+        if (kind === 0) {
+          const rect = newElement({
+            type: "rectangle",
+            x,
+            y,
+            width: w,
+            height: h,
+            angle,
+            groupIds: [groupId],
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          rect.id = id;
+          rawElements.push(rect);
+        } else if (kind === 1) {
+          const ellipse = newElement({
+            type: "ellipse",
+            x,
+            y,
+            width: w,
+            height: h,
+            angle,
+            groupIds: [groupId],
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+          ellipse.id = id;
+          rawElements.push(ellipse);
+        } else if (kind === 2) {
+          const diamond = newElement({
+            type: "diamond",
+            x,
+            y,
+            width: w,
+            height: h,
+            angle,
+            groupIds: [groupId],
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+          diamond.id = id;
+          rawElements.push(diamond);
+        } else if (kind === 3) {
+          const line = newLinearElement({
+            type: "line",
+            x,
+            y,
+            width: w,
+            height: h,
+            angle: 0 as Radians,
+            points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)],
+            groupIds: [groupId],
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+          line.id = id;
+          rawElements.push(line);
+        } else {
+          const arrow = newArrowElement({
+            type: "arrow",
+            x,
+            y,
+            width: w,
+            height: h,
+            angle: 0 as Radians,
+            points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)],
+            endArrowhead: "arrow",
+            elbowed: false,
+            groupIds: [groupId],
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow.id = id;
+          rawElements.push(arrow);
+        }
+      }
+      groupMemberIds.push(memberIds);
+    }
+
+    // 3. Dedicated solo-selected rectangle (inside initial viewport) & extremal rectangle
+    const soloRect = newElement({
+      type: "rectangle",
+      x: 320,
+      y: 260,
+      width: 140,
+      height: 90,
+      seed: 120_000,
+      version: 1,
+      versionNonce: 120_000,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    soloRect.id = "perf10-solo";
+    rawElements.push(soloRect);
+
+    const extremalRect = newElement({
+      type: "rectangle",
+      x: 13_500,
+      y: 9_800,
+      width: 200,
+      height: 150,
+      seed: 120_001,
+      version: 1,
+      versionNonce: 120_001,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    extremalRect.id = "perf10-extremal";
+    rawElements.push(extremalRect);
+
+    // 4. 200 bound-text pairs (150 rect + bound text, 50 arrow + bound text = 400 elements)
+    for (let i = 0; i < 150; i++) {
+      const seed = 130_000 + i;
+      const rectId = `perf10-bt-rect-${i}`;
+      const textId = `perf10-bt-text-${i}`;
+      const x = -2_000 + rand() * 12_000;
+      const y = -1_500 + rand() * 8_500;
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width: 140,
+        height: 70,
+        boundElements: [{ id: textId, type: "text" }],
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = rectId;
+
+      const label = newTextElement({
+        x: x + 12,
+        y: y + 18,
+        text: WORDS[i % WORDS.length],
+        originalText: WORDS[i % WORDS.length],
+        containerId: rectId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: seed + 1_000,
+        version: 1,
+        versionNonce: seed + 1_000,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      label.id = textId;
+      label.width = 64;
+      label.height = 20;
+
+      rawElements.push(rect, label);
+    }
+
+    for (let i = 0; i < 50; i++) {
+      const seed = 140_000 + i;
+      const arrowId = `perf10-bt-arrow-${i}`;
+      const textId = `perf10-bt-arrow-text-${i}`;
+      const x = -2_000 + rand() * 11_500;
+      const y = -1_500 + rand() * 8_000;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x,
+        y,
+        width: 180,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 40)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: textId, type: "text" }],
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = arrowId;
+
+      const label = newTextElement({
+        x: x + 60,
+        y: y + 10,
+        text: WORDS[i % WORDS.length],
+        originalText: WORDS[i % WORDS.length],
+        containerId: arrowId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: seed + 1_000,
+        version: 1,
+        versionNonce: seed + 1_000,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      label.id = textId;
+      label.width = 58;
+      label.height = 20;
+
+      rawElements.push(arrow, label);
+    }
+
+    // 5. Remaining 4,388 mixed ungrouped elements (total = 10 + 200 + 2 + 400 + 4,388 = 5,000)
+    const remoteVisiblePositions: readonly [number, number][] = [
+      [120, 120],
+      [560, 160],
+      [880, 320],
+      [1_080, 480],
+    ];
+    for (let i = 0; i < 4_388; i++) {
+      const seed = 150_000 + i;
+      const id = `perf10-el-${i}`;
+      if (i < remoteVisiblePositions.length) {
+        const [rx, ry] = remoteVisiblePositions[i];
+        const rect = newElement({
+          type: "rectangle",
+          x: rx,
+          y: ry,
+          width: 110,
+          height: 75,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = id;
+        rawElements.push(rect);
+        continue;
+      }
+
+      const x = -2_500 + rand() * 13_000;
+      const y = -1_800 + rand() * 9_000;
+      const w = 40 + rand() * 160;
+      const h = 30 + rand() * 130;
+      const kind = i % 6;
+
+      if (kind === 0) {
+        const rect = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: (i % 12 === 0 ? (rand() - 0.5) * 0.8 : 0) as Radians,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = id;
+        rawElements.push(rect);
+      } else if (kind === 1) {
+        const ellipse = newElement({
+          type: "ellipse",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: (i % 18 === 1 ? (rand() - 0.5) * 0.8 : 0) as Radians,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ellipse.id = id;
+        rawElements.push(ellipse);
+      } else if (kind === 2) {
+        const diamond = newElement({
+          type: "diamond",
+          x,
+          y,
+          width: w,
+          height: h,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+        diamond.id = id;
+        rawElements.push(diamond);
+      } else if (kind === 3) {
+        const line = newLinearElement({
+          type: "line",
+          x,
+          y,
+          width: w,
+          height: h,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)],
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        line.id = id;
+        rawElements.push(line);
+      } else if (kind === 4) {
+        const arrow = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: w,
+          height: h,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(w * 0.5, h * 0.3),
+            pointFrom<LocalPoint>(w, h),
+          ],
+          endArrowhead: "arrow",
+          elbowed: false,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = id;
+        rawElements.push(arrow);
+      } else {
+        const freedraw = newFreeDrawElement({
+          type: "freedraw",
+          x,
+          y,
+          width: w,
+          height: h,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(w * 0.4, h * 0.7),
+            pointFrom<LocalPoint>(w, h),
+          ],
+          pressures: [],
+          simulatePressure: true,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        freedraw.id = id;
+        rawElements.push(freedraw);
+      }
+    }
+
+    const scene = new Scene(rawElements, { skipValidation: true });
+    expect(scene.getNonDeletedElements()).toHaveLength(5_000);
+
+    const allElementsMap = scene.getNonDeletedElementsMap();
+    const elementsMap = toBrandedType<RenderableElementsMap>(allElementsMap);
+    const renderer = new Renderer(scene);
+    const { visibleElements } = renderer.getRenderableElements({
+      zoom: { value: 1 as NormalizedZoomValue },
+      offsetLeft: 0,
+      offsetTop: 0,
+      scrollX: 0,
+      scrollY: 0,
+      width: VIEWPORT_W,
+      height: VIEWPORT_H,
+      editingTextElement: null,
+      newElement: null,
+      selectedElements: [],
+      selectedElementsAreBeingDragged: false,
+      frameToHighlight: null,
+    });
+
+    const desktopEditorInterface: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: {
+        isMobileDevice: false,
+        platform: "other",
+      },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+
+    const liveSolo = allElementsMap.get(soloRect.id)! as Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >;
+    const soloBaseX = liveSolo.x;
+    const soloBaseY = liveSolo.y;
+    let mutationNonce = 500_000;
+
+    // --- 10a: Interactive Scene Solo Selection Render (5k els, 60 frames, 1 selected) ---
+    const soloAppState = createFullAppState({
+      width: VIEWPORT_W,
+      height: VIEWPORT_H,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+      selectedElementIds: { [liveSolo.id]: true },
+      selectedGroupIds: {},
+      editingGroupId: null,
+      selectedLinearElement: null,
+    });
+    const soloApp = createSnappingApp(soloAppState, scene);
+    const soloSelectedElements: readonly NonDeletedExcalidrawElement[] = [
+      liveSolo,
+    ];
+    const soloRenderConfig: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: new Map(),
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+
+    let last10aCallbacks = 0;
+    const bench10a = measureBenchmark(
+      "10a. Interactive Scene Solo Selection Render (5k els, 60 frames, 1 selected)",
+      1,
+      5,
+      () => {
+        let callbacks = 0;
+        const onRenderCallback = () => {
+          callbacks++;
+        };
+        for (let f = 0; f < 60; f++) {
+          liveSolo.x = soloBaseX + f * 3;
+          liveSolo.y = soloBaseY + (f % 10) * 2;
+          liveSolo.version += 1;
+          liveSolo.versionNonce = ++mutationNonce;
+
+          renderInteractiveScene({
+            app: soloApp,
+            canvas,
+            elementsMap,
+            visibleElements,
+            selectedElements: soloSelectedElements,
+            allElementsMap,
+            scale: 1,
+            appState: soloAppState,
+            renderConfig: soloRenderConfig,
+            editorInterface: desktopEditorInterface,
+            callback: onRenderCallback,
+            deltaTime: 16,
+          });
+        }
+        liveSolo.x = soloBaseX;
+        liveSolo.y = soloBaseY;
+        liveSolo.version += 1;
+        liveSolo.versionNonce = ++mutationNonce;
+        last10aCallbacks = callbacks;
+      },
+    );
+
+    // --- 10b: Interactive Scene Multi-Group + Remote Selection (5k els, 30 frames) ---
+    const selectedGroupIds10b: Record<GroupId, boolean> = {};
+    const selectedElementIds10b: Record<string, true> = {};
+    const selectedElements10b: NonDeletedExcalidrawElement[] = [];
+    for (let g = 0; g < 10; g++) {
+      const groupId = `perf10-group-${g}` as GroupId;
+      selectedGroupIds10b[groupId] = true;
+      for (const id of groupMemberIds[g]) {
+        selectedElementIds10b[id] = true;
+        selectedElements10b.push(allElementsMap.get(id)!);
+      }
+    }
+    const editingGroupId10b = "perf10-group-10" as GroupId;
+    const editingGroupSelectedId = groupMemberIds[10][0];
+    selectedElementIds10b[editingGroupSelectedId] = true;
+    selectedElements10b.push(allElementsMap.get(editingGroupSelectedId)!);
+
+    const socketA = toBrandedType<SocketId>("perf10-client-a");
+    const socketB = toBrandedType<SocketId>("perf10-client-b");
+    const collaborators10b = new Map<SocketId, Collaborator>([
+      [socketA, { id: "perf10-user-a", username: "Alice" }],
+      [socketB, { id: "perf10-user-b", username: "Bob" }],
+    ]);
+    const remoteSelectedElementIds10b = new Map<
+      ExcalidrawElement["id"],
+      SocketId[]
+    >([
+      ["perf10-el-0", [socketA]],
+      ["perf10-el-1", [socketA]],
+      ["perf10-el-2", [socketB]],
+      ["perf10-el-3", [socketA, socketB]],
+    ]);
+    const multiGroupRenderConfig: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: remoteSelectedElementIds10b,
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+    const multiGroupFrameStates: AppState[] = Array.from(
+      { length: 30 },
+      (_, f) =>
+        createFullAppState({
+          width: VIEWPORT_W,
+          height: VIEWPORT_H,
+          scrollX: -f * 4,
+          scrollY: -f * 2,
+          zoom: { value: 1 as NormalizedZoomValue },
+          selectedElementIds: selectedElementIds10b,
+          selectedGroupIds: selectedGroupIds10b,
+          editingGroupId: editingGroupId10b,
+          collaborators: collaborators10b,
+          selectedLinearElement: null,
+        }),
+    );
+    const multiGroupApp = createSnappingApp(multiGroupFrameStates[0], scene);
+
+    let last10bCallbacks = 0;
+    const bench10b = measureBenchmark(
+      "10b. Interactive Scene Multi-Group + Remote Selection (5k els, 30 frames, 10 selected groups + 2 remote clients)",
+      1,
+      5,
+      () => {
+        let callbacks = 0;
+        const onRenderCallback = () => {
+          callbacks++;
+        };
+        for (let f = 0; f < 30; f++) {
+          renderInteractiveScene({
+            app: multiGroupApp,
+            canvas,
+            elementsMap,
+            visibleElements,
+            selectedElements: selectedElements10b,
+            allElementsMap,
+            scale: 1,
+            appState: multiGroupFrameStates[f],
+            renderConfig: multiGroupRenderConfig,
+            editorInterface: desktopEditorInterface,
+            callback: onRenderCallback,
+            deltaTime: 16,
+          });
+        }
+        last10bCallbacks = callbacks;
+      },
+    );
+
+    // Deterministic single-frame geometric verification outside timed loops
+    let borderCount10a = 0;
+    let checksum10a = 0;
+    let borderCount10b = 0;
+    let checksum10b = 0;
+    {
+      const origStrokeRect = RendererHelpers.strokeRectWithRotation_simple;
+      let activeCount = 0;
+      let activeChecksum = 0;
+      const strokeSpy = vi
+        .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+        .mockImplementation(
+          (
+            context,
+            x,
+            y,
+            width,
+            height,
+            cx,
+            cy,
+            angle,
+            fill = false,
+            radius = 0,
+          ) => {
+            if (!fill) {
+              activeCount++;
+              activeChecksum += Math.abs(x) + Math.abs(y) + width + height;
+            }
+            origStrokeRect(
+              context,
+              x,
+              y,
+              width,
+              height,
+              cx,
+              cy,
+              angle,
+              fill,
+              radius,
+            );
+          },
+        );
+      try {
+        renderInteractiveScene({
+          app: soloApp,
+          canvas,
+          elementsMap,
+          visibleElements,
+          selectedElements: soloSelectedElements,
+          allElementsMap,
+          scale: 1,
+          appState: soloAppState,
+          renderConfig: soloRenderConfig,
+          editorInterface: desktopEditorInterface,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        borderCount10a = activeCount;
+        checksum10a = activeChecksum;
+
+        activeCount = 0;
+        activeChecksum = 0;
+        renderInteractiveScene({
+          app: multiGroupApp,
+          canvas,
+          elementsMap,
+          visibleElements,
+          selectedElements: selectedElements10b,
+          allElementsMap,
+          scale: 1,
+          appState: multiGroupFrameStates[0],
+          renderConfig: multiGroupRenderConfig,
+          editorInterface: desktopEditorInterface,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        borderCount10b = activeCount;
+        checksum10b = activeChecksum;
+      } finally {
+        strokeSpy.mockRestore();
+      }
+    }
+
+    // --- 10c: ScrollBars Scene Bounds (5k els, 60 frames: 40 pan/zoom + 20 drags incl. extremal shrink) ---
+    const liveExtremal = allElementsMap.get(extremalRect.id)! as Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >;
+    const extBaseX = liveExtremal.x;
+    const extBaseY = liveExtremal.y;
+
+    const panZoomStates: AppState[] = Array.from({ length: 40 }, (_, f) =>
+      createFullAppState({
+        width: VIEWPORT_W,
+        height: VIEWPORT_H,
+        scrollX: -1_500 + f * 95,
+        scrollY: -1_000 + (f % 10) * 140,
+        zoom: { value: (0.5 + (f % 8) * 0.25) as NormalizedZoomValue },
+      }),
+    );
+    const dragViewportState = createFullAppState({
+      width: VIEWPORT_W,
+      height: VIEWPORT_H,
+      scrollX: -200,
+      scrollY: -150,
+      zoom: { value: 1 as NormalizedZoomValue },
+    });
+
+    const accumulateBar = (bar: ScrollBars["horizontal"]): number =>
+      bar ? bar.x + bar.y + bar.width + bar.height + bar.deltaMultiplier : 0;
+
+    let last10cChecksum = 0;
+    let last10cHCount = 0;
+    let last10cVCount = 0;
+    let lastExpandedHWidth = 0;
+    let lastShrunkHWidth = 0;
+
+    const bench10c = measureBenchmark(
+      "10c. ScrollBars Scene Bounds (5k els, 60 frames: 40 pan/zoom + 20 single-element drags incl. extremal shrink)",
+      1,
+      5,
+      () => {
+        if (liveSolo.x !== soloBaseX || liveSolo.y !== soloBaseY) {
+          liveSolo.x = soloBaseX;
+          liveSolo.y = soloBaseY;
+          liveSolo.version += 1;
+          liveSolo.versionNonce = ++mutationNonce;
+        }
+        if (liveExtremal.x !== extBaseX || liveExtremal.y !== extBaseY) {
+          liveExtremal.x = extBaseX;
+          liveExtremal.y = extBaseY;
+          liveExtremal.version += 1;
+          liveExtremal.versionNonce = ++mutationNonce;
+        }
+
+        let checksum = 0;
+        let hCount = 0;
+        let vCount = 0;
+        let expandedHWidth = 0;
+        let shrunkHWidth = 0;
+
+        for (let f = 0; f < 40; f++) {
+          const sb = getScrollBars(
+            elementsMap,
+            VIEWPORT_W,
+            VIEWPORT_H,
+            panZoomStates[f],
+          );
+          if (sb.horizontal) {
+            hCount++;
+            checksum += accumulateBar(sb.horizontal);
+          }
+          if (sb.vertical) {
+            vCount++;
+            checksum += accumulateBar(sb.vertical);
+          }
+        }
+
+        for (let d = 0; d < 20; d++) {
+          if (d < 5) {
+            // Interior element drag (scene bounds unchanged)
+            liveSolo.x = soloBaseX + (d + 1) * 15;
+            liveSolo.y = soloBaseY + (d + 1) * 10;
+            liveSolo.version += 1;
+            liveSolo.versionNonce = ++mutationNonce;
+          } else if (d < 12) {
+            // Outward expansion of extremal element
+            const step = d - 4;
+            liveExtremal.x = extBaseX + step * 140;
+            liveExtremal.y = extBaseY + step * 110;
+            liveExtremal.version += 1;
+            liveExtremal.versionNonce = ++mutationNonce;
+          } else {
+            // Inward shrink of extremal element strictly inside remaining 4,999 elements
+            const step = d - 11;
+            liveExtremal.x = extBaseX + 980 - step * 1_100;
+            liveExtremal.y = extBaseY + 770 - step * 750;
+            liveExtremal.version += 1;
+            liveExtremal.versionNonce = ++mutationNonce;
+          }
+
+          const sb = getScrollBars(
+            elementsMap,
+            VIEWPORT_W,
+            VIEWPORT_H,
+            dragViewportState,
+          );
+          if (sb.horizontal) {
+            hCount++;
+            checksum += accumulateBar(sb.horizontal);
+            if (d === 11) {
+              expandedHWidth = sb.horizontal.width;
+            } else if (d === 19) {
+              shrunkHWidth = sb.horizontal.width;
+            }
+          }
+          if (sb.vertical) {
+            vCount++;
+            checksum += accumulateBar(sb.vertical);
+          }
+        }
+
+        last10cChecksum = checksum;
+        last10cHCount = hCount;
+        last10cVCount = vCount;
+        lastExpandedHWidth = expandedHWidth;
+        lastShrunkHWidth = shrunkHWidth;
+      },
+    );
+
+    // Restore mutated elements cleanly
+    liveSolo.x = soloBaseX;
+    liveSolo.y = soloBaseY;
+    liveSolo.version += 1;
+    liveSolo.versionNonce = ++mutationNonce;
+    liveExtremal.x = extBaseX;
+    liveExtremal.y = extBaseY;
+    liveExtremal.version += 1;
+    liveExtremal.versionNonce = ++mutationNonce;
+
+    expect(bench10a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench10b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench10c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(last10aCallbacks).toBe(60);
+    expect(last10bCallbacks).toBe(30);
+    expect(borderCount10a).toBe(1);
+    expect(borderCount10b).toBe(18);
+    expect(Number.isFinite(checksum10a)).toBe(true);
+    expect(checksum10a).toBeGreaterThan(0);
+    expect(Number.isFinite(checksum10b)).toBe(true);
+    expect(checksum10b).toBeGreaterThan(0);
+    expect(last10cHCount).toBe(60);
+    expect(last10cVCount).toBe(60);
+    expect(Number.isFinite(last10cChecksum)).toBe(true);
+    expect(last10cChecksum).not.toBe(0);
+    expect(lastShrunkHWidth).toBeGreaterThan(lastExpandedHWidth);
+
+    console.info(
+      `[BENCH-DETAIL] Interactive Scene & ScrollBars (5k els, visible=${
+        visibleElements.length
+      }): 10a(borders=${borderCount10a}, checksum=${checksum10a.toFixed(
+        2,
+      )}), 10b(borders=${borderCount10b}, checksum=${checksum10b.toFixed(
+        2,
+      )}), 10c(hNonNull=${last10cHCount}, vNonNull=${last10cVCount}, expandedHWidth=${lastExpandedHWidth.toFixed(
+        4,
+      )}, shrunkHWidth=${lastShrunkHWidth.toFixed(
+        4,
+      )}, checksum=${last10cChecksum.toFixed(4)})`,
     );
   });
 });
