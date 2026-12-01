@@ -2479,7 +2479,10 @@ class App extends React.Component<AppProps, AppState> {
     _cache: new Map(),
   };
 
+  private isComposingFrameName = false;
+
   private resetEditingFrame = (frame: ExcalidrawFrameLikeElement | null) => {
+    this.isComposingFrameName = false;
     if (!this.state.editingFrame) {
       return;
     }
@@ -2577,9 +2580,33 @@ class App extends React.Component<AppProps, AppState> {
                 name: e.target.value,
               });
             }}
-            onFocus={(e) => e.target.select()}
+            onFocus={(e) => {
+              this.isComposingFrameName = false;
+              e.target.select();
+            }}
+            onCompositionStart={() => {
+              this.isComposingFrameName = true;
+            }}
+            onCompositionEnd={() => {
+              this.isComposingFrameName = false;
+            }}
             onBlur={() => this.resetEditingFrame(f)}
             onKeyDown={(event) => {
+              if (
+                this.isComposingFrameName ||
+                event.nativeEvent.isComposing ||
+                event.keyCode === 229
+              ) {
+                if (
+                  event[KEYS.CTRL_OR_CMD] &&
+                  (event.key?.toLowerCase() === KEYS.S ||
+                    event.code === CODES.S)
+                ) {
+                  event.preventDefault();
+                }
+                event.stopPropagation();
+                return;
+              }
               // for some inexplicable reason, `onBlur` triggered on ESC
               // does not reset `state.editingFrame` despite being called,
               // and we need to reset it here as well
@@ -5070,6 +5097,7 @@ class App extends React.Component<AppProps, AppState> {
           !isFrameLikeElement(sceneElement) ||
           sceneElement.locked
         ) {
+          this.isComposingFrameName = false;
           this.setState({ editingFrame: null });
         }
       }
@@ -6233,6 +6261,20 @@ class App extends React.Component<AppProps, AppState> {
   private onKeyDown = withBatchedUpdates(
     (event: React.KeyboardEvent | KeyboardEvent) => {
       if (!this.isInteractionEnabled()) {
+        return;
+      }
+
+      const isComposing =
+        ("nativeEvent" in event
+          ? event.nativeEvent.isComposing
+          : event.isComposing) || event.keyCode === 229;
+      if (isComposing) {
+        if (
+          event[KEYS.CTRL_OR_CMD] &&
+          (event.key?.toLowerCase() === KEYS.S || event.code === CODES.S)
+        ) {
+          event.preventDefault();
+        }
         return;
       }
 

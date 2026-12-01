@@ -4199,4 +4199,295 @@ describe("textWysiwyg", () => {
       expect(arrowBoundTextAfter.x).toBeCloseTo(labelXBefore + 100, 1);
     });
   });
+
+  describe("IME composition safety (#88)", () => {
+    beforeEach(async () => {
+      await render(<Excalidraw />);
+    });
+
+    it("ignores Escape, save shortcuts, Ctrl+Enter, and Tab while composing in TextWysiwyg without submitting or blurring (#88)", async () => {
+      mouse.doubleClickAt(200, 200);
+      const editor = await getTextEditor();
+      const executeActionSpy = vi.spyOn(h.app.actionManager, "executeAction");
+
+      fireEvent.compositionStart(editor);
+      updateTextEditor(editor, "niha");
+
+      // 1. Escape during IME composition (both isComposing: true and keyCode: 229,
+      //    and plain Escape while compositionstart is active) must NOT submit or prevent IME default
+      const KeyEvent = h.app.ownerWindow.KeyboardEvent;
+      const escComposing = new KeyEvent("keydown", {
+        key: KEYS.ESCAPE,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(escComposing, "isComposing", { value: true });
+      act(() => {
+        editor.dispatchEvent(escComposing);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.isConnected).toBe(true);
+      expect(escComposing.defaultPrevented).toBe(false);
+
+      const escDuringActiveSession = new KeyEvent("keydown", {
+        key: KEYS.ESCAPE,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        editor.dispatchEvent(escDuringActiveSession);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.isConnected).toBe(true);
+      expect(escDuringActiveSession.defaultPrevented).toBe(false);
+
+      // 2. Ctrl/Cmd+S and Ctrl/Cmd+Shift+S during IME composition must NOT submit or fire save,
+      //    while calling preventDefault() so the browser's native Save dialog won't steal focus
+      const saveEvent = new KeyEvent("keydown", {
+        key: "s",
+        [KEYS.CTRL_OR_CMD]: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(saveEvent, "isComposing", { value: true });
+      act(() => {
+        editor.dispatchEvent(saveEvent);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.isConnected).toBe(true);
+      expect(saveEvent.defaultPrevented).toBe(true);
+
+      const saveAsEvent = new KeyEvent("keydown", {
+        key: "s",
+        [KEYS.CTRL_OR_CMD]: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(saveAsEvent, "keyCode", { value: 229 });
+      act(() => {
+        editor.dispatchEvent(saveAsEvent);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.isConnected).toBe(true);
+      expect(saveAsEvent.defaultPrevented).toBe(true);
+
+      // Windows/Linux CJK IME sends key: "Process", code: "KeyS", keyCode: 229 on Ctrl+S
+      const saveProcessEvent = new KeyEvent("keydown", {
+        key: "Process",
+        code: "KeyS",
+        [KEYS.CTRL_OR_CMD]: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(saveProcessEvent, "isComposing", { value: true });
+      Object.defineProperty(saveProcessEvent, "keyCode", { value: 229 });
+      act(() => {
+        editor.dispatchEvent(saveProcessEvent);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.isConnected).toBe(true);
+      expect(saveProcessEvent.defaultPrevented).toBe(true);
+      expect(executeActionSpy).not.toHaveBeenCalled();
+
+      // 3. Ctrl/Cmd+Enter and Tab (keyCode 229) during composition must NOT submit, indent, or preventDefault
+      const ctrlEnterEvent = new KeyEvent("keydown", {
+        key: KEYS.ENTER,
+        [KEYS.CTRL_OR_CMD]: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ctrlEnterEvent, "isComposing", { value: true });
+      act(() => {
+        editor.dispatchEvent(ctrlEnterEvent);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(ctrlEnterEvent.defaultPrevented).toBe(false);
+
+      const tabEvent = new KeyEvent("keydown", {
+        key: KEYS.TAB,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(tabEvent, "keyCode", { value: 229 });
+      act(() => {
+        editor.dispatchEvent(tabEvent);
+      });
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(tabEvent.defaultPrevented).toBe(false);
+      expect(editor.value).toBe("niha");
+
+      // 4. After compositionEnd, Escape submits cleanly and commits final CJK text
+      editor.value = "你好";
+      fireEvent.compositionEnd(editor);
+      expect(h.state.editingTextElement).not.toBeNull();
+
+      Keyboard.exitTextEditor(editor);
+      expect(h.state.editingTextElement).toBeNull();
+      const committed = h.elements.find(
+        (el) => isTextElement(el) && !el.isDeleted,
+      ) as ExcalidrawTextElement;
+      expect(committed.text).toBe("你好");
+
+      executeActionSpy.mockRestore();
+    });
+
+    it("defers value normalization and ignores external followsScene overwrites until compositionEnd (#88)", async () => {
+      mouse.doubleClickAt(200, 200);
+      const initialEditor = await getTextEditor();
+      updateTextEditor(initialEditor, "hello");
+      Keyboard.exitTextEditor(initialEditor);
+
+      const existing = h.elements.find(
+        (el) => isTextElement(el) && !el.isDeleted,
+      ) as ExcalidrawTextElement;
+      expect(existing).toBeDefined();
+
+      // Re-open the existing text element (followsScene starts true)
+      mouse.doubleClickAt(existing.x + 5, existing.y + 5);
+      const editor = await getTextEditor();
+
+      fireEvent.compositionStart(editor);
+
+      // External scene mutation during active IME composition must not overwrite textarea draft
+      act(() => {
+        const liveExisting = h.scene.getNonDeletedElement(
+          existing.id,
+        ) as ExcalidrawTextElement;
+        h.app.scene.mutateElement(liveExisting, {
+          text: "remote",
+          originalText: "remote",
+        });
+      });
+      expect(editor.value).toBe("hello");
+
+      // Input containing a tab during composition must not rewrite editor.value mid-composition
+      fireEvent.input(editor, { target: { value: "ni\thao" } });
+      expect(editor.value).toBe("ni\thao");
+
+      // Once composition ends, normalization runs and updates the element
+      fireEvent.compositionEnd(editor);
+      expect(editor.value).toBe("ni        hao");
+
+      // Window blur while activeElement stays on editor (Alt-Tab) must NOT lock isComposing=true
+      fireEvent.compositionStart(editor);
+      fireEvent.input(editor, { target: { value: "alt\ttab" } });
+      expect(editor.value).toBe("alt\ttab");
+      editor.focus();
+      expect(h.app.ownerDocument.activeElement).toBe(editor);
+      fireEvent.blur(editor);
+      expect(h.state.editingTextElement).not.toBeNull();
+      expect(editor.value).toBe("alt        tab");
+
+      // compositioncancel must also clear isComposing so normal shortcuts are not locked out
+      fireEvent.compositionStart(editor);
+      fireEvent.input(editor, { target: { value: "ok\tdone" } });
+      act(() => {
+        editor.dispatchEvent(
+          new h.app.ownerWindow.Event("compositioncancel", { bubbles: true }),
+        );
+      });
+      expect(editor.value).toBe("ok        done");
+      fireEvent.keyDown(editor, { key: KEYS.TAB });
+      expect(editor.value).toBe("    ok        done");
+
+      // Direct focus-loss blur while still composing commits normalized text (P2)
+      fireEvent.compositionStart(editor);
+      fireEvent.input(editor, { target: { value: "blur\tsubmit" } });
+      expect(editor.value).toBe("blur\tsubmit");
+      act(() => {
+        editor.blur();
+      });
+      expect(h.state.editingTextElement).toBeNull();
+      expect(
+        (h.scene.getNonDeletedElement(existing.id) as ExcalidrawTextElement)
+          .originalText,
+      ).toBe("blur        submit");
+    });
+
+    it("keeps Frame rename input open and focused on Enter, Escape, and Ctrl+S during IME composition (#88)", async () => {
+      const frame = API.createElement({
+        type: "frame",
+        id: "s88-ime-frame",
+        x: 50,
+        y: 50,
+        width: 400,
+        height: 300,
+      });
+      API.setElements([frame]);
+      API.updateScene({ appState: { width: 1000, height: 1000 } });
+      API.updateElement(frame, { name: "Frame 1" });
+
+      const frameNameEl = h.app.ownerDocument.querySelector(
+        ".frame-name",
+      ) as HTMLElement;
+      expect(frameNameEl).not.toBeNull();
+      fireEvent.doubleClick(frameNameEl);
+      expect(h.state.editingFrame).toBe(frame.id);
+
+      const input = frameNameEl.querySelector("input") as HTMLInputElement;
+      expect(input).not.toBeNull();
+      const executeActionSpy = vi.spyOn(h.app.actionManager, "executeAction");
+      const KeyEvent = h.app.ownerWindow.KeyboardEvent;
+
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "kuangjia" } });
+
+      // Enter & Escape while composing must NOT blur or close editingFrame
+      const enterComposing = new KeyEvent("keydown", {
+        key: KEYS.ENTER,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(enterComposing, "isComposing", { value: true });
+      act(() => {
+        input.dispatchEvent(enterComposing);
+      });
+      expect(h.state.editingFrame).toBe(frame.id);
+      expect(input.isConnected).toBe(true);
+      expect(enterComposing.defaultPrevented).toBe(false);
+
+      const escComposing = new KeyEvent("keydown", {
+        key: KEYS.ESCAPE,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(escComposing, "keyCode", { value: 229 });
+      act(() => {
+        input.dispatchEvent(escComposing);
+      });
+      expect(h.state.editingFrame).toBe(frame.id);
+      expect(input.isConnected).toBe(true);
+
+      // Ctrl/Cmd+S while composing (including Windows IME key: "Process", code: "KeyS")
+      // must preventDefault without closing or firing save
+      const saveEvent = new KeyEvent("keydown", {
+        key: "Process",
+        code: "KeyS",
+        [KEYS.CTRL_OR_CMD]: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(saveEvent, "isComposing", { value: true });
+      Object.defineProperty(saveEvent, "keyCode", { value: 229 });
+      act(() => {
+        input.dispatchEvent(saveEvent);
+      });
+      expect(h.state.editingFrame).toBe(frame.id);
+      expect(saveEvent.defaultPrevented).toBe(true);
+      expect(executeActionSpy).not.toHaveBeenCalled();
+
+      // After compositionEnd, Enter commits the Chinese frame name cleanly
+      fireEvent.compositionEnd(input);
+      fireEvent.change(input, { target: { value: "架构图" } });
+      fireEvent.keyDown(input, { key: KEYS.ENTER });
+      expect(h.state.editingFrame).toBeNull();
+      const updatedFrame = h.scene.getNonDeletedElement(frame.id);
+      expect(
+        updatedFrame && "name" in updatedFrame ? updatedFrame.name : null,
+      ).toBe("架构图");
+
+      executeActionSpy.mockRestore();
+    });
+  });
 });

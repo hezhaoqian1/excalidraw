@@ -858,6 +858,43 @@ export const textWysiwyg = ({
       };
     })();
 
+  let isComposing = false;
+
+  const syncEditableValue = (composing: boolean) => {
+    followsScene = false;
+    if (!composing) {
+      const normalized = normalizeText(editable.value);
+      if (editable.value !== normalized) {
+        const selectionStart = editable.selectionStart;
+        editable.value = normalized;
+        // put the cursor at some position close to where it was before
+        // normalization (otherwise it'll end up at the end of the text)
+        editable.selectionStart = selectionStart;
+        editable.selectionEnd = selectionStart;
+      }
+    }
+    onChange?.(editable.value);
+    // once the update, and any scroll it made (see
+    // AppText.handleTextWysiwyg), is in the app's state
+    queueMicrotask(followCaretFromUnderPanels);
+  };
+
+  const onCompositionStart = () => {
+    isComposing = true;
+    followsScene = false;
+  };
+
+  const onCompositionEnd = () => {
+    isComposing = false;
+    if (onChange) {
+      syncEditableValue(false);
+    }
+  };
+
+  editable.addEventListener("compositionstart", onCompositionStart);
+  editable.addEventListener("compositionend", onCompositionEnd);
+  editable.addEventListener("compositioncancel", onCompositionEnd);
+
   if (onChange) {
     editable.onpaste = async (event) => {
       // we need to synchronously get the MIME types so we can preventDefault()
@@ -957,25 +994,24 @@ export const textWysiwyg = ({
       }
     };
 
-    editable.oninput = () => {
-      followsScene = false;
-      const normalized = normalizeText(editable.value);
-      if (editable.value !== normalized) {
-        const selectionStart = editable.selectionStart;
-        editable.value = normalized;
-        // put the cursor at some position close to where it was before
-        // normalization (otherwise it'll end up at the end of the text)
-        editable.selectionStart = selectionStart;
-        editable.selectionEnd = selectionStart;
-      }
-      onChange(editable.value);
-      // once the update, and any scroll it made (see
-      // AppText.handleTextWysiwyg), is in the app's state
-      queueMicrotask(followCaretFromUnderPanels);
+    editable.oninput = (event) => {
+      syncEditableValue(
+        isComposing || Boolean((event as InputEvent).isComposing),
+      );
     };
   }
 
   editable.onkeydown = (event) => {
+    if (isComposing || event.isComposing || event.keyCode === 229) {
+      if (
+        event[KEYS.CTRL_OR_CMD] &&
+        (event.key?.toLowerCase() === KEYS.S || event.code === CODES.S)
+      ) {
+        event.preventDefault();
+      }
+      event.stopPropagation();
+      return;
+    }
     if (!event.shiftKey && actionZoomIn.keyTest(event)) {
       event.preventDefault();
       app.actionManager.executeAction(
@@ -1030,9 +1066,6 @@ export const textWysiwyg = ({
       app.actionManager.executeAction(actionSaveFileToDisk, "keyboard");
     } else if (event.key === KEYS.ENTER && event[KEYS.CTRL_OR_CMD]) {
       event.preventDefault();
-      if (event.isComposing || event.keyCode === 229) {
-        return;
-      }
       submittedViaKeyboard = true;
       handleSubmit();
     } else if (
@@ -1042,9 +1075,7 @@ export const textWysiwyg = ({
           event.code === CODES.BRACKET_RIGHT))
     ) {
       event.preventDefault();
-      if (event.isComposing) {
-        return;
-      } else if (event.shiftKey || event.code === CODES.BRACKET_LEFT) {
+      if (event.shiftKey || event.code === CODES.BRACKET_LEFT) {
         outdent();
       } else {
         indent();
@@ -1188,8 +1219,10 @@ export const textWysiwyg = ({
           )
         : null;
 
+    const normalizedText = normalizeText(editable.value);
+
     if (updateElement && container) {
-      if (editable.value.trim()) {
+      if (normalizedText.trim()) {
         const boundTextElementId = getBoundTextElementId(container);
         if (!boundTextElementId || boundTextElementId !== element.id) {
           app.scene.mutateElement(container, {
@@ -1223,7 +1256,7 @@ export const textWysiwyg = ({
 
     onSubmit({
       viaKeyboard: submittedViaKeyboard,
-      nextOriginalText: editable.value,
+      nextOriginalText: normalizedText,
     });
   };
 
@@ -1235,6 +1268,12 @@ export const textWysiwyg = ({
     if (ownerDocument.activeElement !== editable) {
       handleSubmit();
       return;
+    }
+    if (isComposing) {
+      isComposing = false;
+      if (onChange) {
+        syncEditableValue(false);
+      }
     }
     // nobody is typing while the window is away
     followsScene = true;
@@ -1255,9 +1294,13 @@ export const textWysiwyg = ({
     // cursor given to it for around the editor: see the pointermove below)
     app.cursor.reset();
     // remove events to ensure they don't late-fire
+    isComposing = false;
     editable.onblur = null;
     editable.oninput = null;
     editable.onkeydown = null;
+    editable.removeEventListener("compositionstart", onCompositionStart);
+    editable.removeEventListener("compositionend", onCompositionEnd);
+    editable.removeEventListener("compositioncancel", onCompositionEnd);
 
     if (observer) {
       observer.disconnect();
@@ -1464,7 +1507,7 @@ export const textWysiwyg = ({
     // from outside (another tab's sync, a collaborator's edit, a host's
     // update) is taken. Setting the value fires no input event: nothing is
     // written back.
-    if (followsScene && isTextElement(latestElement)) {
+    if (followsScene && !isComposing && isTextElement(latestElement)) {
       const nextValue = normalizeText(latestElement.originalText);
       if (nextValue !== editable.value) {
         const { selectionStart, selectionEnd } = editable;
