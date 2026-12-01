@@ -17,11 +17,13 @@ import {
   toBrandedType,
 } from "@excalidraw/common";
 import {
+  DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
   ElementBounds,
   LinearElementEditor,
   Scene,
   ShapeCache,
   bindBindingElement,
+  clearElementCanvasCache,
   distributeElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
@@ -30,6 +32,7 @@ import {
   getCommonBounds,
   getContainerElement,
   getElementAbsoluteCoords,
+  getElementCanvasCacheStats,
   getElementsInGroup,
   getLockedLinearCursorAlignSize,
   getMinMaxXYFromCurvePathOps,
@@ -60,6 +63,7 @@ import {
   newStickyNoteElement,
   newTextElement,
   renderElement,
+  setElementCanvasCacheMaxPixels,
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
@@ -17035,6 +17039,873 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         } else {
           expect(regularSegs.length).toBe(0);
         }
+      }
+    });
+  });
+
+  describe("Suite 24: Perf Shot #5 — Element canvas cache 64M-pixel WeakRef LRU & explicit backing-store release", () => {
+    const createSuite24Harness = (ownerDoc: Document) => {
+      const ownerWin = ownerDoc.defaultView ?? window;
+      const mintedCanvases: HTMLCanvasElement[] = [];
+
+      const createTrackedEnv = (): {
+        env: RenderEnvironment;
+        canvases: HTMLCanvasElement[];
+      } => {
+        const canvases: HTMLCanvasElement[] = [];
+        const env: RenderEnvironment = {
+          document: ownerDoc,
+          createCanvas: () => {
+            const c = ownerDoc.createElement("canvas");
+            canvases.push(c);
+            mintedCanvases.push(c);
+            return c;
+          },
+          createImage: () => new ownerWin.Image(),
+        };
+        return { env, canvases };
+      };
+
+      const destCanvas = ownerDoc.createElement("canvas");
+      destCanvas.width = 1200;
+      destCanvas.height = 900;
+      let drawImageCalls = 0;
+      let zeroSizedSourceBlits = 0;
+      const blittedSources: CanvasImageSource[] = [];
+      let a = 1;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      const stack: Array<[number, number, number, number]> = [];
+
+      const destCtx = {
+        canvas: destCanvas,
+        strokeStyle: "#000000",
+        fillStyle: "#000000",
+        lineWidth: 1,
+        globalAlpha: 1,
+        filter: "none",
+        imageSmoothingEnabled: true,
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save() {
+          stack.push([a, d, e, f]);
+        },
+        restore() {
+          const prev = stack.pop();
+          if (prev) {
+            [a, d, e, f] = prev;
+          }
+        },
+        setTransform(
+          na: number,
+          _nb: number,
+          _nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          a = na;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        getTransform() {
+          return { a, b: 0, c: 0, d, e, f } as DOMMatrix;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx;
+          f += d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          d *= sy;
+        },
+        rotate() {},
+        transform() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        roundRect() {},
+        clip() {},
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(source: CanvasImageSource) {
+          drawImageCalls++;
+          blittedSources.push(source);
+          const src = source as HTMLCanvasElement;
+          if (src.width <= 0 || src.height <= 0) {
+            zeroSizedSourceBlits++;
+          }
+        },
+      } as unknown as CanvasRenderingContext2D;
+
+      Object.defineProperty(destCanvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? destCtx : null),
+      });
+
+      const rc = rough.canvas(destCanvas);
+
+      const makeRect = (
+        id: string,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        seed: number,
+      ): Mutable<NonDeleted<ExcalidrawRectangleElement>> => {
+        const el = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width,
+          height,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        el.id = id;
+        return el;
+      };
+
+      const makeConfig = (
+        env: RenderEnvironment,
+        overrides?: Partial<StaticCanvasRenderConfig>,
+      ): StaticCanvasRenderConfig => ({
+        canvasBackgroundColor: "#ffffff",
+        scale: 1,
+        renderEnvironment: env,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+        ...overrides,
+      });
+
+      const makeState = (overrides?: Partial<AppState>): AppState => ({
+        ...getDefaultAppState(),
+        offsetLeft: 0,
+        offsetTop: 0,
+        width: 1200,
+        height: 900,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        shouldCacheIgnoreZoom: false,
+        croppingElementId: null,
+        ...overrides,
+      });
+
+      return {
+        ownerWin,
+        destCtx,
+        rc,
+        mintedCanvases,
+        createTrackedEnv,
+        makeRect,
+        makeConfig,
+        makeState,
+        resetBlitMetrics() {
+          drawImageCalls = 0;
+          zeroSizedSourceBlits = 0;
+          blittedSources.length = 0;
+        },
+        getBlitMetrics() {
+          return {
+            drawImageCalls,
+            zeroSizedSourceBlits,
+            blittedSources: blittedSources.slice(),
+          };
+        },
+      };
+    };
+
+    it("(a) Deterministic pixel-budget LRU eviction, MRU touch order, and zero-blank regeneration", () => {
+      const prevMaxPixels = DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS;
+      try {
+        clearElementCanvasCache();
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 0,
+          totalPixels: 0,
+          maxPixels: DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
+        });
+
+        const h = createSuite24Harness(document);
+        const { env } = h.createTrackedEnv();
+        const rectA = h.makeRect("s24a-a", 10, 10, 100, 80, 24_001);
+        const rectB = h.makeRect("s24a-b", 130, 10, 100, 80, 24_002);
+        const rectC = h.makeRect("s24a-c", 250, 10, 100, 80, 24_003);
+        const rectD = h.makeRect("s24a-d", 370, 10, 100, 80, 24_004);
+        const ordered = syncInvalidIndices([rectA, rectB, rectC, rectD]);
+        const elementsMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(ordered),
+        );
+        const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(ordered),
+        );
+        const config = h.makeConfig(env);
+        const state = h.makeState();
+
+        const draw = (el: NonDeletedExcalidrawElement) =>
+          renderElement(
+            el,
+            elementsMap,
+            allElementsMap,
+            h.rc,
+            h.destCtx,
+            config,
+            state,
+          );
+
+        // Render A first to measure exact canvas pixel count, then set budget = 3 canvases
+        draw(rectA);
+        const canvasA = elementWithCanvasCache.get(rectA)!.canvas;
+        expect(canvasA.width).toBeGreaterThan(0);
+        expect(canvasA.height).toBeGreaterThan(0);
+        const perCanvasPixels = canvasA.width * canvasA.height;
+
+        const returnedPrev = setElementCanvasCacheMaxPixels(
+          perCanvasPixels * 3,
+        );
+        expect(returnedPrev).toBe(DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS);
+
+        // Render B and C -> exactly 3 entries fit inside budget
+        draw(rectB);
+        draw(rectC);
+        const canvasB = elementWithCanvasCache.get(rectB)!.canvas;
+        const canvasC = elementWithCanvasCache.get(rectC)!.canvas;
+        expect(canvasB.width * canvasB.height).toBe(perCanvasPixels);
+        expect(canvasC.width * canvasC.height).toBe(perCanvasPixels);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 3,
+          totalPixels: perCanvasPixels * 3,
+          maxPixels: perCanvasPixels * 3,
+        });
+
+        // Re-render A -> MRU touch moves A to tail; LRU order is now [B, C, A]
+        draw(rectA);
+        expect(elementWithCanvasCache.get(rectA)?.canvas).toBe(canvasA);
+
+        // Render D -> must evict B (oldest), NOT A!
+        draw(rectD);
+        const canvasD = elementWithCanvasCache.get(rectD)!.canvas;
+        expect(elementWithCanvasCache.get(rectB)).toBeUndefined();
+        expect(canvasB.width).toBe(0);
+        expect(canvasB.height).toBe(0);
+        expect(elementWithCanvasCache.get(rectA)?.canvas).toBe(canvasA);
+        expect(elementWithCanvasCache.get(rectC)?.canvas).toBe(canvasC);
+        expect(canvasA.width).toBeGreaterThan(0);
+        expect(canvasC.width).toBeGreaterThan(0);
+        expect(canvasD.width).toBeGreaterThan(0);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 3,
+          totalPixels: perCanvasPixels * 3,
+          maxPixels: perCanvasPixels * 3,
+        });
+
+        // Re-render B -> regenerates fresh non-zero canvas and evicts C (next oldest)
+        draw(rectB);
+        const newCanvasB = elementWithCanvasCache.get(rectB)!.canvas;
+        expect(newCanvasB).not.toBe(canvasB);
+        expect(newCanvasB.width).toBeGreaterThan(0);
+        expect(newCanvasB.height).toBeGreaterThan(0);
+        expect(elementWithCanvasCache.get(rectC)).toBeUndefined();
+        expect(canvasC.width).toBe(0);
+        expect(canvasC.height).toBe(0);
+        expect(getElementCanvasCacheStats().entryCount).toBe(3);
+
+        // Shrinking budget immediately evicts oldest remaining entry (A)
+        setElementCanvasCacheMaxPixels(perCanvasPixels * 2);
+        expect(elementWithCanvasCache.get(rectA)).toBeUndefined();
+        expect(canvasA.width).toBe(0);
+        expect(canvasA.height).toBe(0);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 2,
+          totalPixels: perCanvasPixels * 2,
+          maxPixels: perCanvasPixels * 2,
+        });
+
+        // Invalid budget values throw RangeError
+        expect(() => setElementCanvasCacheMaxPixels(0)).toThrow(RangeError);
+        expect(() => setElementCanvasCacheMaxPixels(-100)).toThrow(RangeError);
+        expect(() => setElementCanvasCacheMaxPixels(Number.NaN)).toThrow(
+          RangeError,
+        );
+        expect(() => setElementCanvasCacheMaxPixels(Infinity)).toThrow(
+          RangeError,
+        );
+
+        // Every single drawImage across eviction + regeneration blitted a live non-zero canvas
+        const metrics = h.getBlitMetrics();
+        expect(metrics.drawImageCalls).toBe(6);
+        expect(metrics.zeroSizedSourceBlits).toBe(0);
+      } finally {
+        setElementCanvasCacheMaxPixels(prevMaxPixels);
+        clearElementCanvasCache();
+      }
+    });
+
+    it("(b) Single oversized canvas never self-evicts & external zero-sized canvas recovery", () => {
+      try {
+        clearElementCanvasCache();
+        const h = createSuite24Harness(document);
+        const { env } = h.createTrackedEnv();
+
+        const small1 = h.makeRect("s24b-s1", 10, 10, 60, 50, 24_101);
+        const small2 = h.makeRect("s24b-s2", 90, 10, 60, 50, 24_102);
+        const big = h.makeRect("s24b-big", 10, 90, 360, 260, 24_103);
+        const ordered = syncInvalidIndices([small1, small2, big]);
+        const elementsMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(ordered),
+        );
+        const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(ordered),
+        );
+        const config = h.makeConfig(env);
+        const state = h.makeState();
+
+        const draw = (el: NonDeletedExcalidrawElement) =>
+          renderElement(
+            el,
+            elementsMap,
+            allElementsMap,
+            h.rc,
+            h.destCtx,
+            config,
+            state,
+          );
+
+        // Warm 2 smaller elements first
+        draw(small1);
+        draw(small2);
+        const cSmall1 = elementWithCanvasCache.get(small1)!.canvas;
+        const cSmall2 = elementWithCanvasCache.get(small2)!.canvas;
+        const smallSum =
+          cSmall1.width * cSmall1.height + cSmall2.width * cSmall2.height;
+
+        // Set budget larger than smallSum but strictly smaller than `big`'s canvas (~400x300 = 120k px)
+        setElementCanvasCacheMaxPixels(Math.max(smallSum, 40_000));
+
+        // Render oversized `big`: must evict both small1 & small2, yet NEVER self-evict `big`!
+        draw(big);
+        const cBig = elementWithCanvasCache.get(big)!.canvas;
+        expect(elementWithCanvasCache.get(small1)).toBeUndefined();
+        expect(elementWithCanvasCache.get(small2)).toBeUndefined();
+        expect(cSmall1.width).toBe(0);
+        expect(cSmall1.height).toBe(0);
+        expect(cSmall2.width).toBe(0);
+        expect(cSmall2.height).toBe(0);
+        expect(cBig.width).toBeGreaterThan(0);
+        expect(cBig.height).toBeGreaterThan(0);
+        const bigPixels = cBig.width * cBig.height;
+        expect(bigPixels).toBeGreaterThan(
+          getElementCanvasCacheStats().maxPixels,
+        );
+        expect(getElementCanvasCacheStats().entryCount).toBe(1);
+        expect(getElementCanvasCacheStats().totalPixels).toBe(bigPixels);
+        expect(h.getBlitMetrics().zeroSizedSourceBlits).toBe(0);
+
+        // Externally zero the cached canvas backing store -> next render must detect & regenerate cleanly
+        cBig.width = 0;
+        cBig.height = 0;
+        draw(big);
+        const rebuiltBig = elementWithCanvasCache.get(big)!.canvas;
+        expect(rebuiltBig).not.toBe(cBig);
+        expect(rebuiltBig.width).toBeGreaterThan(0);
+        expect(rebuiltBig.height).toBeGreaterThan(0);
+        expect(getElementCanvasCacheStats().entryCount).toBe(1);
+        expect(getElementCanvasCacheStats().totalPixels).toBe(
+          rebuiltBig.width * rebuiltBig.height,
+        );
+        expect(h.getBlitMetrics().zeroSizedSourceBlits).toBe(0);
+      } finally {
+        setElementCanvasCacheMaxPixels(DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS);
+        clearElementCanvasCache();
+      }
+    });
+
+    it("(c) Explicit release on replacement, ShapeCache.delete, ShapeCache.generateElementShape, uncroppedElementCanvas, multi-renderEnvironment, & isExporting: true isolation", () => {
+      try {
+        clearElementCanvasCache();
+        const h = createSuite24Harness(document);
+        const { env: env1 } = h.createTrackedEnv();
+        const { env: env2 } = h.createTrackedEnv();
+
+        const rect = h.makeRect("s24c-rect", 20, 20, 120, 80, 24_201);
+        const outlineArrow = newArrowElement({
+          type: "arrow",
+          x: 180,
+          y: 30,
+          width: 160,
+          height: 60,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(80, -30),
+            pointFrom<LocalPoint>(160, 60),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          endArrowhead: "circle_outline",
+          elbowed: false,
+          seed: 24_202,
+          version: 1,
+          versionNonce: 24_202,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        outlineArrow.id = "s24c-outline-arrow";
+
+        const imgFileId = "s24c-img-file" as FileId;
+        const mockImg = new h.ownerWin.Image();
+        Object.defineProperties(mockImg, {
+          complete: { value: true, configurable: true },
+          naturalWidth: { value: 320, configurable: true },
+          naturalHeight: { value: 240, configurable: true },
+        });
+        const imageCache: StaticCanvasRenderConfig["imageCache"] = new Map([
+          [imgFileId, { image: mockImg, mimeType: IMAGE_MIME_TYPES.png }],
+        ]);
+        const croppedImg = newImageElement({
+          type: "image",
+          x: 20,
+          y: 160,
+          width: 160,
+          height: 120,
+          fileId: imgFileId,
+          status: "saved",
+          scale: [1, 1],
+          crop: {
+            x: 40,
+            y: 30,
+            width: 160,
+            height: 120,
+            naturalWidth: 320,
+            naturalHeight: 240,
+          },
+          seed: 24_203,
+          version: 1,
+          versionNonce: 24_203,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+        croppedImg.id = "s24c-cropped-img";
+
+        const ordered = syncInvalidIndices([rect, outlineArrow, croppedImg]);
+        const elementsMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(ordered),
+        );
+        const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(ordered),
+        );
+
+        // 1. Replacement releases old backing store immediately across zoom, scale, theme, and renderEnvironment
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env1, { scale: 1, theme: THEME.LIGHT }),
+          h.makeState({ zoom: { value: 1 as NormalizedZoomValue } }),
+        );
+        const c1 = elementWithCanvasCache.get(rect)!.canvas;
+        expect(c1.width).toBeGreaterThan(0);
+
+        // Zoom change (1 -> 2)
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env1, { scale: 1, theme: THEME.LIGHT }),
+          h.makeState({ zoom: { value: 2 as NormalizedZoomValue } }),
+        );
+        const c2 = elementWithCanvasCache.get(rect)!.canvas;
+        expect(c2).not.toBe(c1);
+        expect(c1.width).toBe(0);
+        expect(c1.height).toBe(0);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 1,
+          totalPixels: c2.width * c2.height,
+          maxPixels: DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
+        });
+
+        // Device scale change (1 -> 2)
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env1, { scale: 2, theme: THEME.LIGHT }),
+          h.makeState({ zoom: { value: 2 as NormalizedZoomValue } }),
+        );
+        const c3 = elementWithCanvasCache.get(rect)!.canvas;
+        expect(c3).not.toBe(c2);
+        expect(c2.width).toBe(0);
+        expect(c2.height).toBe(0);
+        expect(getElementCanvasCacheStats().totalPixels).toBe(
+          c3.width * c3.height,
+        );
+
+        // Theme change (LIGHT -> DARK)
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env1, { scale: 2, theme: THEME.DARK }),
+          h.makeState({
+            zoom: { value: 2 as NormalizedZoomValue },
+            theme: THEME.DARK,
+          }),
+        );
+        const c4 = elementWithCanvasCache.get(rect)!.canvas;
+        expect(c4).not.toBe(c3);
+        expect(c3.width).toBe(0);
+        expect(c3.height).toBe(0);
+        expect(getElementCanvasCacheStats().totalPixels).toBe(
+          c4.width * c4.height,
+        );
+
+        // Multi-renderEnvironment swap (env1 -> env2) releases old backing store to 0 pixels
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env2, { scale: 2, theme: THEME.DARK }),
+          h.makeState({
+            zoom: { value: 2 as NormalizedZoomValue },
+            theme: THEME.DARK,
+          }),
+        );
+        const c5 = elementWithCanvasCache.get(rect)!.canvas;
+        expect(c5).not.toBe(c4);
+        expect(c4.height).toBe(0);
+        expect(c4.width * c4.height).toBe(0);
+        expect(getElementCanvasCacheStats().entryCount).toBe(1);
+        expect(getElementCanvasCacheStats().totalPixels).toBe(
+          c5.width * c5.height,
+        );
+
+        // 2. ShapeCache.delete explicitly deletes + zeroes backing store + decrements stats
+        ShapeCache.delete(rect);
+        expect(elementWithCanvasCache.get(rect)).toBeUndefined();
+        expect(c5.width).toBe(0);
+        expect(c5.height).toBe(0);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 0,
+          totalPixels: 0,
+          maxPixels: DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
+        });
+
+        // 3. isExporting: true isolation (must NOT evict/zero live editor bitmaps)
+        const liveCfg = h.makeConfig(env1, {
+          canvasBackgroundColor: "#ffffff",
+          theme: THEME.LIGHT,
+          isExporting: false,
+        });
+        const liveState = h.makeState({ theme: THEME.LIGHT });
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          liveCfg,
+          liveState,
+        );
+        renderElement(
+          outlineArrow,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          liveCfg,
+          liveState,
+        );
+        const liveRectCanvas = elementWithCanvasCache.get(rect)!.canvas;
+        const liveArrowCanvas =
+          elementWithCanvasCache.get(outlineArrow)!.canvas;
+        const statsBeforeExport = getElementCanvasCacheStats();
+        expect(statsBeforeExport.entryCount).toBe(2);
+
+        const exportCfg = h.makeConfig(env1, {
+          canvasBackgroundColor: "#123456",
+          theme: THEME.DARK,
+          isExporting: true,
+        });
+        const exportState = h.makeState({ theme: THEME.DARK });
+        renderElement(
+          rect,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          exportCfg,
+          exportState,
+        );
+        renderElement(
+          outlineArrow,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          exportCfg,
+          exportState,
+        );
+        ShapeCache.generateElementShape(outlineArrow, {
+          isExporting: true,
+          theme: THEME.DARK,
+          canvasBackgroundColor: "#123456",
+          embedsValidationStatus: new Map(),
+        });
+
+        // Live editor canvases and stats MUST be 100% untouched
+        expect(elementWithCanvasCache.get(rect)?.canvas).toBe(liveRectCanvas);
+        expect(elementWithCanvasCache.get(outlineArrow)?.canvas).toBe(
+          liveArrowCanvas,
+        );
+        expect(liveRectCanvas.width).toBeGreaterThan(0);
+        expect(liveArrowCanvas.width).toBeGreaterThan(0);
+        expect(getElementCanvasCacheStats()).toEqual(statsBeforeExport);
+
+        // Non-exporting ShapeCache.generateElementShape invalidation on #39 outline arrow
+        // with changed canvasBackgroundColor MUST release old arrow bitmap immediately
+        ShapeCache.generateElementShape(outlineArrow, {
+          isExporting: false,
+          theme: THEME.LIGHT,
+          canvasBackgroundColor: "#123456",
+          embedsValidationStatus: new Map(),
+        });
+        expect(elementWithCanvasCache.get(outlineArrow)).toBeUndefined();
+        expect(liveArrowCanvas.width).toBe(0);
+        expect(liveArrowCanvas.height).toBe(0);
+        expect(getElementCanvasCacheStats()).toEqual({
+          entryCount: 1,
+          totalPixels: liveRectCanvas.width * liveRectCanvas.height,
+          maxPixels: DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
+        });
+
+        // 4. Crop editor temporary uncroppedElementCanvas is released immediately in finally
+        const { env: cropEnv, canvases: cropCanvases } = h.createTrackedEnv();
+        const imgCfg = h.makeConfig(cropEnv, { imageCache });
+        renderElement(
+          croppedImg,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          imgCfg,
+          h.makeState({ croppingElementId: null }),
+        );
+        const cachedCroppedCanvas =
+          elementWithCanvasCache.get(croppedImg)!.canvas;
+        expect(cachedCroppedCanvas.width).toBeGreaterThan(0);
+        const statsBeforeCrop = getElementCanvasCacheStats();
+        const canvasesBeforeCrop = cropCanvases.length;
+
+        h.resetBlitMetrics();
+        renderElement(
+          croppedImg,
+          elementsMap,
+          allElementsMap,
+          h.rc,
+          h.destCtx,
+          imgCfg,
+          h.makeState({ croppingElementId: croppedImg.id }),
+        );
+
+        expect(cropCanvases.length).toBe(canvasesBeforeCrop + 1);
+        const tempUncroppedCanvas = cropCanvases[cropCanvases.length - 1];
+        expect(tempUncroppedCanvas).not.toBe(cachedCroppedCanvas);
+        // Temporary uncropped canvas MUST be zeroed immediately after both blits finish
+        expect(tempUncroppedCanvas.width).toBe(0);
+        expect(tempUncroppedCanvas.height).toBe(0);
+        // Both faded + clipped crop blits drew non-zero sources
+        const cropBlitMetrics = h.getBlitMetrics();
+        expect(cropBlitMetrics.drawImageCalls).toBe(2);
+        expect(cropBlitMetrics.zeroSizedSourceBlits).toBe(0);
+        // Cached cropped image bitmap and LRU stats remain untouched
+        expect(elementWithCanvasCache.get(croppedImg)?.canvas).toBe(
+          cachedCroppedCanvas,
+        );
+        expect(cachedCroppedCanvas.width).toBeGreaterThan(0);
+        expect(cachedCroppedCanvas.height).toBeGreaterThan(0);
+        expect(getElementCanvasCacheStats()).toEqual(statsBeforeCrop);
+
+        // -----------------------------------------------------------------
+        // 5. [P0 #1] Curved arrow after ShapeCache.destroy() must NOT blit 0x0
+        // -----------------------------------------------------------------
+        const curvedArrow = newArrowElement({
+          type: "arrow",
+          x: 40,
+          y: 40,
+          width: 160,
+          height: 60,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(80, -30),
+            pointFrom<LocalPoint>(160, 60),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          endArrowhead: "arrow",
+          elbowed: false,
+          seed: 24_240,
+          version: 1,
+          versionNonce: 24_240,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        curvedArrow.id = "s24c-curved-arrow";
+        const arrowOrdered = syncInvalidIndices([curvedArrow]);
+        const arrowAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(arrowOrdered),
+        );
+        const arrowRenderMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(arrowOrdered),
+        );
+        const arrowCfg = h.makeConfig(env1);
+        const arrowState = h.makeState();
+
+        h.resetBlitMetrics();
+        renderElement(
+          curvedArrow,
+          arrowRenderMap,
+          arrowAllMap,
+          h.rc,
+          h.destCtx,
+          arrowCfg,
+          arrowState,
+        );
+        const arrowCanvasBeforeDestroy =
+          elementWithCanvasCache.get(curvedArrow)!.canvas;
+        expect(arrowCanvasBeforeDestroy.width).toBeGreaterThan(0);
+        expect(h.getBlitMetrics().zeroSizedSourceBlits).toBe(0);
+
+        // Clearing ShapeCache leaves elementWithCanvasCache populated; re-rendering
+        // MUST regenerate cleanly instead of zeroing the in-flight canvas mid-blit!
+        ShapeCache.destroy();
+        h.resetBlitMetrics();
+        renderElement(
+          curvedArrow,
+          arrowRenderMap,
+          arrowAllMap,
+          h.rc,
+          h.destCtx,
+          arrowCfg,
+          arrowState,
+        );
+        const arrowCanvasAfterDestroy =
+          elementWithCanvasCache.get(curvedArrow)!.canvas;
+        expect(arrowCanvasAfterDestroy).not.toBe(arrowCanvasBeforeDestroy);
+        expect(arrowCanvasAfterDestroy.width).toBeGreaterThan(0);
+        expect(arrowCanvasAfterDestroy.height).toBeGreaterThan(0);
+        expect(arrowCanvasBeforeDestroy.width).toBe(0);
+        expect(arrowCanvasBeforeDestroy.height).toBe(0);
+        expect(h.getBlitMetrics().drawImageCalls).toBe(1);
+        expect(h.getBlitMetrics().zeroSizedSourceBlits).toBe(0);
+
+        // -----------------------------------------------------------------
+        // 6. [P1 #1] Throwing drawElementOnCanvas releases newly minted canvas
+        //    and zero-sized element mints zero throwaway canvases
+        // -----------------------------------------------------------------
+        const statsBeforeError = getElementCanvasCacheStats();
+        const canvasesBeforeError = h.mintedCanvases.length;
+        const brokenRect = h.makeRect("s24c-broken", 10, 10, 120, 80, 24_245);
+        const brokenOrdered = syncInvalidIndices([brokenRect]);
+        const brokenAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(brokenOrdered),
+        );
+        const brokenRenderMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(brokenOrdered),
+        );
+        const throwSpy = vi
+          .spyOn(ShapeCache, "generateElementShape")
+          .mockImplementationOnce(() => {
+            throw new Error("simulated drawElementOnCanvas failure");
+          });
+        try {
+          expect(() =>
+            renderElement(
+              brokenRect,
+              brokenRenderMap,
+              brokenAllMap,
+              h.rc,
+              h.destCtx,
+              h.makeConfig(env1),
+              h.makeState(),
+            ),
+          ).toThrow("simulated drawElementOnCanvas failure");
+        } finally {
+          throwSpy.mockRestore();
+        }
+        expect(h.mintedCanvases.length).toBe(canvasesBeforeError + 1);
+        const failedCanvas = h.mintedCanvases[h.mintedCanvases.length - 1];
+        expect(failedCanvas.width).toBe(0);
+        expect(failedCanvas.height).toBe(0);
+        expect(elementWithCanvasCache.get(brokenRect)).toBeUndefined();
+        expect(getElementCanvasCacheStats()).toEqual(statsBeforeError);
+
+        // Zero-sized canvas (zoom=0 -> cappedElementCanvasSize returns 0x0):
+        // must return early BEFORE calling environment.createCanvas()!
+        const canvasesBeforeZero = h.mintedCanvases.length;
+        const zeroRect = h.makeRect("s24c-zero", 0, 0, 50, 50, 24_246);
+        const zeroOrdered = syncInvalidIndices([zeroRect]);
+        const zeroAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(zeroOrdered),
+        );
+        const zeroRenderMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(zeroOrdered),
+        );
+        renderElement(
+          zeroRect,
+          zeroRenderMap,
+          zeroAllMap,
+          h.rc,
+          h.destCtx,
+          h.makeConfig(env1),
+          h.makeState({ zoom: { value: 0 as NormalizedZoomValue } }),
+        );
+        expect(h.mintedCanvases.length).toBe(canvasesBeforeZero);
+        expect(elementWithCanvasCache.get(zeroRect)).toBeUndefined();
+        expect(getElementCanvasCacheStats()).toEqual(statsBeforeError);
+      } finally {
+        setElementCanvasCacheMaxPixels(DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS);
+        clearElementCanvasCache();
       }
     });
   });

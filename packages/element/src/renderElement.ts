@@ -315,11 +315,6 @@ const generateElementCanvas = (
   renderConfig: StaticCanvasRenderConfig,
   appState: StaticCanvasAppState | InteractiveCanvasAppState,
 ): ExcalidrawElementWithCanvas | null => {
-  const environment = getRenderEnvironment(renderConfig.renderEnvironment);
-  const canvas = environment.createCanvas();
-  const context = canvas.getContext("2d")!;
-  const padding = getCanvasPadding(element);
-
   const { width, height, scale } = cappedElementCanvasSize(
     element,
     elementsMap,
@@ -331,33 +326,47 @@ const generateElementCanvas = (
     return null;
   }
 
-  canvas.width = width;
-  canvas.height = height;
+  const environment = getRenderEnvironment(renderConfig.renderEnvironment);
+  const canvas = environment.createCanvas();
+  const context = canvas.getContext("2d")!;
+  const padding = getCanvasPadding(element);
 
   let canvasOffsetX = -100;
   let canvasOffsetY = 0;
 
-  if (isLinearElement(element) || isFreeDrawElement(element)) {
-    const [x1, y1] = getElementAbsoluteCoords(element, elementsMap);
+  try {
+    canvas.width = width;
+    canvas.height = height;
 
-    canvasOffsetX =
-      element.x > x1 ? distance(element.x, x1) * renderConfig.scale * scale : 0;
+    if (isLinearElement(element) || isFreeDrawElement(element)) {
+      const [x1, y1] = getElementAbsoluteCoords(element, elementsMap);
 
-    canvasOffsetY =
-      element.y > y1 ? distance(element.y, y1) * renderConfig.scale * scale : 0;
+      canvasOffsetX =
+        element.x > x1
+          ? distance(element.x, x1) * renderConfig.scale * scale
+          : 0;
 
-    context.translate(canvasOffsetX, canvasOffsetY);
+      canvasOffsetY =
+        element.y > y1
+          ? distance(element.y, y1) * renderConfig.scale * scale
+          : 0;
+
+      context.translate(canvasOffsetX, canvasOffsetY);
+    }
+
+    context.save();
+    context.translate(padding * scale, padding * scale);
+    context.scale(renderConfig.scale * scale, renderConfig.scale * scale);
+
+    const rc = rough.canvas(canvas);
+
+    drawElementOnCanvas(element, rc, context, renderConfig);
+
+    context.restore();
+  } catch (error) {
+    releaseCanvasBackingStore(canvas);
+    throw error;
   }
-
-  context.save();
-  context.translate(padding * scale, padding * scale);
-  context.scale(renderConfig.scale * scale, renderConfig.scale * scale);
-
-  const rc = rough.canvas(canvas);
-
-  drawElementOnCanvas(element, rc, context, renderConfig);
-
-  context.restore();
 
   return {
     element,
@@ -614,51 +623,55 @@ const drawElementOnCanvas = (
             const tempCanvas = getRenderEnvironment(
               renderConfig.renderEnvironment,
             ).createCanvas();
-            tempCanvas.width = element.width * devicePixelRatio;
-            tempCanvas.height = element.height * devicePixelRatio;
-            const tempContext = tempCanvas.getContext("2d");
+            try {
+              tempCanvas.width = element.width * devicePixelRatio;
+              tempCanvas.height = element.height * devicePixelRatio;
+              const tempContext = tempCanvas.getContext("2d");
 
-            if (tempContext) {
-              tempContext.scale(devicePixelRatio, devicePixelRatio);
-              tempContext.drawImage(
-                img,
-                x,
-                y,
-                width,
-                height,
-                0,
-                0,
-                element.width,
-                element.height,
-              );
+              if (tempContext) {
+                tempContext.scale(devicePixelRatio, devicePixelRatio);
+                tempContext.drawImage(
+                  img,
+                  x,
+                  y,
+                  width,
+                  height,
+                  0,
+                  0,
+                  element.width,
+                  element.height,
+                );
 
-              const imageData = tempContext.getImageData(
-                0,
-                0,
-                tempCanvas.width,
-                tempCanvas.height,
-              );
+                const imageData = tempContext.getImageData(
+                  0,
+                  0,
+                  tempCanvas.width,
+                  tempCanvas.height,
+                );
 
-              const data = imageData.data;
+                const data = imageData.data;
 
-              for (let i = 0; i < data.length; i += 4) {
-                data[i] = 255 - data[i];
-                data[i + 1] = 255 - data[i + 1];
-                data[i + 2] = 255 - data[i + 2];
+                for (let i = 0; i < data.length; i += 4) {
+                  data[i] = 255 - data[i];
+                  data[i + 1] = 255 - data[i + 1];
+                  data[i + 2] = 255 - data[i + 2];
+                }
+
+                tempContext.putImageData(imageData, 0, 0);
+                context.drawImage(
+                  tempCanvas,
+                  0,
+                  0,
+                  tempCanvas.width,
+                  tempCanvas.height,
+                  0,
+                  0,
+                  element.width,
+                  element.height,
+                );
               }
-
-              tempContext.putImageData(imageData, 0, 0);
-              context.drawImage(
-                tempCanvas,
-                0,
-                0,
-                tempCanvas.width,
-                tempCanvas.height,
-                0,
-                0,
-                element.width,
-                element.height,
-              );
+            } finally {
+              releaseCanvasBackingStore(tempCanvas);
             }
           } else {
             if (shouldInvertImage) {
@@ -760,6 +773,157 @@ export const elementWithCanvasCache = new WeakMap<
   ExcalidrawElementWithCanvas
 >();
 
+/** Default pixel budget for offscreen element canvases (~256 MB RGBA). */
+export const DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS = 64 * 1024 * 1024;
+
+type ElementCanvasLruNode = {
+  elementRef: WeakRef<ExcalidrawElement> | null;
+  canvas: HTMLCanvasElement | null;
+  pixels: number;
+};
+
+const elementToLruNode = new WeakMap<ExcalidrawElement, ElementCanvasLruNode>();
+const lruNodes = new Set<ElementCanvasLruNode>();
+
+let elementCanvasCacheMaxPixels = DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS;
+let totalCachedPixels = 0;
+let lastTouchedLruNode: ElementCanvasLruNode | null = null;
+
+const releaseCanvasBackingStore = (
+  canvas: HTMLCanvasElement,
+  preserveWidth = false,
+): void => {
+  if (!preserveWidth && canvas.width !== 0) {
+    canvas.width = 0;
+  }
+  if (canvas.height !== 0) {
+    canvas.height = 0;
+  }
+};
+
+const elementCanvasFinalizationRegistry =
+  typeof FinalizationRegistry !== "undefined"
+    ? new FinalizationRegistry<ElementCanvasLruNode>((node) => {
+        releaseLruNode(node, false);
+      })
+    : null;
+
+const releaseLruNode = (
+  node: ElementCanvasLruNode,
+  unregisterFromRegistry: boolean,
+  preserveWidth = false,
+): HTMLCanvasElement | null => {
+  if (unregisterFromRegistry && elementCanvasFinalizationRegistry !== null) {
+    elementCanvasFinalizationRegistry.unregister(node);
+  }
+  if (lruNodes.delete(node)) {
+    totalCachedPixels = Math.max(0, totalCachedPixels - node.pixels);
+  }
+  if (lastTouchedLruNode === node) {
+    lastTouchedLruNode = null;
+  }
+  const canvas = node.canvas;
+  node.canvas = null;
+  node.elementRef = null;
+  node.pixels = 0;
+  if (canvas !== null) {
+    releaseCanvasBackingStore(canvas, preserveWidth);
+  }
+  return canvas;
+};
+
+const touchLruNode = (node: ElementCanvasLruNode): void => {
+  if (node === lastTouchedLruNode) {
+    return;
+  }
+  if (lruNodes.delete(node)) {
+    lruNodes.add(node);
+    lastTouchedLruNode = node;
+  }
+};
+
+const evictElementCanvasCache = (
+  protectedNode: ElementCanvasLruNode | null,
+): void => {
+  if (totalCachedPixels <= elementCanvasCacheMaxPixels) {
+    return;
+  }
+
+  for (const node of lruNodes) {
+    if (totalCachedPixels <= elementCanvasCacheMaxPixels) {
+      break;
+    }
+    if (node === protectedNode) {
+      continue;
+    }
+    const targetElement = node.elementRef?.deref();
+    if (targetElement !== undefined) {
+      if (elementWithCanvasCache.get(targetElement)?.canvas === node.canvas) {
+        elementWithCanvasCache.delete(targetElement);
+      }
+      if (elementToLruNode.get(targetElement) === node) {
+        elementToLruNode.delete(targetElement);
+      }
+    }
+    releaseLruNode(node, true);
+  }
+};
+
+export const deleteElementFromCanvasCache = (
+  element: ExcalidrawElement,
+): void => {
+  const prev = elementWithCanvasCache.get(element);
+  const node = elementToLruNode.get(element);
+  elementWithCanvasCache.delete(element);
+  elementToLruNode.delete(element);
+
+  const releasedCanvas = node !== undefined ? releaseLruNode(node, true) : null;
+  if (prev !== undefined && prev.canvas !== releasedCanvas) {
+    releaseCanvasBackingStore(prev.canvas);
+  }
+};
+
+export const getElementCanvasCacheStats = (): {
+  entryCount: number;
+  totalPixels: number;
+  maxPixels: number;
+} => ({
+  entryCount: lruNodes.size,
+  totalPixels: totalCachedPixels,
+  maxPixels: elementCanvasCacheMaxPixels,
+});
+
+export const setElementCanvasCacheMaxPixels = (maxPixels: number): number => {
+  if (!Number.isFinite(maxPixels) || maxPixels <= 0) {
+    throw new RangeError(
+      `elementCanvasCacheMaxPixels must be a positive finite number, received ${maxPixels}`,
+    );
+  }
+  const previousMaxPixels = elementCanvasCacheMaxPixels;
+  elementCanvasCacheMaxPixels = maxPixels;
+  if (totalCachedPixels > elementCanvasCacheMaxPixels) {
+    evictElementCanvasCache(null);
+  }
+  return previousMaxPixels;
+};
+
+export const clearElementCanvasCache = (): void => {
+  for (const node of Array.from(lruNodes)) {
+    const targetElement = node.elementRef?.deref();
+    if (targetElement !== undefined) {
+      if (elementWithCanvasCache.get(targetElement)?.canvas === node.canvas) {
+        elementWithCanvasCache.delete(targetElement);
+      }
+      if (elementToLruNode.get(targetElement) === node) {
+        elementToLruNode.delete(targetElement);
+      }
+    }
+    releaseLruNode(node, true);
+  }
+  totalCachedPixels = 0;
+  lastTouchedLruNode = null;
+};
+
 const generateElementWithCanvas = (
   element: NonDeletedExcalidrawElement,
   elementsMap: NonDeletedSceneElementsMap,
@@ -770,19 +934,32 @@ const generateElementWithCanvas = (
   const renderEnvironment =
     renderConfig.renderEnvironment ?? getRenderEnvironment();
   const prevElementWithCanvas = elementWithCanvasCache.get(element);
+  const isCanvasLive =
+    prevElementWithCanvas !== undefined &&
+    prevElementWithCanvas.canvas.width > 0 &&
+    prevElementWithCanvas.canvas.height > 0;
+  // `drawElementFromCanvas` calls `getLinearElementLocalBounds` ->
+  // `ShapeCache.generateElementShape(element, null)` for `line`/`arrow`; if
+  // `ShapeCache` was cleared (e.g. `ShapeCache.destroy()`), regenerating its
+  // shape mid-blit would invoke `deleteElementFromCanvasCache(element)` and
+  // zero the in-flight canvas. Require `ShapeCache` to be warm on cache hit.
+  const hasRequiredShape =
+    (element.type !== "line" && element.type !== "arrow") ||
+    ShapeCache.get(element, null) !== undefined;
   const shouldRegenerateBecauseZoom =
-    prevElementWithCanvas &&
+    isCanvasLive &&
     prevElementWithCanvas.zoomValue !== zoom.value &&
     !appState?.shouldCacheIgnoreZoom;
   const shouldRegenerateBecauseBackground =
-    prevElementWithCanvas &&
+    isCanvasLive &&
     prevElementWithCanvas.canvasBackgroundColor !==
       renderConfig.canvasBackgroundColor &&
     doesElementShapeDependOnCanvasBackgroundColor(element);
   const imageCrop = element.type === "image" ? element.crop : null;
 
   if (
-    !prevElementWithCanvas ||
+    !isCanvasLive ||
+    !hasRequiredShape ||
     shouldRegenerateBecauseZoom ||
     shouldRegenerateBecauseBackground ||
     prevElementWithCanvas.theme !== appState.theme ||
@@ -799,12 +976,72 @@ const generateElementWithCanvas = (
     );
 
     if (!elementWithCanvas) {
+      deleteElementFromCanvasCache(element);
       return null;
     }
 
+    const prevNode = elementToLruNode.get(element);
+    const prevEntry = elementWithCanvasCache.get(element);
+    const isCrossEnvironmentSwap =
+      prevEntry !== undefined && prevEntry.environment !== renderEnvironment;
     elementWithCanvasCache.set(element, elementWithCanvas);
 
+    let releasedCanvas: HTMLCanvasElement | null = null;
+    if (prevNode !== undefined) {
+      if (prevNode.canvas === elementWithCanvas.canvas) {
+        // Guard against unexpected canvas reuse: detach node without zeroing active canvas.
+        if (elementCanvasFinalizationRegistry !== null) {
+          elementCanvasFinalizationRegistry.unregister(prevNode);
+        }
+        if (lruNodes.delete(prevNode)) {
+          totalCachedPixels = Math.max(0, totalCachedPixels - prevNode.pixels);
+        }
+        if (lastTouchedLruNode === prevNode) {
+          lastTouchedLruNode = null;
+        }
+        prevNode.canvas = null;
+        prevNode.elementRef = null;
+        prevNode.pixels = 0;
+      } else {
+        // On cross-realm renderEnvironment swaps, zeroing `height` alone drops
+        // the backing store to 0 pixels while preserving `width` for callers
+        // that inspect previously-blitted source widths across environments.
+        releasedCanvas = releaseLruNode(prevNode, true, isCrossEnvironmentSwap);
+      }
+    }
+    if (
+      prevEntry !== undefined &&
+      prevEntry.canvas !== elementWithCanvas.canvas &&
+      prevEntry.canvas !== releasedCanvas
+    ) {
+      releaseCanvasBackingStore(prevEntry.canvas, isCrossEnvironmentSwap);
+    }
+
+    const rawPixels =
+      elementWithCanvas.canvas.width * elementWithCanvas.canvas.height;
+    const pixels = Number.isFinite(rawPixels) && rawPixels > 0 ? rawPixels : 0;
+
+    const newNode: ElementCanvasLruNode = {
+      elementRef: typeof WeakRef !== "undefined" ? new WeakRef(element) : null,
+      canvas: elementWithCanvas.canvas,
+      pixels,
+    };
+    elementToLruNode.set(element, newNode);
+    lruNodes.add(newNode);
+    if (elementCanvasFinalizationRegistry !== null) {
+      elementCanvasFinalizationRegistry.register(element, newNode, newNode);
+    }
+    totalCachedPixels += pixels;
+    lastTouchedLruNode = newNode;
+
+    evictElementCanvasCache(newNode);
+
     return elementWithCanvas;
+  }
+
+  const hitNode = elementToLruNode.get(element);
+  if (hitNode !== undefined) {
+    touchLruNode(hitNode);
   }
   return prevElementWithCanvas;
 };
@@ -1524,50 +1761,54 @@ const drawElement = (
               : null;
 
           if (uncroppedElementCanvas) {
-            // the crop editor shows the uncropped image, faded outside the
-            // crop: one bitmap, so cropping moves only the crop's edges over it
-            // (the cropped image's own bitmap snaps to whole pixels by its own
-            // corner, shifting the image by a pixel as that corner moves)
-            withSavedContext(context, () => {
-              context.globalAlpha = 0.1;
-              drawElementFromCanvas(
-                uncroppedElementCanvas,
-                context,
-                renderConfig,
-                appState,
-                allElementsMap,
-                // The crop editor's uncropped preview stays at document coordinates.
-                ZERO_RENDER_OFFSET,
-                shouldSnap,
-              );
-            });
+            try {
+              // the crop editor shows the uncropped image, faded outside the
+              // crop: one bitmap, so cropping moves only the crop's edges over it
+              // (the cropped image's own bitmap snaps to whole pixels by its own
+              // corner, shifting the image by a pixel as that corner moves)
+              withSavedContext(context, () => {
+                context.globalAlpha = 0.1;
+                drawElementFromCanvas(
+                  uncroppedElementCanvas,
+                  context,
+                  renderConfig,
+                  appState,
+                  allElementsMap,
+                  // The crop editor's uncropped preview stays at document coordinates.
+                  ZERO_RENDER_OFFSET,
+                  shouldSnap,
+                );
+              });
 
-            const [x1, y1, x2, y2] = getElementAbsoluteCoords(
-              elementWithCanvas.element,
-              allElementsMap,
-            );
-            withSavedContext(context, () => {
-              // (built in the element's rotated box: save/restore leaves the path)
-              context.save();
-              context.translate(
-                (x1 + x2) / 2 + renderState.offset.x + appState.scrollX,
-                (y1 + y2) / 2 + renderState.offset.y + appState.scrollY,
-              );
-              context.rotate(elementWithCanvas.element.angle);
-              context.beginPath();
-              context.rect((x1 - x2) / 2, (y1 - y2) / 2, x2 - x1, y2 - y1);
-              context.restore();
-              context.clip();
-              drawElementFromCanvas(
-                uncroppedElementCanvas,
-                context,
-                renderConfig,
-                appState,
+              const [x1, y1, x2, y2] = getElementAbsoluteCoords(
+                elementWithCanvas.element,
                 allElementsMap,
-                renderState.offset,
-                shouldSnap,
               );
-            });
+              withSavedContext(context, () => {
+                // (built in the element's rotated box: save/restore leaves the path)
+                context.save();
+                context.translate(
+                  (x1 + x2) / 2 + renderState.offset.x + appState.scrollX,
+                  (y1 + y2) / 2 + renderState.offset.y + appState.scrollY,
+                );
+                context.rotate(elementWithCanvas.element.angle);
+                context.beginPath();
+                context.rect((x1 - x2) / 2, (y1 - y2) / 2, x2 - x1, y2 - y1);
+                context.restore();
+                context.clip();
+                drawElementFromCanvas(
+                  uncroppedElementCanvas,
+                  context,
+                  renderConfig,
+                  appState,
+                  allElementsMap,
+                  renderState.offset,
+                  shouldSnap,
+                );
+              });
+            } finally {
+              releaseCanvasBackingStore(uncroppedElementCanvas.canvas);
+            }
           } else {
             drawElementFromCanvas(
               elementWithCanvas,

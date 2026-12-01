@@ -45,7 +45,7 @@ import type {
   SVGPathString,
 } from "@excalidraw/excalidraw/scene/types";
 
-import { elementWithCanvasCache } from "./renderElement";
+import { deleteElementFromCanvasCache } from "./renderElement";
 
 import {
   canBecomePolygon,
@@ -140,7 +140,7 @@ export class ShapeCache {
 
   public static delete = (element: ExcalidrawElement) => {
     ShapeCache.cache.delete(element);
-    elementWithCanvasCache.delete(element);
+    deleteElementFromCanvasCache(element);
   };
 
   public static destroy = () => {
@@ -178,7 +178,7 @@ export class ShapeCache {
     }
 
     if (!renderConfig?.isExporting) {
-      elementWithCanvasCache.delete(element);
+      deleteElementFromCanvasCache(element);
     }
 
     const effectiveCanvasBackgroundColor = renderConfig
