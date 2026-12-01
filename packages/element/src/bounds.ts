@@ -100,6 +100,12 @@ export type SceneBounds = readonly [
 
 type ElementBoundsCacheEntry = {
   bounds: Bounds;
+  localX1: number;
+  localY1: number;
+  localX2: number;
+  localY2: number;
+  hasLocalBounds: boolean;
+  type: ExcalidrawElement["type"];
   version: ExcalidrawElement["version"];
   versionNonce: ExcalidrawElement["versionNonce"];
   x: ExcalidrawElement["x"];
@@ -107,8 +113,19 @@ type ElementBoundsCacheEntry = {
   width: ExcalidrawElement["width"];
   height: ExcalidrawElement["height"];
   angle: ExcalidrawElement["angle"];
-  roundness: ExcalidrawElement["roundness"];
+  roundnessType: number | null;
+  roundnessValue: number | null;
   points: readonly LocalPoint[] | null;
+  pointsLength: number;
+  elbowed: boolean;
+  roughness: ExcalidrawElement["roughness"];
+  seed: ExcalidrawElement["seed"];
+  strokeWidth: ExcalidrawElement["strokeWidth"];
+  strokeStyle: ExcalidrawElement["strokeStyle"];
+  backgroundColor: ExcalidrawElement["backgroundColor"];
+  fillStyle: ExcalidrawElement["fillStyle"];
+  polygon: boolean;
+  shapeRef: Drawable | null;
   boundTextId: ExcalidrawElement["id"] | null;
   boundTextVersion: ExcalidrawElement["version"] | null;
   boundTextVersionNonce: ExcalidrawElement["versionNonce"] | null;
@@ -133,7 +150,7 @@ export class ElementBounds {
     element: ExcalidrawElement,
     elementsMap: ElementsMap,
     nonRotated: boolean = false,
-  ) {
+  ): Bounds {
     const isNonRotated = nonRotated && element.angle !== 0;
 
     // Bound text position can depend on its container (e.g. arrows) without
@@ -154,74 +171,417 @@ export class ElementBounds {
       ? ElementBounds.nonRotatedBoundsCache
       : ElementBounds.boundsCache;
     const isLinear = isLinearElement(element);
-    const points =
-      isLinear || isFreeDrawElement(element) ? element.points : null;
+    const isFreeDraw = !isLinear && isFreeDrawElement(element);
+    const points = isLinear || isFreeDraw ? element.points : null;
+    const pointsLength = points ? points.length : 0;
     const boundTextElement = isLinear
       ? getBoundTextElement(element, elementsMap)
       : null;
-    const cachedBounds = cache.get(element);
 
-    if (
-      cachedBounds &&
-      cachedBounds.version === element.version &&
-      cachedBounds.versionNonce === element.versionNonce &&
-      cachedBounds.x === element.x &&
-      cachedBounds.y === element.y &&
-      cachedBounds.width === element.width &&
-      cachedBounds.height === element.height &&
-      cachedBounds.angle === element.angle &&
-      cachedBounds.roundness === element.roundness &&
-      cachedBounds.points === points &&
+    const roundnessType = isLinear ? element.roundness?.type ?? null : null;
+    const roundnessValue = isLinear ? element.roundness?.value ?? null : null;
+    const elbowed = isLinear && isElbowArrow(element);
+    const polygon = isLinear && isLineElement(element) && !!element.polygon;
+    const shapeRef = isLinear
+      ? ShapeCache.get(element, null)?.[0] ?? null
+      : null;
+
+    const cached = cache.get(element);
+
+    const linearOptionsMatch =
+      !isLinear ||
+      (cached !== undefined &&
+        cached.roundnessType === roundnessType &&
+        cached.roundnessValue === roundnessValue &&
+        cached.elbowed === elbowed &&
+        cached.roughness === element.roughness &&
+        cached.seed === element.seed &&
+        cached.strokeWidth === element.strokeWidth &&
+        cached.strokeStyle === element.strokeStyle &&
+        cached.backgroundColor === element.backgroundColor &&
+        cached.fillStyle === element.fillStyle &&
+        cached.polygon === polygon);
+
+    const shapeAndGeomMatch =
+      cached !== undefined &&
+      cached.type === element.type &&
+      cached.width === element.width &&
+      cached.height === element.height &&
+      cached.angle === element.angle &&
+      cached.points === points &&
+      cached.pointsLength === pointsLength &&
+      linearOptionsMatch &&
+      (!isLinear || cached.shapeRef === shapeRef);
+
+    const boundTextGeomMatch =
+      cached !== undefined &&
       (boundTextElement === null
-        ? cachedBounds.boundTextId === null
-        : cachedBounds.boundTextId === boundTextElement.id &&
-          cachedBounds.boundTextVersion === boundTextElement.version &&
-          cachedBounds.boundTextVersionNonce ===
-            boundTextElement.versionNonce &&
-          cachedBounds.boundTextWidth === boundTextElement.width &&
-          cachedBounds.boundTextHeight === boundTextElement.height &&
-          cachedBounds.boundTextLabelPosition ===
-            boundTextElement.labelPosition &&
-          cachedBounds.boundTextX === boundTextElement.x &&
-          cachedBounds.boundTextY === boundTextElement.y)
+        ? cached.boundTextId === null
+        : cached.boundTextId === boundTextElement.id &&
+          cached.boundTextWidth === boundTextElement.width &&
+          cached.boundTextHeight === boundTextElement.height &&
+          cached.boundTextLabelPosition === boundTextElement.labelPosition);
+
+    // Tier 1: Exact hit (0 allocations)
+    if (
+      shapeAndGeomMatch &&
+      boundTextGeomMatch &&
+      cached.version === element.version &&
+      cached.versionNonce === element.versionNonce &&
+      cached.x === element.x &&
+      cached.y === element.y &&
+      (boundTextElement === null ||
+        (cached.boundTextVersion === boundTextElement.version &&
+          cached.boundTextVersionNonce === boundTextElement.versionNonce &&
+          cached.boundTextX === boundTextElement.x &&
+          cached.boundTextY === boundTextElement.y))
     ) {
-      return cachedBounds.bounds;
+      return cached.bounds;
     }
 
-    const bounds = isNonRotated
-      ? ElementBounds.calculateBounds(
-          {
-            ...element,
-            angle: 0 as Radians,
-          },
-          elementsMap,
-        )
-      : ElementBounds.calculateBounds(element, elementsMap);
+    const isFiniteElement =
+      Number.isFinite(element.x) &&
+      Number.isFinite(element.y) &&
+      Number.isFinite(element.width) &&
+      Number.isFinite(element.height) &&
+      Number.isFinite(element.angle);
 
-    cache.set(element, {
-      version: element.version,
-      versionNonce: element.versionNonce,
-      x: element.x,
-      y: element.y,
-      width: element.width,
-      height: element.height,
-      angle: element.angle,
-      roundness: element.roundness,
-      points,
-      boundTextId: boundTextElement ? boundTextElement.id : null,
-      boundTextVersion: boundTextElement ? boundTextElement.version : null,
-      boundTextVersionNonce: boundTextElement
+    const disallowLinearTranslationReuse =
+      isLinear && boundTextElement !== null && pointsLength < 2;
+
+    // Tier 2: Translation hit — pure (x, y) move with identical local geometry
+    // (0 cache-entry allocation, 0 cumulative drift)
+    if (
+      isFiniteElement &&
+      shapeAndGeomMatch &&
+      boundTextGeomMatch &&
+      cached.hasLocalBounds &&
+      !disallowLinearTranslationReuse
+    ) {
+      const bounds: Bounds = [
+        element.x + cached.localX1,
+        element.y + cached.localY1,
+        element.x + cached.localX2,
+        element.y + cached.localY2,
+      ];
+      cached.bounds = bounds;
+      cached.x = element.x;
+      cached.y = element.y;
+      cached.version = element.version;
+      cached.versionNonce = element.versionNonce;
+      if (boundTextElement) {
+        cached.boundTextVersion = boundTextElement.version;
+        cached.boundTextVersionNonce = boundTextElement.versionNonce;
+        cached.boundTextX = boundTextElement.x;
+        cached.boundTextY = boundTextElement.y;
+      }
+      return bounds;
+    }
+
+    // If a linear element's shape-defining properties or points changed in place
+    // without going through `mutateElement` (which invalidates `ShapeCache`),
+    // drop the stale cached drawable so recomputation reflects the live fields.
+    if (
+      isLinear &&
+      cached !== undefined &&
+      shapeRef !== null &&
+      cached.shapeRef === shapeRef &&
+      (!linearOptionsMatch ||
+        cached.type !== element.type ||
+        cached.width !== element.width ||
+        cached.height !== element.height ||
+        cached.points !== points ||
+        cached.pointsLength !== pointsLength)
+    ) {
+      ShapeCache.delete(element);
+    }
+
+    // Tier 3: Cold miss
+    let bounds: Bounds;
+    let localX1 = 0;
+    let localY1 = 0;
+    let localX2 = 0;
+    let localY2 = 0;
+    let hasLocalBounds = false;
+
+    if (isFiniteElement && !disallowLinearTranslationReuse) {
+      const effectiveAngle = (isNonRotated ? 0 : element.angle) as Radians;
+      const localBounds = ElementBounds.calculateLocalBounds(
+        element,
+        elementsMap,
+        effectiveAngle,
+        boundTextElement,
+      );
+      localX1 = localBounds[0];
+      localY1 = localBounds[1];
+      localX2 = localBounds[2];
+      localY2 = localBounds[3];
+      hasLocalBounds =
+        Number.isFinite(localX1) &&
+        Number.isFinite(localY1) &&
+        Number.isFinite(localX2) &&
+        Number.isFinite(localY2);
+      bounds = [
+        element.x + localX1,
+        element.y + localY1,
+        element.x + localX2,
+        element.y + localY2,
+      ];
+    } else {
+      bounds = isNonRotated
+        ? ElementBounds.calculateBounds(
+            {
+              ...element,
+              angle: 0 as Radians,
+            },
+            elementsMap,
+          )
+        : ElementBounds.calculateBounds(element, elementsMap);
+    }
+
+    const nextShapeRef = isLinear
+      ? ShapeCache.get(element, null)?.[0] ?? null
+      : null;
+
+    if (cached) {
+      cached.bounds = bounds;
+      cached.localX1 = localX1;
+      cached.localY1 = localY1;
+      cached.localX2 = localX2;
+      cached.localY2 = localY2;
+      cached.hasLocalBounds = hasLocalBounds;
+      cached.type = element.type;
+      cached.version = element.version;
+      cached.versionNonce = element.versionNonce;
+      cached.x = element.x;
+      cached.y = element.y;
+      cached.width = element.width;
+      cached.height = element.height;
+      cached.angle = element.angle;
+      cached.roundnessType = roundnessType;
+      cached.roundnessValue = roundnessValue;
+      cached.points = points;
+      cached.pointsLength = pointsLength;
+      cached.elbowed = elbowed;
+      cached.roughness = element.roughness;
+      cached.seed = element.seed;
+      cached.strokeWidth = element.strokeWidth;
+      cached.strokeStyle = element.strokeStyle;
+      cached.backgroundColor = element.backgroundColor;
+      cached.fillStyle = element.fillStyle;
+      cached.polygon = polygon;
+      cached.shapeRef = nextShapeRef;
+      cached.boundTextId = boundTextElement ? boundTextElement.id : null;
+      cached.boundTextVersion = boundTextElement
+        ? boundTextElement.version
+        : null;
+      cached.boundTextVersionNonce = boundTextElement
         ? boundTextElement.versionNonce
-        : null,
-      boundTextWidth: boundTextElement ? boundTextElement.width : 0,
-      boundTextHeight: boundTextElement ? boundTextElement.height : 0,
-      boundTextLabelPosition: boundTextElement?.labelPosition,
-      boundTextX: boundTextElement ? boundTextElement.x : 0,
-      boundTextY: boundTextElement ? boundTextElement.y : 0,
-      bounds,
-    });
+        : null;
+      cached.boundTextWidth = boundTextElement ? boundTextElement.width : 0;
+      cached.boundTextHeight = boundTextElement ? boundTextElement.height : 0;
+      cached.boundTextLabelPosition = boundTextElement?.labelPosition;
+      cached.boundTextX = boundTextElement ? boundTextElement.x : 0;
+      cached.boundTextY = boundTextElement ? boundTextElement.y : 0;
+    } else {
+      cache.set(element, {
+        bounds,
+        localX1,
+        localY1,
+        localX2,
+        localY2,
+        hasLocalBounds,
+        type: element.type,
+        version: element.version,
+        versionNonce: element.versionNonce,
+        x: element.x,
+        y: element.y,
+        width: element.width,
+        height: element.height,
+        angle: element.angle,
+        roundnessType,
+        roundnessValue,
+        points,
+        pointsLength,
+        elbowed,
+        roughness: element.roughness,
+        seed: element.seed,
+        strokeWidth: element.strokeWidth,
+        strokeStyle: element.strokeStyle,
+        backgroundColor: element.backgroundColor,
+        fillStyle: element.fillStyle,
+        polygon,
+        shapeRef: nextShapeRef,
+        boundTextId: boundTextElement ? boundTextElement.id : null,
+        boundTextVersion: boundTextElement ? boundTextElement.version : null,
+        boundTextVersionNonce: boundTextElement
+          ? boundTextElement.versionNonce
+          : null,
+        boundTextWidth: boundTextElement ? boundTextElement.width : 0,
+        boundTextHeight: boundTextElement ? boundTextElement.height : 0,
+        boundTextLabelPosition: boundTextElement?.labelPosition,
+        boundTextX: boundTextElement ? boundTextElement.x : 0,
+        boundTextY: boundTextElement ? boundTextElement.y : 0,
+      });
+    }
 
     return bounds;
+  }
+
+  private static calculateLocalBounds(
+    element: ExcalidrawElement,
+    elementsMap: ElementsMap,
+    effectiveAngle: Radians,
+    boundTextElement: NonDeleted<ExcalidrawTextElementWithContainer> | null,
+  ): Bounds {
+    if (isFreeDrawElement(element)) {
+      const pts = element.points;
+      const len = pts.length;
+      if (len === 0) {
+        return [0, 0, 0, 0];
+      }
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let i = 0; i < len; i++) {
+        const pt = pts[i];
+        minX = Math.min(minX, pt[0]);
+        minY = Math.min(minY, pt[1]);
+        maxX = Math.max(maxX, pt[0]);
+        maxY = Math.max(maxY, pt[1]);
+      }
+
+      if (effectiveAngle === 0) {
+        return [minX, minY, maxX, maxY];
+      }
+
+      const localCx = (minX + maxX) / 2;
+      const localCy = (minY + maxY) / 2;
+      const cos = Math.cos(effectiveAngle);
+      const sin = Math.sin(effectiveAngle);
+      let rMinX = Infinity;
+      let rMinY = Infinity;
+      let rMaxX = -Infinity;
+      let rMaxY = -Infinity;
+      for (let i = 0; i < len; i++) {
+        const pt = pts[i];
+        const dx = pt[0] - localCx;
+        const dy = pt[1] - localCy;
+        const rx = dx * cos - dy * sin + localCx;
+        const ry = dx * sin + dy * cos + localCy;
+        rMinX = Math.min(rMinX, rx);
+        rMinY = Math.min(rMinY, ry);
+        rMaxX = Math.max(rMaxX, rx);
+        rMaxY = Math.max(rMaxY, ry);
+      }
+
+      return [rMinX, rMinY, rMaxX, rMaxY];
+    }
+
+    if (isLinearElement(element)) {
+      const shape = ShapeCache.generateElementShape(element, null);
+      const ops = shape[0] ? getCurvePathOps(shape[0]) : [];
+      const rawBounds =
+        ops.length > 0
+          ? getMinMaxXYFromCurvePathOps(ops)
+          : getBoundsFromPoints(element.points);
+
+      let coords: Bounds;
+      if (element.points.length < 2) {
+        const [pointX, pointY] = element.points[0] ?? [0, 0];
+        if (effectiveAngle === 0) {
+          coords = [pointX, pointY, pointX, pointY];
+        } else {
+          const localCx = (rawBounds[0] + rawBounds[2]) / 2;
+          const localCy = (rawBounds[1] + rawBounds[3]) / 2;
+          const [rx, ry] = pointRotateRads(
+            pointFrom(pointX, pointY),
+            pointFrom(localCx, localCy),
+            effectiveAngle,
+          );
+          coords = [rx, ry, rx, ry];
+        }
+      } else if (effectiveAngle === 0) {
+        coords = rawBounds;
+      } else {
+        const localCenter = pointFrom<GlobalPoint>(
+          (rawBounds[0] + rawBounds[2]) / 2,
+          (rawBounds[1] + rawBounds[3]) / 2,
+        );
+        const transformLocalXY = (p: GlobalPoint) =>
+          pointRotateRads<GlobalPoint>(p, localCenter, effectiveAngle);
+        coords =
+          ops.length > 0
+            ? getMinMaxXYFromCurvePathOps(ops, transformLocalXY)
+            : getBoundsFromPoints(
+                element.points.map(([px, py]) =>
+                  transformLocalXY(pointFrom<GlobalPoint>(px, py)),
+                ),
+              );
+      }
+
+      if (boundTextElement) {
+        const localElement: ExcalidrawLinearElement = {
+          ...element,
+          x: 0,
+          y: 0,
+          angle: effectiveAngle,
+        };
+        const { x: boundTextX1, y: boundTextY1 } =
+          LinearElementEditor.getBoundTextElementPosition(
+            localElement,
+            boundTextElement,
+            elementsMap,
+          );
+        coords = [
+          Math.min(coords[0], boundTextX1),
+          Math.min(coords[1], boundTextY1),
+          Math.max(coords[2], boundTextX1 + boundTextElement.width),
+          Math.max(coords[3], boundTextY1 + boundTextElement.height),
+        ];
+      }
+
+      return coords;
+    }
+
+    const w = element.width;
+    const h = element.height;
+    if (effectiveAngle === 0) {
+      return w >= 0
+        ? h >= 0
+          ? [0, 0, w, h]
+          : [0, h, w, 0]
+        : h >= 0
+        ? [w, 0, 0, h]
+        : [w, h, 0, 0];
+    }
+
+    const halfW = w / 2;
+    const halfH = h / 2;
+
+    if (element.type === "diamond") {
+      const absCos = Math.abs(Math.cos(effectiveAngle));
+      const absSin = Math.abs(Math.sin(effectiveAngle));
+      const extX = Math.max(Math.abs(halfW) * absCos, Math.abs(halfH) * absSin);
+      const extY = Math.max(Math.abs(halfW) * absSin, Math.abs(halfH) * absCos);
+      return [halfW - extX, halfH - extY, halfW + extX, halfH + extY];
+    }
+
+    if (element.type === "ellipse") {
+      const cos = Math.cos(effectiveAngle);
+      const sin = Math.sin(effectiveAngle);
+      const ww = Math.hypot(halfW * cos, halfH * sin);
+      const hh = Math.hypot(halfH * cos, halfW * sin);
+      return [halfW - ww, halfH - hh, halfW + ww, halfH + hh];
+    }
+
+    const absCos = Math.abs(Math.cos(effectiveAngle));
+    const absSin = Math.abs(Math.sin(effectiveAngle));
+    const extX = Math.abs(halfW) * absCos + Math.abs(halfH) * absSin;
+    const extY = Math.abs(halfW) * absSin + Math.abs(halfH) * absCos;
+    return [halfW - extX, halfH - extY, halfW + extX, halfH + extY];
   }
 
   private static calculateBounds(

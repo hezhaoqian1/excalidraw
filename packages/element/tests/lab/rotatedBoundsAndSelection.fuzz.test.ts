@@ -27,7 +27,10 @@ import {
   newArrowElement,
   newElement,
   newFrameElement,
+  newFreeDrawElement,
+  newImageElement,
   newLinearElement,
+  newStickyNoteElement,
   newTextElement,
 } from "../../src/newElement";
 import { getRenderEnvironment } from "../../src/renderEnvironment";
@@ -44,12 +47,16 @@ import type {
   ExcalidrawArrowElement,
   ExcalidrawDiamondElement,
   ExcalidrawElbowArrowElement,
+  ExcalidrawElement,
   ExcalidrawEllipseElement,
   ExcalidrawFrameElement,
+  ExcalidrawFreeDrawElement,
+  ExcalidrawLineElement,
   ExcalidrawLinearElement,
   ExcalidrawRectangleElement,
   ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
+  FileId,
   FontFamilyValues,
   NonDeleted,
   NonDeletedExcalidrawElement,
@@ -2194,6 +2201,855 @@ describe("PR-1B: Rotated Bounds, Selection, Arrowheads & mutateElement Fuzz Suit
       expect(bRot).toEqual(getElementBounds({ ...curvedArrow }, map, false));
       expect(bNonRot).toEqual(getElementBounds({ ...curvedArrow }, map, true));
       expect(posInterleaved).toBe(posAfterLabel);
+    });
+  });
+
+  describe("Perf-1: ElementBounds translation-invariant localBounds cache", () => {
+    const make20PtFreedrawPoints = (): LocalPoint[] => {
+      const pts: LocalPoint[] = [];
+      for (let i = 0; i < 20; i++) {
+        pts.push(
+          pointFrom<LocalPoint>(
+            i * 9.25 + Math.sin(i * 0.7) * 14,
+            Math.cos(i * 0.5) * 28 + i * 2.5,
+          ),
+        );
+      }
+      return pts;
+    };
+
+    it("maintains bit-exact cold-vs-warm parity and 0 cumulative drift across 100 drag ticks for all element types, rotations, and degenerate dimensions", () => {
+      const boundLabel1 = newTextElement({
+        x: 60,
+        y: 30,
+        text: "Arrow Label",
+        originalText: "Arrow Label",
+        width: 110,
+        height: 24,
+        containerId: "perf1-labeled-curved-arrow",
+        labelPosition: 0.35,
+        seed: 8101,
+        version: 1,
+        versionNonce: 8101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      boundLabel1.id = "perf1-arrow-label-1";
+
+      const boundLabel2 = newTextElement({
+        x: 60,
+        y: 30,
+        text: "Elbow Label",
+        originalText: "Elbow Label",
+        width: 95,
+        height: 22,
+        containerId: "perf1-labeled-elbow-arrow",
+        seed: 8102,
+        version: 1,
+        versionNonce: 8102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      boundLabel2.id = "perf1-arrow-label-2";
+
+      const labeledCurvedArrow = newArrowElement({
+        type: "arrow",
+        x: 42.5,
+        y: -18.25,
+        width: 180,
+        height: 95,
+        angle: 0.53 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(85, -45),
+          pointFrom<LocalPoint>(180, 50),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        boundElements: [{ id: boundLabel1.id, type: "text" }],
+        elbowed: false,
+        seed: 8103,
+        version: 1,
+        versionNonce: 8103,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      labeledCurvedArrow.id = "perf1-labeled-curved-arrow";
+
+      const labeledElbowArrow = newArrowElement({
+        type: "arrow",
+        x: -110.75,
+        y: 84.5,
+        width: 160,
+        height: 120,
+        angle: 0 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(80, 120),
+          pointFrom<LocalPoint>(160, 120),
+        ],
+        roundness: null,
+        boundElements: [{ id: boundLabel2.id, type: "text" }],
+        elbowed: true,
+        seed: 8104,
+        version: 1,
+        versionNonce: 8104,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      labeledElbowArrow.id = "perf1-labeled-elbow-arrow";
+
+      const testElements: Mutable<NonDeletedExcalidrawElement>[] = [
+        newElement({
+          type: "rectangle",
+          x: 15.25,
+          y: -22.5,
+          width: 130,
+          height: 74,
+          angle: 0 as Radians,
+          seed: 8001,
+          version: 1,
+          versionNonce: 8001,
+          created: 1,
+        }),
+        newElement({
+          type: "rectangle",
+          x: -55.1,
+          y: 120.3,
+          width: 130,
+          height: 74,
+          angle: 0.73 as Radians,
+          seed: 8002,
+          version: 1,
+          versionNonce: 8002,
+          created: 1,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 40,
+          y: 30,
+          width: -85,
+          height: -42,
+          angle: 0.41 as Radians,
+          seed: 8003,
+          version: 1,
+          versionNonce: 8003,
+          created: 1,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 12,
+          y: -8,
+          width: 0,
+          height: 0,
+          angle: 1.1 as Radians,
+          seed: 8004,
+          version: 1,
+          versionNonce: 8004,
+          created: 1,
+        }),
+        newElement({
+          type: "diamond",
+          x: 75.5,
+          y: 28.25,
+          width: 140,
+          height: 92,
+          angle: 0.61 as Radians,
+          seed: 8005,
+          version: 1,
+          versionNonce: 8005,
+          created: 1,
+        }),
+        newElement({
+          type: "diamond",
+          x: -20,
+          y: 10,
+          width: -90,
+          height: 55,
+          angle: 0 as Radians,
+          seed: 8006,
+          version: 1,
+          versionNonce: 8006,
+          created: 1,
+        }),
+        newElement({
+          type: "ellipse",
+          x: 205.75,
+          y: -90.5,
+          width: 164,
+          height: 88,
+          angle: 1.24 as Radians,
+          seed: 8007,
+          version: 1,
+          versionNonce: 8007,
+          created: 1,
+        }),
+        newElement({
+          type: "ellipse",
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 70,
+          angle: 0.35 as Radians,
+          seed: 8008,
+          version: 1,
+          versionNonce: 8008,
+          created: 1,
+        }),
+        newFreeDrawElement({
+          type: "freedraw",
+          x: 33.4,
+          y: 44.6,
+          points: make20PtFreedrawPoints(),
+          simulatePressure: true,
+          angle: 0 as Radians,
+          seed: 8009,
+          version: 1,
+          versionNonce: 8009,
+          created: 1,
+        }),
+        newFreeDrawElement({
+          type: "freedraw",
+          x: -88.2,
+          y: 67.8,
+          points: make20PtFreedrawPoints(),
+          simulatePressure: true,
+          angle: 0.89 as Radians,
+          seed: 8010,
+          version: 1,
+          versionNonce: 8010,
+          created: 1,
+        }),
+        newFreeDrawElement({
+          type: "freedraw",
+          x: 10,
+          y: 20,
+          points: [],
+          simulatePressure: true,
+          angle: 0.5 as Radians,
+          seed: 8011,
+          version: 1,
+          versionNonce: 8011,
+          created: 1,
+        }),
+        newFreeDrawElement({
+          type: "freedraw",
+          x: 10,
+          y: 20,
+          points: [pointFrom<LocalPoint>(5, -7)],
+          simulatePressure: true,
+          angle: 0.5 as Radians,
+          seed: 8012,
+          version: 1,
+          versionNonce: 8012,
+          created: 1,
+        }),
+        newLinearElement({
+          type: "line",
+          x: 120.5,
+          y: 45.25,
+          width: 140,
+          height: 90,
+          angle: 0.64 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(67.25, 90),
+            pointFrom<LocalPoint>(-72.75, 42.5),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          seed: 8013,
+          version: 1,
+          versionNonce: 8013,
+          created: 1,
+        }),
+        newLinearElement({
+          type: "line",
+          x: 15,
+          y: 25,
+          width: 100,
+          height: 80,
+          angle: 0.3 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100, 0),
+            pointFrom<LocalPoint>(50, 80),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          backgroundColor: "#a5d8ff",
+          fillStyle: "solid",
+          polygon: true,
+          roundness: null,
+          seed: 8014,
+          version: 1,
+          versionNonce: 8014,
+          created: 1,
+        }),
+        newLinearElement({
+          type: "line",
+          x: 14,
+          y: -19,
+          width: 0,
+          height: 0,
+          angle: 0.4 as Radians,
+          points: [pointFrom<LocalPoint>(0, 0)],
+          roundness: null,
+          seed: 8015,
+          version: 1,
+          versionNonce: 8015,
+          created: 1,
+        }),
+        newArrowElement({
+          type: "arrow",
+          x: -35,
+          y: 95,
+          width: 150,
+          height: 60,
+          angle: 1.05 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(75, 60),
+            pointFrom<LocalPoint>(150, 10),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          elbowed: false,
+          seed: 8016,
+          version: 1,
+          versionNonce: 8016,
+          created: 1,
+        }),
+        labeledCurvedArrow,
+        labeledElbowArrow,
+        newTextElement({
+          x: 50,
+          y: -40,
+          text: "Unbound Text",
+          originalText: "Unbound Text",
+          width: 120,
+          height: 28,
+          angle: 0.25 as Radians,
+          seed: 8017,
+          version: 1,
+          versionNonce: 8017,
+          created: 1,
+        }),
+        newFrameElement({
+          x: -100,
+          y: -60,
+          width: 300,
+          height: 200,
+          seed: 8018,
+          version: 1,
+          versionNonce: 8018,
+          created: 1,
+        }),
+        newImageElement({
+          type: "image",
+          x: 80,
+          y: 120,
+          width: 140,
+          height: 95,
+          angle: 0.45 as Radians,
+          fileId: "perf1-img-file" as FileId,
+          seed: 8019,
+          version: 1,
+          versionNonce: 8019,
+          created: 1,
+        }),
+        newStickyNoteElement({
+          type: "stickynote",
+          x: 190,
+          y: 15,
+          width: 180,
+          height: 180,
+          angle: 0.15 as Radians,
+          seed: 8020,
+          version: 1,
+          versionNonce: 8020,
+          created: 1,
+        }),
+      ];
+
+      const allElements: NonDeletedExcalidrawElement[] = [
+        ...testElements,
+        boundLabel1,
+        boundLabel2,
+      ];
+      const map = arrayToMap(allElements) as ElementsMap;
+
+      const initialPos = new Map(
+        testElements.map((el) => [el.id, { x: el.x, y: el.y }]),
+      );
+      const initialBoundsRot = new Map<string, Bounds>();
+      const initialBoundsNonRot = new Map<string, Bounds>();
+
+      // Warm cache at initial position
+      for (const el of testElements) {
+        initialBoundsRot.set(el.id, getElementBounds(el, map, false));
+        initialBoundsNonRot.set(el.id, getElementBounds(el, map, true));
+      }
+
+      // Drag 100 steps with non-dyadic step sizes
+      const dx = 13.7;
+      const dy = -9.3;
+      const checkTicks = new Set([1, 10, 50, 100]);
+      for (let tick = 1; tick <= 100; tick++) {
+        for (const el of testElements) {
+          const orig = initialPos.get(el.id)!;
+          mutateElement(el, map, {
+            x: orig.x + dx * tick,
+            y: orig.y + dy * tick,
+          });
+          const warmRot = getElementBounds(el, map, false);
+          const warmNonRot = getElementBounds(el, map, true);
+          if (checkTicks.has(tick)) {
+            const coldRot = getElementBounds({ ...el }, map, false);
+            const coldNonRot = getElementBounds({ ...el }, map, true);
+            expect(warmRot).toEqual(coldRot);
+            expect(warmNonRot).toEqual(coldNonRot);
+          }
+        }
+      }
+
+      // Return to exact initial (x0, y0): 0 cumulative drift (bit-exact!)
+      for (const el of testElements) {
+        const orig = initialPos.get(el.id)!;
+        mutateElement(el, map, { x: orig.x, y: orig.y });
+        expect(getElementBounds(el, map, false)).toEqual(
+          initialBoundsRot.get(el.id),
+        );
+        expect(getElementBounds(el, map, true)).toEqual(
+          initialBoundsNonRot.get(el.id),
+        );
+      }
+    });
+
+    it("invalidates linear translation cache on all shape-option, ShapeCache, in-place points/roundness, and bound-text mutations", () => {
+      const label = newTextElement({
+        x: 40,
+        y: 20,
+        text: "Lbl",
+        originalText: "Lbl",
+        width: 40,
+        height: 20,
+        containerId: "perf1-inval-line",
+        labelPosition: 0.5,
+        seed: 8201,
+        version: 1,
+        versionNonce: 8201,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = "perf1-inval-label";
+
+      const line = newLinearElement({
+        type: "line",
+        x: 20,
+        y: 30,
+        width: 120,
+        height: 90,
+        angle: 0.35 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(120, 0),
+          pointFrom<LocalPoint>(60, 90),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+        roundness: null,
+        roughness: 0,
+        seed: 11,
+        strokeWidth: 1,
+        strokeStyle: "solid",
+        backgroundColor: "transparent",
+        fillStyle: "hachure",
+        polygon: false,
+        version: 1,
+        versionNonce: 11,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      line.id = "perf1-inval-line";
+
+      const map = arrayToMap([line, label]) as ElementsMap;
+      const assertMatchesCold = (context: string) => {
+        const warm = getElementBounds(line, map);
+        const cold = getElementBounds({ ...line }, map);
+        assertWithContext(
+          warm[0] === cold[0] &&
+            warm[1] === cold[1] &&
+            warm[2] === cold[2] &&
+            warm[3] === cold[3],
+          `${context}: warm=${JSON.stringify(warm)} !== cold=${JSON.stringify(
+            cold,
+          )}`,
+        );
+        return warm;
+      };
+
+      // Warm cache & exercise translation hit
+      const b0 = assertMatchesCold("initial");
+      mutateElement(line, map, { x: 40, y: 50 });
+      assertMatchesCold("after drag");
+
+      // 1. roughness
+      mutateElement(line, map, { roughness: 2 });
+      const bRough = assertMatchesCold("roughness 0->2");
+      expect(bRough).not.toEqual([
+        b0[0] + 20,
+        b0[1] + 20,
+        b0[2] + 20,
+        b0[3] + 20,
+      ]);
+
+      // 2. seed
+      mutateElement(line, map, { seed: 999 });
+      assertMatchesCold("seed 11->999");
+
+      // 3. strokeWidth
+      mutateElement(line, map, { strokeWidth: 4 });
+      assertMatchesCold("strokeWidth 1->4");
+
+      // 4. strokeStyle
+      mutateElement(line, map, { strokeStyle: "dashed" });
+      assertMatchesCold("strokeStyle solid->dashed");
+      mutateElement(line, map, { strokeStyle: "dotted" });
+      assertMatchesCold("strokeStyle dashed->dotted");
+
+      // 5. backgroundColor transparent -> filled (switches linearPath -> polygon) & fillStyle
+      mutateElement(line, map, { backgroundColor: "#ff8787" });
+      assertMatchesCold("backgroundColor transparent->filled");
+      mutateElement(line, map, { fillStyle: "solid" });
+      assertMatchesCold("fillStyle hachure->solid");
+
+      // 6. polygon flag
+      mutateElement(line, map, { polygon: true });
+      assertMatchesCold("polygon false->true");
+
+      // 7. roundness + in-place roundness.value mutation (without version bump!)
+      mutateElement(line, map, {
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS, value: 10 },
+      });
+      assertMatchesCold("roundness enabled");
+      (
+        line.roundness as Mutable<NonNullable<typeof line.roundness>>
+      ).value = 42;
+      assertMatchesCold("in-place roundness.value mutation");
+
+      // 8. in-place points.push (same array ref, no version bump!)
+      const beforePush = getElementBounds(line, map);
+      (line.points as Mutable<LocalPoint[]>).push(
+        pointFrom<LocalPoint>(280, -140),
+      );
+      const afterPush = assertMatchesCold("in-place points.push");
+      expect(afterPush[2]).toBeGreaterThan(beforePush[2] + 50);
+
+      // 9. ShapeCache.delete invalidation
+      ShapeCache.delete(line);
+      assertMatchesCold("after ShapeCache.delete");
+
+      // 10. elbowed flag on arrow + bound text mutations
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 20,
+        width: 140,
+        height: 80,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(140, 0),
+          pointFrom<LocalPoint>(140, 80),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        boundElements: [{ id: label.id, type: "text" }],
+        elbowed: false,
+        seed: 8202,
+        version: 1,
+        versionNonce: 8202,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = "perf1-inval-arrow";
+      label.containerId = arrow.id;
+      const arrowMap = arrayToMap([arrow, label]) as ElementsMap;
+
+      const warmArrow0 = getElementBounds(arrow, arrowMap);
+      expect(warmArrow0).toEqual(getElementBounds({ ...arrow }, arrowMap));
+
+      // Mutate arrow elbowed flag
+      mutateElement(arrow, arrowMap, {
+        elbowed: true,
+        roundness: null,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(140, 0),
+          pointFrom<LocalPoint>(140, 80),
+        ],
+      });
+      expect(getElementBounds(arrow, arrowMap)).toEqual(
+        getElementBounds({ ...arrow }, arrowMap),
+      );
+
+      // Mutate bound text dimensions & labelPosition without bumping arrow version
+      mutateElement(label, arrowMap, {
+        width: 240,
+        height: 80,
+        labelPosition: 0.15,
+      });
+      const afterLabelChange = getElementBounds(arrow, arrowMap);
+      expect(afterLabelChange).toEqual(
+        getElementBounds({ ...arrow }, arrowMap),
+      );
+      expect(afterLabelChange[2] - afterLabelChange[0]).toBeGreaterThanOrEqual(
+        240,
+      );
+    });
+
+    it("does not reuse stale translation bounds for 1-point linear elements with bound text (points.length < 2)", () => {
+      const label = newTextElement({
+        x: 500,
+        y: 400,
+        text: "DetachedPos",
+        originalText: "DetachedPos",
+        width: 90,
+        height: 24,
+        containerId: "perf1-one-pt-arrow",
+        seed: 8301,
+        version: 1,
+        versionNonce: 8301,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = "perf1-one-pt-label";
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 20,
+        width: 0,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0)],
+        boundElements: [{ id: label.id, type: "text" }],
+        elbowed: false,
+        seed: 8302,
+        version: 1,
+        versionNonce: 8302,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = "perf1-one-pt-arrow";
+
+      const map = arrayToMap([arrow, label]) as ElementsMap;
+      const bInitial = getElementBounds(arrow, map);
+      expect(bInitial).toEqual([10, 20, 500 + label.width, 400 + label.height]);
+
+      // Move arrow without moving label: for points.length < 2, label stays at (500, 400)!
+      mutateElement(arrow, map, { x: 100, y: 120 });
+      const bAfterArrowMove = getElementBounds(arrow, map);
+      expect(bAfterArrowMove).toEqual(getElementBounds({ ...arrow }, map));
+      expect(bAfterArrowMove).toEqual([
+        100,
+        120,
+        500 + label.width,
+        400 + label.height,
+      ]);
+
+      // Move label independently (even without bumping version)
+      label.x = 700;
+      label.y = 600;
+      const bAfterLabelMove = getElementBounds(arrow, map);
+      expect(bAfterLabelMove).toEqual(getElementBounds({ ...arrow }, map));
+      expect(bAfterLabelMove).toEqual([
+        100,
+        120,
+        700 + label.width,
+        600 + label.height,
+      ]);
+    });
+
+    it("guards NaN and ±Infinity coordinates without poisoning cached localBounds", () => {
+      const rect = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 60,
+        width: 120,
+        height: 70,
+        angle: 0.45 as Radians,
+        seed: 8401,
+        version: 1,
+        versionNonce: 8401,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      const freedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 50,
+        y: 60,
+        points: make20PtFreedrawPoints(),
+        simulatePressure: true,
+        angle: 0.3 as Radians,
+        seed: 8402,
+        version: 1,
+        versionNonce: 8402,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 50,
+        y: 60,
+        width: 140,
+        height: 60,
+        angle: 0.4 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(70, -30),
+          pointFrom<LocalPoint>(140, 30),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        elbowed: false,
+        seed: 8403,
+        version: 1,
+        versionNonce: 8403,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+
+      const map = arrayToMap([rect, freedraw, arrow]) as ElementsMap;
+      const elements: Mutable<ExcalidrawElement>[] = [rect, freedraw, arrow];
+
+      for (const el of elements) {
+        // Warm valid cache first
+        assertFiniteBounds(getElementBounds(el, map), `warm ${el.type}`);
+
+        // Feed Infinity, -Infinity, NaN
+        for (const badVal of [Infinity, -Infinity, Number.NaN]) {
+          el.x = badVal;
+          el.version += 1;
+          el.versionNonce += 1;
+          getElementBounds(el, map);
+        }
+
+        // Restore finite coordinates -> must NOT stay poisoned with NaN
+        el.x = 220;
+        el.y = -140;
+        el.version += 1;
+        el.versionNonce += 1;
+        const recovered = getElementBounds(el, map);
+        assertFiniteBounds(recovered, `recovered ${el.type}`);
+        expect(recovered).toEqual(getElementBounds({ ...el }, map));
+      }
+
+      // Cold start directly at Infinity -> then move to finite
+      const coldInfRect = newElement({
+        type: "rectangle",
+        x: Infinity,
+        y: 10,
+        width: 100,
+        height: 50,
+        angle: 0.5 as Radians,
+        seed: 8404,
+        version: 1,
+        versionNonce: 8404,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const coldInfMap = arrayToMap([coldInfRect]) as ElementsMap;
+      getElementBounds(coldInfRect, coldInfMap);
+      coldInfRect.x = 80;
+      coldInfRect.version += 1;
+      coldInfRect.versionNonce += 1;
+      const coldRecovered = getElementBounds(coldInfRect, coldInfMap);
+      assertFiniteBounds(coldRecovered, "cold Infinity recovery");
+      expect(coldRecovered).toEqual(
+        getElementBounds({ ...coldInfRect }, coldInfMap),
+      );
+    });
+
+    it("bypasses LinearElementEditor & ShapeCache recomputation on pure (x, y) drag ticks", () => {
+      const label = newTextElement({
+        x: 60,
+        y: 30,
+        text: "DragSpy",
+        originalText: "DragSpy",
+        width: 80,
+        height: 22,
+        containerId: "perf1-spy-arrow",
+        labelPosition: 0.4,
+        seed: 8501,
+        version: 1,
+        versionNonce: 8501,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      label.id = "perf1-spy-label";
+
+      const curvedArrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 20,
+        width: 160,
+        height: 80,
+        angle: 0.42 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, -40),
+          pointFrom<LocalPoint>(160, 40),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        boundElements: [{ id: label.id, type: "text" }],
+        elbowed: false,
+        seed: 8502,
+        version: 1,
+        versionNonce: 8502,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      curvedArrow.id = "perf1-spy-arrow";
+
+      const elbowArrow = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 50,
+        width: 120,
+        height: 90,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(60, 0),
+          pointFrom<LocalPoint>(60, 90),
+          pointFrom<LocalPoint>(120, 90),
+        ],
+        roundness: null,
+        elbowed: true,
+        seed: 8503,
+        version: 1,
+        versionNonce: 8503,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+
+      const map = arrayToMap([curvedArrow, elbowArrow, label]) as ElementsMap;
+
+      // Cold warm-up
+      getElementBounds(curvedArrow, map);
+      getElementBounds(elbowArrow, map);
+
+      const absCoordsSpy = vi.spyOn(
+        LinearElementEditor,
+        "getElementAbsoluteCoords",
+      );
+      const boundTextPosSpy = vi.spyOn(
+        LinearElementEditor,
+        "getBoundTextElementPosition",
+      );
+      const genShapeSpy = vi.spyOn(ShapeCache, "generateElementShape");
+
+      try {
+        for (let tick = 1; tick <= 25; tick++) {
+          mutateElement(curvedArrow, map, {
+            x: 10 + tick * 8.5,
+            y: 20 - tick * 3.25,
+          });
+          mutateElement(elbowArrow, map, {
+            x: 200 + tick * 8.5,
+            y: 50 - tick * 3.25,
+          });
+          getElementBounds(curvedArrow, map);
+          getElementBounds(elbowArrow, map);
+        }
+
+        expect(absCoordsSpy).toHaveBeenCalledTimes(0);
+        expect(boundTextPosSpy).toHaveBeenCalledTimes(0);
+        expect(genShapeSpy).toHaveBeenCalledTimes(0);
+      } finally {
+        absCoordsSpy.mockRestore();
+        boundTextPosSpy.mockRestore();
+        genShapeSpy.mockRestore();
+      }
     });
   });
 });

@@ -3182,4 +3182,321 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       }`,
     );
   });
+
+  it("7. 200-Child Mixed Frame Drag Bounds: getElementBounds across 30 drag ticks", () => {
+    const rand = createMulberry32(9307);
+    const frame = newFrameElement({
+      x: 0,
+      y: 0,
+      width: 2400,
+      height: 1800,
+      name: "Perf-1 Mixed Frame",
+      seed: 9301,
+      version: 1,
+      versionNonce: 9301,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    frame.id = "lab-perf1-frame";
+
+    const children: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const extraLabels: Mutable<NonDeletedExcalidrawElement>[] = [];
+
+    const make20Pts = (offsetSeed: number): LocalPoint[] => {
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < 20; p++) {
+        pts.push(
+          pointFrom<LocalPoint>(
+            p * 7.5 + Math.sin(p * 0.6 + offsetSeed) * 12,
+            Math.cos(p * 0.4 + offsetSeed) * 20 + p * 1.8,
+          ),
+        );
+      }
+      return pts;
+    };
+
+    for (let i = 0; i < 200; i++) {
+      const col = i % 20;
+      const row = Math.floor(i / 20);
+      const x = 40 + col * 115;
+      const y = 40 + row * 170;
+      const seed = 9400 + i;
+
+      if (i < 40) {
+        // 40 rectangles (half rotated)
+        const rect = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: 80 + (i % 5) * 8,
+          height: 50 + (i % 4) * 9,
+          angle: (i % 2 === 0 ? 0 : 0.25 + (i % 7) * 0.17) as Radians,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = `perf1-child-${i}`;
+        children.push(rect);
+      } else if (i < 75) {
+        // 35 rotated diamonds
+        const diamond = newElement({
+          type: "diamond",
+          x,
+          y,
+          width: 84 + (i % 4) * 10,
+          height: 62 + (i % 3) * 12,
+          angle: (0.18 + (i % 9) * 0.22) as Radians,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+        diamond.id = `perf1-child-${i}`;
+        children.push(diamond);
+      } else if (i < 110) {
+        // 35 rotated ellipses
+        const ellipse = newElement({
+          type: "ellipse",
+          x,
+          y,
+          width: 90 + (i % 5) * 7,
+          height: 58 + (i % 4) * 11,
+          angle: (0.31 + (i % 8) * 0.21) as Radians,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ellipse.id = `perf1-child-${i}`;
+        children.push(ellipse);
+      } else if (i < 140) {
+        // 30 20-point freedraws (half rotated)
+        const fd = newFreeDrawElement({
+          type: "freedraw",
+          x,
+          y,
+          points: make20Pts(i),
+          simulatePressure: true,
+          angle: (i % 2 === 0 ? 0 : 0.15 + (i % 6) * 0.24) as Radians,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        fd.id = `perf1-child-${i}`;
+        children.push(fd);
+      } else if (i < 165) {
+        // 25 curved arrows (10 with bound text)
+        const hasLabel = i - 140 < 10;
+        const labelId = `perf1-label-${i}`;
+        const arrowId = `perf1-child-${i}`;
+        const arrow = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: 100,
+          height: 70,
+          angle: (i % 2 === 0 ? 0 : 0.35 + (i % 5) * 0.19) as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(45 + rand() * 15, -25 - rand() * 15),
+            pointFrom<LocalPoint>(100, 35 + rand() * 20),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          boundElements: hasLabel ? [{ id: labelId, type: "text" }] : null,
+          elbowed: false,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = arrowId;
+        children.push(arrow);
+        if (hasLabel) {
+          const label = newTextElement({
+            x: x + 20,
+            y: y + 10,
+            text: `Edge ${i}`,
+            originalText: `Edge ${i}`,
+            width: 64,
+            height: 20,
+            containerId: arrowId,
+            labelPosition: i % 2 === 0 ? 0.45 : null,
+            frameId: frame.id,
+            seed: seed + 1000,
+            version: 1,
+            versionNonce: seed + 1000,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          label.id = labelId;
+          extraLabels.push(label);
+        }
+      } else if (i < 185) {
+        // 20 elbow arrows (8 with bound text)
+        const hasLabel = i - 165 < 8;
+        const labelId = `perf1-label-${i}`;
+        const arrowId = `perf1-child-${i}`;
+        const elbow = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: 110,
+          height: 80,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(55, 0),
+            pointFrom<LocalPoint>(55, 80),
+            pointFrom<LocalPoint>(110, 80),
+          ],
+          roundness: null,
+          boundElements: hasLabel ? [{ id: labelId, type: "text" }] : null,
+          elbowed: true,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+        elbow.id = arrowId;
+        children.push(elbow);
+        if (hasLabel) {
+          const label = newTextElement({
+            x: x + 25,
+            y: y + 25,
+            text: `Step ${i}`,
+            originalText: `Step ${i}`,
+            width: 60,
+            height: 20,
+            containerId: arrowId,
+            frameId: frame.id,
+            seed: seed + 1000,
+            version: 1,
+            versionNonce: seed + 1000,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          label.id = labelId;
+          extraLabels.push(label);
+        }
+      } else if (i % 2 === 0) {
+        // 15 mixed lines & unbound texts
+        const line = newLinearElement({
+          type: "line",
+          x,
+          y,
+          width: 90,
+          height: 60,
+          angle: (0.2 + (i % 4) * 0.25) as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(90, 0),
+            pointFrom<LocalPoint>(45, 60),
+            pointFrom<LocalPoint>(0, 0),
+          ],
+          backgroundColor: "#b2f2bb",
+          fillStyle: "solid",
+          polygon: true,
+          roundness: null,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        line.id = `perf1-child-${i}`;
+        children.push(line);
+      } else {
+        const txt = newTextElement({
+          x,
+          y,
+          text: `Note ${i}`,
+          originalText: `Note ${i}`,
+          width: 72,
+          height: 24,
+          angle: (0.12 * (i % 5)) as Radians,
+          frameId: frame.id,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        txt.id = `perf1-child-${i}`;
+        children.push(txt);
+      }
+    }
+
+    const allSceneElements = syncInvalidIndices([
+      frame,
+      ...children,
+      ...extraLabels,
+    ]);
+    const scene = new Scene(allSceneElements, { skipValidation: true });
+    const elementsMap = scene.getNonDeletedElementsMap();
+    const liveFrame = elementsMap.get(frame.id)!;
+    const liveChildren = children.map((c) => elementsMap.get(c.id)!);
+
+    // Warm ElementBounds + ShapeCache before drag starts (realistic Frame drag start)
+    getElementBounds(liveFrame, elementsMap);
+    for (const child of liveChildren) {
+      getElementBounds(child, elementsMap);
+    }
+
+    const dragTicks = 30;
+    const stepX = 7.5;
+    const stepY = -4.25;
+    let boundsChecksum = 0;
+
+    const bench = measureBenchmark(
+      "7. 200-Child Mixed Frame Drag Bounds (getElementBounds x 30 ticks)",
+      2,
+      7,
+      () => {
+        for (let tick = 0; tick < dragTicks; tick++) {
+          scene.mutateElement(
+            liveFrame,
+            { x: liveFrame.x + stepX, y: liveFrame.y + stepY },
+            { informMutation: false, isDragging: true },
+          );
+          const fb = getElementBounds(liveFrame, elementsMap);
+          boundsChecksum += fb[0] + fb[1] + fb[2] + fb[3];
+
+          for (let i = 0; i < liveChildren.length; i++) {
+            const child = liveChildren[i];
+            scene.mutateElement(
+              child,
+              { x: child.x + stepX, y: child.y + stepY },
+              { informMutation: false, isDragging: true },
+            );
+            const cb = getElementBounds(child, elementsMap);
+            boundsChecksum += cb[0] + cb[1] + cb[2] + cb[3];
+          }
+        }
+      },
+      `children=${liveChildren.length}, ticks=${dragTicks}`,
+    );
+
+    expect(bench.medianMs).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(boundsChecksum)).toBe(true);
+
+    // Cold-vs-warm oracle parity across all 200 dragged children + frame
+    expect(getElementBounds(liveFrame, elementsMap)).toEqual(
+      getElementBounds({ ...liveFrame }, elementsMap),
+    );
+    for (const child of liveChildren) {
+      const warm = getElementBounds(child, elementsMap);
+      const cold = getElementBounds({ ...child }, elementsMap);
+      expect(warm).toEqual(cold);
+    }
+    console.info(
+      `[BENCH-DETAIL] 200-Child Frame Drag Bounds: children=${
+        liveChildren.length
+      }, labels=${
+        extraLabels.length
+      }, ticks=${dragTicks}, checksum=${boundsChecksum.toFixed(2)}`,
+    );
+  });
 });
