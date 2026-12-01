@@ -32,6 +32,9 @@ interface PositionProps {
   appState: AppState;
 }
 
+const isPositiveFinite = (value: number): boolean =>
+  Number.isFinite(value) && value > 0;
+
 const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   accumulatedChange,
   instantChange,
@@ -44,6 +47,14 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   originalAppState,
   app,
 }) => {
+  if (
+    (nextValue !== undefined && !Number.isFinite(nextValue)) ||
+    (nextValue === undefined &&
+      (!Number.isFinite(accumulatedChange) || !Number.isFinite(instantChange)))
+  ) {
+    return;
+  }
+
   const elementsMap = scene.getNonDeletedElementsMap();
   const origElement = originalElements[0];
   if (!origElement) {
@@ -79,6 +90,26 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
     const naturalToUncroppedWidthRatio = crop.naturalWidth / uncroppedWidth;
     const naturalToUncroppedHeightRatio = crop.naturalHeight / uncroppedHeight;
 
+    if (
+      !isPositiveFinite(element.width) ||
+      !isPositiveFinite(element.height) ||
+      !isPositiveFinite(crop.width) ||
+      !isPositiveFinite(crop.height) ||
+      !isPositiveFinite(crop.naturalWidth) ||
+      !isPositiveFinite(crop.naturalHeight) ||
+      !Number.isFinite(crop.x) ||
+      !Number.isFinite(crop.y) ||
+      !isPositiveFinite(uncroppedWidth) ||
+      !isPositiveFinite(uncroppedHeight) ||
+      !isPositiveFinite(naturalToUncroppedWidthRatio) ||
+      !isPositiveFinite(naturalToUncroppedHeightRatio)
+    ) {
+      return;
+    }
+
+    const maxCropX = Math.max(0, crop.naturalWidth - crop.width);
+    const maxCropY = Math.max(0, crop.naturalHeight - crop.height);
+
     if (nextValue !== undefined) {
       if (property === "x") {
         const nextValueInNatural = nextValue * naturalToUncroppedWidthRatio;
@@ -89,13 +120,13 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
             x: clamp(
               crop.naturalWidth - nextValueInNatural - crop.width,
               0,
-              crop.naturalWidth - crop.width,
+              maxCropX,
             ),
           };
         } else {
           nextCrop = {
             ...crop,
-            x: clamp(nextValueInNatural, 0, crop.naturalWidth - crop.width),
+            x: clamp(nextValueInNatural, 0, maxCropX),
           };
         }
       }
@@ -109,15 +140,19 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
             y: clamp(
               crop.naturalHeight - nextValueInNatural - crop.height,
               0,
-              crop.naturalHeight - crop.height,
+              maxCropY,
             ),
           };
         } else {
           nextCrop = {
             ...crop,
-            y: clamp(nextValueInNatural, 0, crop.naturalHeight - crop.height),
+            y: clamp(nextValueInNatural, 0, maxCropY),
           };
         }
+      }
+
+      if (!Number.isFinite(nextCrop.x) || !Number.isFinite(nextCrop.y)) {
+        return;
       }
 
       scene.mutateElement(element, {
@@ -138,9 +173,13 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
 
     nextCrop = {
       ...crop,
-      x: clamp(crop.x + changeInX, 0, crop.naturalWidth - crop.width),
-      y: clamp(crop.y + changeInY, 0, crop.naturalHeight - crop.height),
+      x: property === "x" ? clamp(crop.x + changeInX, 0, maxCropX) : crop.x,
+      y: property === "y" ? clamp(crop.y + changeInY, 0, maxCropY) : crop.y,
     };
+
+    if (!Number.isFinite(nextCrop.x) || !Number.isFinite(nextCrop.y)) {
+      return;
+    }
 
     scene.mutateElement(element, {
       crop: nextCrop,
@@ -152,6 +191,9 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   if (nextValue !== undefined) {
     const newTopLeftX = property === "x" ? nextValue : topLeftX;
     const newTopLeftY = property === "y" ? nextValue : topLeftY;
+    if (!Number.isFinite(newTopLeftX) || !Number.isFinite(newTopLeftY)) {
+      return;
+    }
     moveElement(
       newTopLeftX,
       newTopLeftY,
@@ -186,6 +228,10 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
         )
       : topLeftY;
 
+  if (!Number.isFinite(newTopLeftX) || !Number.isFinite(newTopLeftY)) {
+    return;
+  }
+
   moveElement(
     newTopLeftX,
     newTopLeftY,
@@ -204,7 +250,8 @@ const Position = ({ property, element, scene, appState }: PositionProps) => {
     pointFrom(element.x + element.width / 2, element.y + element.height / 2),
     element.angle,
   );
-  let value = round(property === "x" ? topLeftX : topLeftY, 2);
+  const rawPos = property === "x" ? topLeftX : topLeftY;
+  let value = round(Number.isFinite(rawPos) ? rawPos : 0, 2);
 
   if (
     appState.croppingElementId === element.id &&
@@ -214,10 +261,11 @@ const Position = ({ property, element, scene, appState }: PositionProps) => {
     const flipAdjustedPosition = getFlipAdjustedCropPosition(element);
 
     if (flipAdjustedPosition) {
-      value = round(
-        property === "x" ? flipAdjustedPosition.x : flipAdjustedPosition.y,
-        2,
-      );
+      const rawCropPos =
+        property === "x" ? flipAdjustedPosition.x : flipAdjustedPosition.y;
+      if (Number.isFinite(rawCropPos)) {
+        value = round(rawCropPos, 2);
+      }
     }
   }
 

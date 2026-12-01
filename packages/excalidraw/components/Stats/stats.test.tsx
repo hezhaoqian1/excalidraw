@@ -8,7 +8,9 @@ import { DEFAULT_ZOOM, setDateTimeForTests, reseed } from "@excalidraw/common";
 import {
   LinearElementEditor,
   bindBindingElement,
+  isImageElement,
   isInGroup,
+  isLinearElement,
   isTextElement,
   newElementWith,
   updateBoundArrow,
@@ -21,9 +23,11 @@ import type {
   ExcalidrawBindableElement,
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
+  ExcalidrawImageElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
   FileId,
+  ImageCrop,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -42,6 +46,7 @@ import {
   restoreOriginalGetBoundingClientRect,
 } from "../../tests/test-utils";
 
+import { handleDimensionChange } from "./Dimension";
 import { getStepSizedValue } from "./utils";
 
 const { h } = window;
@@ -2250,5 +2255,661 @@ describe("bound arrows during Stats Inspector edits", () => {
     expect(h.scene.getNonDeletedElement(frameArrow.id)!.version).toBe(
       versionBeforeTwoFrames + 2,
     );
+  });
+});
+
+describe("zero-dimension NaN/Infinity guards and degenerate crop clamping (#99)", () => {
+  const expectAllFiniteGeometry = (el: ExcalidrawElement) => {
+    expect(Number.isFinite(el.x)).toBe(true);
+    expect(Number.isFinite(el.y)).toBe(true);
+    expect(Number.isFinite(el.width)).toBe(true);
+    expect(Number.isFinite(el.height)).toBe(true);
+    expect(el.width).toBeGreaterThanOrEqual(0);
+    expect(el.height).toBeGreaterThanOrEqual(0);
+    if (isLinearElement(el)) {
+      for (const pt of el.points) {
+        expect(Number.isFinite(pt[0])).toBe(true);
+        expect(Number.isFinite(pt[1])).toBe(true);
+      }
+    }
+    if (isImageElement(el) && el.crop) {
+      expect(Number.isFinite(el.crop.x)).toBe(true);
+      expect(Number.isFinite(el.crop.y)).toBe(true);
+      expect(Number.isFinite(el.crop.width)).toBe(true);
+      expect(Number.isFinite(el.crop.height)).toBe(true);
+    }
+  };
+
+  const scrubStatsProperty = (label: string, deltaX: number) => {
+    const labelEl = UI.queryStatsProperty(label)?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement | null;
+    expect(labelEl).not.toBeNull();
+    act(() => {
+      fireEvent.pointerDown(labelEl!, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: deltaX, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+  };
+
+  beforeEach(async () => {
+    localStorage.clear();
+    renderStaticScene.mockClear();
+    reseed(7);
+    setDateTimeForTests("201933152653");
+
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+    API.setElements([]);
+
+    fireEvent.contextMenu(GlobalTestState.interactiveCanvas, {
+      button: 2,
+      clientX: 1,
+      clientY: 1,
+    });
+    const contextMenu = UI.queryContextMenu();
+    fireEvent.click(queryByTestId(contextMenu!, "stats")!);
+    stats = UI.queryStats();
+  });
+
+  beforeAll(() => {
+    mockBoundingClientRect();
+  });
+
+  afterAll(() => {
+    restoreOriginalGetBoundingClientRect();
+  });
+
+  it("MultiDimension scales grouped horizontal/vertical lines cleanly without NaN/Infinity corruption", () => {
+    // 1. Grouped horizontal lines (roughness: 0 -> exact initialWidth = 200, initialHeight = 0)
+    const hLine1 = API.createElement({
+      type: "line",
+      id: "md99-h1",
+      x: 0,
+      y: 100,
+      width: 80,
+      height: 0,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      groupIds: ["md99-hgroup"],
+    });
+    const hLine2 = API.createElement({
+      type: "line",
+      id: "md99-h2",
+      x: 120,
+      y: 100,
+      width: 80,
+      height: 0,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      groupIds: ["md99-hgroup"],
+    });
+
+    API.setElements([hLine1, hLine2]);
+    API.setSelectedElements([hLine1, hLine2]);
+    API.setAppState({ selectedGroupIds: { "md99-hgroup": true } });
+
+    const wInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const hInput = UI.queryStatsProperty("H")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(wInput).not.toBeNull();
+    expect(hInput).not.toBeNull();
+
+    // Editing W on grouped horizontal lines must scale cleanly by 300/200 = 1.5 (NOT 0/0 = NaN!)
+    UI.updateInput(wInput, "300");
+    const liveH1 = h.scene.getNonDeletedElement(hLine1.id)!;
+    const liveH2 = h.scene.getNonDeletedElement(hLine2.id)!;
+    expectAllFiniteGeometry(liveH1);
+    expectAllFiniteGeometry(liveH2);
+    expect(liveH1.width).toBeCloseTo(120, 2);
+    expect(liveH1.height).toBe(0);
+    expect(liveH2.x).toBeCloseTo(180, 2);
+    expect(liveH2.width).toBeCloseTo(120, 2);
+    expect(liveH2.height).toBe(0);
+
+    // Scrubbing W on grouped horizontal lines scales cleanly too
+    scrubStatsProperty("W", 100);
+    const liveH1Scrub = h.scene.getNonDeletedElement(hLine1.id)!;
+    const liveH2Scrub = h.scene.getNonDeletedElement(hLine2.id)!;
+    expectAllFiniteGeometry(liveH1Scrub);
+    expectAllFiniteGeometry(liveH2Scrub);
+    const [hx1, , hx2] = getCommonBounds([liveH1Scrub, liveH2Scrub]);
+    expect(hx2 - hx1).toBeCloseTo(400, 1);
+
+    // Editing & scrubbing H on 0-height group must be a safe no-op (zero NaN/Infinity)
+    const h1BeforeH = { ...liveH1Scrub };
+    const h2BeforeH = { ...liveH2Scrub };
+    UI.updateInput(hInput, "50");
+    scrubStatsProperty("H", 40);
+    const liveH1AfterH = h.scene.getNonDeletedElement(hLine1.id)!;
+    const liveH2AfterH = h.scene.getNonDeletedElement(hLine2.id)!;
+    expectAllFiniteGeometry(liveH1AfterH);
+    expectAllFiniteGeometry(liveH2AfterH);
+    expect(liveH1AfterH.width).toBe(h1BeforeH.width);
+    expect(liveH1AfterH.height).toBe(0);
+    expect(liveH2AfterH.width).toBe(h2BeforeH.width);
+    expect(liveH2AfterH.height).toBe(0);
+
+    // 2. Grouped vertical lines (roughness: 0 -> exact initialWidth = 0, initialHeight = 100)
+    const vLine1 = API.createElement({
+      type: "line",
+      id: "md99-v1",
+      x: 100,
+      y: 0,
+      width: 0,
+      height: 40,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 40)],
+      groupIds: ["md99-vgroup"],
+    });
+    const vLine2 = API.createElement({
+      type: "line",
+      id: "md99-v2",
+      x: 100,
+      y: 60,
+      width: 0,
+      height: 40,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 40)],
+      groupIds: ["md99-vgroup"],
+    });
+    API.setElements([vLine1, vLine2]);
+    API.setSelectedElements([vLine1, vLine2]);
+    API.setAppState({ selectedGroupIds: { "md99-vgroup": true } });
+
+    const vwInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const vhInput = UI.queryStatsProperty("H")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+
+    // Editing & scrubbing W on 0-width vertical group must NOT produce Infinity/NaN!
+    UI.updateInput(vwInput, "50");
+    scrubStatsProperty("W", 40);
+    const liveV1 = h.scene.getNonDeletedElement(vLine1.id)!;
+    const liveV2 = h.scene.getNonDeletedElement(vLine2.id)!;
+    expectAllFiniteGeometry(liveV1);
+    expectAllFiniteGeometry(liveV2);
+    expect(liveV1.width).toBe(0);
+    expect(liveV1.height).toBe(40);
+    expect(liveV2.width).toBe(0);
+    expect(liveV2.height).toBe(40);
+
+    // Editing H on vertical group scales cleanly by 200/100 = 2
+    UI.updateInput(vhInput, "200");
+    const liveV1AfterH = h.scene.getNonDeletedElement(vLine1.id)!;
+    const liveV2AfterH = h.scene.getNonDeletedElement(vLine2.id)!;
+    expectAllFiniteGeometry(liveV1AfterH);
+    expectAllFiniteGeometry(liveV2AfterH);
+    expect(liveV1AfterH.height).toBeCloseTo(80, 2);
+    expect(liveV2AfterH.y).toBeCloseTo(120, 2);
+    expect(liveV2AfterH.height).toBeCloseTo(80, 2);
+
+    // 3. Positive control: normal 2D group still preserves aspect ratio on W edit
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "md99-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      groupIds: ["md99-rgroup"],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "md99-r2",
+      x: 100,
+      y: 0,
+      width: 100,
+      height: 100,
+      groupIds: ["md99-rgroup"],
+    });
+    API.setElements([r1, r2]);
+    API.setSelectedElements([r1, r2]);
+    API.setAppState({ selectedGroupIds: { "md99-rgroup": true } });
+    const rwInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(rwInput, "300");
+    const [rx1, ry1, rx2, ry2] = getCommonBounds([
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+    ]);
+    expect(rx2 - rx1).toBeCloseTo(300, 1);
+    expect(ry2 - ry1).toBeCloseTo(150, 1);
+  });
+
+  it("Dimension guards zero-dimension aspect ratios on single images and horizontal/vertical lines", () => {
+    // 1. Degenerate zero-height image (keepAspectRatio is automatically true for images!)
+    const zeroHeightImg = API.createElement({
+      type: "image",
+      id: "dim99-zh-img",
+      x: 20,
+      y: 20,
+      width: 100,
+      height: 0,
+      fileId: "dim99-f1" as FileId,
+      status: "saved",
+    });
+    API.setElements([zeroHeightImg]);
+    API.setSelectedElements([zeroHeightImg]);
+
+    const hInput = UI.queryStatsProperty("H")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(hInput, "50");
+    let liveImg = h.scene.getNonDeletedElement(zeroHeightImg.id)!;
+    expectAllFiniteGeometry(liveImg);
+    expect(liveImg.width).toBeGreaterThan(0);
+    expect(liveImg.height).toBeGreaterThan(0);
+
+    // Reset to height: 0 and test scrub on H as well
+    API.updateElement(liveImg, { width: 100, height: 0 });
+    scrubStatsProperty("H", 30);
+    liveImg = h.scene.getNonDeletedElement(zeroHeightImg.id)!;
+    expectAllFiniteGeometry(liveImg);
+
+    // 2. Degenerate zero-width image (aspectRatio = 0 -> nextValue / 0 = Infinity!)
+    const zeroWidthImg = API.createElement({
+      type: "image",
+      id: "dim99-zw-img",
+      x: 20,
+      y: 20,
+      width: 0,
+      height: 100,
+      fileId: "dim99-f2" as FileId,
+      status: "saved",
+    });
+    API.setElements([zeroWidthImg]);
+    API.setSelectedElements([zeroWidthImg]);
+
+    const wInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(wInput, "50");
+    let liveZwImg = h.scene.getNonDeletedElement(zeroWidthImg.id)!;
+    expectAllFiniteGeometry(liveZwImg);
+    expect(liveZwImg.width).toBeGreaterThan(0);
+    expect(liveZwImg.height).toBeGreaterThan(0);
+
+    API.updateElement(liveZwImg, { width: 0, height: 100 });
+    scrubStatsProperty("W", 30);
+    liveZwImg = h.scene.getNonDeletedElement(zeroWidthImg.id)!;
+    expectAllFiniteGeometry(liveZwImg);
+
+    // 3. Single horizontal line (height = 0) & vertical line (width = 0)
+    //    with both shouldKeepAspectRatio = false (UI) and shouldKeepAspectRatio = true (callback)
+    const hLine = API.createElement({
+      type: "line",
+      id: "dim99-hline",
+      x: 10,
+      y: 50,
+      width: 100,
+      height: 0,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+    });
+    API.setElements([hLine]);
+    API.setSelectedElements([hLine]);
+    const hlW = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(hlW, "200");
+    let liveHLine = h.scene.getNonDeletedElement(hLine.id)!;
+    expectAllFiniteGeometry(liveHLine);
+    expect(liveHLine.width).toBeCloseTo(200, 2);
+    expect(liveHLine.height).toBe(0);
+
+    // Direct handleDimensionChange with shouldKeepAspectRatio = true on horizontal line (height = 0)
+    for (const callOpts of [
+      { nextValue: 50, accumulatedChange: 0 },
+      { nextValue: 0, accumulatedChange: 0 },
+      { nextValue: undefined, accumulatedChange: 30 },
+    ]) {
+      API.updateElement(liveHLine, { width: 100, height: 0 });
+      const origHLine = { ...h.scene.getNonDeletedElement(hLine.id)! };
+      act(() => {
+        handleDimensionChange({
+          accumulatedChange: callOpts.accumulatedChange,
+          instantChange: callOpts.accumulatedChange,
+          originalElements: [origHLine],
+          originalElementsMap: new Map([[origHLine.id, origHLine]]),
+          shouldKeepAspectRatio: true,
+          shouldChangeByStepSize: false,
+          nextValue: callOpts.nextValue,
+          property: "height",
+          originalAppState: h.state,
+          scene: h.scene,
+          setInputValue: vi.fn(),
+          app: h.app,
+          setAppState: h.app.setAppState,
+        });
+      });
+      liveHLine = h.scene.getNonDeletedElement(hLine.id)!;
+      expectAllFiniteGeometry(liveHLine);
+    }
+
+    // Direct handleDimensionChange with shouldKeepAspectRatio = true on vertical line (width = 0)
+    const vLine = API.createElement({
+      type: "line",
+      id: "dim99-vline",
+      x: 50,
+      y: 10,
+      width: 0,
+      height: 100,
+      roughness: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 100)],
+    });
+    API.setElements([vLine]);
+    API.setSelectedElements([vLine]);
+    for (const callOpts of [
+      { nextValue: 50, accumulatedChange: 0 },
+      { nextValue: 0, accumulatedChange: 0 },
+      { nextValue: undefined, accumulatedChange: 30 },
+    ]) {
+      const currVLine = h.scene.getNonDeletedElement(vLine.id)!;
+      API.updateElement(currVLine, { width: 0, height: 100 });
+      const origVLine = { ...h.scene.getNonDeletedElement(vLine.id)! };
+      act(() => {
+        handleDimensionChange({
+          accumulatedChange: callOpts.accumulatedChange,
+          instantChange: callOpts.accumulatedChange,
+          originalElements: [origVLine],
+          originalElementsMap: new Map([[origVLine.id, origVLine]]),
+          shouldKeepAspectRatio: true,
+          shouldChangeByStepSize: false,
+          nextValue: callOpts.nextValue,
+          property: "width",
+          originalAppState: h.state,
+          scene: h.scene,
+          setInputValue: vi.fn(),
+          app: h.app,
+          setAppState: h.app.setAppState,
+        });
+      });
+      expectAllFiniteGeometry(h.scene.getNonDeletedElement(vLine.id)!);
+    }
+
+    // 4. Positive control: normal 2D image still preserves aspect ratio
+    const normalImg = API.createElement({
+      type: "image",
+      id: "dim99-norm-img",
+      x: 20,
+      y: 20,
+      width: 200,
+      height: 100,
+      fileId: "dim99-f3" as FileId,
+      status: "saved",
+    });
+    API.setElements([normalImg]);
+    API.setSelectedElements([normalImg]);
+    const normW = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(normW, "400");
+    const liveNorm = h.scene.getNonDeletedElement(normalImg.id)!;
+    expect(liveNorm.width).toBe(400);
+    expect(liveNorm.height).toBe(200);
+  });
+
+  it("Dimension and Position guard degenerate crops and inverted crop clamps without NaN/Infinity or negative sizes", () => {
+    // 1. Degenerate zero-dimension & zero-crop images in crop mode
+    const degenerateCases: readonly {
+      id: string;
+      width: number;
+      height: number;
+      crop: ImageCrop;
+    }[] = [
+      {
+        id: "crop99-zw",
+        width: 0,
+        height: 80,
+        crop: {
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 80,
+          naturalWidth: 200,
+          naturalHeight: 160,
+        },
+      },
+      {
+        id: "crop99-zh",
+        width: 100,
+        height: 0,
+        crop: {
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 80,
+          naturalWidth: 200,
+          naturalHeight: 160,
+        },
+      },
+      {
+        id: "crop99-zcw",
+        width: 100,
+        height: 80,
+        crop: {
+          x: 10,
+          y: 10,
+          width: 0,
+          height: 80,
+          naturalWidth: 200,
+          naturalHeight: 160,
+        },
+      },
+      {
+        id: "crop99-znw",
+        width: 100,
+        height: 80,
+        crop: {
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 80,
+          naturalWidth: 0,
+          naturalHeight: 160,
+        },
+      },
+    ];
+
+    for (const testCase of degenerateCases) {
+      const img: NonDeleted<ExcalidrawImageElement> = {
+        ...API.createElement({
+          type: "image",
+          id: testCase.id,
+          x: 20,
+          y: 20,
+          width: testCase.width,
+          height: testCase.height,
+          fileId: `${testCase.id}-file` as FileId,
+          status: "saved",
+        }),
+        crop: testCase.crop,
+      };
+      API.setElements([img]);
+      API.setSelectedElements([img]);
+      API.setAppState({ croppingElementId: img.id });
+
+      for (const label of ["W", "H", "X", "Y"]) {
+        const input = UI.queryStatsProperty(label)?.querySelector(
+          ".drag-input",
+        ) as HTMLInputElement;
+        expect(input).not.toBeNull();
+        expect(Number.isFinite(Number(input.value))).toBe(true);
+        UI.updateInput(input, "42");
+        scrubStatsProperty(label, 15);
+        const live = h.scene.getNonDeletedElement(img.id)!;
+        expectAllFiniteGeometry(live);
+      }
+    }
+
+    // 2. Inverted clamp: out-of-bounds crop.x = 250 > naturalWidth = 200 must NEVER synthesize negative crop.width or element.width
+    const oobCropImg: NonDeleted<ExcalidrawImageElement> = {
+      ...API.createElement({
+        type: "image",
+        id: "crop99-oob",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        fileId: "crop99-oob-file" as FileId,
+        status: "saved",
+      }),
+      crop: {
+        x: 250,
+        y: 0,
+        width: 100,
+        height: 80,
+        naturalWidth: 200,
+        naturalHeight: 160,
+      },
+    };
+    API.setElements([oobCropImg]);
+    API.setSelectedElements([oobCropImg]);
+    API.setAppState({ croppingElementId: oobCropImg.id });
+
+    const oobW = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(oobW, "60");
+    let liveOob = h.scene.getNonDeletedElement(oobCropImg.id);
+    if (!liveOob || !isImageElement(liveOob) || !liveOob.crop) {
+      throw new Error("Expected cropped image");
+    }
+    expectAllFiniteGeometry(liveOob);
+    expect(liveOob.width).toBeGreaterThan(0);
+    expect(liveOob.crop.width).toBeGreaterThan(0);
+
+    scrubStatsProperty("W", 20);
+    liveOob = h.scene.getNonDeletedElement(oobCropImg.id);
+    if (!liveOob || !isImageElement(liveOob) || !liveOob.crop) {
+      throw new Error("Expected cropped image");
+    }
+    expectAllFiniteGeometry(liveOob);
+    expect(liveOob.width).toBeGreaterThan(0);
+    expect(liveOob.crop.width).toBeGreaterThan(0);
+
+    // 3. Inverted clamp in Position: crop.width = 250 > naturalWidth = 200 must NEVER clamp crop.x to -50
+    const oversizeCropImg: NonDeleted<ExcalidrawImageElement> = {
+      ...API.createElement({
+        type: "image",
+        id: "crop99-oversize",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        fileId: "crop99-oversize-file" as FileId,
+        status: "saved",
+      }),
+      crop: {
+        x: 0,
+        y: 0,
+        width: 250,
+        height: 80,
+        naturalWidth: 200,
+        naturalHeight: 160,
+      },
+    };
+    API.setElements([oversizeCropImg]);
+    API.setSelectedElements([oversizeCropImg]);
+    API.setAppState({ croppingElementId: oversizeCropImg.id });
+
+    const overX = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(overX, "25");
+    scrubStatsProperty("X", 20);
+    const liveOver = h.scene.getNonDeletedElement(oversizeCropImg.id);
+    if (!liveOver || !isImageElement(liveOver) || !liveOver.crop) {
+      throw new Error("Expected cropped image");
+    }
+    expectAllFiniteGeometry(liveOver);
+    expect(liveOver.crop.x).toBeGreaterThanOrEqual(0);
+
+    // 4. Already-cropped image smaller than MINIMAL_CROP_SIZE (width = 5 < 10)
+    const tinyCroppedImg: NonDeleted<ExcalidrawImageElement> = {
+      ...API.createElement({
+        type: "image",
+        id: "crop99-tiny",
+        x: 20,
+        y: 20,
+        width: 5,
+        height: 5,
+        fileId: "crop99-tiny-file" as FileId,
+        status: "saved",
+      }),
+      crop: {
+        x: 45,
+        y: 45,
+        width: 5,
+        height: 5,
+        naturalWidth: 50,
+        naturalHeight: 50,
+      },
+    };
+    API.setElements([tinyCroppedImg]);
+    API.setSelectedElements([tinyCroppedImg]);
+    API.setAppState({ croppingElementId: tinyCroppedImg.id });
+
+    const tinyW = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(tinyW, "20");
+    scrubStatsProperty("W", -10);
+    const liveTiny = h.scene.getNonDeletedElement(tinyCroppedImg.id);
+    if (!liveTiny || !isImageElement(liveTiny) || !liveTiny.crop) {
+      throw new Error("Expected tiny cropped image");
+    }
+    expectAllFiniteGeometry(liveTiny);
+    expect(liveTiny.width).toBeGreaterThan(0);
+    expect(liveTiny.crop.width).toBeGreaterThan(0);
+    expect(liveTiny.crop.width).toBeLessThanOrEqual(5);
+
+    // 5. Positive control: normal valid cropped image resizes & repositions accurately
+    const validCropImg: NonDeleted<ExcalidrawImageElement> = {
+      ...API.createElement({
+        type: "image",
+        id: "crop99-valid",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        fileId: "crop99-valid-file" as FileId,
+        status: "saved",
+      }),
+      crop: {
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        naturalWidth: 200,
+        naturalHeight: 160,
+      },
+    };
+    API.setElements([validCropImg]);
+    API.setSelectedElements([validCropImg]);
+    API.setAppState({ croppingElementId: validCropImg.id });
+
+    const validW = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    const validX = UI.queryStatsProperty("X")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    UI.updateInput(validW, "120");
+    UI.updateInput(validX, "40");
+    const liveValid = h.scene.getNonDeletedElement(validCropImg.id);
+    if (!liveValid || !isImageElement(liveValid) || !liveValid.crop) {
+      throw new Error("Expected valid cropped image");
+    }
+    expect(liveValid.width).toBeCloseTo(120, 2);
+    expect(liveValid.crop.width).toBeCloseTo(120, 2);
+    expect(liveValid.crop.x).toBeCloseTo(40, 2);
   });
 });
