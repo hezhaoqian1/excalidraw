@@ -21,8 +21,16 @@ export const actionLink = register({
   label: (elements, appState) =>
     getContextMenuLabel(getNonDeletedElements(elements), appState),
   icon: LinkIcon,
-  perform: (elements, appState) => {
-    if (appState.showHyperlinkPopup === "editor") {
+  perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled || appState.showHyperlinkPopup === "editor") {
+      return false;
+    }
+
+    const selectedElements =
+      app && elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elements, appState);
+    if (selectedElements.length !== 1 || selectedElements[0].locked) {
       return false;
     }
 
@@ -33,17 +41,20 @@ export const actionLink = register({
         showHyperlinkPopup: "editor",
         openMenu: null,
       },
-      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      captureUpdate: CaptureUpdateAction.EVENTUALLY,
     };
   },
   trackEvent: { category: "hyperlink", action: "click" },
   keyTest: (event) => event[KEYS.CTRL_OR_CMD] && event.key === KEYS.K,
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements =
       app && elements === app.scene.getElementsIncludingDeleted()
         ? app.scene.getSelectedElements(appState)
         : getSelectedElements(elements, appState);
-    return selectedElements.length === 1;
+    return selectedElements.length === 1 && !selectedElements[0].locked;
   },
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const isSceneElements =
@@ -61,7 +72,7 @@ export const actionLink = register({
         icon={LinkIcon}
         aria-label={t(getContextMenuLabel(nonDeletedElements, appState))}
         title={`${
-          isEmbeddableElement(elements[0])
+          isEmbeddableElement(selectedElements[0])
             ? t("labels.link.labelEmbed")
             : t("labels.link.label")
         } - ${getShortcutKey("CtrlOrCmd+K")}`}

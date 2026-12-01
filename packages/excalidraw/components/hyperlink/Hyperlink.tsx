@@ -31,7 +31,7 @@ import {
   normalizeLink,
 } from "@excalidraw/common";
 
-import { isEmbeddableElement } from "@excalidraw/element";
+import { isEmbeddableElement, updateBoundElements } from "@excalidraw/element";
 
 import type { Scene } from "@excalidraw/element";
 
@@ -144,29 +144,44 @@ export const Hyperlink = ({
   const linkVal = element.link || "";
 
   const [inputVal, setInputVal] = useState(linkVal);
+  const inputValRef = useRef(inputVal);
+  inputValRef.current = inputVal;
   const inputRef = useRef<HTMLInputElement>(null);
-  const isEditing = appState.showHyperlinkPopup === "editor";
+  const submittedRef = useRef(false);
+  const isEditing = appState.showHyperlinkPopup === "editor" && !element.locked;
 
   const handleSubmit = useCallback(() => {
-    if (!inputRef.current) {
+    if (submittedRef.current) {
       return;
     }
+    const latestElement = scene.getNonDeletedElement(element.id);
+    if (!latestElement || latestElement.locked || appState.viewModeEnabled) {
+      return;
+    }
+    submittedRef.current = true;
 
-    const link = normalizeLink(inputRef.current.value) || null;
+    const rawValue = inputRef.current
+      ? inputRef.current.value
+      : inputValRef.current;
+    const link = normalizeLink(rawValue) || null;
+    const currentLink = latestElement.link || null;
 
-    if (!element.link && link) {
+    if (!currentLink && link) {
       trackEvent("hyperlink", "create");
     }
 
-    if (isEmbeddableElement(element)) {
-      if (appState.activeEmbeddable?.element === element) {
+    if (isEmbeddableElement(latestElement)) {
+      if (appState.activeEmbeddable?.element === latestElement) {
         setAppState({ activeEmbeddable: null });
       }
       if (!link) {
-        scene.mutateElement(element, {
-          link: null,
-        });
-        updateEmbedValidationStatus(element, false);
+        if (currentLink !== null) {
+          scene.mutateElement(latestElement, {
+            link: null,
+          });
+          app.scheduleCapture();
+        }
+        updateEmbedValidationStatus(latestElement, false);
         return;
       }
 
@@ -174,13 +189,16 @@ export const Hyperlink = ({
         if (link) {
           setToast({ message: t("toast.unableToEmbed"), closable: true });
         }
-        element.link && embeddableLinkCache.set(element.id, element.link);
-        scene.mutateElement(element, {
-          link,
-        });
-        updateEmbedValidationStatus(element, false);
+        currentLink && embeddableLinkCache.set(latestElement.id, currentLink);
+        if (link !== currentLink) {
+          scene.mutateElement(latestElement, {
+            link,
+          });
+          app.scheduleCapture();
+        }
+        updateEmbedValidationStatus(latestElement, false);
       } else {
-        const { width, height } = element;
+        const { width, height } = latestElement;
         const embedLink = getEmbedLink(link);
         if (embedLink?.error instanceof URIError) {
           setToast({
@@ -192,49 +210,73 @@ export const Hyperlink = ({
           ? embedLink.intrinsicSize.w / embedLink.intrinsicSize.h
           : 1;
         const hasLinkChanged =
-          embeddableLinkCache.get(element.id) !== element.link;
-        scene.mutateElement(element, {
-          ...(hasLinkChanged
-            ? {
-                width:
-                  embedLink?.type === "video"
-                    ? width > height
-                      ? width
-                      : height * ar
-                    : width,
-                height:
-                  embedLink?.type === "video"
-                    ? width > height
-                      ? width / ar
-                      : height
-                    : height,
-              }
-            : {}),
-          link,
-        });
-        updateEmbedValidationStatus(element, true);
-        if (embeddableLinkCache.has(element.id)) {
-          embeddableLinkCache.delete(element.id);
+          embeddableLinkCache.get(latestElement.id) !== latestElement.link;
+        const nextWidth =
+          hasLinkChanged && embedLink?.type === "video"
+            ? width > height
+              ? width
+              : height * ar
+            : width;
+        const nextHeight =
+          hasLinkChanged && embedLink?.type === "video"
+            ? width > height
+              ? width / ar
+              : height
+            : height;
+        const dimensionsChanged = nextWidth !== width || nextHeight !== height;
+        if (link !== currentLink || dimensionsChanged) {
+          scene.mutateElement(latestElement, {
+            ...(dimensionsChanged
+              ? {
+                  width: nextWidth,
+                  height: nextHeight,
+                }
+              : {}),
+            link,
+          });
+          if (dimensionsChanged) {
+            updateBoundElements(latestElement, scene, {
+              renderEnvironment: app.renderEnvironment,
+            });
+          }
+          app.scheduleCapture();
+        }
+        updateEmbedValidationStatus(latestElement, true);
+        if (embeddableLinkCache.has(latestElement.id)) {
+          embeddableLinkCache.delete(latestElement.id);
         }
       }
-    } else {
-      scene.mutateElement(element, { link });
+    } else if (link !== currentLink) {
+      scene.mutateElement(latestElement, { link });
+      app.scheduleCapture();
     }
   }, [
-    element,
+    app,
+    element.id,
     scene,
     setToast,
     appProps.validateEmbeddable,
     appState.activeEmbeddable,
+    appState.viewModeEnabled,
     setAppState,
     updateEmbedValidationStatus,
   ]);
 
+  const handleSubmitRef = useRef(handleSubmit);
+  handleSubmitRef.current = handleSubmit;
+
   useLayoutEffect(() => {
+    if (!isEditing) {
+      return;
+    }
+    const currentLink = scene.getNonDeletedElement(element.id)?.link || "";
+    inputValRef.current = currentLink;
+    setInputVal(currentLink);
+    submittedRef.current = false;
     return () => {
-      handleSubmit();
+      handleSubmitRef.current();
     };
-  }, [handleSubmit]);
+  }, [isEditing, element.id, scene]);
 
   useEffect(() => {
     if (
@@ -286,12 +328,25 @@ export const Hyperlink = ({
   }, [app, appState, element, isEditing, setAppState, elementsMap]);
 
   const handleRemove = useCallback(() => {
+    submittedRef.current = true;
+    const latestElement = scene.getNonDeletedElement(element.id);
+    if (!latestElement || latestElement.locked || appState.viewModeEnabled) {
+      setAppState({ showHyperlinkPopup: false });
+      return;
+    }
     trackEvent("hyperlink", "delete");
-    scene.mutateElement(element, { link: null });
+    if (latestElement.link) {
+      scene.mutateElement(latestElement, { link: null });
+      app.scheduleCapture();
+    }
     setAppState({ showHyperlinkPopup: false });
-  }, [setAppState, element, scene]);
+  }, [setAppState, element.id, scene, app, appState.viewModeEnabled]);
 
   const onEdit = () => {
+    if (element.locked || appState.viewModeEnabled) {
+      return;
+    }
+    setInputVal(element.link || "");
     trackEvent("hyperlink", "edit", "popup-ui");
     setAppState({ showHyperlinkPopup: "editor" });
   };
@@ -323,15 +378,25 @@ export const Hyperlink = ({
           placeholder={t("labels.link.hint")}
           ref={inputRef}
           value={inputVal}
-          onChange={(event) => setInputVal(event.target.value)}
+          onChange={(event) => {
+            submittedRef.current = false;
+            setInputVal(event.target.value);
+          }}
           autoFocus
           onKeyDown={(event) => {
             event.stopPropagation();
+            if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              return;
+            }
             // prevent cmd/ctrl+k shortcut when editing link
-            if (event[KEYS.CTRL_OR_CMD] && event.key === KEYS.K) {
+            if (
+              event[KEYS.CTRL_OR_CMD] &&
+              (event.key?.toLowerCase() === KEYS.K || event.code === "KeyK")
+            ) {
               event.preventDefault();
             }
             if (event.key === KEYS.ENTER || event.key === KEYS.ESCAPE) {
+              event.preventDefault();
               handleSubmit();
               setAppState({ showHyperlinkPopup: "info" });
             }
@@ -369,45 +434,52 @@ export const Hyperlink = ({
           {t("labels.link.empty")}
         </div>
       )}
-      <div className="excalidraw-hyperlinkContainer__buttons">
-        {!isEditing && (
+      {!element.locked && (
+        <div className="excalidraw-hyperlinkContainer__buttons">
+          {!isEditing && (
+            <IconButton
+              type="button"
+              title={t("buttons.edit")}
+              aria-label={t("buttons.edit")}
+              label={t("buttons.edit")}
+              onClick={onEdit}
+              className="excalidraw-hyperlinkContainer--edit"
+              icon={FreedrawIcon}
+            />
+          )}
           <IconButton
             type="button"
-            title={t("buttons.edit")}
-            aria-label={t("buttons.edit")}
-            label={t("buttons.edit")}
-            onClick={onEdit}
-            className="excalidraw-hyperlinkContainer--edit"
-            icon={FreedrawIcon}
+            title={t("labels.linkToElement")}
+            aria-label={t("labels.linkToElement")}
+            label={t("labels.linkToElement")}
+            onClick={() => {
+              if (element.locked || appState.viewModeEnabled) {
+                return;
+              }
+              submittedRef.current = true;
+              setAppState({
+                showHyperlinkPopup: false,
+                openDialog: {
+                  name: "elementLinkSelector",
+                  sourceElementId: element.id,
+                },
+              });
+            }}
+            icon={elementLinkIcon}
           />
-        )}
-        <IconButton
-          type="button"
-          title={t("labels.linkToElement")}
-          aria-label={t("labels.linkToElement")}
-          label={t("labels.linkToElement")}
-          onClick={() => {
-            setAppState({
-              openDialog: {
-                name: "elementLinkSelector",
-                sourceElementId: element.id,
-              },
-            });
-          }}
-          icon={elementLinkIcon}
-        />
-        {linkVal && !isEmbeddableElement(element) && (
-          <IconButton
-            type="button"
-            title={t("buttons.remove")}
-            aria-label={t("buttons.remove")}
-            label={t("buttons.remove")}
-            onClick={handleRemove}
-            className="excalidraw-hyperlinkContainer--remove"
-            icon={TrashIcon}
-          />
-        )}
-      </div>
+          {linkVal && !isEmbeddableElement(element) && (
+            <IconButton
+              type="button"
+              title={t("buttons.remove")}
+              aria-label={t("buttons.remove")}
+              label={t("buttons.remove")}
+              onClick={handleRemove}
+              className="excalidraw-hyperlinkContainer--remove"
+              icon={TrashIcon}
+            />
+          )}
+        </div>
+      )}
     </div>
   );
 };

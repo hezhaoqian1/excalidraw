@@ -14,6 +14,7 @@ import type { Scene } from "@excalidraw/element";
 import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 
+import { useApp } from "./App";
 import DialogActionButton from "./DialogActionButton";
 import { TextField } from "./TextField";
 import { IconButton } from "./IconButton";
@@ -35,6 +36,7 @@ const ElementLinkDialog = ({
   onClose?: () => void;
   generateLinkForSelection: AppProps["generateLinkForSelection"];
 }) => {
+  const app = useApp();
   const elementsMap = scene.getNonDeletedElementsMap();
   const originalLink = elementsMap.get(sourceElementId)?.link ?? null;
 
@@ -68,27 +70,51 @@ const ElementLinkDialog = ({
   ]);
 
   const handleConfirm = useCallback(() => {
-    if (nextLink && nextLink !== elementsMap.get(sourceElementId)?.link) {
-      const elementToLink = elementsMap.get(sourceElementId);
-      elementToLink &&
-        scene.mutateElement(elementToLink, {
-          link: nextLink,
-        });
+    if (appState.viewModeEnabled) {
+      onClose?.();
+      return;
+    }
+    const latestElementsMap = scene.getNonDeletedElementsMap();
+    const elementToLink = latestElementsMap.get(sourceElementId);
+    if (!elementToLink || elementToLink.locked) {
+      onClose?.();
+      return;
     }
 
-    if (!nextLink && linkEdited && sourceElementId) {
-      const elementToLink = elementsMap.get(sourceElementId);
-      elementToLink &&
-        scene.mutateElement(elementToLink, {
-          link: null,
-        });
+    const normalizedNextLink = nextLink
+      ? normalizeLink(nextLink) || null
+      : null;
+    const currentLink = elementToLink.link ?? null;
+
+    if (normalizedNextLink && normalizedNextLink !== currentLink) {
+      scene.mutateElement(elementToLink, {
+        link: normalizedNextLink,
+      });
+      app.scheduleCapture();
+    } else if (!normalizedNextLink && linkEdited && currentLink) {
+      scene.mutateElement(elementToLink, {
+        link: null,
+      });
+      app.scheduleCapture();
     }
 
     onClose?.();
-  }, [sourceElementId, nextLink, elementsMap, linkEdited, scene, onClose]);
+  }, [
+    sourceElementId,
+    nextLink,
+    linkEdited,
+    scene,
+    onClose,
+    app,
+    appState.viewModeEnabled,
+  ]);
 
   useEffect(() => {
+    const ownerWindow = app.ownerWindow;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (
         appState.openDialog?.name === "elementLinkSelector" &&
         event.key === KEYS.ENTER
@@ -104,12 +130,12 @@ const ElementLinkDialog = ({
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
+    ownerWindow.addEventListener("keydown", handleKeyDown);
 
     return () => {
-      window.removeEventListener("keydown", handleKeyDown);
+      ownerWindow.removeEventListener("keydown", handleKeyDown);
     };
-  }, [appState, onClose, handleConfirm]);
+  }, [app, appState, onClose, handleConfirm]);
 
   return (
     <div className="ElementLinkDialog">
@@ -128,7 +154,11 @@ const ElementLinkDialog = ({
             setNextLink(value);
           }}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              return;
+            }
             if (event.key === KEYS.ENTER) {
+              event.stopPropagation();
               handleConfirm();
             }
           }}

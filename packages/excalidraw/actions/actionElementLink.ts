@@ -75,18 +75,17 @@ export const actionLinkToElement = register({
   label: "labels.linkToElement",
   icon: elementLinkIcon,
   perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = getSelectedElements(elements, appState);
 
     if (
       selectedElements.length !== 1 ||
+      selectedElements[0].locked ||
       !canCreateLinkFromElements(selectedElements)
     ) {
-      return {
-        elements,
-        appState,
-        app,
-        captureUpdate: CaptureUpdateAction.EVENTUALLY,
-      };
+      return false;
     }
 
     return {
@@ -94,18 +93,22 @@ export const actionLinkToElement = register({
         ...appState,
         openDialog: {
           name: "elementLinkSelector",
-          sourceElementId: getSelectedElements(elements, appState)[0].id,
+          sourceElementId: selectedElements[0].id,
         },
       },
-      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      captureUpdate: CaptureUpdateAction.EVENTUALLY,
     };
   },
   predicate: (elements, appState, appProps, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = getSelectedElements(elements, appState);
 
     return (
       appState.openDialog?.name !== "elementLinkSelector" &&
       selectedElements.length === 1 &&
+      !selectedElements[0].locked &&
       canCreateLinkFromElements(selectedElements)
     );
   },
