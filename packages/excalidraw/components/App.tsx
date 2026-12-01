@@ -285,6 +285,11 @@ import {
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
 import { actionPaste } from "../actions/actionClipboard";
+import {
+  getLockedBoundContainerIds,
+  isElementDeletionBlocked,
+  isElementEffectivelyLocked,
+} from "../actions/actionDeleteSelected";
 import { actionCopyElementLink } from "../actions/actionElementLink";
 import { actionUnlockAllElements } from "../actions/actionElementLock";
 import {
@@ -6564,11 +6569,21 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (isArrowKey(event.key) && !event[KEYS.CTRL_OR_CMD] && !event.altKey) {
+        const elementsMap = this.scene.getNonDeletedElementsMap();
         const selectedElements = this.scene.getSelectedElements({
           selectedElementIds: this.state.selectedElementIds,
           includeBoundTextElement: true,
           includeElementsInFrames: true,
         });
+        if (
+          this.state.viewModeEnabled ||
+          selectedElements.some((element) =>
+            isElementEffectivelyLocked(element, elementsMap),
+          )
+        ) {
+          event.preventDefault();
+          return;
+        }
         const selectedElementIds = new Set(
           selectedElements.map((element) => element.id),
         );
@@ -6894,54 +6909,65 @@ class App extends React.Component<AppProps, AppState> {
       maybeHandleArrowPointlikeDrag({ app: this, event });
     }
     if (isArrowKey(event.key) && !event[KEYS.CTRL_OR_CMD] && !event.altKey) {
-      bindOrUnbindBindingElements(
-        this.scene.getSelectedElements(this.state).filter(isArrowElement),
-        this.scene,
-        this.state,
-      );
-
       const elementsMap = this.scene.getNonDeletedElementsMap();
+      const selectedElements = this.scene.getSelectedElements({
+        selectedElementIds: this.state.selectedElementIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      });
+      if (
+        !this.state.viewModeEnabled &&
+        !selectedElements.some((element) =>
+          isElementEffectivelyLocked(element, elementsMap),
+        )
+      ) {
+        bindOrUnbindBindingElements(
+          this.scene.getSelectedElements(this.state).filter(isArrowElement),
+          this.scene,
+          this.state,
+        );
 
-      this.scene
-        .getSelectedElements(this.state)
-        .filter(isSimpleArrow)
-        .forEach((element) => {
-          // Update the fixed point bindings for non-elbow arrows
-          // when the pointer is released, so that they are correctly positioned
-          // after the drag.
-          if (element.startBinding) {
-            this.scene.mutateElement(element, {
-              startBinding: {
-                ...element.startBinding,
-                ...calculateFixedPointForNonElbowArrowBinding(
-                  element,
-                  elementsMap.get(
-                    element.startBinding.elementId,
-                  ) as NonDeleted<ExcalidrawBindableElement>,
-                  "start",
-                  elementsMap,
-                ),
-              },
-            });
-          }
-          if (element.endBinding) {
-            this.scene.mutateElement(element, {
-              endBinding: {
-                ...element.endBinding,
-                ...calculateFixedPointForNonElbowArrowBinding(
-                  element,
-                  elementsMap.get(
-                    element.endBinding.elementId,
-                  ) as NonDeleted<ExcalidrawBindableElement>,
-                  "end",
-                  elementsMap,
-                ),
-              },
-            });
-          }
-        });
+        this.scene
+          .getSelectedElements(this.state)
+          .filter(isSimpleArrow)
+          .forEach((element) => {
+            // Update the fixed point bindings for non-elbow arrows
+            // when the pointer is released, so that they are correctly positioned
+            // after the drag.
+            if (element.startBinding) {
+              this.scene.mutateElement(element, {
+                startBinding: {
+                  ...element.startBinding,
+                  ...calculateFixedPointForNonElbowArrowBinding(
+                    element,
+                    elementsMap.get(
+                      element.startBinding.elementId,
+                    ) as NonDeleted<ExcalidrawBindableElement>,
+                    "start",
+                    elementsMap,
+                  ),
+                },
+              });
+            }
+            if (element.endBinding) {
+              this.scene.mutateElement(element, {
+                endBinding: {
+                  ...element.endBinding,
+                  ...calculateFixedPointForNonElbowArrowBinding(
+                    element,
+                    elementsMap.get(
+                      element.endBinding.elementId,
+                    ) as NonDeleted<ExcalidrawBindableElement>,
+                    "end",
+                    elementsMap,
+                  ),
+                },
+              });
+            }
+          });
 
-      this.setState({ suggestedBinding: null });
+        this.setState({ suggestedBinding: null });
+      }
     }
 
     this.flowchart.handleKeyEvent(event);
@@ -12812,8 +12838,33 @@ class App extends React.Component<AppProps, AppState> {
       return [actionCopy, ...options];
     }
 
+    const elementsMap = this.scene.getNonDeletedElementsMap();
+    const selectedElements = this.scene.getSelectedElements({
+      selectedElementIds: this.state.selectedElementIds,
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    });
+    const hasLockedElement = selectedElements.some((el) =>
+      isElementEffectivelyLocked(el, elementsMap),
+    );
+    const directlySelectedElements = this.scene.getSelectedElements({
+      selectedElementIds: this.state.selectedElementIds,
+      includeBoundTextElement: false,
+      includeElementsInFrames: false,
+    });
+    let allSelectedElementsDeletionBlocked = false;
+    if (directlySelectedElements.length > 0) {
+      const lockedBoundContainerIds = getLockedBoundContainerIds(elementsMap);
+      allSelectedElementsDeletionBlocked = directlySelectedElements.every(
+        (el) =>
+          isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds),
+      );
+    }
+
+    const cutActions: ContextMenuItems = hasLockedElement ? [] : [actionCut];
+
     const zIndexActions: ContextMenuItems =
-      this.editorInterface.formFactor === "desktop"
+      this.editorInterface.formFactor === "desktop" && !hasLockedElement
         ? [
             CONTEXT_MENU_SEPARATOR,
             actionSendBackward,
@@ -12823,9 +12874,17 @@ class App extends React.Component<AppProps, AppState> {
           ]
         : [];
 
+    const flipActions: ContextMenuItems = hasLockedElement
+      ? []
+      : [CONTEXT_MENU_SEPARATOR, actionFlipHorizontal, actionFlipVertical];
+
+    const deleteActions: ContextMenuItems = allSelectedElementsDeletionBlocked
+      ? []
+      : [CONTEXT_MENU_SEPARATOR, actionDeleteSelected];
+
     return [
       CONTEXT_MENU_SEPARATOR,
-      actionCut,
+      ...cutActions,
       actionCopy,
       actionPaste,
       CONTEXT_MENU_SEPARATOR,
@@ -12849,9 +12908,7 @@ class App extends React.Component<AppProps, AppState> {
       CONTEXT_MENU_SEPARATOR,
       actionAddToLibrary,
       ...zIndexActions,
-      CONTEXT_MENU_SEPARATOR,
-      actionFlipHorizontal,
-      actionFlipVertical,
+      ...flipActions,
       CONTEXT_MENU_SEPARATOR,
       actionToggleLinearEditor,
       CONTEXT_MENU_SEPARATOR,
@@ -12860,8 +12917,7 @@ class App extends React.Component<AppProps, AppState> {
       CONTEXT_MENU_SEPARATOR,
       actionDuplicateSelection,
       actionToggleElementLock,
-      CONTEXT_MENU_SEPARATOR,
-      actionDeleteSelected,
+      ...deleteActions,
     ];
   };
 

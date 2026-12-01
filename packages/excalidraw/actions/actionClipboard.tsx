@@ -17,7 +17,10 @@ import { DuplicateIcon, cutIcon, pngIcon, svgIcon } from "../components/icons";
 import { exportCanvas, prepareElementsForExport } from "../data/index";
 import { t } from "../i18n";
 
-import { actionDeleteSelected } from "./actionDeleteSelected";
+import {
+  actionDeleteSelected,
+  isElementEffectivelyLocked,
+} from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionCopy = register<ClipboardEvent | null>({
@@ -115,6 +118,23 @@ export const actionCut = register<ClipboardEvent | null>({
   icon: cutIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, event, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = app.scene.getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    });
+    if (
+      selectedElements.length === 0 ||
+      selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
+    ) {
+      return false;
+    }
+
     actionCopy.perform(elements, appState, event, app);
     // the cut frame's children are on the clipboard with it, so go with it
     return actionDeleteSelected.perform(

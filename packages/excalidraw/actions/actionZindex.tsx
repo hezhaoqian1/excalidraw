@@ -1,13 +1,15 @@
-import { KEYS, CODES, isDarwin } from "@excalidraw/common";
+import { KEYS, CODES, arrayToMap, isDarwin } from "@excalidraw/common";
 
 import {
+  CaptureUpdateAction,
+  getNonDeletedElements,
   moveOneLeft,
   moveOneRight,
   moveAllLeft,
   moveAllRight,
 } from "@excalidraw/element";
 
-import { CaptureUpdateAction } from "@excalidraw/element";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import {
   BringForwardIcon,
@@ -16,9 +18,64 @@ import {
   SendToBackIcon,
 } from "../components/icons";
 import { t } from "../i18n";
+import { getSelectedElements } from "../scene";
 import { getShortcutKey } from "../shortcut";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
+
+import type { AppClassProperties, AppState } from "../types";
+
+const hasAnySelectedId = (
+  selectedElementIds: AppState["selectedElementIds"],
+) => {
+  for (const id in selectedElementIds) {
+    if (selectedElementIds[id]) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const canReorderSelectedElements = (
+  elements: readonly ExcalidrawElement[],
+  appState: Pick<AppState, "viewModeEnabled" | "selectedElementIds">,
+  app?: AppClassProperties,
+) => {
+  if (
+    appState.viewModeEnabled ||
+    !hasAnySelectedId(appState.selectedElementIds)
+  ) {
+    return false;
+  }
+
+  if (app) {
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const selectedElements = app.scene.getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    });
+    return (
+      selectedElements.length > 0 &&
+      !selectedElements.some((el) =>
+        isElementEffectivelyLocked(el, elementsMap),
+      )
+    );
+  }
+
+  const nonDeletedElements = getNonDeletedElements(elements);
+  const elementsMap = arrayToMap(nonDeletedElements);
+  const selectedElements = getSelectedElements(nonDeletedElements, appState, {
+    includeBoundTextElement: true,
+    includeElementsInFrames: true,
+  });
+
+  return (
+    selectedElements.length > 0 &&
+    !selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
+  );
+};
 
 export const actionSendBackward = register({
   name: "sendBackward",
@@ -27,6 +84,10 @@ export const actionSendBackward = register({
   icon: SendBackwardIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, value, app) => {
+    if (!canReorderSelectedElements(elements, appState, app)) {
+      return false;
+    }
+
     return {
       elements: moveOneLeft(elements, appState, app.scene),
       appState,
@@ -38,11 +99,12 @@ export const actionSendBackward = register({
     event[KEYS.CTRL_OR_CMD] &&
     !event.shiftKey &&
     event.code === CODES.BRACKET_LEFT,
-  PanelComponent: ({ updateData, appState }) => (
+  PanelComponent: ({ elements, updateData, appState, app }) => (
     <button
       type="button"
       className="zIndexButton"
       onClick={() => updateData(null)}
+      disabled={!canReorderSelectedElements(elements, appState, app)}
       title={`${t("labels.sendBackward")} — ${getShortcutKey("CtrlOrCmd+[")}`}
     >
       {SendBackwardIcon}
@@ -57,6 +119,10 @@ export const actionBringForward = register({
   icon: BringForwardIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, value, app) => {
+    if (!canReorderSelectedElements(elements, appState, app)) {
+      return false;
+    }
+
     return {
       elements: moveOneRight(elements, appState, app.scene),
       appState,
@@ -68,11 +134,12 @@ export const actionBringForward = register({
     event[KEYS.CTRL_OR_CMD] &&
     !event.shiftKey &&
     event.code === CODES.BRACKET_RIGHT,
-  PanelComponent: ({ updateData, appState }) => (
+  PanelComponent: ({ elements, updateData, appState, app }) => (
     <button
       type="button"
       className="zIndexButton"
       onClick={() => updateData(null)}
+      disabled={!canReorderSelectedElements(elements, appState, app)}
       title={`${t("labels.bringForward")} — ${getShortcutKey("CtrlOrCmd+]")}`}
     >
       {BringForwardIcon}
@@ -86,7 +153,11 @@ export const actionSendToBack = register({
   keywords: ["move down", "zindex", "layer"],
   icon: SendToBackIcon,
   trackEvent: { category: "element" },
-  perform: (elements, appState) => {
+  perform: (elements, appState, _, app) => {
+    if (!canReorderSelectedElements(elements, appState, app)) {
+      return false;
+    }
+
     return {
       elements: moveAllLeft(elements, appState),
       appState,
@@ -101,11 +172,12 @@ export const actionSendToBack = register({
       : event[KEYS.CTRL_OR_CMD] &&
         event.shiftKey &&
         event.code === CODES.BRACKET_LEFT,
-  PanelComponent: ({ updateData, appState }) => (
+  PanelComponent: ({ elements, updateData, appState, app }) => (
     <button
       type="button"
       className="zIndexButton"
       onClick={() => updateData(null)}
+      disabled={!canReorderSelectedElements(elements, appState, app)}
       title={`${t("labels.sendToBack")} — ${
         isDarwin
           ? getShortcutKey("CtrlOrCmd+Alt+[")
@@ -124,7 +196,11 @@ export const actionBringToFront = register({
   icon: BringToFrontIcon,
   trackEvent: { category: "element" },
 
-  perform: (elements, appState) => {
+  perform: (elements, appState, _, app) => {
+    if (!canReorderSelectedElements(elements, appState, app)) {
+      return false;
+    }
+
     return {
       elements: moveAllRight(elements, appState),
       appState,
@@ -139,11 +215,12 @@ export const actionBringToFront = register({
       : event[KEYS.CTRL_OR_CMD] &&
         event.shiftKey &&
         event.code === CODES.BRACKET_RIGHT,
-  PanelComponent: ({ updateData, appState }) => (
+  PanelComponent: ({ elements, updateData, appState, app }) => (
     <button
       type="button"
       className="zIndexButton"
       onClick={(event) => updateData(null)}
+      disabled={!canReorderSelectedElements(elements, appState, app)}
       title={`${t("labels.bringToFront")} — ${
         isDarwin
           ? getShortcutKey("CtrlOrCmd+Alt+]")

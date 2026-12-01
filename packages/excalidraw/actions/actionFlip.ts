@@ -31,9 +31,39 @@ import { getSelectedElements } from "../scene";
 
 import { flipHorizontal, flipVertical } from "../components/icons";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState } from "../types";
+
+const getFlippableSelectedElements = (
+  elements: readonly ExcalidrawElement[],
+  appState: Readonly<AppState>,
+  app: AppClassProperties,
+) => {
+  if (appState.viewModeEnabled) {
+    return null;
+  }
+
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const selectedElements = getSelectedElements(
+    getNonDeletedElements(elements),
+    appState,
+    {
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    },
+  );
+
+  if (
+    selectedElements.length === 0 ||
+    selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
+  ) {
+    return null;
+  }
+
+  return selectedElements;
+};
 
 export const actionFlipHorizontal = register({
   name: "flipHorizontal",
@@ -41,12 +71,21 @@ export const actionFlipHorizontal = register({
   icon: flipHorizontal,
   trackEvent: { category: "element" },
   perform: (elements, appState, _, app) => {
+    const selectedElements = getFlippableSelectedElements(
+      elements,
+      appState,
+      app,
+    );
+    if (!selectedElements) {
+      return false;
+    }
+
     return {
       elements: updateFrameMembershipOfSelectedElements(
         flipSelectedElements(
           elements,
+          selectedElements,
           app.scene.getNonDeletedElementsMap(),
-          appState,
           "horizontal",
           app,
         ),
@@ -66,12 +105,21 @@ export const actionFlipVertical = register({
   icon: flipVertical,
   trackEvent: { category: "element" },
   perform: (elements, appState, _, app) => {
+    const selectedElements = getFlippableSelectedElements(
+      elements,
+      appState,
+      app,
+    );
+    if (!selectedElements) {
+      return false;
+    }
+
     return {
       elements: updateFrameMembershipOfSelectedElements(
         flipSelectedElements(
           elements,
+          selectedElements,
           app.scene.getNonDeletedElementsMap(),
-          appState,
           "vertical",
           app,
         ),
@@ -88,20 +136,11 @@ export const actionFlipVertical = register({
 
 const flipSelectedElements = (
   elements: readonly ExcalidrawElement[],
+  selectedElements: NonDeleted<ExcalidrawElement>[],
   elementsMap: NonDeletedSceneElementsMap,
-  appState: Readonly<AppState>,
   flipDirection: "horizontal" | "vertical",
   app: AppClassProperties,
 ) => {
-  const selectedElements = getSelectedElements(
-    getNonDeletedElements(elements),
-    appState,
-    {
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    },
-  );
-
   const updatedElements = flipElements(
     selectedElements,
     elementsMap,
