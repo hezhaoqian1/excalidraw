@@ -59,6 +59,7 @@ import {
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
 import { actionToggleCropEditor } from "../actions/actionCropEditor";
+import { actionLinkToElement } from "../actions/actionElementLink";
 import {
   actionRemoveAllElementsFromFrame,
   actionSelectAllElementsInFrame,
@@ -5105,6 +5106,158 @@ describe("element locking", () => {
           elementFromPoint: origElementFromPoint,
         });
       }
+    });
+  });
+
+  describe("hyperlink & ElementLinkDialog effective-lock hardening (#98a)", () => {
+    it("Hyperlink popup, ElementLinkDialog, and actionLinkToElement block unlocked elements inside locked frames while keeping clickable links and free elements working", async () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "hl98-locked-frame",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: true,
+      });
+      const rectInLockedFrame = {
+        ...API.createElement({
+          type: "rectangle",
+          id: "hl98-rect-in-lf",
+          x: 20,
+          y: 20,
+          width: 100,
+          height: 60,
+          frameId: lockedFrame.id,
+          locked: false,
+        }),
+        link: "https://locked-frame.example",
+      };
+      const freeRect = {
+        ...API.createElement({
+          type: "rectangle",
+          id: "hl98-free-rect",
+          x: 320,
+          y: 20,
+          width: 100,
+          height: 60,
+          locked: false,
+        }),
+        link: "https://free.example",
+      };
+
+      API.updateScene({
+        elements: [rectInLockedFrame, lockedFrame, freeRect],
+        appState: { width: 1000, height: 800 },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const undoLenBefore = API.getUndoStack().length;
+      const liveRectInLf = h.scene.getNonDeletedElement(rectInLockedFrame.id)!;
+      const verBefore = liveRectInLf.version;
+
+      // 1. actionLinkToElement predicate & perform reject unlocked element inside locked frame
+      API.setSelectedElements([liveRectInLf]);
+      expect(
+        actionLinkToElement.predicate!(h.elements, h.state, h.app.props, h.app),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionLinkToElement, "api");
+      });
+      expect(h.state.openDialog).toBeNull();
+
+      // 2. Forcing Hyperlink popup open on rectInLockedFrame hides editor input & mutation buttons,
+      //    while keeping the read-only <a href> link clickable!
+      API.setAppState({ showHyperlinkPopup: "editor" });
+      await waitFor(() => {
+        expect(
+          h.app.ownerDocument.querySelector(".excalidraw-hyperlinkContainer"),
+        ).not.toBeNull();
+      });
+      expect(
+        h.app.ownerDocument.querySelector(
+          ".excalidraw-hyperlinkContainer-input",
+        ),
+      ).toBeNull();
+      expect(
+        h.app.ownerDocument.querySelector(
+          ".excalidraw-hyperlinkContainer--edit",
+        ),
+      ).toBeNull();
+      expect(
+        h.app.ownerDocument.querySelector(
+          ".excalidraw-hyperlinkContainer--remove",
+        ),
+      ).toBeNull();
+      expect(
+        h.app.ownerDocument.querySelector(
+          `.excalidraw-hyperlinkContainer__buttons button[aria-label="${t(
+            "labels.linkToElement",
+          )}"]`,
+        ),
+      ).toBeNull();
+      const linkAnchor = h.app.ownerDocument.querySelector<HTMLAnchorElement>(
+        "a.excalidraw-hyperlinkContainer-link",
+      );
+      expect(linkAnchor).not.toBeNull();
+      expect(linkAnchor!.getAttribute("href")).toBe(
+        "https://locked-frame.example",
+      );
+
+      // 3. Even if ElementLinkDialog is forced open targeting rectInLockedFrame, confirm refuses to mutate
+      API.setAppState({
+        showHyperlinkPopup: false,
+        openDialog: {
+          name: "elementLinkSelector",
+          sourceElementId: rectInLockedFrame.id,
+        },
+      });
+      const dialogInput = await waitFor(() => {
+        const el = h.app.ownerDocument.querySelector<HTMLInputElement>(
+          ".ElementLinkDialog__input-field input",
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      fireEvent.change(dialogInput, {
+        target: { value: "https://hijacked-frame.example" },
+      });
+      fireEvent.keyDown(dialogInput, { key: KEYS.ENTER });
+      expect(h.state.openDialog).toBeNull();
+      expect(h.scene.getNonDeletedElement(rectInLockedFrame.id)!.link).toBe(
+        "https://locked-frame.example",
+      );
+      expect(h.scene.getNonDeletedElement(rectInLockedFrame.id)!.version).toBe(
+        verBefore,
+      );
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 4. Positive control: free unlocked rectangle still exposes actionLinkToElement & Hyperlink buttons
+      const liveFreeRect = h.scene.getNonDeletedElement(freeRect.id)!;
+      API.setSelectedElements([liveFreeRect]);
+      expect(
+        actionLinkToElement.predicate!(h.elements, h.state, h.app.props, h.app),
+      ).toBe(true);
+      API.setAppState({ showHyperlinkPopup: "info" });
+      await waitFor(() => {
+        expect(
+          h.app.ownerDocument.querySelector(
+            ".excalidraw-hyperlinkContainer--edit",
+          ),
+        ).not.toBeNull();
+      });
+      expect(
+        h.app.ownerDocument.querySelector(
+          ".excalidraw-hyperlinkContainer--remove",
+        ),
+      ).not.toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(actionLinkToElement, "api");
+      });
+      expect(h.state.openDialog).toEqual({
+        name: "elementLinkSelector",
+        sourceElementId: freeRect.id,
+      });
     });
   });
 });
