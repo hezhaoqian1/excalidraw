@@ -42,6 +42,7 @@ import {
   getStickyNoteLayout,
   hitElementItself,
   isArrowElement,
+  isBindableElement,
   isFrameLikeElement,
   isNonDeletedElement,
   isOpaqueForBinding,
@@ -352,7 +353,36 @@ export class AppText {
         this.textWysiwygSubmitHandler = null;
 
         const isDeleted = !nextOriginalText.trim();
+        const prevFreeText = !element.containerId
+          ? this.app.scene.getNonDeletedElement(element.id)
+          : null;
+        const prevFreeTextBounds =
+          prevFreeText && isBindableElement(prevFreeText)
+            ? {
+                x: prevFreeText.x,
+                y: prevFreeText.y,
+                width: prevFreeText.width,
+                height: prevFreeText.height,
+              }
+            : null;
+
         updateElement(nextOriginalText, isDeleted);
+
+        if (!isDeleted && prevFreeTextBounds) {
+          const latestText = this.app.scene.getNonDeletedElement(element.id);
+          if (
+            latestText &&
+            isBindableElement(latestText) &&
+            (latestText.x !== prevFreeTextBounds.x ||
+              latestText.y !== prevFreeTextBounds.y ||
+              latestText.width !== prevFreeTextBounds.width ||
+              latestText.height !== prevFreeTextBounds.height)
+          ) {
+            updateBoundElements(latestText, this.app.scene, {
+              renderEnvironment: this.app.renderEnvironment,
+            });
+          }
+        }
 
         // keyboard-submit keeps focus on the edited object. For bound text, keep
         // the container selected even if the text becomes empty and is deleted.

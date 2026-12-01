@@ -2391,13 +2391,18 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     },
     textResizedContainerIds?: ReadonlySet<string>,
   ) {
-    for (const id of changed.keys()) {
+    const idsToRedraw = textResizedContainerIds?.size
+      ? new Set([...changed.keys(), ...textResizedContainerIds])
+      : changed.keys();
+
+    for (const id of idsToRedraw) {
       const element = scene.getNonDeletedElement(id);
       if (element && isBindableElement(element)) {
         const prev = context?.previousElements.get(id);
         if (
           prev &&
           !prev.isDeleted &&
+          !textResizedContainerIds?.has(id) &&
           !ElementsDelta.hasBindableOutlineDiff(prev, element)
         ) {
           const prevBoundIds = new Set(

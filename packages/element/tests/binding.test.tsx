@@ -1,6 +1,12 @@
-import { KEYS, ROUNDNESS, arrayToMap, DEFAULT_ZOOM } from "@excalidraw/common";
+import {
+  KEYS,
+  ROUNDNESS,
+  VERTICAL_ALIGN,
+  arrayToMap,
+  DEFAULT_ZOOM,
+} from "@excalidraw/common";
 
-import { pointFrom } from "@excalidraw/math";
+import { pointDistance, pointFrom } from "@excalidraw/math";
 
 import {
   actionBindText,
@@ -8,6 +14,10 @@ import {
   actionWrapTextInContainer,
 } from "@excalidraw/excalidraw/actions/actionBoundText";
 import { actionFinalize } from "@excalidraw/excalidraw/actions/actionFinalize";
+import {
+  actionChangeTextAlign,
+  actionChangeVerticalAlign,
+} from "@excalidraw/excalidraw/actions/actionProperties";
 
 import { Excalidraw, isLinearElement } from "@excalidraw/excalidraw";
 
@@ -27,16 +37,32 @@ import {
   bindBindingElement,
   getBindingGap,
   updateBoundElements,
+  updateBoundPoint,
 } from "../src/binding";
+import { CaptureUpdateAction } from "../src/store";
+import { ElementsDelta } from "../src/delta";
 import { distanceToElement } from "../src/distance";
 import { updateElbowArrowPoints } from "../src/elbowArrow";
+import { LinearElementEditor } from "../src/linearElementEditor";
+import { newElementWith } from "../src/mutateElement";
+import {
+  advanceDuplicatedListMarkers,
+  applyListMarkerAdvances,
+} from "../src/listMarker";
 import { Scene } from "../src/Scene";
 import { convertToExcalidrawElements } from "../src/transform";
+import {
+  isArrowElement,
+  isBindableElement,
+  isElbowArrow,
+  isTextElement,
+} from "../src/typeChecks";
 import { getAllMidpoints } from "../src/utils";
 import { getTransformHandles } from "../src/transformHandles";
 import {
   getTextEditor,
   TEXT_EDITOR_SELECTOR,
+  updateTextEditor,
 } from "../../excalidraw/tests/queries/dom";
 
 import type { RenderEnvironment } from "../src/renderEnvironment";
@@ -47,7 +73,10 @@ import type {
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
   FixedPointBinding,
+  FractionalIndex,
   NonDeleted,
+  NonDeletedSceneElementsMap,
+  SceneElementsMap,
 } from "../src/types";
 
 const { h } = window;
@@ -2342,5 +2371,981 @@ describe("actionFinalize discarding invisibly small / 1-point bound arrows (#74)
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(h.state.selectedLinearElement).toBeNull();
+  });
+});
+
+describe("post-redrawTextBoundingBox bound-arrow synchronization (#93)", () => {
+  const getArrowEndGlobal = (
+    arrow: ExcalidrawArrowElement,
+    end: "start" | "end",
+  ): GlobalPoint => {
+    const pt =
+      end === "start" ? arrow.points[0] : arrow.points[arrow.points.length - 1];
+    return pointFrom<GlobalPoint>(arrow.x + pt[0], arrow.y + pt[1]);
+  };
+
+  beforeEach(async () => {
+    mouse.reset();
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+  });
+
+  it("addElementsFromPasteOrLibrary re-routes simple & elbow arrows after both pasted containers grow via redrawTextBoundingBox", () => {
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "paste-r1",
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 30,
+      boundElements: [
+        { id: "paste-t1", type: "text" },
+        { id: "paste-simple", type: "arrow" },
+        { id: "paste-elbow", type: "arrow" },
+      ],
+    });
+    const t1 = API.createElement({
+      type: "text",
+      id: "paste-t1",
+      x: 5,
+      y: 5,
+      text: "VeryLongUnbreakableWordA",
+      containerId: r1.id,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "paste-r2",
+      x: 240,
+      y: 240,
+      width: 60,
+      height: 30,
+      boundElements: [
+        { id: "paste-t2", type: "text" },
+        { id: "paste-simple", type: "arrow" },
+        { id: "paste-elbow", type: "arrow" },
+      ],
+    });
+    const t2 = API.createElement({
+      type: "text",
+      id: "paste-t2",
+      x: 245,
+      y: 245,
+      text: "VeryLongUnbreakableWordB",
+      containerId: r2.id,
+    });
+    const gap = getBindingGap(r1);
+    const startX = r1.x + r1.width / 2;
+    const startY = r1.y + r1.height + gap;
+    const endX = r2.x - gap;
+    const endY = r2.y + r2.height / 2;
+    const simple = API.createElement({
+      type: "arrow",
+      id: "paste-simple",
+      x: startX,
+      y: startY,
+      width: endX - startX,
+      height: endY - startY,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(endX - startX, endY - startY),
+      ],
+      startBinding: {
+        elementId: r1.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: r2.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      },
+    });
+    const elbow = API.createElement({
+      type: "arrow",
+      id: "paste-elbow",
+      elbowed: true,
+      roundness: null,
+      x: startX,
+      y: startY,
+      width: endX - startX,
+      height: endY - startY,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(0, endY - startY),
+        pointFrom<LocalPoint>(endX - startX, endY - startY),
+      ],
+      startBinding: {
+        elementId: r1.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: {
+        elementId: r2.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      },
+    });
+
+    act(() => {
+      h.app.addElementsFromPasteOrLibrary({
+        elements: [r1, t1, r2, t2, simple, elbow],
+        files: null,
+        position: "center",
+      });
+    });
+
+    const elementsMap = h.app.scene.getNonDeletedElementsMap();
+    const pastedRects = h.elements.filter(
+      (el) => !el.isDeleted && el.type === "rectangle",
+    );
+    const pastedArrows = h.elements.filter(
+      (el): el is NonDeleted<ExcalidrawArrowElement> =>
+        !el.isDeleted && isArrowElement(el),
+    );
+    expect(pastedRects).toHaveLength(2);
+    expect(pastedArrows).toHaveLength(2);
+
+    const pastedSimple = pastedArrows.find((a) => !isElbowArrow(a))!;
+    const pastedElbow = pastedArrows.find((a) => isElbowArrow(a))!;
+    const c1 = elementsMap.get(pastedSimple.startBinding!.elementId)!;
+    const c2 = elementsMap.get(pastedSimple.endBinding!.elementId)!;
+    if (!isBindableElement(c1) || !isBindableElement(c2)) {
+      throw new Error("Expected bindable pasted containers");
+    }
+
+    // Both containers grew in height from 30
+    expect(c1.height).toBeGreaterThan(80);
+    expect(c2.height).toBeGreaterThan(80);
+
+    const simpleStart = getArrowEndGlobal(pastedSimple, "start");
+    const simpleEnd = getArrowEndGlobal(pastedSimple, "end");
+    const elbowStart = getArrowEndGlobal(pastedElbow, "start");
+    const elbowEnd = getArrowEndGlobal(pastedElbow, "end");
+
+    // Start endpoint must sit outside c1's post-growth bottom edge (not buried inside!)
+    expect(simpleStart[1]).toBeGreaterThanOrEqual(
+      c1.y + c1.height + getBindingGap(c1) - 2,
+    );
+    expect(elbowStart[1]).toBeGreaterThanOrEqual(c1.y + c1.height - 1);
+    // End endpoint must track c2's shifted vertical midpoint (fixedPoint [0, 0.5]):
+    // simple orbit arrows intersect c2's left gap edge diagonally along the ray from c1,
+    // so verify it moved well past c2's pre-growth height and matches updateBoundPoint exactly.
+    expect(simpleEnd[1]).toBeGreaterThan(c2.y + 30);
+    const expectedSimpleEndLocal = updateBoundPoint(
+      pastedSimple,
+      "endBinding",
+      pastedSimple.endBinding,
+      c2,
+      elementsMap,
+    );
+    expect(expectedSimpleEndLocal).not.toBeNull();
+    expect(
+      pointDistance(
+        simpleEnd,
+        LinearElementEditor.getPointGlobalCoordinates(
+          pastedSimple,
+          expectedSimpleEndLocal!,
+          elementsMap,
+        ),
+      ),
+    ).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(elbowEnd[1] - (c2.y + c2.height / 2))).toBeLessThanOrEqual(
+      4,
+    );
+    expect(distanceToElement(c1, elementsMap, simpleStart)).toBeLessThanOrEqual(
+      getBindingGap(c1) + 2,
+    );
+    expect(distanceToElement(c2, elementsMap, simpleEnd)).toBeLessThanOrEqual(
+      getBindingGap(c2) + 2,
+    );
+    expect(distanceToElement(c1, elementsMap, elbowStart)).toBeLessThanOrEqual(
+      getBindingGap(c1) + 2,
+    );
+    expect(distanceToElement(c2, elementsMap, elbowEnd)).toBeLessThanOrEqual(
+      getBindingGap(c2) + 2,
+    );
+  });
+
+  it("advanceDuplicatedListMarkers and applyListMarkerAdvances keep bound arrows attached on container growth/shrink and freestanding text resize", () => {
+    // Part A: tight container "9." -> "10." wraps onto 2 lines (grows height) and back to "9." (shrinks height)
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "lm-rect",
+      x: 0,
+      y: 0,
+      width: 32,
+      height: 36,
+      boundElements: [
+        { id: "lm-rect-txt", type: "text" },
+        { id: "lm-simple", type: "arrow" },
+        { id: "lm-elbow", type: "arrow" },
+      ],
+    });
+    const rectText = API.createElement({
+      type: "text",
+      id: "lm-rect-txt",
+      x: 6,
+      y: 6,
+      text: "9.",
+      containerId: rect.id,
+    });
+    const gap = getBindingGap(rect);
+    const simpleArrow = API.createElement({
+      type: "arrow",
+      id: "lm-simple",
+      x: 16,
+      y: rect.y + rect.height + gap,
+      width: 0,
+      height: 160,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 160)],
+      startBinding: {
+        elementId: rect.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+    const elbowArrow = API.createElement({
+      type: "arrow",
+      id: "lm-elbow",
+      elbowed: true,
+      roundness: null,
+      x: 16,
+      y: rect.y + rect.height + gap,
+      width: 0,
+      height: 160,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 160)],
+      startBinding: {
+        elementId: rect.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+
+    // Part B: freestanding text "9." -> "10." -> "9."
+    const freeText = API.createElement({
+      type: "text",
+      id: "lm-free-txt",
+      x: 200,
+      y: 20,
+      width: 20,
+      height: 25,
+      text: "9.",
+      textAlign: "left",
+      boundElements: [{ id: "lm-free-arrow", type: "arrow" }],
+    });
+    const freeGap = getBindingGap(freeText);
+    const freeArrow = API.createElement({
+      type: "arrow",
+      id: "lm-free-arrow",
+      x: freeText.x + freeText.width + freeGap,
+      y: freeText.y + freeText.height / 2,
+      width: 140,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+      startBinding: {
+        elementId: freeText.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+
+    API.setElements([
+      rect,
+      rectText,
+      simpleArrow,
+      elbowArrow,
+      freeText,
+      freeArrow,
+    ]);
+    act(() => {
+      const liveElbow = h.app.scene.getNonDeletedElement("lm-elbow");
+      if (liveElbow && isElbowArrow(liveElbow)) {
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      }
+    });
+
+    const initialFreeWidth = h.app.scene.getNonDeletedElement(
+      freeText.id,
+    )!.width;
+
+    // 1. Advance container "9." -> "10."
+    let advances: ReturnType<typeof advanceDuplicatedListMarkers> = [];
+    act(() => {
+      advances = advanceDuplicatedListMarkers(
+        [
+          h.app.scene.getNonDeletedElement(rect.id)!,
+          h.app.scene.getNonDeletedElement(rectText.id)!,
+        ],
+        h.app.scene,
+        h.app.renderEnvironment,
+      );
+    });
+    expect(advances).toHaveLength(1);
+
+    const elementsMap1 = h.app.scene.getNonDeletedElementsMap();
+    const grownRect = h.app.scene.getNonDeletedElement(rect.id)!;
+    const simpleAfterGrow = h.app.scene.getNonDeletedElement(simpleArrow.id)!;
+    const elbowAfterGrow = h.app.scene.getNonDeletedElement(elbowArrow.id)!;
+    if (
+      !isBindableElement(grownRect) ||
+      !isArrowElement(simpleAfterGrow) ||
+      !isArrowElement(elbowAfterGrow)
+    ) {
+      throw new Error("Expected bindable rect and arrows");
+    }
+    expect(grownRect.height).toBeGreaterThan(36);
+    expect(
+      getArrowEndGlobal(simpleAfterGrow, "start")[1],
+    ).toBeGreaterThanOrEqual(
+      grownRect.y + grownRect.height + getBindingGap(grownRect) - 2,
+    );
+    expect(
+      getArrowEndGlobal(elbowAfterGrow, "start")[1],
+    ).toBeGreaterThanOrEqual(grownRect.y + grownRect.height - 1);
+    expect(
+      distanceToElement(
+        grownRect,
+        elementsMap1,
+        getArrowEndGlobal(simpleAfterGrow, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(grownRect) + 2);
+    expect(
+      distanceToElement(
+        grownRect,
+        elementsMap1,
+        getArrowEndGlobal(elbowAfterGrow, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(grownRect) + 2);
+
+    // 2. Revert "prev" ("10." -> "9."): container shrinks back to 36 and arrows follow back
+    act(() => {
+      applyListMarkerAdvances(
+        advances,
+        "prev",
+        h.app.scene,
+        h.app.renderEnvironment,
+      );
+    });
+    const elementsMap2 = h.app.scene.getNonDeletedElementsMap();
+    const shrunkRect = h.app.scene.getNonDeletedElement(rect.id)!;
+    const simpleAfterShrink = h.app.scene.getNonDeletedElement(simpleArrow.id)!;
+    const elbowAfterShrink = h.app.scene.getNonDeletedElement(elbowArrow.id)!;
+    if (
+      !isBindableElement(shrunkRect) ||
+      !isArrowElement(simpleAfterShrink) ||
+      !isArrowElement(elbowAfterShrink)
+    ) {
+      throw new Error("Expected bindable rect and arrows");
+    }
+    expect(shrunkRect.height).toBe(36);
+    expect(
+      getArrowEndGlobal(simpleAfterShrink, "start")[1],
+    ).toBeLessThanOrEqual(
+      shrunkRect.y + shrunkRect.height + getBindingGap(shrunkRect) + 2,
+    );
+    expect(
+      distanceToElement(
+        shrunkRect,
+        elementsMap2,
+        getArrowEndGlobal(simpleAfterShrink, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(shrunkRect) + 2);
+    expect(
+      distanceToElement(
+        shrunkRect,
+        elementsMap2,
+        getArrowEndGlobal(elbowAfterShrink, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(shrunkRect) + 2);
+
+    // 3. Re-advance "next" ("9." -> "10."): grows again and arrows follow outward
+    act(() => {
+      applyListMarkerAdvances(
+        advances,
+        "next",
+        h.app.scene,
+        h.app.renderEnvironment,
+      );
+    });
+    const grownAgain = h.app.scene.getNonDeletedElement(rect.id)!;
+    const simpleAfterNext = h.app.scene.getNonDeletedElement(simpleArrow.id)!;
+    if (!isBindableElement(grownAgain) || !isArrowElement(simpleAfterNext)) {
+      throw new Error("Expected bindable rect and arrow");
+    }
+    expect(grownAgain.height).toBeGreaterThan(36);
+    expect(
+      getArrowEndGlobal(simpleAfterNext, "start")[1],
+    ).toBeGreaterThanOrEqual(
+      grownAgain.y + grownAgain.height + getBindingGap(grownAgain) - 2,
+    );
+
+    // 4. Freestanding text "9." -> "10." -> "9."
+    let freeAdvances: ReturnType<typeof advanceDuplicatedListMarkers> = [];
+    act(() => {
+      freeAdvances = advanceDuplicatedListMarkers(
+        [h.app.scene.getNonDeletedElement(freeText.id)!],
+        h.app.scene,
+        h.app.renderEnvironment,
+      );
+    });
+    expect(freeAdvances).toHaveLength(1);
+    const grownFree = h.app.scene.getNonDeletedElement(freeText.id)!;
+    const freeArrowGrown = h.app.scene.getNonDeletedElement(freeArrow.id)!;
+    if (!isBindableElement(grownFree) || !isArrowElement(freeArrowGrown)) {
+      throw new Error("Expected freestanding text and arrow");
+    }
+    expect(grownFree.width).toBeGreaterThan(initialFreeWidth);
+    expect(
+      getArrowEndGlobal(freeArrowGrown, "start")[0],
+    ).toBeGreaterThanOrEqual(
+      grownFree.x + grownFree.width + getBindingGap(grownFree) - 2,
+    );
+
+    act(() => {
+      applyListMarkerAdvances(
+        freeAdvances,
+        "prev",
+        h.app.scene,
+        h.app.renderEnvironment,
+      );
+    });
+    const shrunkFree = h.app.scene.getNonDeletedElement(freeText.id)!;
+    const freeArrowShrunk = h.app.scene.getNonDeletedElement(freeArrow.id)!;
+    if (!isBindableElement(shrunkFree) || !isArrowElement(freeArrowShrunk)) {
+      throw new Error("Expected freestanding text and arrow");
+    }
+    expect(shrunkFree.width).toBe(initialFreeWidth);
+    expect(getArrowEndGlobal(freeArrowShrunk, "start")[0]).toBeLessThanOrEqual(
+      shrunkFree.x + shrunkFree.width + getBindingGap(shrunkFree) + 2,
+    );
+  });
+
+  it("textWysiwyg handleSubmit re-routes simple & elbow arrows when redrawTextBoundingBox widens a narrow container on submit", async () => {
+    // Narrow diamond (width=24 => maxTextWidth = 24*0.5 - 10 = 2 < 10px char width):
+    // onInput does not widen width, while handleSubmit's redrawTextBoundingBox grows width to 40.
+    const diamond = API.createElement({
+      type: "diamond",
+      id: "wys-diamond",
+      x: 20,
+      y: 20,
+      width: 24,
+      height: 80,
+      boundElements: [
+        { id: "wys-simple", type: "arrow" },
+        { id: "wys-elbow", type: "arrow" },
+      ],
+    });
+    const gap = getBindingGap(diamond);
+    const simpleArrow = API.createElement({
+      type: "arrow",
+      id: "wys-simple",
+      x: diamond.x + diamond.width + gap,
+      y: diamond.y + diamond.height / 2,
+      width: 200,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+      startBinding: {
+        elementId: diamond.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+    const elbowArrow = API.createElement({
+      type: "arrow",
+      id: "wys-elbow",
+      elbowed: true,
+      roundness: null,
+      x: diamond.x + diamond.width + gap,
+      y: diamond.y + diamond.height / 2,
+      width: 200,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+      startBinding: {
+        elementId: diamond.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+
+    API.setElements([diamond, simpleArrow, elbowArrow]);
+    act(() => {
+      const liveElbow = h.app.scene.getNonDeletedElement("wys-elbow");
+      if (liveElbow && isElbowArrow(liveElbow)) {
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      }
+    });
+
+    UI.clickTool("selection");
+    mouse.doubleClickAt(
+      diamond.x + diamond.width / 2,
+      diamond.y + diamond.height / 2,
+    );
+    const editor = await getTextEditor();
+    expect(editor).not.toBeNull();
+
+    updateTextEditor(editor, "W");
+    fireEvent.keyDown(editor, { key: KEYS.ESCAPE });
+
+    const elementsMap = h.app.scene.getNonDeletedElementsMap();
+    const afterDiamond = h.app.scene.getNonDeletedElement(diamond.id)!;
+    const afterSimple = h.app.scene.getNonDeletedElement(simpleArrow.id)!;
+    const afterElbow = h.app.scene.getNonDeletedElement(elbowArrow.id)!;
+    if (
+      !isBindableElement(afterDiamond) ||
+      !isArrowElement(afterSimple) ||
+      !isArrowElement(afterElbow)
+    ) {
+      throw new Error("Expected diamond and arrows");
+    }
+
+    expect(afterDiamond.width).toBeGreaterThan(24);
+    const simpleStart = getArrowEndGlobal(afterSimple, "start");
+    const elbowStart = getArrowEndGlobal(afterElbow, "start");
+    expect(simpleStart[0]).toBeGreaterThanOrEqual(
+      afterDiamond.x + afterDiamond.width + getBindingGap(afterDiamond) - 2,
+    );
+    expect(elbowStart[0]).toBeGreaterThanOrEqual(
+      afterDiamond.x + afterDiamond.width - 1,
+    );
+    expect(
+      distanceToElement(afterDiamond, elementsMap, simpleStart),
+    ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+    expect(
+      distanceToElement(afterDiamond, elementsMap, elbowStart),
+    ).toBeLessThanOrEqual(getBindingGap(afterDiamond) + 2);
+  });
+
+  it("actionChangeTextAlign and actionChangeVerticalAlign re-route bound arrows when redrawTextBoundingBox grows an undersized container and preserve clean Undo", () => {
+    // Part A: actionChangeTextAlign grows undersized container height
+    const rect1 = API.createElement({
+      type: "rectangle",
+      id: "align-r1",
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 30,
+      boundElements: [
+        { id: "align-t1", type: "text" },
+        { id: "align-simple", type: "arrow" },
+        { id: "align-elbow", type: "arrow" },
+      ],
+    });
+    const text1 = API.createElement({
+      type: "text",
+      id: "align-t1",
+      x: 5,
+      y: 5,
+      text: "line1\nline2\nline3\nline4",
+      textAlign: "center",
+      containerId: rect1.id,
+    });
+    const gap1 = getBindingGap(rect1);
+    const simple1 = API.createElement({
+      type: "arrow",
+      id: "align-simple",
+      x: 30,
+      y: rect1.y + rect1.height + gap1,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: rect1.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+    const elbow1 = API.createElement({
+      type: "arrow",
+      id: "align-elbow",
+      elbowed: true,
+      roundness: null,
+      x: 30,
+      y: rect1.y + rect1.height + gap1,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: rect1.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+
+    // Part B: actionChangeVerticalAlign grows undersized container height
+    const rect2 = API.createElement({
+      type: "rectangle",
+      id: "valign-r2",
+      x: 200,
+      y: 0,
+      width: 120,
+      height: 30,
+      boundElements: [
+        { id: "valign-t2", type: "text" },
+        { id: "valign-arrow", type: "arrow" },
+      ],
+    });
+    const text2 = API.createElement({
+      type: "text",
+      id: "valign-t2",
+      x: 210,
+      y: 5,
+      text: "line1\nline2\nline3\nline4",
+      verticalAlign: VERTICAL_ALIGN.MIDDLE,
+      containerId: rect2.id,
+    });
+    const gap2 = getBindingGap(rect2);
+    const arrow2 = API.createElement({
+      type: "arrow",
+      id: "valign-arrow",
+      x: 260,
+      y: rect2.y + rect2.height + gap2,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: rect2.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+
+    API.updateScene({
+      elements: [rect1, text1, simple1, elbow1, rect2, text2, arrow2],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    act(() => {
+      const liveElbow = h.app.scene.getNonDeletedElement("align-elbow");
+      if (liveElbow && isElbowArrow(liveElbow)) {
+        h.app.scene.mutateElement(
+          liveElbow,
+          updateElbowArrowPoints(
+            liveElbow,
+            h.app.scene.getNonDeletedElementsMap(),
+            { points: liveElbow.points },
+          ),
+        );
+      }
+    });
+
+    // 1. actionChangeTextAlign on rect1
+    const preActionRect1 = h.app.scene.getNonDeletedElement(rect1.id)!;
+    const preActionSimple1 = h.app.scene.getNonDeletedElement(simple1.id)!;
+    API.setSelectedElements([preActionRect1]);
+    act(() => {
+      h.app.actionManager.executeAction(actionChangeTextAlign, "ui", "left");
+    });
+
+    // Pre-action live scene references must not be mutated in place
+    expect(preActionRect1.height).toBe(30);
+    expect(preActionSimple1.y).toBe(rect1.y + 30 + gap1);
+
+    const mapAfterTextAlign = h.app.scene.getNonDeletedElementsMap();
+    const r1After = h.app.scene.getNonDeletedElement(rect1.id)!;
+    const s1After = h.app.scene.getNonDeletedElement(simple1.id)!;
+    const e1After = h.app.scene.getNonDeletedElement(elbow1.id)!;
+    const t1After = h.app.scene.getNonDeletedElement(text1.id)!;
+    if (
+      !isBindableElement(r1After) ||
+      !isArrowElement(s1After) ||
+      !isArrowElement(e1After) ||
+      !isTextElement(t1After)
+    ) {
+      throw new Error("Expected rect, arrows, and text");
+    }
+    expect(t1After.textAlign).toBe("left");
+    expect(r1After.height).toBeGreaterThan(30);
+    expect(getArrowEndGlobal(s1After, "start")[1]).toBeGreaterThanOrEqual(
+      r1After.y + r1After.height + getBindingGap(r1After) - 2,
+    );
+    expect(getArrowEndGlobal(e1After, "start")[1]).toBeGreaterThanOrEqual(
+      r1After.y + r1After.height - 1,
+    );
+    expect(
+      distanceToElement(
+        r1After,
+        mapAfterTextAlign,
+        getArrowEndGlobal(s1After, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r1After) + 2);
+    expect(
+      distanceToElement(
+        r1After,
+        mapAfterTextAlign,
+        getArrowEndGlobal(e1After, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r1After) + 2);
+
+    // Undo delta captures both the alignment change and container/arrow updates
+    const latestUndoDelta = API.getUndoStack().at(-1);
+    expect(latestUndoDelta?.elements.updated[rect1.id]?.inserted.height).toBe(
+      30,
+    );
+    expect(latestUndoDelta?.elements.updated[text1.id]?.inserted).toMatchObject(
+      {
+        textAlign: "center",
+      },
+    );
+
+    // Undo reverts textAlign cleanly and keeps bound arrows synced with container
+    // (ElementsDelta.redrawTextBoundingBoxes enforces container-fits-text on delta apply)
+    act(() => {
+      Keyboard.undo();
+    });
+    const mapAfterUndo = h.app.scene.getNonDeletedElementsMap();
+    const r1Undone = h.app.scene.getNonDeletedElement(rect1.id)!;
+    const s1Undone = h.app.scene.getNonDeletedElement(simple1.id)!;
+    const e1Undone = h.app.scene.getNonDeletedElement(elbow1.id)!;
+    const t1Undone = h.app.scene.getNonDeletedElement(text1.id)!;
+    if (
+      !isBindableElement(r1Undone) ||
+      !isArrowElement(s1Undone) ||
+      !isArrowElement(e1Undone) ||
+      !isTextElement(t1Undone)
+    ) {
+      throw new Error("Expected undone rect, arrows, and text");
+    }
+    expect(t1Undone.textAlign).toBe("center");
+    expect(getArrowEndGlobal(s1Undone, "start")[1]).toBeGreaterThanOrEqual(
+      r1Undone.y + r1Undone.height + getBindingGap(r1Undone) - 2,
+    );
+    expect(
+      distanceToElement(
+        r1Undone,
+        mapAfterUndo,
+        getArrowEndGlobal(s1Undone, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r1Undone) + 2);
+    expect(
+      distanceToElement(
+        r1Undone,
+        mapAfterUndo,
+        getArrowEndGlobal(e1Undone, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r1Undone) + 2);
+
+    // Redo restores textAlign cleanly with bound arrows still attached
+    act(() => {
+      Keyboard.redo();
+    });
+    const mapAfterRedo = h.app.scene.getNonDeletedElementsMap();
+    const r1Redone = h.app.scene.getNonDeletedElement(rect1.id)!;
+    const s1Redone = h.app.scene.getNonDeletedElement(simple1.id)!;
+    const t1Redone = h.app.scene.getNonDeletedElement(text1.id)!;
+    if (
+      !isBindableElement(r1Redone) ||
+      !isArrowElement(s1Redone) ||
+      !isTextElement(t1Redone)
+    ) {
+      throw new Error("Expected redone rect, arrow, and text");
+    }
+    expect(t1Redone.textAlign).toBe("left");
+    expect(
+      distanceToElement(
+        r1Redone,
+        mapAfterRedo,
+        getArrowEndGlobal(s1Redone, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r1Redone) + 2);
+
+    // 2. actionChangeVerticalAlign on rect2
+    API.setSelectedElements([h.app.scene.getNonDeletedElement(rect2.id)!]);
+    act(() => {
+      h.app.actionManager.executeAction(
+        actionChangeVerticalAlign,
+        "ui",
+        VERTICAL_ALIGN.TOP,
+      );
+    });
+
+    const mapAfterVAlign = h.app.scene.getNonDeletedElementsMap();
+    const r2After = h.app.scene.getNonDeletedElement(rect2.id)!;
+    const a2After = h.app.scene.getNonDeletedElement(arrow2.id)!;
+    const t2After = h.app.scene.getNonDeletedElement(text2.id)!;
+    if (
+      !isBindableElement(r2After) ||
+      !isArrowElement(a2After) ||
+      !isTextElement(t2After)
+    ) {
+      throw new Error("Expected rect, arrow, and text");
+    }
+    expect(t2After.verticalAlign).toBe(VERTICAL_ALIGN.TOP);
+    expect(r2After.height).toBeGreaterThan(30);
+    expect(getArrowEndGlobal(a2After, "start")[1]).toBeGreaterThanOrEqual(
+      r2After.y + r2After.height + getBindingGap(r2After) - 2,
+    );
+    expect(
+      distanceToElement(
+        r2After,
+        mapAfterVAlign,
+        getArrowEndGlobal(a2After, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(r2After) + 2);
+  });
+
+  it("ElementsDelta.applyTo re-routes simple & elbow bound arrows when a text-only delta grows an untouched container via redrawTextBoundingBoxes", () => {
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "delta-r1",
+      index: "a0" as FractionalIndex,
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 35,
+      boundElements: [
+        { id: "delta-t1", type: "text" },
+        { id: "delta-simple", type: "arrow" },
+        { id: "delta-elbow", type: "arrow" },
+      ],
+    });
+    const text = API.createElement({
+      type: "text",
+      id: "delta-t1",
+      index: "a1" as FractionalIndex,
+      x: 5,
+      y: 5,
+      text: "hi",
+      containerId: rect.id,
+    });
+    const gap = getBindingGap(rect);
+    const simple = API.createElement({
+      type: "arrow",
+      id: "delta-simple",
+      index: "a2" as FractionalIndex,
+      x: 30,
+      y: rect.y + rect.height + gap,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: rect.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+    const rawElbow = API.createElement({
+      type: "arrow",
+      id: "delta-elbow",
+      index: "a3" as FractionalIndex,
+      elbowed: true,
+      roundness: null,
+      x: 30,
+      y: rect.y + rect.height + gap,
+      width: 0,
+      height: 200,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 200)],
+      startBinding: {
+        elementId: rect.id,
+        fixedPoint: [0.5, 1],
+        mode: "orbit",
+      },
+      endBinding: null,
+    });
+    const initialMap = arrayToMap([
+      rect,
+      text,
+      simple,
+      rawElbow,
+    ]) as NonDeletedSceneElementsMap;
+    if (!isElbowArrow(rawElbow)) {
+      throw new Error("Expected elbow arrow");
+    }
+    const elbow = newElementWith(
+      rawElbow,
+      updateElbowArrowPoints(rawElbow, initialMap, { points: rawElbow.points }),
+    );
+    const beforeElements = arrayToMap([
+      rect,
+      text,
+      simple,
+      elbow,
+    ]) as SceneElementsMap;
+    const updatedText = newElementWith(text, {
+      originalText: "line1\nline2\nline3\nline4",
+      text: "line1\nline2\nline3\nline4",
+    });
+    const afterElements = arrayToMap([
+      rect,
+      updatedText,
+      simple,
+      elbow,
+    ]) as SceneElementsMap;
+
+    const delta = ElementsDelta.calculate(beforeElements, afterElements);
+    expect(Object.keys(delta.updated)).toEqual([text.id]);
+
+    const prevSimpleY = simple.y;
+    const prevElbowStartY = getArrowEndGlobal(elbow, "start")[1];
+
+    const [appliedElements, containsVisibleChange] = delta.applyTo(
+      beforeElements,
+      beforeElements,
+      {
+        excludedProperties: new Set(["version", "versionNonce"]),
+      },
+    );
+    expect(containsVisibleChange).toBe(true);
+
+    // Caller-owned pre-apply elements must never be mutated in place
+    expect(rect.height).toBe(35);
+    expect(simple.y).toBe(prevSimpleY);
+    expect(getArrowEndGlobal(elbow, "start")[1]).toBe(prevElbowStartY);
+
+    const appliedRect = appliedElements.get(rect.id);
+    const appliedSimple = appliedElements.get(simple.id);
+    const appliedElbow = appliedElements.get(elbow.id);
+    if (
+      !appliedRect ||
+      !appliedSimple ||
+      !appliedElbow ||
+      !isBindableElement(appliedRect) ||
+      !isArrowElement(appliedSimple) ||
+      !isArrowElement(appliedElbow)
+    ) {
+      throw new Error("Expected applied rect and arrows");
+    }
+
+    expect(appliedRect.height).toBeGreaterThan(35);
+    expect(getArrowEndGlobal(appliedSimple, "start")[1]).toBeGreaterThanOrEqual(
+      appliedRect.y + appliedRect.height + getBindingGap(appliedRect) - 2,
+    );
+    expect(getArrowEndGlobal(appliedElbow, "start")[1]).toBeGreaterThanOrEqual(
+      appliedRect.y + appliedRect.height - 1,
+    );
+    expect(
+      distanceToElement(
+        appliedRect,
+        appliedElements,
+        getArrowEndGlobal(appliedSimple, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(appliedRect) + 2);
+    expect(
+      distanceToElement(
+        appliedRect,
+        appliedElements,
+        getArrowEndGlobal(appliedElbow, "start"),
+      ),
+    ).toBeLessThanOrEqual(getBindingGap(appliedRect) + 2);
   });
 });

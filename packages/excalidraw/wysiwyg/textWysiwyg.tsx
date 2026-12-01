@@ -49,7 +49,9 @@ import { wrapText } from "@excalidraw/element";
 import { getWrappedTextLines } from "@excalidraw/element";
 import {
   isArrowElement,
+  isBindableElement,
   isBoundToContainer,
+  isNonDeletedElement,
   isStickyNoteElement,
   isTextElement,
 } from "@excalidraw/element";
@@ -1222,6 +1224,19 @@ export const textWysiwyg = ({
     const normalizedText = normalizeText(editable.value);
 
     if (updateElement && container) {
+      const prevContainerBounds =
+        isNonDeletedElement(container) &&
+        !isStickyNoteElement(container) &&
+        isBindableElement(container) &&
+        !container.locked
+          ? {
+              x: container.x,
+              y: container.y,
+              width: container.width,
+              height: container.height,
+            }
+          : null;
+
       if (normalizedText.trim()) {
         const boundTextElementId = getBoundTextElementId(container);
         if (!boundTextElementId || boundTextElementId !== element.id) {
@@ -1252,6 +1267,19 @@ export const textWysiwyg = ({
         app.scene,
         app.renderEnvironment,
       );
+
+      if (
+        prevContainerBounds &&
+        isNonDeletedElement(container) &&
+        (container.x !== prevContainerBounds.x ||
+          container.y !== prevContainerBounds.y ||
+          container.width !== prevContainerBounds.width ||
+          container.height !== prevContainerBounds.height)
+      ) {
+        updateBoundElements(container, app.scene, {
+          renderEnvironment: app.renderEnvironment,
+        });
+      }
     }
 
     onSubmit({

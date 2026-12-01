@@ -5353,20 +5353,72 @@ class App extends React.Component<AppProps, AppState> {
 
     this.scene.replaceAllElements(nextElements);
 
+    const elementsMap = this.scene.getElementsMapIncludingDeleted();
+    const candidateContainers = new Map<
+      ExcalidrawElement["id"],
+      {
+        container: NonDeletedExcalidrawElement;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+      }
+    >();
+    let didMutateBoundText = false;
+
     duplicatedElements.forEach((newElement) => {
       if (isTextElement(newElement) && isBoundToContainer(newElement)) {
-        const container = getContainerElement(
-          newElement,
-          this.scene.getElementsMapIncludingDeleted(),
-        );
+        const container = getContainerElement(newElement, elementsMap);
+        if (
+          container &&
+          isNonDeletedElement(container) &&
+          !isStickyNoteElement(container) &&
+          isBindableElement(container) &&
+          !candidateContainers.has(container.id)
+        ) {
+          candidateContainers.set(container.id, {
+            container,
+            x: container.x,
+            y: container.y,
+            width: container.width,
+            height: container.height,
+          });
+        }
         redrawTextBoundingBox(
           newElement,
           container,
           this.scene,
           this.renderEnvironment,
+          { informMutation: false },
         );
+        didMutateBoundText = true;
       }
     });
+
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const snapshot of candidateContainers.values()) {
+      const { container } = snapshot;
+      if (
+        container.x !== snapshot.x ||
+        container.y !== snapshot.y ||
+        container.width !== snapshot.width ||
+        container.height !== snapshot.height
+      ) {
+        if (
+          updateBoundElements(container, this.scene, {
+            updatedArrowIds,
+            renderEnvironment: this.renderEnvironment,
+            informMutation: false,
+          })
+        ) {
+          didMutateBoundText = true;
+        }
+      }
+    }
+
+    if (didMutateBoundText) {
+      this.scene.triggerUpdate();
+    }
 
     // paste event may not fire FontFace loadingdone event in Safari, hence loading font faces manually
     if (isSafari) {

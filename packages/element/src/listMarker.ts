@@ -1,16 +1,28 @@
 import { arrayToMap } from "@excalidraw/common";
 
+import { updateBoundElements } from "./binding";
 import { refreshTextDimensions } from "./newElement";
 import {
   getBoundTextElement,
   getContainerElement,
   redrawTextBoundingBox,
 } from "./textElement";
-import { isBoundToContainer, isTextElement } from "./typeChecks";
+import {
+  isBindableElement,
+  isBoundToContainer,
+  isStickyNoteElement,
+  isTextElement,
+} from "./typeChecks";
+
+import { isNonDeletedElement } from ".";
 
 import type { RenderEnvironment } from "./renderEnvironment";
 import type { Scene } from "./Scene";
-import type { ExcalidrawElement, ExcalidrawTextElement } from "./types";
+import type {
+  ExcalidrawElement,
+  ExcalidrawTextElement,
+  NonDeletedExcalidrawElement,
+} from "./types";
 
 /**
  * A list marker a text starts with: `1.`, `1)`, `(1)`, `[1]`, `a.`, `a)`,
@@ -204,6 +216,71 @@ export type ListMarkerAdvance = {
   prevContainerSize: { width: number; height: number } | null;
 };
 
+type TargetGeometrySnapshot = {
+  target: NonDeletedExcalidrawElement;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+const snapshotBindableTarget = (
+  candidateTargets: Map<ExcalidrawElement["id"], TargetGeometrySnapshot>,
+  target: ExcalidrawElement,
+) => {
+  if (
+    !candidateTargets.has(target.id) &&
+    isNonDeletedElement(target) &&
+    !isStickyNoteElement(target) &&
+    isBindableElement(target)
+  ) {
+    candidateTargets.set(target.id, {
+      target,
+      x: target.x,
+      y: target.y,
+      width: target.width,
+      height: target.height,
+    });
+  }
+};
+
+const routeBoundArrowsForResizedTargets = (
+  candidateTargets: ReadonlyMap<
+    ExcalidrawElement["id"],
+    TargetGeometrySnapshot
+  >,
+  scene: Scene,
+  renderEnvironment: RenderEnvironment | undefined,
+) => {
+  if (candidateTargets.size === 0) {
+    return;
+  }
+  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+  let didMutate = false;
+  for (const snapshot of candidateTargets.values()) {
+    const { target } = snapshot;
+    if (
+      target.x !== snapshot.x ||
+      target.y !== snapshot.y ||
+      target.width !== snapshot.width ||
+      target.height !== snapshot.height
+    ) {
+      if (
+        updateBoundElements(target, scene, {
+          updatedArrowIds,
+          renderEnvironment,
+          informMutation: false,
+        })
+      ) {
+        didMutate = true;
+      }
+    }
+  }
+  if (didMutate) {
+    scene.triggerUpdate();
+  }
+};
+
 const setText = (
   element: ExcalidrawTextElement,
   container: ExcalidrawElement | null,
@@ -300,6 +377,10 @@ export const advanceDuplicatedListMarkers = (
   }
 
   const advances: ListMarkerAdvance[] = [];
+  const candidateTargets = new Map<
+    ExcalidrawElement["id"],
+    TargetGeometrySnapshot
+  >();
 
   for (const items of itemsByStyle.values()) {
     const maxOrdinal = Math.max(...items.map((item) => item.marker.ordinal));
@@ -315,6 +396,8 @@ export const advanceDuplicatedListMarkers = (
       if (nextOriginalText === null) {
         continue;
       }
+
+      snapshotBindableTarget(candidateTargets, container ?? element);
 
       advances.push({
         elementId: element.id,
@@ -333,6 +416,8 @@ export const advanceDuplicatedListMarkers = (
     }
   }
 
+  routeBoundArrowsForResizedTargets(candidateTargets, scene, renderEnvironment);
+
   return advances;
 };
 
@@ -347,6 +432,10 @@ export const applyListMarkerAdvances = (
   renderEnvironment?: RenderEnvironment,
 ) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const candidateTargets = new Map<
+    ExcalidrawElement["id"],
+    TargetGeometrySnapshot
+  >();
 
   for (const advance of advances) {
     const element = elementsMap.get(advance.elementId);
@@ -355,6 +444,8 @@ export const applyListMarkerAdvances = (
     }
 
     const container = getContainerElement(element, elementsMap);
+    snapshotBindableTarget(candidateTargets, container ?? element);
+
     if (direction === "prev" && container && advance.prevContainerSize) {
       // labels only ever grow their containers
       scene.mutateElement(container, advance.prevContainerSize);
@@ -370,4 +461,6 @@ export const applyListMarkerAdvances = (
       renderEnvironment,
     );
   }
+
+  routeBoundArrowsForResizedTargets(candidateTargets, scene, renderEnvironment);
 };

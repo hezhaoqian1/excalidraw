@@ -2289,6 +2289,118 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
   },
 });
 
+const applyTextAlignmentProperty = (
+  elements: readonly ExcalidrawElement[],
+  appState: Readonly<AppState>,
+  app: AppClassProperties,
+  updateText: (oldElement: ExcalidrawTextElement) => ExcalidrawTextElement,
+): ExcalidrawElement[] => {
+  const prevElementsMap = arrayToMap(elements);
+  const changedTextIds = new Set<ExcalidrawElement["id"]>();
+
+  const nextElements = [
+    ...changeProperty(
+      elements,
+      appState,
+      (oldElement) => {
+        if (isTextElement(oldElement)) {
+          changedTextIds.add(oldElement.id);
+          return updateText(oldElement);
+        }
+        return oldElement;
+      },
+      true,
+    ),
+  ];
+
+  if (!changedTextIds.size) {
+    return nextElements;
+  }
+
+  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+  const nextNonDeletedElementsMap: ElementsMap = new Map();
+  for (let i = 0; i < nextElements.length; i++) {
+    const el = nextElements[i];
+    nextIndexById.set(el.id, i);
+    if (isNonDeletedElement(el)) {
+      nextNonDeletedElementsMap.set(el.id, el);
+    }
+  }
+
+  const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
+
+  for (const textId of changedTextIds) {
+    const textIdx = nextIndexById.get(textId);
+    if (textIdx === undefined) {
+      continue;
+    }
+    const existingText = nextElements[textIdx];
+    if (!isTextElement(existingText) || !isNonDeletedElement(existingText)) {
+      continue;
+    }
+    let textElement = existingText;
+    if (existingText === prevElementsMap.get(existingText.id)) {
+      const clonedText = { ...existingText };
+      nextElements[textIdx] = clonedText;
+      nextNonDeletedElementsMap.set(clonedText.id, clonedText);
+      textElement = clonedText;
+    }
+
+    let container: NonDeletedExcalidrawElement | null = null;
+    if (textElement.containerId) {
+      const containerIdx = nextIndexById.get(textElement.containerId);
+      if (containerIdx !== undefined) {
+        const existingContainer = nextElements[containerIdx];
+        if (
+          isNonDeletedElement(existingContainer) &&
+          !isElementEffectivelyLocked(existingContainer, prevElementsMap)
+        ) {
+          let resolvedContainer = existingContainer;
+          if (existingContainer === prevElementsMap.get(existingContainer.id)) {
+            const clonedContainer = { ...existingContainer };
+            nextElements[containerIdx] = clonedContainer;
+            nextNonDeletedElementsMap.set(clonedContainer.id, clonedContainer);
+            resolvedContainer = clonedContainer;
+          }
+          container = resolvedContainer;
+        }
+      }
+    }
+
+    if (container && isStickyNoteElement(container)) {
+      updateStickyNoteLayout(container, app.scene, {
+        text: textElement,
+        bindings: false,
+        renderEnvironment: app.renderEnvironment,
+        informMutation: false,
+      });
+    } else {
+      redrawTextBoundingBox(
+        textElement,
+        container,
+        app.scene,
+        app.renderEnvironment,
+        {
+          informMutation: false,
+          elementsMap: nextNonDeletedElementsMap,
+        },
+      );
+    }
+
+    candidateBindableIds.add(container ? container.id : textElement.id);
+  }
+
+  routeBoundArrowsForChangedBindables(
+    prevElementsMap,
+    nextElements,
+    candidateBindableIds,
+    app,
+    changedTextIds,
+  );
+
+  return nextElements;
+};
+
 export const actionChangeTextAlign = register<TextAlign>({
   name: "changeTextAlign",
   label: "Change text alignment",
@@ -2302,27 +2414,11 @@ export const actionChangeTextAlign = register<TextAlign>({
     }
 
     return {
-      elements: changeProperty(
+      elements: applyTextAlignmentProperty(
         elements,
         appState,
-        (oldElement) => {
-          if (isTextElement(oldElement)) {
-            const newElement: ExcalidrawTextElement = newElementWith(
-              oldElement,
-              { textAlign: value },
-            );
-            redrawTextBoundingBox(
-              newElement,
-              app.scene.getContainerElement(oldElement),
-              app.scene,
-              app.renderEnvironment,
-            );
-            return newElement;
-          }
-
-          return oldElement;
-        },
-        true,
+        app,
+        (oldElement) => newElementWith(oldElement, { textAlign: value }),
       ),
       appState: {
         ...appState,
@@ -2411,28 +2507,11 @@ export const actionChangeVerticalAlign = register<VerticalAlign>({
     }
 
     return {
-      elements: changeProperty(
+      elements: applyTextAlignmentProperty(
         elements,
         appState,
-        (oldElement) => {
-          if (isTextElement(oldElement)) {
-            const newElement: ExcalidrawTextElement = newElementWith(
-              oldElement,
-              { verticalAlign: value },
-            );
-
-            redrawTextBoundingBox(
-              newElement,
-              app.scene.getContainerElement(oldElement),
-              app.scene,
-              app.renderEnvironment,
-            );
-            return newElement;
-          }
-
-          return oldElement;
-        },
-        true,
+        app,
+        (oldElement) => newElementWith(oldElement, { verticalAlign: value }),
       ),
       appState: {
         ...appState,
