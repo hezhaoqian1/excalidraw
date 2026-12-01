@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 23:26 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 8 `#89`–`#93` + Perf-1 `bounds.ts` `4d53243` + Perf-2 `snapping.ts` `3978057` ALL LANDED & `:16573` verified)**
+> Updated: `2026-12-01 23:36 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Full Monorepo `165/165` / `3,105/3,105` PASS · 7/7 session commits audited CLEAN -> 36/36 consecutive CLEAN · advancing to Wave 9 `#94`)**
 
 ---
 
@@ -273,8 +273,11 @@
   | `:16573` FD2 (`zoom=0.35`, ~700 els) V8 `bounds.ts` / `calculateBounds` | `10.65 ms (8.8%)` / `1.79 ms` | **`7.67 ms (6.5%)`** / **GONE** | `9.23 ms (7.5%)` / **GONE** | `calculateBounds` & `geometry_bounds` bucket **100% eliminated** |
   | `:16573` FD2 V8 `snapping.ts` / `radixSortFloat64Indices` | `22.87 ms (18.8%)` / `1.93 ms` | `18.25 ms (15.4%)` / `4.36 ms` | **`19.67 ms (15.9%)`** / **GONE** | `radixSortFloat64Indices` **100% eliminated** from FD2 Top 15; `buildDirectSoAGapIndexForAxis 5.13 -> 3.78 ms (-26.3%)` |
   | `:16573` Standard 2,000-El `.excalidraw` Export SHA-256 | `6c1d7f13...` (`0` err, `0` LT) | `6c1d7f13...` (`0` err, `0` LT) | **`6c1d7f13...`** (`0` err, `0` LT) | **100% byte-for-byte identical**, `PORT_16573_OPEN=False` |
-- **Next Fork Options for User Decision**:
-  1. **Full Monorepo Regression Sweep (`164/164` files) + Read-Only Retrospective Audit** of all 7 commits landed in this session (`#91a`, `#91b-1`, `#91b-2`, `#92`, `#93`, `Perf-1`, `Perf-2`) to verify `0` regressions across the entire monorepo.
-  2. **Wave 9 Correctness Sweep** (starting with the `[P2]` sibling frame-lock bypasses flagged during `#91b-2` in `actionFrame.ts` `canWrapElementsInFrame` / `actionWrapSelectionInFrame` / `actionRemoveAllElementsFromFrame`, UI PNG export `exportCanvas` invisible-element parity in `data/index.ts`, plus fresh read-only archaeology of `packages/element` & `packages/excalidraw` for any remaining `[P0]`/`[P1]` bugs).
-  3. **Render-Pipeline Perf-3** (`staticScene.ts` batched Frame `roundRect/clip` + `interactiveScene.ts` zero-alloc per-frame loop) — **ONLY if explicitly approved by user**.
+- **Full Monorepo Regression Sweep (`3978057`, `--minWorkers=1 --maxWorkers=2`)**: **`165/165` test files PASS, `3,105/3,105` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**, `+68` active tests since `ce101ff`); Read-Only Retrospective Audit (`5433775c`) verified **7/7 session commits CLEAN** (**36/36 consecutive commits CLEAN**, `0` render-pipeline touches).
+- **Wave 9 Ranked `[P0]`/`[P1]` Bug Queue (`5433775c`, zero render-pipeline touches, `0` `.snap` diffs)**:
+  1. **`#94` `[P0]` (IN PROGRESS)**: `actionFrame.ts` (`actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`/`unwrapFrame`/`actionWrapSelectionInFrame`, `canWrapElementsInFrame`, `getElementsFramedWithSelection`, `actionSelectAllElementsInFrame`) + `App.tsx:onMagicframeToolSelect` locked-child / locked-bound-text / `viewModeEnabled` hardening.
+  2. **`#95` `[P0]` (`#91c`)**: Remaining `viewModeEnabled` & locked-element bypasses (`actionCanvas.tsx`, `actionElementLock.ts`, `actionClipboard.tsx` + `App.clipboard.ts` paste & paste-split toast, `actionHistory.tsx`, `actionCropEditor.tsx`, `actionLinearEditor.tsx`, `actionLink.tsx`).
+  3. **`#96` `[P1]`**: `data/index.ts` UI PNG `exportCanvas` & `resaveAsImageWithScene` invisible-element / `embedScene` parity with `#92`.
+  4. **`#97` `[P1]`**: `packages/element/src/cropElement.ts` zero-dimension `NaN`/`Infinity` guard & flipped-crop `adjustCropPosition` parity.
+  - *(Render-Pipeline Perf-3 `staticScene.ts` + `interactiveScene.ts` remains strictly gated on explicit user approval.)*
 - **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
