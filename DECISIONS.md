@@ -188,3 +188,13 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
    - Locked clean pre-Perf baseline at `ea135b3`, re-measured after Perf-1 (`4d53243`) and Perf-2 (`3978057`) on identical scenarios + live `:16573` 3-trial FD1/FD2 & V8 CPU Profile + byte-exact `.excalidraw` SHA-256 `6c1d7f13...`, recorded in `HOURLY_BRIEF.md`.
 3. **Unchanged Guardrails**: Zero render-pipeline modifications (`staticScene.ts` / `interactiveScene.ts` Perf-3 stays frozen without explicit user sign-off); zero `.snap` diffs; small topic-scoped commits (~1–4 prod files); local commits only until GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
 4. **Broadcast**: Synchronized to `canvas-core-agent` and `reviewer-agent`.
+
+## 2026-12-02 02:06 — Partner Split (`oss-excalidraw-2`) & Rescinded Time-Based Subagent Rotation (Human Director)
+
+1. **Two-Agent Parallel Division via `D:\oss-labs\excalidraw-board\SYNC.md`**:
+   - **Primary (`oss-excalidraw`, `D:\oss-labs\excalidraw`, `ai-lab/excalidraw-pro`)**: Focus strictly on **Correctness Waves** (Wave 9 -> Wave 10+ bug fixes, element locking, export, text/IME, bindings, Undo/Redo), plus **reviewing & merging** `ai-lab/excalidraw-perf` into `ai-lab/excalidraw-pro` with full regression verification whenever `oss-excalidraw-2` posts a completed milestone on `SYNC.md`.
+   - **Partner (`oss-excalidraw-2`, `D:\oss-labs\excalidraw-2` worktree, `ai-lab/excalidraw-perf` branched at `d37755f`)**: Owns the **Large-Canvas Performance Track** (rendering, hit-testing, `bounds.ts`, `snapping.ts`, Frame dragging, memory footprint). Full baseline metrics (`ea135b3` -> `4d53243` Perf-1 -> `3978057` Perf-2), `:16573` harness paths, SHA-256 `6c1d7f13...` invariant, remaining hotspots, and file-lock boundaries posted in `D:\oss-labs\excalidraw-board\SYNC.md`.
+2. **Updated Subagent Policy (`D:\oss-labs\SUBAGENT_POLICY.md`, 2026-12-02)**:
+   - Time-based rotation ("rotate after a few hours") is **rescinded**. Strictly reuse long-lived subagents (`canvas-core-agent` `476f6c04` & `reviewer-agent` `5433775c`) across multiple consecutive related tasks to preserve deep context.
+   - Rotate ONLY under the 3 strict triggers: (1) context pressure / forgetting / repeated compaction, (2) stalled 2 consecutive rounds with zero verifiable output, or (3) switching to an unrelated track.
+3. **Unchanged Guardrails**: Local commits only (no `git push` until user confirms); small topic-scoped commits (~1–4 prod files); zero `.snap` diffs; zero new UI buttons; Host RAM governance (`--minWorkers=1 --maxWorkers=1`).
