@@ -3,25 +3,35 @@ import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
 
 import {
+  BOUND_TEXT_PADDING,
   DEFAULT_FONT_FAMILY,
   DEFAULT_TRANSFORM_HANDLE_SPACING,
   FRAME_STYLE,
+  IMAGE_MIME_TYPES,
   ROUNDNESS,
   THEME,
   arrayToMap,
+  distance,
   getGlobalCSSVariable,
   toBrandedType,
 } from "@excalidraw/common";
 import {
+  ElementBounds,
   LinearElementEditor,
   Scene,
+  ShapeCache,
   bindBindingElement,
   distributeElements,
   elementOverlapsWithFrame,
+  elementWithCanvasCache,
+  getBoundTextElement,
+  getBoundsFromPoints,
   getCommonBounds,
+  getContainerElement,
   getElementAbsoluteCoords,
   getElementsInGroup,
   getLockedLinearCursorAlignSize,
+  getMinMaxXYFromCurvePathOps,
   getPerfectElementSize,
   getSelectedElements,
   getSelectedGroupForElement,
@@ -37,6 +47,7 @@ import {
   isIframeLikeElement,
   isSelectedViaGroup,
   isTextElement,
+  mutateElement,
   newArrowElement,
   newElement,
   newEmbeddableElement,
@@ -45,12 +56,19 @@ import {
   newIframeElement,
   newImageElement,
   newLinearElement,
+  newStickyNoteElement,
   newTextElement,
   renderElement,
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
-import { pointFrom, rangeInclusive, rangesOverlap } from "@excalidraw/math";
+import {
+  isRightAngleRads,
+  pointFrom,
+  pointRotateRads,
+  rangeInclusive,
+  rangesOverlap,
+} from "@excalidraw/math";
 
 import type { EditorInterface } from "@excalidraw/common";
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
@@ -58,8 +76,10 @@ import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 import type { Mutable } from "@excalidraw/common/utility-types";
 
 import type {
+  Arrowhead,
   ElementsMap,
   ExcalidrawArrowElement,
+  ExcalidrawDiamondElement,
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawEllipseElement,
@@ -69,8 +89,10 @@ import type {
   ExcalidrawImageElement,
   ExcalidrawLineElement,
   ExcalidrawRectangleElement,
+  ExcalidrawStickyNoteElement,
   ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
+  FileId,
   FixedPointBinding,
   FontFamilyValues,
   GroupId,
@@ -129,6 +151,8 @@ import {
   restoreOriginalGetBoundingClientRect,
   waitFor,
 } from "../test-utils";
+
+import type { Op } from "roughjs/bin/core";
 
 import type {
   InteractiveCanvasRenderConfig,
@@ -5848,7 +5872,7 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
   describe("12. Drag Shot 6a — Incremental Viewport Visibility Cache (Renderer.ts) & Scalar isElementInViewport", () => {
     it("incrementally re-checks only mutated elements on unchanged viewport and preserves exact scene z-order on edge crossings", async () => {
       const ElementModule = await import("@excalidraw/element");
-      const inViewportSpy = vi.spyOn(ElementModule, "isElementInViewport");
+      const getBoundsSpy = vi.spyOn(ElementModule.ElementBounds, "getBounds");
 
       try {
         const scene = new Scene();
@@ -5895,26 +5919,26 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
 
         // Cold build checks all 60 elements once.
         const initial = renderer.getRenderableElements(baseOpts);
-        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(60);
         expect(initial.visibleElements.map((el) => el.id)).toEqual(
           rects.slice(0, 30).map((el) => el.id),
         );
 
         // Mutating 1 visible element while staying in view: checks ONLY that 1
         // element and reuses the exact visibleElements array reference.
-        inViewportSpy.mockClear();
+        getBoundsSpy.mockClear();
         scene.mutateElement(rects[5], { x: rects[5].x + 15 });
         const afterInViewMove = renderer.getRenderableElements(baseOpts);
-        expect(inViewportSpy).toHaveBeenCalledTimes(1);
-        expect(inViewportSpy.mock.calls[0][0]).toBe(rects[5]);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(1);
+        expect(getBoundsSpy.mock.calls[0][0]).toBe(rects[5]);
         expect(afterInViewMove.visibleElements).toBe(initial.visibleElements);
 
         // Moving element #5 out of the viewport: checks ONLY that 1 element
         // and removes it while preserving exact scene z-order.
-        inViewportSpy.mockClear();
+        getBoundsSpy.mockClear();
         scene.mutateElement(rects[5], { x: 5000 });
         const afterExit = renderer.getRenderableElements(baseOpts);
-        expect(inViewportSpy).toHaveBeenCalledTimes(1);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(1);
         expect(afterExit.visibleElements).not.toBe(initial.visibleElements);
         expect(afterExit.visibleElements.map((el) => el.id)).toEqual(
           rects
@@ -5924,7 +5948,7 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         );
 
         // Moving element #5 back in and element #45 into view: preserves exact z-order.
-        inViewportSpy.mockClear();
+        getBoundsSpy.mockClear();
         scene.mutateElement(
           rects[5],
           { x: 100 },
@@ -5932,30 +5956,50 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         );
         scene.mutateElement(rects[45], { x: 200, y: 120 });
         const afterReenter = renderer.getRenderableElements(baseOpts);
-        expect(inViewportSpy).toHaveBeenCalledTimes(2);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(2);
         expect(afterReenter.visibleElements.map((el) => el.id)).toEqual([
           ...rects.slice(0, 30).map((el) => el.id),
           rects[45].id,
         ]);
 
-        // Viewport change invalidates cache and re-evaluates all 60 elements.
-        inViewportSpy.mockClear();
-        renderer.getRenderableElements({
+        // Viewport pan reuses persistent SoA cullBounds (0 bounds recomputes)
+        // while still producing exact visibility parity.
+        getBoundsSpy.mockClear();
+        const afterPan = renderer.getRenderableElements({
           ...baseOpts,
           scrollX: -50,
         });
-        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(0);
+        expect(afterPan.visibleElements.map((el) => el.id)).toEqual(
+          rects
+            .filter((el) =>
+              ElementModule.isElementInViewport(
+                el,
+                baseOpts.width,
+                baseOpts.height,
+                {
+                  zoom: baseOpts.zoom,
+                  offsetLeft: baseOpts.offsetLeft,
+                  offsetTop: baseOpts.offsetTop,
+                  scrollX: -50,
+                  scrollY: baseOpts.scrollY,
+                },
+                scene.getNonDeletedElementsMap(),
+              ),
+            )
+            .map((el) => el.id),
+        );
 
-        // destroy() clears viewport visibility cache cleanly.
+        // destroy() clears viewport visibility cache cleanly and forces a full rebuild.
         renderer.destroy({} as HTMLCanvasElement);
-        inViewportSpy.mockClear();
+        getBoundsSpy.mockClear();
         renderer.getRenderableElements({
           ...baseOpts,
           scrollX: -50,
         });
-        expect(inViewportSpy).toHaveBeenCalledTimes(60);
+        expect(getBoundsSpy).toHaveBeenCalledTimes(60);
       } finally {
-        inViewportSpy.mockRestore();
+        getBoundsSpy.mockRestore();
       }
     });
 
@@ -13106,6 +13150,2059 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           iframe.remove();
           hostRootStyle.removeProperty("--sat");
           hostRootStyle.removeProperty("--sal");
+        }
+      }
+    });
+  });
+
+  describe("Suite 22: Perf Shot #3 — Renderer pan/zoom culling, Drawable curve bounds, freedraw local bounds, and drawElementFromCanvas inline coords parity", () => {
+    const makeS22Rect = (
+      id: string,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      seed: number,
+      extra: Partial<{
+        angle: Radians;
+        strokeWidth: number;
+        boundElements: ExcalidrawElement["boundElements"];
+      }> = {},
+    ): Mutable<NonDeleted<ExcalidrawRectangleElement>> => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width,
+        height,
+        angle: extra.angle ?? (0 as Radians),
+        strokeWidth: extra.strokeWidth ?? 2,
+        boundElements: extra.boundElements ?? null,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      return rect;
+    };
+
+    const referenceVisibleIds = (
+      elementsMap: RenderableElementsMap,
+      opts: {
+        width: number;
+        height: number;
+        scrollX: number;
+        scrollY: number;
+        offsetLeft: number;
+        offsetTop: number;
+        zoom: { value: NormalizedZoomValue };
+      },
+    ): string[] => {
+      const ids: string[] = [];
+      for (const el of elementsMap.values()) {
+        if (
+          isElementInViewport(
+            el,
+            opts.width,
+            opts.height,
+            {
+              zoom: opts.zoom,
+              offsetLeft: opts.offsetLeft,
+              offsetTop: opts.offsetTop,
+              scrollX: opts.scrollX,
+              scrollY: opts.scrollY,
+            },
+            elementsMap,
+          )
+        ) {
+          ids.push(el.id);
+        }
+      }
+      return ids;
+    };
+
+    it("(a) Renderer pan/zoom culling, unversioned mutation, external deps, getVisibleElementsWithRenderOffsets, and destroy() parity", () => {
+      const VP_W = 800;
+      const VP_H = 600;
+      let nonce = 700_000;
+
+      // 1. Mixed bleed/zoom/rotation/strokeWidth corpus
+      const namedFrame = newFrameElement({
+        x: 100,
+        y: 612, // 12px below viewport bottom at zoom=1 -> visible via frame title topBleed, zoom-dependent
+        width: 240,
+        height: 180,
+        name: "Zoom Bleed Frame",
+        seed: 22_001,
+        version: 1,
+        versionNonce: 22_001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      namedFrame.id = "s22a-frame";
+
+      const thickFreedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: -28, // 28px left of viewport x=0, strokeWidth=8 -> bleed=34 > 28 -> visible!
+        y: 120,
+        width: 0,
+        height: 160,
+        strokeWidth: 8,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(0, 80),
+          pointFrom<LocalPoint>(0, 160),
+        ],
+        pressures: [],
+        simulatePressure: true,
+        seed: 22_002,
+        version: 1,
+        versionNonce: 22_002,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      thickFreedraw.id = "s22a-fd-bleed";
+
+      const arrowWithHead = newArrowElement({
+        type: "arrow",
+        x: 830, // 30px right of viewport x=800 -> visible via 40px arrowhead bleed!
+        y: 220,
+        width: 120,
+        height: 0,
+        strokeWidth: 2,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startArrowhead: "arrow",
+        endArrowhead: null,
+        elbowed: false,
+        seed: 22_003,
+        version: 1,
+        versionNonce: 22_003,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrowWithHead.id = "s22a-arrow-head";
+
+      const arrowNoHead = newArrowElement({
+        type: "arrow",
+        x: 830, // same 30px right, NO arrowheads -> bleed=1 -> NOT visible at zoom=1!
+        y: 280,
+        width: 120,
+        height: 0,
+        strokeWidth: 2,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        startArrowhead: null,
+        endArrowhead: null,
+        elbowed: false,
+        seed: 22_004,
+        version: 1,
+        versionNonce: 22_004,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrowNoHead.id = "s22a-arrow-nohead";
+
+      const rotatedRect = makeS22Rect(
+        "s22a-rotated",
+        760,
+        120,
+        140,
+        40,
+        22_005,
+        { angle: (Math.PI / 4) as Radians },
+      );
+      const zeroStrokeRect = makeS22Rect("s22a-sw0", 801, 80, 60, 40, 22_006, {
+        strokeWidth: 0,
+      });
+      const infStrokeRect = makeS22Rect(
+        "s22a-swinf",
+        801,
+        160,
+        60,
+        40,
+        22_007,
+        { strokeWidth: Number.POSITIVE_INFINITY },
+      );
+
+      // Mutable elements for unversioned / v0 / undo-redo tests
+      const unversionedEl = makeS22Rect("s22a-unver", 100, 100, 80, 60, 22_008);
+      const v0El = makeS22Rect("s22a-v0", 240, 100, 80, 60, 22_009);
+      const undoEl = makeS22Rect("s22a-undo", 380, 100, 80, 60, 22_010);
+
+      // External dep elements: arrow + bound text
+      const depArrow = newArrowElement({
+        type: "arrow",
+        x: 1_200,
+        y: 200,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: "s22a-dep-txt", type: "text" }],
+        seed: 22_011,
+        version: 1,
+        versionNonce: 22_011,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      depArrow.id = "s22a-dep-arrow";
+
+      const depTxt = newTextElement({
+        x: 1_260,
+        y: 188,
+        text: "DepLabel",
+        originalText: "DepLabel",
+        containerId: depArrow.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_012,
+        version: 1,
+        versionNonce: 22_012,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      depTxt.id = "s22a-dep-txt";
+      depTxt.width = 80;
+      depTxt.height = 24;
+
+      // Morph / containerId / boundElements elements
+      const morphContainer = makeS22Rect(
+        "s22a-morph-c",
+        100,
+        420,
+        100,
+        60,
+        22_013,
+      );
+      const morphTxt = newTextElement({
+        x: 110,
+        y: 435,
+        text: "Morph",
+        originalText: "Morph",
+        containerId: morphContainer.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_014,
+        version: 1,
+        versionNonce: 22_014,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      morphTxt.id = "s22a-morph-txt";
+      morphTxt.width = 80;
+      morphTxt.height = 30;
+
+      const swapArrowA = newArrowElement({
+        type: "arrow",
+        x: 1_500,
+        y: 1_500,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: null,
+        seed: 22_015,
+        version: 1,
+        versionNonce: 22_015,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      swapArrowA.id = "s22a-swap-a";
+
+      const swapArrowB = newArrowElement({
+        type: "arrow",
+        x: 300,
+        y: 300,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: null,
+        seed: 22_016,
+        version: 1,
+        versionNonce: 22_016,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      swapArrowB.id = "s22a-swap-b";
+
+      const swapTxt = newTextElement({
+        x: 1_560,
+        y: 1_490,
+        text: "Swap",
+        originalText: "Swap",
+        containerId: swapArrowA.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_017,
+        version: 1,
+        versionNonce: 22_017,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      swapTxt.id = "s22a-swap-txt";
+      swapTxt.width = 70;
+      swapTxt.height = 24;
+
+      const orderedS22aElements = syncInvalidIndices([
+        namedFrame,
+        thickFreedraw,
+        arrowWithHead,
+        arrowNoHead,
+        rotatedRect,
+        zeroStrokeRect,
+        infStrokeRect,
+        unversionedEl,
+        v0El,
+        undoEl,
+        depArrow,
+        depTxt,
+        morphContainer,
+        morphTxt,
+        swapArrowA,
+        swapArrowB,
+        swapTxt,
+      ]);
+      // Reset v0El AFTER syncInvalidIndices (which calls mutateElement to assign fractional index)
+      v0El.version = 0;
+      v0El.versionNonce = 0;
+      const scene = new Scene(orderedS22aElements, { skipValidation: true });
+      const renderer = new Renderer(scene);
+
+      const assertCullingParity = (vp: {
+        scrollX: number;
+        scrollY: number;
+        zoomValue: number;
+        offsetLeft?: number;
+        offsetTop?: number;
+      }) => {
+        const opts = {
+          width: VP_W,
+          height: VP_H,
+          scrollX: vp.scrollX,
+          scrollY: vp.scrollY,
+          offsetLeft: vp.offsetLeft ?? 0,
+          offsetTop: vp.offsetTop ?? 0,
+          zoom: { value: vp.zoomValue as NormalizedZoomValue },
+        };
+        const res = renderer.getRenderableElements({
+          ...opts,
+          editingTextElement: null,
+          newElement: null,
+          selectedElements: [],
+          selectedElementsAreBeingDragged: false,
+          frameToHighlight: null,
+        });
+        const actualIds = res.visibleElements.map((el) => el.id);
+        const expectedIds = referenceVisibleIds(res.elementsMap, opts);
+        expect(actualIds).toEqual(expectedIds);
+        return res;
+      };
+
+      // 1a. Pan & zoom sweep (including zoom=0.2, 0.5, 1, 2, 4 and edge zoom=0)
+      const initialAt1 = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === namedFrame.id),
+      ).toBe(true);
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === thickFreedraw.id),
+      ).toBe(true);
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === arrowWithHead.id),
+      ).toBe(true);
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === arrowNoHead.id),
+      ).toBe(false);
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === zeroStrokeRect.id),
+      ).toBe(false);
+      expect(
+        initialAt1.visibleElements.some((e) => e.id === infStrokeRect.id),
+      ).toBe(false);
+
+      for (const vp of [
+        { scrollX: 0, scrollY: 0, zoomValue: 0.2 },
+        { scrollX: -120, scrollY: -80, zoomValue: 0.5 },
+        { scrollX: -300, scrollY: -150, zoomValue: 1 },
+        { scrollX: 0, scrollY: 0, zoomValue: 2 },
+        { scrollX: -50, scrollY: -200, zoomValue: 4 },
+        { scrollX: 0, scrollY: 0, zoomValue: 0 }, // edge zoom === 0 (must not poison cache!)
+        { scrollX: 0, scrollY: 0, zoomValue: 1 },
+      ]) {
+        assertCullingParity(vp);
+      }
+
+      // 1b. Unversioned in-place mutations (version > 0 unchanged) across pan/zoom frames
+      const liveUnver = scene.getNonDeletedElement(
+        unversionedEl.id,
+      )! as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const liveFd = scene.getNonDeletedElement(thickFreedraw.id)! as Mutable<
+        NonDeleted<ExcalidrawFreeDrawElement>
+      >;
+      const liveArrowNoHead = scene.getNonDeletedElement(
+        arrowNoHead.id,
+      )! as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+
+      // Mutate x/y/width/height/angle/strokeWidth/startArrowhead/points WITHOUT changing version or versionNonce
+      liveUnver.x = 2_400;
+      liveUnver.y = 1_800;
+      liveUnver.width = 160;
+      liveUnver.height = 120;
+      liveUnver.angle = 0.7 as Radians;
+      liveFd.strokeWidth = 1;
+      liveFd.points = [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(10, 20),
+      ];
+      liveArrowNoHead.startArrowhead = "arrow";
+      assertCullingParity({ scrollX: -10, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+
+      // 1c. version === 0 in-place mutation at SAME viewport (after triggerUpdate) and across pan
+      const liveV0 = scene.getNonDeletedElement(v0El.id)! as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      expect(liveV0.version).toBe(0);
+      liveV0.x = 3_000;
+      scene.triggerUpdate();
+      const afterV0Out = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(afterV0Out.visibleElements.some((e) => e.id === liveV0.id)).toBe(
+        false,
+      );
+      liveV0.x = 240;
+      scene.triggerUpdate();
+      const afterV0In = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(afterV0In.visibleElements.some((e) => e.id === liveV0.id)).toBe(
+        true,
+      );
+
+      // 1d. Undo/Redo reverting version with new versionNonce
+      const liveUndo = scene.getNonDeletedElement(undoEl.id)! as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const initialUndoVersion = liveUndo.version;
+      liveUndo.x = 2_600;
+      liveUndo.version = initialUndoVersion + 1;
+      liveUndo.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const afterForward = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        afterForward.visibleElements.some((e) => e.id === liveUndo.id),
+      ).toBe(false);
+      // Undo reverts version back to initialUndoVersion with a fresh versionNonce
+      liveUndo.x = 380;
+      liveUndo.version = initialUndoVersion;
+      liveUndo.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const afterUndo = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(afterUndo.visibleElements.some((e) => e.id === liveUndo.id)).toBe(
+        true,
+      );
+
+      // 1e. External deps: arrow moves -> pulls bound text in/out; bound text grows -> pulls arrow in/out
+      const liveDepArrow = scene.getNonDeletedElement(depArrow.id)! as Mutable<
+        NonDeleted<ExcalidrawArrowElement>
+      >;
+      const liveDepTxt = scene.getNonDeletedElement(depTxt.id)! as Mutable<
+        NonDeleted<ExcalidrawTextElementWithContainer>
+      >;
+
+      // Pull arrow into viewport -> bound text enters viewport even though bound text version is untouched
+      liveDepArrow.x = 200;
+      liveDepArrow.version += 1;
+      liveDepArrow.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const afterArrowPullIn = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        afterArrowPullIn.visibleElements.some((e) => e.id === liveDepTxt.id),
+      ).toBe(true);
+
+      // Move arrow just offscreen right (x=900, no arrowheads -> offscreen) and grow bound text width to reach into viewport
+      liveDepArrow.x = 900;
+      liveDepArrow.endArrowhead = null;
+      liveDepArrow.version += 1;
+      liveDepArrow.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const arrowOffscreen = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        arrowOffscreen.visibleElements.some((e) => e.id === liveDepArrow.id),
+      ).toBe(false);
+
+      // Growing bound text width pulls depArrow's bounds back into [0..800] (depArrow version untouched!)
+      liveDepTxt.width = 600;
+      liveDepTxt.version += 1;
+      liveDepTxt.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const arrowPulledByTxt = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        arrowPulledByTxt.visibleElements.some((e) => e.id === liveDepArrow.id),
+      ).toBe(true);
+
+      // 1f. In-place rect <-> arrow morph, boundElements gain/loss, containerId switch
+      const liveMorphC = scene.getNonDeletedElement(
+        morphContainer.id,
+      )! as Mutable<NonDeletedExcalidrawElement>;
+      const liveSwapA = scene.getNonDeletedElement(swapArrowA.id)! as Mutable<
+        NonDeleted<ExcalidrawArrowElement>
+      >;
+      const liveSwapTxt = scene.getNonDeletedElement(swapTxt.id)! as Mutable<
+        NonDeleted<ExcalidrawTextElementWithContainer>
+      >;
+
+      const morphArrowPatch: Partial<Mutable<ExcalidrawArrowElement>> = {
+        type: "arrow",
+        x: 2_200,
+        y: 2_200,
+        width: 300,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(300, 0)],
+        startBinding: null,
+        endBinding: null,
+        startArrowhead: null,
+        endArrowhead: "arrow",
+        elbowed: false,
+      };
+      Object.assign(liveMorphC, morphArrowPatch);
+      liveMorphC.version += 1;
+      liveMorphC.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      // Verify same-viewport AND across pan frames (Shot #3 5-state depKind tracks non-arrow -> arrow morphs at same viewport too)
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: -20, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+
+      // Morph back to rectangle
+      const morphRectPatch: Partial<Mutable<ExcalidrawRectangleElement>> = {
+        type: "rectangle",
+        x: 100,
+        y: 420,
+        width: 100,
+        height: 60,
+      };
+      Object.assign(liveMorphC, morphRectPatch);
+      Reflect.deleteProperty(liveMorphC, "points");
+      Reflect.deleteProperty(liveMorphC, "startBinding");
+      Reflect.deleteProperty(liveMorphC, "endBinding");
+      Reflect.deleteProperty(liveMorphC, "startArrowhead");
+      Reflect.deleteProperty(liveMorphC, "endArrowhead");
+      Reflect.deleteProperty(liveMorphC, "elbowed");
+      liveMorphC.version += 1;
+      liveMorphC.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: -10, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+
+      // boundElements gain/loss + containerId switch
+      liveSwapA.boundElements = [{ id: liveSwapTxt.id, type: "text" }];
+      liveSwapA.version += 1;
+      liveSwapA.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+
+      liveSwapTxt.containerId = swapArrowB.id;
+      liveSwapTxt.version += 1;
+      liveSwapTxt.versionNonce = ++nonce;
+      liveSwapA.boundElements = null;
+      liveSwapA.version += 1;
+      liveSwapA.versionNonce = ++nonce;
+      scene.triggerUpdate();
+      const afterSwap = assertCullingParity({
+        scrollX: 0,
+        scrollY: 0,
+        zoomValue: 1,
+      });
+      expect(
+        afterSwap.visibleElements.some((e) => e.id === liveSwapTxt.id),
+      ).toBe(true);
+
+      // 1g. getVisibleElementsWithRenderOffsets: revision invalidation on in-place mutation while staying visible,
+      //     offset enter/leave, and frameToHighlight reordering
+      const hostFrame = newFrameElement({
+        x: 40,
+        y: 40,
+        width: 260,
+        height: 200,
+        name: "Host Frame",
+        seed: 22_030,
+        version: 1,
+        versionNonce: 22_030,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      hostFrame.id = "s22a-off-frame";
+      const onScreenA = makeS22Rect("s22a-off-a", 60, 60, 60, 40, 22_031);
+      const offScreenB = makeS22Rect("s22a-off-b", 1_500, 100, 60, 40, 22_032);
+      const offScene = new Scene(
+        syncInvalidIndices([hostFrame, onScreenA, offScreenB]),
+        { skipValidation: true },
+      );
+      const offRenderer = new Renderer(offScene);
+      const liveOffA = offScene.getNonDeletedElement(onScreenA.id)! as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const liveOffB = offScene.getNonDeletedElement(offScreenB.id)!;
+      const liveHostFrame = offScene.getNonDeletedElement(
+        hostFrame.id,
+      )! as NonDeleted<ExcalidrawFrameElement>;
+
+      const baseOffState = createAppState({
+        width: VP_W,
+        height: VP_H,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+      });
+      const r1 = offRenderer.getRenderableElements({
+        zoom: baseOffState.zoom,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: 0,
+        scrollY: 0,
+        width: VP_W,
+        height: VP_H,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: [],
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      });
+
+      // With offset -140, onScreenA at x=60 moves visually to [-80..-20] (leaves viewport)
+      const offsets: ElementRenderOffsets = new Map([
+        [liveOffA.id, { x: -140, y: 0 }],
+      ]);
+      const visWithOff1 = offRenderer.getVisibleElementsWithRenderOffsets(
+        r1.visibleElements,
+        r1.elementsMap,
+        baseOffState,
+        offsets,
+      );
+      expect(visWithOff1.some((e) => e.id === liveOffA.id)).toBe(false);
+
+      // Mutate liveOffA in place from x=60 -> x=400 (STILL document-visible, so r2.visibleElements is same array ref,
+      // but viewportVisibilityRevision MUST bump so getVisibleElementsWithRenderOffsets re-evaluates and brings it back!)
+      liveOffA.x = 400;
+      liveOffA.version += 1;
+      liveOffA.versionNonce = ++nonce;
+      offScene.triggerUpdate();
+      const r2 = offRenderer.getRenderableElements({
+        zoom: baseOffState.zoom,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: 0,
+        scrollY: 0,
+        width: VP_W,
+        height: VP_H,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: [],
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      });
+      const visWithOff2 = offRenderer.getVisibleElementsWithRenderOffsets(
+        r2.visibleElements,
+        r2.elementsMap,
+        baseOffState,
+        offsets,
+      );
+      expect(visWithOff2.some((e) => e.id === liveOffA.id)).toBe(true);
+
+      // Render offsets bring offScreenB INTO viewport + frameToHighlight reorders selected element right before frame (Excalidraw frame-child z-order)
+      const enterAndHighlightState = createAppState({
+        width: VP_W,
+        height: VP_H,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        selectedElementIds: { [liveOffB.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: liveHostFrame,
+      });
+      const enterOffsets: ElementRenderOffsets = new Map([
+        [liveOffB.id, { x: -1_350, y: 0 }],
+      ]);
+      const visReordered = offRenderer.getVisibleElementsWithRenderOffsets(
+        r2.visibleElements,
+        r2.elementsMap,
+        enterAndHighlightState,
+        enterOffsets,
+      );
+      const reorderedIds = visReordered.map((e) => e.id);
+      expect(reorderedIds).toEqual([
+        liveOffB.id,
+        liveHostFrame.id,
+        liveOffA.id,
+      ]);
+
+      // 1h. renderer.destroy(canvas) followed by fresh getRenderableElements works accurately
+      const dummyCanvas = document.createElement("canvas");
+      renderer.destroy(dummyCanvas);
+      assertCullingParity({ scrollX: 0, scrollY: 0, zoomValue: 1 });
+      assertCullingParity({ scrollX: -200, scrollY: -100, zoomValue: 0.5 });
+    });
+
+    it("(b) Drawable curve bounds, getMinMaxXYFromCurvePathOps, in-place points invalidation, and #39 outline arrowhead canvasBackgroundColor key parity", () => {
+      // 1. getMinMaxXYFromCurvePathOps edge cases: empty ops & move-only ops (with and without transformXY)
+      expect(getMinMaxXYFromCurvePathOps([])).toEqual([0, 0, 0, 0]);
+      const moveOnlyOps: Op[] = [{ op: "move", data: [15, -25] }];
+      expect(getMinMaxXYFromCurvePathOps(moveOnlyOps)).toEqual([
+        15, -25, 15, -25,
+      ]);
+      expect(
+        getMinMaxXYFromCurvePathOps(moveOnlyOps, (p) =>
+          pointFrom<GlobalPoint>(p[0] + 100, p[1] - 50),
+        ),
+      ).toEqual([115, -75, 115, -75]);
+
+      // 2. Curved arrow, straight line, elbow arrow, single-point line, rotated line repeated-call stability
+      const curvedArrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 80,
+        width: 240,
+        height: 110,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(110, -85),
+          pointFrom<LocalPoint>(240, 110),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 22_100,
+        version: 1,
+        versionNonce: 22_100,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      curvedArrow.id = "s22b-curved";
+
+      const straightLine = newLinearElement({
+        type: "line",
+        x: 50,
+        y: 220,
+        width: 180,
+        height: 60,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 60)],
+        roundness: null,
+        seed: 22_101,
+        version: 1,
+        versionNonce: 22_101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      straightLine.id = "s22b-straight";
+
+      const elbowArrow = newArrowElement({
+        type: "arrow",
+        x: 300,
+        y: 160,
+        width: 140,
+        height: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(140, 0),
+          pointFrom<LocalPoint>(140, 100),
+        ],
+        elbowed: true,
+        endArrowhead: "arrow",
+        seed: 22_102,
+        version: 1,
+        versionNonce: 22_102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      elbowArrow.id = "s22b-elbow";
+
+      const singlePointLine = newLinearElement({
+        type: "line",
+        x: 75,
+        y: 40,
+        width: 0,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0)],
+        roundness: null,
+        seed: 22_103,
+        version: 1,
+        versionNonce: 22_103,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      singlePointLine.id = "s22b-single-pt";
+
+      const rotatedLine = newLinearElement({
+        type: "line",
+        x: 200,
+        y: 300,
+        width: 200,
+        height: 90,
+        angle: 0.7 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, -60),
+          pointFrom<LocalPoint>(200, 90),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        seed: 22_104,
+        version: 1,
+        versionNonce: 22_104,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      rotatedLine.id = "s22b-rotated";
+
+      const linearList = [
+        curvedArrow,
+        straightLine,
+        elbowArrow,
+        singlePointLine,
+        rotatedLine,
+      ];
+      const map: ElementsMap = arrayToMap(linearList);
+
+      for (const el of linearList) {
+        const c1 = getElementAbsoluteCoords(el, map);
+        const c2 = LinearElementEditor.getElementAbsoluteCoords(el, map);
+        const c3 = getElementAbsoluteCoords(el, map);
+        expect(c2).toEqual(c1);
+        expect(c3).toEqual(c1);
+
+        const b1 = ElementBounds.getBounds(el, map);
+        const b2 = ElementBounds.getBounds(el, map);
+        expect(b2).toEqual(b1);
+      }
+
+      // 3. mutateElement changing points & roundness (straight -> curved -> straight) matches fresh clone bit-for-bit
+      const nextCurvedPoints: readonly LocalPoint[] = [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(90, -140),
+        pointFrom<LocalPoint>(260, 40),
+      ];
+      mutateElement(straightLine, map, {
+        points: nextCurvedPoints,
+        width: 260,
+        height: 180,
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+      });
+      const cloneCurved = { ...straightLine, points: [...nextCurvedPoints] };
+      const cloneCurvedMap: ElementsMap = new Map([
+        [cloneCurved.id, cloneCurved],
+      ]);
+      expect(getElementAbsoluteCoords(straightLine, map)).toEqual(
+        getElementAbsoluteCoords(cloneCurved, cloneCurvedMap),
+      );
+      expect(ElementBounds.getBounds(straightLine, map)).toEqual(
+        ElementBounds.getBounds(cloneCurved, cloneCurvedMap),
+      );
+
+      // 4. In-place points mutation (without mutateElement) followed by ElementBounds.getBounds (invalidates ShapeCache)
+      const inPlacePoints: readonly LocalPoint[] = [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(140, 220),
+        pointFrom<LocalPoint>(380, -60),
+      ];
+      curvedArrow.points = inPlacePoints;
+      const cloneInPlace = { ...curvedArrow, points: [...inPlacePoints] };
+      const cloneInPlaceMap: ElementsMap = new Map([
+        [cloneInPlace.id, cloneInPlace],
+      ]);
+      const updatedBounds = ElementBounds.getBounds(curvedArrow, map);
+      const updatedCoords = getElementAbsoluteCoords(curvedArrow, map);
+      expect(updatedBounds).toEqual(
+        ElementBounds.getBounds(cloneInPlace, cloneInPlaceMap),
+      );
+      expect(updatedCoords).toEqual(
+        getElementAbsoluteCoords(cloneInPlace, cloneInPlaceMap),
+      );
+
+      // 5. All 5 #39 outline arrowheads: canvasBackgroundColor key parity even with getElementAbsoluteCoords interleaved
+      const outlineArrowheads: readonly Arrowhead[] = [
+        "circle_outline",
+        "triangle_outline",
+        "diamond_outline",
+        "cardinality_zero_or_one",
+        "cardinality_zero_or_many",
+      ];
+      const cfgWhite = {
+        isExporting: false,
+        theme: THEME.LIGHT,
+        canvasBackgroundColor: "#ffffff",
+        embedsValidationStatus: new Map(),
+      };
+      const cfgCustom = {
+        isExporting: false,
+        theme: THEME.LIGHT,
+        canvasBackgroundColor: "#123456",
+        embedsValidationStatus: new Map(),
+      };
+
+      outlineArrowheads.forEach((head, idx) => {
+        for (const endPos of ["end", "start"] as const) {
+          const arrow = newArrowElement({
+            type: "arrow",
+            x: 100 + idx * 40,
+            y: 120,
+            width: 200,
+            height: 70,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(100, -50),
+              pointFrom<LocalPoint>(200, 70),
+            ],
+            roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+            startArrowhead: endPos === "start" ? head : null,
+            endArrowhead: endPos === "end" ? head : null,
+            elbowed: false,
+            seed: 22_150 + idx * 2 + (endPos === "start" ? 1 : 0),
+            version: 1,
+            versionNonce: 22_150 + idx * 2 + (endPos === "start" ? 1 : 0),
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow.id = `s22b-outline-${head}-${endPos}`;
+          const arrowMap: ElementsMap = new Map([[arrow.id, arrow]]);
+
+          const shapeWhite = ShapeCache.generateElementShape(arrow, cfgWhite);
+          const coordsWhite = getElementAbsoluteCoords(arrow, arrowMap);
+          // Interleaved getElementAbsoluteCoords MUST NOT clobber the #ffffff ShapeCache entry
+          expect(ShapeCache.generateElementShape(arrow, cfgWhite)).toBe(
+            shapeWhite,
+          );
+
+          // Switching canvasBackgroundColor to "#123456" MUST regenerate a distinct shape using "#123456"
+          const shapeCustom = ShapeCache.generateElementShape(arrow, cfgCustom);
+          expect(shapeCustom).not.toBe(shapeWhite);
+          expect(
+            shapeCustom.some((drawable) => drawable.options.fill === "#123456"),
+          ).toBe(true);
+
+          // Interleaved getElementAbsoluteCoords again: coords stay bit-exact & cache key remains "#123456"
+          const coordsCustom = getElementAbsoluteCoords(arrow, arrowMap);
+          expect(coordsCustom).toEqual(coordsWhite);
+          expect(ShapeCache.get(arrow, THEME.LIGHT, "#123456")).toBe(
+            shapeCustom,
+          );
+          expect(ShapeCache.get(arrow, THEME.LIGHT, "#ffffff")).toBeUndefined();
+        }
+      });
+    });
+
+    it("(c) FreeDraw local bounds cache & ElementBounds isBoundToContainer contract parity", () => {
+      const bruteForceFreeDrawCoords = (
+        el: ExcalidrawFreeDrawElement,
+      ): [number, number, number, number, number, number] => {
+        const [minX, minY, maxX, maxY] = getBoundsFromPoints(el.points);
+        const x1 = minX + el.x;
+        const y1 = minY + el.y;
+        const x2 = maxX + el.x;
+        const y2 = maxY + el.y;
+        return [x1, y1, x2, y2, (x1 + x2) / 2, (y1 + y2) / 2];
+      };
+
+      const bruteForceFreeDrawBounds = (
+        el: ExcalidrawFreeDrawElement,
+      ): [number, number, number, number] => {
+        if (el.points.length === 0) {
+          return [el.x, el.y, el.x, el.y];
+        }
+        const [minX, minY, maxX, maxY] = getBoundsFromPoints(el.points);
+        if (el.angle === 0) {
+          return [minX + el.x, minY + el.y, maxX + el.x, maxY + el.y];
+        }
+        const localCenter = pointFrom<LocalPoint>(
+          (minX + maxX) / 2,
+          (minY + maxY) / 2,
+        );
+        const [rMinX, rMinY, rMaxX, rMaxY] = getBoundsFromPoints(
+          el.points.map(([px, py]) =>
+            pointRotateRads(
+              pointFrom<LocalPoint>(px, py),
+              localCenter,
+              el.angle,
+            ),
+          ),
+        );
+        return [rMinX + el.x, rMinY + el.y, rMaxX + el.x, rMaxY + el.y];
+      };
+
+      let nonce = 750_000;
+      const makePoints = (count: number): LocalPoint[] => {
+        const pts: LocalPoint[] = [];
+        for (let i = 0; i < count; i++) {
+          pts.push(
+            pointFrom<LocalPoint>(
+              i * 3.25 - 20,
+              Math.sin(i * 0.25) * 45 + i * 0.6,
+            ),
+          );
+        }
+        return pts;
+      };
+
+      // 1. Multi-point unrotated & rotated freedraw strokes
+      for (const angle of [0 as Radians, 0.65 as Radians]) {
+        const pts = makePoints(80);
+        const fd = newFreeDrawElement({
+          type: "freedraw",
+          x: 150,
+          y: 220,
+          width: 260,
+          height: 120,
+          angle,
+          points: pts,
+          pressures: [],
+          simulatePressure: true,
+          seed: angle === 0 ? 22_200 : 22_201,
+          version: 1,
+          versionNonce: angle === 0 ? 22_200 : 22_201,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fd.id = angle === 0 ? "s22c-fd-0" : "s22c-fd-rot";
+        const fdMap: ElementsMap = new Map([[fd.id, fd]]);
+
+        // Repeated static hits
+        const expectedInitCoords = bruteForceFreeDrawCoords(fd);
+        const expectedInitBounds = bruteForceFreeDrawBounds(fd);
+        for (let k = 0; k < 5; k++) {
+          expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+            expectedInitCoords,
+          );
+          expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+            expectedInitBounds,
+          );
+        }
+
+        // Pure (x, y) drag translations (20 fractional steps -> zero cumulative drift)
+        for (let step = 0; step < 20; step++) {
+          fd.x += 13.37;
+          fd.y -= 7.89;
+          fd.version += 1;
+          fd.versionNonce = ++nonce;
+          expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+            bruteForceFreeDrawCoords(fd),
+          );
+          expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+            bruteForceFreeDrawBounds(fd),
+          );
+        }
+
+        // Live points.push(...) in-place growth (both without version bump and with version bump)
+        const mutablePts = fd.points as Mutable<LocalPoint>[];
+        mutablePts.push(
+          pointFrom<LocalPoint>(420, -180) as Mutable<LocalPoint>,
+        );
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+        expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+          bruteForceFreeDrawBounds(fd),
+        );
+
+        mutablePts.push(
+          pointFrom<LocalPoint>(-160, 310) as Mutable<LocalPoint>,
+        );
+        fd.version += 1;
+        fd.versionNonce = ++nonce;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+        expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+          bruteForceFreeDrawBounds(fd),
+        );
+
+        // In-place coordinate mutation of FIRST (unversioned), MIDDLE (version-bumped),
+        // and LAST (unversioned) point — aligns interior mutation with ElementBounds contract
+        mutablePts[0] = pointFrom<LocalPoint>(
+          -320,
+          -240,
+        ) as Mutable<LocalPoint>;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+
+        const midIdx = mutablePts.length >> 1;
+        mutablePts[midIdx] = pointFrom<LocalPoint>(
+          600,
+          450,
+        ) as Mutable<LocalPoint>;
+        fd.version += 1;
+        fd.versionNonce = ++nonce;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+
+        mutablePts[mutablePts.length - 1] = pointFrom<LocalPoint>(
+          -410,
+          520,
+        ) as Mutable<LocalPoint>;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+
+        // Mutate inner tuple elements in-place on first/last (unversioned) & middle (version-bumped)
+        mutablePts[0][0] = -500;
+        mutablePts[midIdx][1] = 700;
+        mutablePts[mutablePts.length - 1][0] = 750;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+        fd.version += 1;
+        fd.versionNonce = ++nonce;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+        // Updating width/height alongside in-place point edit invalidates ElementBounds Tier-2 translation cache too
+        fd.width = 1250;
+        fd.height = 940;
+        expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+          bruteForceFreeDrawBounds(fd),
+        );
+
+        // points array replacement
+        fd.points = [
+          pointFrom<LocalPoint>(-10, -20),
+          pointFrom<LocalPoint>(30, 40),
+          pointFrom<LocalPoint>(90, -5),
+        ];
+        fd.version += 1;
+        fd.versionNonce = ++nonce;
+        expect(getElementAbsoluteCoords(fd, fdMap)).toEqual(
+          bruteForceFreeDrawCoords(fd),
+        );
+        expect(ElementBounds.getBounds(fd, fdMap)).toEqual(
+          bruteForceFreeDrawBounds(fd),
+        );
+      }
+
+      // 2. version === 0 in-place x/y & points mutations
+      {
+        const fdV0 = newFreeDrawElement({
+          type: "freedraw",
+          x: 40,
+          y: 50,
+          width: 60,
+          height: 30,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 30)],
+          pressures: [],
+          simulatePressure: true,
+          seed: 22_210,
+          version: 1,
+          versionNonce: 22_210,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdV0.id = "s22c-fd-v0";
+        fdV0.version = 0;
+        fdV0.versionNonce = 0;
+        const v0Map: ElementsMap = new Map([[fdV0.id, fdV0]]);
+
+        expect(getElementAbsoluteCoords(fdV0, v0Map)).toEqual(
+          bruteForceFreeDrawCoords(fdV0),
+        );
+        fdV0.x = 320;
+        fdV0.y = -80;
+        (fdV0.points as Mutable<LocalPoint>[]).push(
+          pointFrom<LocalPoint>(180, -90) as Mutable<LocalPoint>,
+        );
+        expect(getElementAbsoluteCoords(fdV0, v0Map)).toEqual(
+          bruteForceFreeDrawCoords(fdV0),
+        );
+        expect(ElementBounds.getBounds(fdV0, v0Map)).toEqual(
+          bruteForceFreeDrawBounds(fdV0),
+        );
+      }
+
+      // 3. Empty points: []
+      {
+        const fdEmpty = newFreeDrawElement({
+          type: "freedraw",
+          x: 77,
+          y: -33,
+          width: 0,
+          height: 0,
+          points: [],
+          pressures: [],
+          simulatePressure: true,
+          seed: 22_211,
+          version: 1,
+          versionNonce: 22_211,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdEmpty.id = "s22c-fd-empty";
+        const emptyMap: ElementsMap = new Map([[fdEmpty.id, fdEmpty]]);
+        expect(getElementAbsoluteCoords(fdEmpty, emptyMap)).toEqual([
+          77, -33, 77, -33, 77, -33,
+        ]);
+        expect(ElementBounds.getBounds(fdEmpty, emptyMap)).toEqual([
+          77, -33, 77, -33,
+        ]);
+      }
+
+      // 4. ElementBounds isBoundToContainer contract: bound text on arrow tracks container move immediately
+      {
+        const arrow = newArrowElement({
+          type: "arrow",
+          x: 100,
+          y: 120,
+          width: 240,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+          endArrowhead: "arrow",
+          elbowed: false,
+          boundElements: [{ id: "s22c-bt", type: "text" }],
+          seed: 22_220,
+          version: 1,
+          versionNonce: 22_220,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = "s22c-arrow";
+
+        const bt = newTextElement({
+          x: 180,
+          y: 108,
+          text: "ArrowBound",
+          originalText: "ArrowBound",
+          containerId: arrow.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 22_221,
+          version: 1,
+          versionNonce: 22_221,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        bt.id = "s22c-bt";
+        bt.width = 84;
+        bt.height = 24;
+
+        const map: ElementsMap = new Map<string, NonDeletedExcalidrawElement>([
+          [arrow.id, arrow],
+          [bt.id, bt],
+        ]);
+
+        const boundsBefore = ElementBounds.getBounds(bt, map);
+        // Move arrow WITHOUT bumping boundText version or versionNonce
+        arrow.x += 400;
+        arrow.y -= 250;
+        arrow.version += 1;
+        arrow.versionNonce = ++nonce;
+        const boundsAfter = ElementBounds.getBounds(bt, map);
+
+        expect(boundsAfter[0]).toBeCloseTo(boundsBefore[0] + 400, 6);
+        expect(boundsAfter[1]).toBeCloseTo(boundsBefore[1] - 250, 6);
+        expect(boundsAfter[2]).toBeCloseTo(boundsBefore[2] + 400, 6);
+        expect(boundsAfter[3]).toBeCloseTo(boundsBefore[3] - 250, 6);
+      }
+
+      // 5. FreeDraw local bounds cache poisoning defenses (unversioned move + versioned interior edit,
+      //    x/y = NaN, and version = NaN)
+      {
+        const pts1: Mutable<LocalPoint>[] = [
+          pointFrom<LocalPoint>(0, 0) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(50, 10) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(100, 0) as Mutable<LocalPoint>,
+        ];
+        const fdMoveEdit = newFreeDrawElement({
+          type: "freedraw",
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 10,
+          points: pts1,
+          pressures: [],
+          simulatePressure: true,
+          seed: 22_230,
+          version: 1,
+          versionNonce: 22_230,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdMoveEdit.id = "s22c-fd-move-edit";
+        const moveEditMap: ElementsMap = new Map([[fdMoveEdit.id, fdMoveEdit]]);
+
+        expect(getElementAbsoluteCoords(fdMoveEdit, moveEditMap)).toEqual(
+          bruteForceFreeDrawCoords(fdMoveEdit),
+        );
+        // Unversioned (x, y) move must update cached (x, y) or miss Tier 1 so a
+        // subsequent versioned interior edit at the new (x, y) cannot falsely hit Tier 2
+        fdMoveEdit.x = 20;
+        expect(getElementAbsoluteCoords(fdMoveEdit, moveEditMap)).toEqual(
+          bruteForceFreeDrawCoords(fdMoveEdit),
+        );
+        pts1[1] = pointFrom<LocalPoint>(50, 999) as Mutable<LocalPoint>;
+        fdMoveEdit.version = 2;
+        fdMoveEdit.versionNonce = ++nonce;
+        expect(getElementAbsoluteCoords(fdMoveEdit, moveEditMap)).toEqual(
+          bruteForceFreeDrawCoords(fdMoveEdit),
+        );
+        // Repeated call at version 2 must remain unpoisoned
+        expect(getElementAbsoluteCoords(fdMoveEdit, moveEditMap)).toEqual(
+          bruteForceFreeDrawCoords(fdMoveEdit),
+        );
+
+        // x: NaN must not trigger Tier-2 (NaN !== NaN) and poison cached version
+        const ptsNanXY: Mutable<LocalPoint>[] = [
+          pointFrom<LocalPoint>(0, 0) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(50, 10) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(100, 0) as Mutable<LocalPoint>,
+        ];
+        const fdNanXY = newFreeDrawElement({
+          type: "freedraw",
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 10,
+          points: ptsNanXY,
+          pressures: [],
+          simulatePressure: true,
+          seed: 22_231,
+          version: 1,
+          versionNonce: 22_231,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdNanXY.id = "s22c-fd-nan-xy";
+        fdNanXY.x = Number.NaN;
+        const nanXYMap: ElementsMap = new Map([[fdNanXY.id, fdNanXY]]);
+        getElementAbsoluteCoords(fdNanXY, nanXYMap);
+        ptsNanXY[1] = pointFrom<LocalPoint>(50, 999) as Mutable<LocalPoint>;
+        fdNanXY.version = 2;
+        fdNanXY.versionNonce = ++nonce;
+        const nanXYCoords = getElementAbsoluteCoords(fdNanXY, nanXYMap);
+        expect(Number.isNaN(nanXYCoords[0])).toBe(true);
+        expect(nanXYCoords[1]).toBe(10);
+        expect(nanXYCoords[3]).toBe(1009);
+        fdNanXY.x = 10;
+        expect(getElementAbsoluteCoords(fdNanXY, nanXYMap)).toEqual(
+          bruteForceFreeDrawCoords(fdNanXY),
+        );
+
+        // version: NaN must always recompute (never bypass into Tier 2)
+        const ptsNanVer: Mutable<LocalPoint>[] = [
+          pointFrom<LocalPoint>(0, 0) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(50, 10) as Mutable<LocalPoint>,
+          pointFrom<LocalPoint>(100, 0) as Mutable<LocalPoint>,
+        ];
+        const fdNanVer = newFreeDrawElement({
+          type: "freedraw",
+          x: 10,
+          y: 10,
+          width: 100,
+          height: 10,
+          points: ptsNanVer,
+          pressures: [],
+          simulatePressure: true,
+          seed: 22_232,
+          version: 1,
+          versionNonce: 22_232,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdNanVer.id = "s22c-fd-nan-ver";
+        fdNanVer.version = Number.NaN;
+        const nanVerMap: ElementsMap = new Map([[fdNanVer.id, fdNanVer]]);
+        expect(getElementAbsoluteCoords(fdNanVer, nanVerMap)).toEqual(
+          bruteForceFreeDrawCoords(fdNanVer),
+        );
+        fdNanVer.x = 50;
+        ptsNanVer[1] = pointFrom<LocalPoint>(50, 777) as Mutable<LocalPoint>;
+        expect(getElementAbsoluteCoords(fdNanVer, nanVerMap)).toEqual(
+          bruteForceFreeDrawCoords(fdNanVer),
+        );
+      }
+    });
+
+    it("(d) renderElement / drawElementFromCanvas inline coords parity across all element types, clipping, rotation/scale, shouldSnap, and DPR 1 & 2", () => {
+      type Matrix6 = [number, number, number, number, number, number];
+      type RecordedDrawImage = {
+        dx: number;
+        dy: number;
+        dw: number;
+        dh: number;
+        matrix: Matrix6;
+      };
+      type RecordedClip = {
+        fillRule: string | undefined;
+        rects: [number, number, number, number][];
+      };
+
+      const createRecordingContext = () => {
+        let a = 1;
+        let b = 0;
+        let c = 0;
+        let d = 1;
+        let e = 0;
+        let f = 0;
+        let globalAlpha = 1;
+        let imageSmoothingEnabled = true;
+        const stack: number[] = [];
+        let pendingRects: [number, number, number, number][] = [];
+        const drawImages: RecordedDrawImage[] = [];
+        const setTransforms: Matrix6[] = [];
+        const clips: RecordedClip[] = [];
+
+        const ctxObj = {
+          get globalAlpha() {
+            return globalAlpha;
+          },
+          set globalAlpha(v: number) {
+            globalAlpha = v;
+          },
+          get imageSmoothingEnabled() {
+            return imageSmoothingEnabled;
+          },
+          set imageSmoothingEnabled(v: boolean) {
+            imageSmoothingEnabled = v;
+          },
+          fillStyle: "#000000",
+          strokeStyle: "#000000",
+          lineWidth: 1,
+          lineJoin: "round",
+          lineCap: "round",
+          font: "16px sans-serif",
+          textAlign: "left",
+          textBaseline: "alphabetic",
+          save() {
+            stack.push(
+              a,
+              b,
+              c,
+              d,
+              e,
+              f,
+              globalAlpha,
+              imageSmoothingEnabled ? 1 : 0,
+            );
+          },
+          restore() {
+            if (stack.length >= 8) {
+              imageSmoothingEnabled = stack.pop() === 1;
+              globalAlpha = stack.pop()!;
+              f = stack.pop()!;
+              e = stack.pop()!;
+              d = stack.pop()!;
+              c = stack.pop()!;
+              b = stack.pop()!;
+              a = stack.pop()!;
+            }
+          },
+          scale(sx: number, sy: number) {
+            a *= sx;
+            b *= sx;
+            c *= sy;
+            d *= sy;
+          },
+          translate(tx: number, ty: number) {
+            e += a * tx + c * ty;
+            f += b * tx + d * ty;
+          },
+          rotate(rad: number) {
+            const cos = Math.cos(rad);
+            const sin = Math.sin(rad);
+            const na = a * cos + c * sin;
+            const nb = b * cos + d * sin;
+            const nc = c * cos - a * sin;
+            const nd = d * cos - b * sin;
+            a = na;
+            b = nb;
+            c = nc;
+            d = nd;
+          },
+          getTransform(): DOMMatrix {
+            return { a, b, c, d, e, f } as DOMMatrix;
+          },
+          setTransform(
+            aOrMatrix: number | DOMMatrix2DInit,
+            bArg?: number,
+            cArg?: number,
+            dArg?: number,
+            eArg?: number,
+            fArg?: number,
+          ) {
+            if (typeof aOrMatrix === "number") {
+              a = aOrMatrix;
+              b = bArg ?? 0;
+              c = cArg ?? 0;
+              d = dArg ?? 1;
+              e = eArg ?? 0;
+              f = fArg ?? 0;
+            } else {
+              a = aOrMatrix.a ?? 1;
+              b = aOrMatrix.b ?? 0;
+              c = aOrMatrix.c ?? 0;
+              d = aOrMatrix.d ?? 1;
+              e = aOrMatrix.e ?? 0;
+              f = aOrMatrix.f ?? 0;
+            }
+            setTransforms.push([a, b, c, d, e, f]);
+          },
+          drawImage(
+            _image: CanvasImageSource,
+            dx: number,
+            dy: number,
+            dw?: number,
+            dh?: number,
+          ) {
+            drawImages.push({
+              dx,
+              dy,
+              dw: dw ?? 0,
+              dh: dh ?? 0,
+              matrix: [a, b, c, d, e, f],
+            });
+          },
+          beginPath() {
+            pendingRects = [];
+          },
+          rect(x: number, y: number, w: number, h: number) {
+            pendingRects.push([x, y, w, h]);
+          },
+          roundRect() {},
+          clip(fillRule?: CanvasFillRule) {
+            clips.push({ fillRule, rects: [...pendingRects] });
+          },
+          stroke() {},
+          closePath() {},
+          strokeRect() {},
+          fillRect() {},
+          fillText() {},
+        };
+
+        return {
+          context: ctxObj as unknown as CanvasRenderingContext2D,
+          reset(baseScale: number, zoomVal: number) {
+            a = baseScale * zoomVal;
+            b = 0;
+            c = 0;
+            d = baseScale * zoomVal;
+            e = 0;
+            f = 0;
+            globalAlpha = 1;
+            imageSmoothingEnabled = true;
+            stack.length = 0;
+            pendingRects = [];
+            drawImages.length = 0;
+            setTransforms.length = 0;
+            clips.length = 0;
+          },
+          getState: () => ({
+            matrix: [a, b, c, d, e, f] as Matrix6,
+            stackDepth: stack.length,
+            drawImages: [...drawImages],
+            setTransforms: [...setTransforms],
+            clips: [...clips],
+          }),
+        };
+      };
+
+      const refCanvasPadding = (el: ExcalidrawElement): number => {
+        switch (el.type) {
+          case "freedraw":
+            return el.strokeWidth * 12;
+          case "text":
+            return el.fontSize / 2;
+          case "arrow":
+            return el.startArrowhead || el.endArrowhead ? 40 : 20;
+          default:
+            return 20;
+        }
+      };
+
+      // Build all required element varieties
+      const rectPlain = makeS22Rect("s22d-rect", 40.25, 55.5, 110, 70, 22_300);
+      const rectRot = makeS22Rect("s22d-rect-rot", 200, 50, 100, 60, 22_301, {
+        angle: 0.4 as Radians,
+      });
+      const rectRightAngle = makeS22Rect(
+        "s22d-rect-90",
+        350,
+        50,
+        90,
+        60,
+        22_302,
+        { angle: (Math.PI / 2) as Radians },
+      );
+
+      const diamond = newElement({
+        type: "diamond",
+        x: 50,
+        y: 160,
+        width: 100,
+        height: 80,
+        seed: 22_303,
+        version: 1,
+        versionNonce: 22_303,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+      diamond.id = "s22d-diamond";
+
+      const ellipse = newElement({
+        type: "ellipse",
+        x: 190,
+        y: 160,
+        width: 110,
+        height: 70,
+        seed: 22_304,
+        version: 1,
+        versionNonce: 22_304,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+      ellipse.id = "s22d-ellipse";
+
+      const sticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 340,
+        y: 150,
+        width: 140,
+        height: 140,
+        seed: 22_305,
+        version: 1,
+        versionNonce: 22_305,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawStickyNoteElement>>;
+      sticky.id = "s22d-sticky";
+
+      const unboundTxt = newTextElement({
+        x: 50,
+        y: 280,
+        text: "Unbound",
+        originalText: "Unbound",
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 18,
+        seed: 22_306,
+        version: 1,
+        versionNonce: 22_306,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      unboundTxt.id = "s22d-txt-unbound";
+      unboundTxt.width = 80;
+      unboundTxt.height = 24;
+
+      const hostRectUnrot = makeS22Rect(
+        "s22d-host-unrot",
+        180.5,
+        270.25,
+        130,
+        70,
+        22_307,
+        { boundElements: [{ id: "s22d-bt-unrot", type: "text" }] },
+      );
+      const btUnrot = newTextElement({
+        x: 205.5,
+        y: 295.25,
+        text: "BoxLabel",
+        originalText: "BoxLabel",
+        containerId: hostRectUnrot.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_308,
+        version: 1,
+        versionNonce: 22_308,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      btUnrot.id = "s22d-bt-unrot";
+      btUnrot.width = 76;
+      btUnrot.height = 20;
+
+      const hostRectRot = makeS22Rect(
+        "s22d-host-rot",
+        360,
+        310,
+        130,
+        70,
+        22_309,
+        {
+          angle: 0.35 as Radians,
+          boundElements: [{ id: "s22d-bt-rot", type: "text" }],
+        },
+      );
+      const btRot = newTextElement({
+        x: 385,
+        y: 335,
+        text: "RotLabel",
+        originalText: "RotLabel",
+        containerId: hostRectRot.id,
+        angle: 0.35 as Radians,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_310,
+        version: 1,
+        versionNonce: 22_310,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      btRot.id = "s22d-bt-rot";
+      btRot.width = 74;
+      btRot.height = 20;
+
+      const arrowNoTxt = newArrowElement({
+        type: "arrow",
+        x: 40,
+        y: 390,
+        width: 180,
+        height: 60,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(90, -35),
+          pointFrom<LocalPoint>(180, 60),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 22_311,
+        version: 1,
+        versionNonce: 22_311,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrowNoTxt.id = "s22d-arrow-plain";
+
+      const arrowWithTxt = newArrowElement({
+        type: "arrow",
+        x: 260,
+        y: 410,
+        width: 210,
+        height: 55,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(105, -40),
+          pointFrom<LocalPoint>(210, 55),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: "s22d-bt-arrow", type: "text" }],
+        seed: 22_312,
+        version: 1,
+        versionNonce: 22_312,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrowWithTxt.id = "s22d-arrow-bt";
+
+      const btArrow = newTextElement({
+        x: 330,
+        y: 395,
+        text: "ArrowTxt",
+        originalText: "ArrowTxt",
+        containerId: arrowWithTxt.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 22_313,
+        version: 1,
+        versionNonce: 22_313,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      btArrow.id = "s22d-bt-arrow";
+      btArrow.width = 72;
+      btArrow.height = 22;
+
+      const freedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 50,
+        y: 490,
+        width: 120,
+        height: 40,
+        strokeWidth: 4,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(40, 35),
+          pointFrom<LocalPoint>(80, -10),
+          pointFrom<LocalPoint>(120, 25),
+        ],
+        pressures: [],
+        simulatePressure: true,
+        seed: 22_314,
+        version: 1,
+        versionNonce: 22_314,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      freedraw.id = "s22d-fd";
+
+      const imgFileId = toBrandedType<FileId>("s22d-img-file");
+      const flippedImg = newImageElement({
+        type: "image",
+        x: 520,
+        y: 120,
+        width: 140,
+        height: 90,
+        angle: 0.25 as Radians,
+        scale: [-1, 1],
+        status: "saved",
+        fileId: imgFileId,
+        seed: 22_315,
+        version: 1,
+        versionNonce: 22_315,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+      flippedImg.id = "s22d-img-flipped";
+
+      const allElements = [
+        rectPlain,
+        rectRot,
+        rectRightAngle,
+        diamond,
+        ellipse,
+        sticky,
+        unboundTxt,
+        hostRectUnrot,
+        btUnrot,
+        hostRectRot,
+        btRot,
+        arrowNoTxt,
+        arrowWithTxt,
+        btArrow,
+        freedraw,
+        flippedImg,
+      ];
+      const scene = new Scene(syncInvalidIndices(allElements), {
+        skipValidation: true,
+      });
+      const allMap = scene.getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allMap);
+      const liveElements = scene.getNonDeletedElements();
+
+      const hostCanvas = document.createElement("canvas");
+      hostCanvas.width = 800;
+      hostCanvas.height = 600;
+      const ownerDoc = hostCanvas.ownerDocument;
+      const ownerWin = ownerDoc.defaultView!;
+      const rc = rough.canvas(hostCanvas);
+
+      const mockImg = new ownerWin.Image();
+      Object.defineProperty(mockImg, "naturalWidth", { value: 200 });
+      Object.defineProperty(mockImg, "naturalHeight", { value: 120 });
+      const imageCache: StaticCanvasRenderConfig["imageCache"] = new Map([
+        [imgFileId, { image: mockImg, mimeType: IMAGE_MIME_TYPES.png }],
+      ]);
+
+      const recorder = createRecordingContext();
+      const SNAP_TIE_BIAS = 1e-6;
+
+      const matrixConfigs: readonly {
+        scale: number;
+        shouldCacheIgnoreZoom: boolean;
+        zoomValue: NormalizedZoomValue;
+        scrollX: number;
+        scrollY: number;
+      }[] = [
+        {
+          scale: 1,
+          shouldCacheIgnoreZoom: false,
+          zoomValue: 1 as NormalizedZoomValue,
+          scrollX: -17.35,
+          scrollY: 23.6,
+        },
+        {
+          scale: 2,
+          shouldCacheIgnoreZoom: false,
+          zoomValue: 1 as NormalizedZoomValue,
+          scrollX: -17.35,
+          scrollY: 23.6,
+        },
+        {
+          scale: 1,
+          shouldCacheIgnoreZoom: true,
+          zoomValue: 1.5 as NormalizedZoomValue,
+          scrollX: 11.25,
+          scrollY: -19.75,
+        },
+        {
+          scale: 2,
+          shouldCacheIgnoreZoom: true,
+          zoomValue: 1.5 as NormalizedZoomValue,
+          scrollX: 11.25,
+          scrollY: -19.75,
+        },
+      ];
+
+      for (const cfg of matrixConfigs) {
+        const renderConfig: StaticCanvasRenderConfig = {
+          canvasBackgroundColor: "#ffffff",
+          scale: cfg.scale,
+          renderEnvironment: {
+            document: ownerDoc,
+            createCanvas: () => ownerDoc.createElement("canvas"),
+            createImage: () => new ownerWin.Image(),
+          },
+          imageCache,
+          renderGrid: false,
+          isExporting: false,
+          embedsValidationStatus: new Map(),
+          elementsPendingErasure: new Set(),
+          pendingFlowchartNodes: null,
+          theme: THEME.LIGHT,
+        };
+        const appState = createAppState({
+          width: 800,
+          height: 600,
+          scrollX: cfg.scrollX,
+          scrollY: cfg.scrollY,
+          zoom: { value: cfg.zoomValue },
+          shouldCacheIgnoreZoom: cfg.shouldCacheIgnoreZoom,
+        });
+
+        for (const el of liveElements) {
+          // Warm cache once at this config, then test steady-state blit
+          recorder.reset(cfg.scale, cfg.zoomValue);
+          renderElement(
+            el,
+            elementsMap,
+            allMap,
+            rc,
+            recorder.context,
+            renderConfig,
+            appState,
+          );
+
+          recorder.reset(cfg.scale, cfg.zoomValue);
+          renderElement(
+            el,
+            elementsMap,
+            allMap,
+            rc,
+            recorder.context,
+            renderConfig,
+            appState,
+          );
+          const recorded = recorder.getState();
+
+          // Context stack & base transform MUST be cleanly restored after every element
+          const baseScale = cfg.scale * cfg.zoomValue;
+          expect(recorded.stackDepth).toBe(0);
+          expect(recorded.matrix).toEqual([baseScale, 0, 0, baseScale, 0, 0]);
+          expect(recorded.drawImages).toHaveLength(1);
+
+          const cached = elementWithCanvasCache.get(el)!;
+          expect(cached).toBeDefined();
+          const expectedDrawW = cached.canvas.width / cached.scale;
+          const expectedDrawH = cached.canvas.height / cached.scale;
+          const blit = recorded.drawImages[0];
+          expect(blit.dw).toBe(expectedDrawW);
+          expect(blit.dh).toBe(expectedDrawH);
+
+          // Reference coordinate & snapping oracle
+          const dpr = cfg.scale;
+          const padding = refCanvasPadding(el);
+          const [x1, y1, x2, y2] = getElementAbsoluteCoords(el, allMap);
+          const boundText =
+            el.type === "arrow" ? getBoundTextElement(el, allMap) : null;
+          const shouldSnap =
+            !cfg.shouldCacheIgnoreZoom &&
+            (!el.angle || isRightAngleRads(el.angle));
+          const hasNonIdentityScale =
+            el.type === "image" && (el.scale[0] !== 1 || el.scale[1] !== 1);
+
+          // Verify even-odd clip hole for arrow with bound text
+          if (boundText) {
+            expect(recorded.clips).toHaveLength(1);
+            expect(recorded.clips[0].fillRule).toBe("evenodd");
+            expect(recorded.clips[0].rects).toHaveLength(2);
+            const [, , , , btCx, btCy] = getElementAbsoluteCoords(
+              boundText,
+              allMap,
+            );
+            const expectedHole: [number, number, number, number] = [
+              (btCx - boundText.width / 2 - BOUND_TEXT_PADDING + cfg.scrollX) *
+                dpr,
+              (btCy - boundText.height / 2 - BOUND_TEXT_PADDING + cfg.scrollY) *
+                dpr,
+              (boundText.width + BOUND_TEXT_PADDING * 2) * dpr,
+              (boundText.height + BOUND_TEXT_PADDING * 2) * dpr,
+            ];
+            expect(recorded.clips[0].rects[1]).toEqual(expectedHole);
+            const expectedOuterHalf =
+              Math.max(distance(x1, x2), distance(y1, y2)) * dpr + padding * 10;
+            const cx = ((x1 + x2) / 2 + cfg.scrollX) * dpr;
+            const cy = ((y1 + y2) / 2 + cfg.scrollY) * dpr;
+            expect(recorded.clips[0].rects[0]).toEqual([
+              cx - expectedOuterHalf,
+              cy - expectedOuterHalf,
+              expectedOuterHalf * 2,
+              expectedOuterHalf * 2,
+            ]);
+          } else {
+            expect(recorded.clips).toHaveLength(0);
+          }
+
+          if (
+            el.angle === 0 &&
+            !hasNonIdentityScale &&
+            !boundText &&
+            shouldSnap
+          ) {
+            // Fast-path snapped blit: drawImage at (0, 0) with exact snapped transform, then restored
+            expect(blit.dx).toBe(0);
+            expect(blit.dy).toBe(0);
+            expect(recorded.setTransforms).toHaveLength(2);
+            const a = cfg.zoomValue;
+            const d = cfg.zoomValue;
+            const container = isTextElement(el)
+              ? getContainerElement(el, allMap)
+              : null;
+            const anchor = container && !container.angle ? container : el;
+            let expectedE: number;
+            let expectedF: number;
+            if (anchor === el) {
+              const anchorX = (x1 + cfg.scrollX) * dpr - padding;
+              const anchorY = (y1 + cfg.scrollY) * dpr - padding;
+              expectedE = Math.round(a * anchorX);
+              expectedF = Math.round(d * anchorY);
+            } else {
+              const [ax, ay] = getElementAbsoluteCoords(anchor, allMap);
+              const anchorPad = refCanvasPadding(anchor);
+              const anchorX = (ax + cfg.scrollX) * dpr - anchorPad;
+              const anchorY = (ay + cfg.scrollY) * dpr - anchorPad;
+              const dx = (x1 - ax) * dpr + anchorPad - padding;
+              const dy = (y1 - ay) * dpr + anchorPad - padding;
+              expectedE =
+                Math.round(a * anchorX) + Math.round(a * dx + SNAP_TIE_BIAS);
+              expectedF =
+                Math.round(d * anchorY) + Math.round(d * dy + SNAP_TIE_BIAS);
+            }
+            expect(blit.matrix).toEqual([a, 0, 0, d, expectedE, expectedF]);
+          } else if (
+            el.angle === 0 &&
+            !hasNonIdentityScale &&
+            !boundText &&
+            !shouldSnap &&
+            dpr === 1
+          ) {
+            // Unsnapped DPR=1 fast path: direct drawImage(drawX, drawY) without setTransform
+            expect(recorded.setTransforms).toHaveLength(0);
+            expect(blit.dx).toBe(x1 + cfg.scrollX - padding);
+            expect(blit.dy).toBe(y1 + cfg.scrollY - padding);
+          } else if (!shouldSnap) {
+            // General unsnapped path (rotated / flipped / boundText / DPR=2)
+            expect(recorded.setTransforms).toHaveLength(0);
+            expect(blit.dx).toBe((x1 + cfg.scrollX) * dpr - padding);
+            expect(blit.dy).toBe((y1 + cfg.scrollY) * dpr - padding);
+            if (hasNonIdentityScale) {
+              // Verify scale(-1, 1) flipped the determinant negative
+              const det =
+                blit.matrix[0] * blit.matrix[3] -
+                blit.matrix[1] * blit.matrix[2];
+              expect(det).toBeLessThan(0);
+            }
+          } else {
+            // General snapped path (right-angle rotated or arrow with boundText when shouldSnap=true)
+            expect(blit.dx).toBe(0);
+            expect(blit.dy).toBe(0);
+            expect(recorded.setTransforms).toHaveLength(1);
+            expect(Number.isInteger(blit.matrix[4])).toBe(true);
+            expect(Number.isInteger(blit.matrix[5])).toBe(true);
+          }
         }
       }
     });

@@ -18,8 +18,6 @@ import {
   isCurve,
 } from "@excalidraw/math";
 
-import { getCurvePathOps } from "@excalidraw/utils/shape";
-
 import {
   DRAGGING_THRESHOLD,
   KEYS,
@@ -62,18 +60,15 @@ import {
   updateBoundPoint,
 } from "./binding";
 import {
-  getBoundsFromPoints,
   getElementAbsoluteCoords,
   getElementPointsCoords,
-  getMinMaxXYFromCurvePathOps,
+  getLinearElementLocalBounds,
 } from "./bounds";
 
 import { headingIsHorizontal, vectorToHeading } from "./heading";
 import { mutateElement } from "./mutateElement";
 import { getBoundTextElement, handleBindTextResize } from "./textElement";
 import { isArrowElement, isBindingElement, isElbowArrow } from "./typeChecks";
-
-import { ShapeCache } from "./shape";
 
 import { getLockedLinearCursorAlignSize } from "./sizeHelpers";
 
@@ -2599,19 +2594,11 @@ export class LinearElementEditor {
     elementsMap: ElementsMap,
     includeBoundText: boolean = false,
   ): [number, number, number, number, number, number] => {
-    const shape = ShapeCache.generateElementShape(element, null);
-
-    // first element is always the curve
-    const ops = getCurvePathOps(shape[0]);
-
-    const [minX, minY, maxX, maxY] =
-      ops.length > 0
-        ? getMinMaxXYFromCurvePathOps(ops)
-        : getBoundsFromPoints(element.points);
-    const x1 = minX + element.x;
-    const y1 = minY + element.y;
-    const x2 = maxX + element.x;
-    const y2 = maxY + element.y;
+    const localBounds = getLinearElementLocalBounds(element);
+    const x1 = localBounds[0] + element.x;
+    const y1 = localBounds[1] + element.y;
+    const x2 = localBounds[2] + element.x;
+    const y2 = localBounds[3] + element.y;
     const cx = (x1 + x2) / 2;
     const cy = (y1 + y2) / 2;
 

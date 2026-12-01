@@ -1,21 +1,25 @@
 import {
+  ShapeCache,
   getCommonFrameId,
-  getFrameChildrenInsertionIndex,
   getContainerElement,
+  getElementBounds,
+  getFrameChildrenInsertionIndex,
   isArrowElement,
   isBoundToContainer,
   isElementInViewport,
-  isLinearElement,
   isTextElement,
 } from "@excalidraw/element";
 
 import {
+  FRAME_STYLE,
   arrayToMap,
   memoize,
   toBrandedType,
   viewportCoordsToSceneCoords,
   type Bounds,
 } from "@excalidraw/common";
+
+import type { LocalPoint } from "@excalidraw/math";
 
 import type {
   ExcalidrawElement,
@@ -32,6 +36,7 @@ import { cancelStaticSceneThrottle } from "../renderer/staticScene";
 import type { RenderableElementsMap } from "./types";
 
 import type { AppState, ElementRenderOffsets } from "../types";
+import type { Drawable } from "roughjs/bin/core";
 
 type GetRenderableElementsOpts = {
   zoom: AppState["zoom"];
@@ -48,6 +53,73 @@ type GetRenderableElementsOpts = {
   frameToHighlight: AppState["frameToHighlight"];
 };
 
+const ARROWHEAD_VIEWPORT_BLEED = 40;
+const FRAME_TITLE_HEIGHT =
+  FRAME_STYLE.nameOffsetY +
+  FRAME_STYLE.nameFontSize * FRAME_STYLE.nameLineHeight;
+
+const HOT_NUM_STRIDE = 8;
+const CULL_BOUNDS_STRIDE = 4;
+
+const META_DEP_KIND_MASK = 0x7;
+const META_HAS_POINTS_BIT = 0x8;
+const META_IS_FRAME_BIT = 0x10;
+const META_HAS_ARROWHEAD_BIT = 0x20;
+const META_IS_TEXT_BIT = 0x40;
+const META_HOT_CHECK_MASK =
+  META_DEP_KIND_MASK |
+  META_HAS_POINTS_BIT |
+  META_HAS_ARROWHEAD_BIT |
+  META_IS_TEXT_BIT;
+
+const findBoundTextId = (
+  boundElements: ExcalidrawElement["boundElements"],
+): string | null => {
+  if (!boundElements) {
+    return null;
+  }
+  const len = boundElements.length;
+  for (let i = 0; i < len; i++) {
+    const entry = boundElements[i];
+    if (entry.type === "text") {
+      return entry.id;
+    }
+  }
+  return null;
+};
+
+type DepEntry = {
+  id: string;
+  element: ExcalidrawElement | null;
+  partnerType: ExcalidrawElement["type"] | null;
+  version: number;
+  versionNonce: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  angle: number;
+  strokeWidth: number;
+  pointsRef: readonly LocalPoint[] | null;
+  pointsLen: number;
+  labelPosition: number | null | undefined;
+  roundnessType: number | null;
+  roundnessValue: number | null;
+  elbowed: boolean;
+  roughness: number;
+  seed: number;
+  strokeStyle: ExcalidrawElement["strokeStyle"];
+  backgroundColor: string;
+  fillStyle: ExcalidrawElement["fillStyle"];
+  polygon: boolean;
+  shapeRef: Drawable | null;
+};
+
+type FrameEntry = {
+  rawY1: number;
+  baseBleed: number;
+};
+
 type ViewportVisibilityCache = {
   elementsMap: NonDeletedElementsMap;
   zoomValue: number;
@@ -59,26 +131,441 @@ type ViewportVisibilityCache = {
   height: number;
   viewportSceneBounds: Bounds;
   elements: NonDeletedExcalidrawElement[];
-  versions: Float64Array;
-  versionNonces: Float64Array;
+  types: ExcalidrawElement["type"][];
+  /**
+   * Packed 8 doubles/element:
+   * [version, versionNonce, x, y, width, height, angle, strokeWidth]
+   */
+  hotNums: Float64Array;
+  /**
+   * Packed 4 doubles/element:
+   * [x1 - bleed, y1 - topBleed, x2 + bleed, y2 + bleed]
+   */
+  cullBounds: Float64Array;
   visibleFlags: Uint8Array;
-  hasExternalDeps: Uint8Array;
+  /**
+   * Low 3 bits = depKind:
+   *   0 = self-contained;
+   *   1 = bound text with arrow container;
+   *   2 = bound text with missing or non-arrow container;
+   *   3 = linear element with bound text;
+   *   4 = linear element without bound text.
+   * Bit 3 (0x8)  = hasPoints (line | arrow | freedraw).
+   * Bit 4 (0x10) = isFrame (frame | magicframe).
+   * Bit 5 (0x20) = hasArrowhead (arrow with startArrowhead or endArrowhead).
+   * Bit 6 (0x40) = isText (text).
+   */
+  metaFlags: Uint8Array;
+  pointsRefs: Array<readonly LocalPoint[] | null>;
+  pointsLengths: Int32Array;
+  depEntries: Map<number, DepEntry> | null;
+  frameEntries: Map<number, FrameEntry> | null;
   visibleElements: NonDeletedExcalidrawElement[];
 };
 
-const hasExternalVisibilityDeps = (
-  element: NonDeletedExcalidrawElement,
-  elementsMap: NonDeletedElementsMap,
-): boolean => {
-  if (isBoundToContainer(element)) {
-    const container = getContainerElement(element, elementsMap);
-    return container !== null && isArrowElement(container);
-  }
-  return (
-    isLinearElement(element) &&
-    element.boundElements !== null &&
-    element.boundElements.length > 0
+const computeFrameTitleBleed = (zoomValue: number): number =>
+  zoomValue > 0 && zoomValue !== Infinity
+    ? FRAME_TITLE_HEIGHT / zoomValue
+    : FRAME_TITLE_HEIGHT;
+
+const computeViewportSceneBounds = (
+  zoom: AppState["zoom"],
+  offsetLeft: number,
+  offsetTop: number,
+  scrollX: number,
+  scrollY: number,
+  width: number,
+  height: number,
+): Bounds => {
+  const viewTransformations = {
+    zoom,
+    offsetLeft,
+    offsetTop,
+    scrollX,
+    scrollY,
+  };
+  const topLeftSceneCoords = viewportCoordsToSceneCoords(
+    {
+      clientX: offsetLeft,
+      clientY: offsetTop,
+    },
+    viewTransformations,
   );
+  const bottomRightSceneCoords = viewportCoordsToSceneCoords(
+    {
+      clientX: offsetLeft + width,
+      clientY: offsetTop + height,
+    },
+    viewTransformations,
+  );
+  return [
+    topLeftSceneCoords.x,
+    topLeftSceneCoords.y,
+    bottomRightSceneCoords.x,
+    bottomRightSceneCoords.y,
+  ];
+};
+
+const populateVisibilityElementState = (
+  cache: ViewportVisibilityCache,
+  idx: number,
+  el: NonDeletedExcalidrawElement,
+  elementsMap: NonDeletedElementsMap,
+  frameTitleBleed: number,
+): void => {
+  const bounds = getElementBounds(el, elementsMap);
+  const x1 = bounds[0];
+  const y1 = bounds[1];
+  const x2 = bounds[2];
+  const y2 = bounds[3];
+
+  const sw = el.strokeWidth;
+  const safeStrokeWidth = sw > 0 && sw !== Infinity ? sw : 0;
+  let bleed = safeStrokeWidth / 2;
+
+  const type = el.type;
+  if (type === "freedraw") {
+    bleed = safeStrokeWidth * 4.25;
+  } else if (type === "arrow" && (el.startArrowhead || el.endArrowhead)) {
+    bleed = bleed > ARROWHEAD_VIEWPORT_BLEED ? bleed : ARROWHEAD_VIEWPORT_BLEED;
+  }
+
+  let topBleed = bleed;
+  const isFrame = type === "frame" || type === "magicframe";
+  if (isFrame) {
+    topBleed = topBleed > frameTitleBleed ? topBleed : frameTitleBleed;
+    let frameMap = cache.frameEntries;
+    if (frameMap === null) {
+      frameMap = new Map();
+      cache.frameEntries = frameMap;
+    }
+    const existingFrame = frameMap.get(idx);
+    if (existingFrame !== undefined) {
+      existingFrame.rawY1 = y1;
+      existingFrame.baseBleed = bleed;
+    } else {
+      frameMap.set(idx, { rawY1: y1, baseBleed: bleed });
+    }
+  } else if (cache.frameEntries !== null) {
+    cache.frameEntries.delete(idx);
+  }
+
+  const cullBase = idx * CULL_BOUNDS_STRIDE;
+  cache.cullBounds[cullBase] = x1 - bleed;
+  cache.cullBounds[cullBase + 1] = y1 - topBleed;
+  cache.cullBounds[cullBase + 2] = x2 + bleed;
+  cache.cullBounds[cullBase + 3] = y2 + bleed;
+
+  const hotBase = idx * HOT_NUM_STRIDE;
+  cache.elements[idx] = el;
+  cache.types[idx] = type;
+  // Store NaN when version === 0 so `el.version === hotNums[h]` fails
+  // automatically without a separate `el.version !== 0` property read.
+  cache.hotNums[hotBase] = el.version === 0 ? NaN : el.version;
+  cache.hotNums[hotBase + 1] = el.versionNonce;
+  cache.hotNums[hotBase + 2] = el.x;
+  cache.hotNums[hotBase + 3] = el.y;
+  cache.hotNums[hotBase + 4] = el.width;
+  cache.hotNums[hotBase + 5] = el.height;
+  cache.hotNums[hotBase + 6] = el.angle;
+  cache.hotNums[hotBase + 7] = sw;
+
+  const isLinear = type === "line" || type === "arrow";
+  const hasPoints = isLinear || type === "freedraw";
+  let flags = 0;
+  if (hasPoints) {
+    flags |= META_HAS_POINTS_BIT;
+    cache.pointsRefs[idx] = el.points;
+    cache.pointsLengths[idx] = el.points.length;
+  } else {
+    cache.pointsRefs[idx] = null;
+    cache.pointsLengths[idx] = 0;
+  }
+  if (isFrame) {
+    flags |= META_IS_FRAME_BIT;
+  }
+  if (type === "arrow" && (el.startArrowhead || el.endArrowhead)) {
+    flags |= META_HAS_ARROWHEAD_BIT;
+  }
+  if (type === "text") {
+    flags |= META_IS_TEXT_BIT;
+  }
+
+  if (isBoundToContainer(el)) {
+    const containerId = el.containerId;
+    const container = elementsMap.get(containerId) ?? null;
+    let depMap = cache.depEntries;
+    if (depMap === null) {
+      depMap = new Map();
+      cache.depEntries = depMap;
+    }
+    if (container !== null && isArrowElement(container)) {
+      flags |= 1;
+      depMap.set(idx, {
+        id: containerId,
+        element: container,
+        partnerType: container.type,
+        version: container.version === 0 ? NaN : container.version,
+        versionNonce: container.versionNonce,
+        x: container.x,
+        y: container.y,
+        width: container.width,
+        height: container.height,
+        angle: container.angle,
+        strokeWidth: container.strokeWidth,
+        pointsRef: container.points,
+        pointsLen: container.points.length,
+        labelPosition: el.labelPosition,
+        roundnessType: container.roundness?.type ?? null,
+        roundnessValue: container.roundness?.value ?? null,
+        elbowed: Boolean(container.elbowed),
+        roughness: container.roughness,
+        seed: container.seed,
+        strokeStyle: container.strokeStyle,
+        backgroundColor: container.backgroundColor,
+        fillStyle: container.fillStyle,
+        polygon: false,
+        shapeRef: ShapeCache.get(container, null)?.[0] ?? null,
+      });
+    } else {
+      flags |= 2;
+      depMap.set(idx, {
+        id: containerId,
+        element: container,
+        partnerType: container !== null ? container.type : null,
+        version: NaN,
+        versionNonce: -1,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        angle: 0,
+        strokeWidth: 0,
+        pointsRef: null,
+        pointsLen: 0,
+        labelPosition: undefined,
+        roundnessType: null,
+        roundnessValue: null,
+        elbowed: false,
+        roughness: 0,
+        seed: 0,
+        strokeStyle: el.strokeStyle,
+        backgroundColor: el.backgroundColor,
+        fillStyle: el.fillStyle,
+        polygon: false,
+        shapeRef: null,
+      });
+    }
+    cache.metaFlags[idx] = flags;
+    return;
+  }
+
+  if (isLinear) {
+    let depMap = cache.depEntries;
+    if (depMap === null) {
+      depMap = new Map();
+      cache.depEntries = depMap;
+    }
+    const roundness = el.roundness;
+    const roundnessType = roundness ? roundness.type : null;
+    const roundnessValue = roundness ? roundness.value ?? null : null;
+    const elbowed =
+      el.type === "arrow" && "elbowed" in el && Boolean(el.elbowed);
+    const polygon =
+      el.type === "line" && "polygon" in el && Boolean(el.polygon);
+    const shapeRef = ShapeCache.get(el, null)?.[0] ?? null;
+
+    const boundTextId = findBoundTextId(el.boundElements);
+    if (boundTextId) {
+      const bt = elementsMap.get(boundTextId) ?? null;
+      flags |= 3;
+      depMap.set(idx, {
+        id: boundTextId,
+        element: bt,
+        partnerType: bt !== null ? bt.type : null,
+        version: bt !== null && bt.version !== 0 ? bt.version : NaN,
+        versionNonce: bt !== null ? bt.versionNonce : -1,
+        x: bt !== null ? bt.x : 0,
+        y: bt !== null ? bt.y : 0,
+        width: bt !== null ? bt.width : 0,
+        height: bt !== null ? bt.height : 0,
+        angle: bt !== null ? bt.angle : 0,
+        strokeWidth: bt !== null ? bt.strokeWidth : 0,
+        pointsRef: null,
+        pointsLen: 0,
+        labelPosition:
+          bt !== null && bt.type === "text" ? bt.labelPosition : undefined,
+        roundnessType,
+        roundnessValue,
+        elbowed,
+        roughness: el.roughness,
+        seed: el.seed,
+        strokeStyle: el.strokeStyle,
+        backgroundColor: el.backgroundColor,
+        fillStyle: el.fillStyle,
+        polygon,
+        shapeRef,
+      });
+    } else {
+      flags |= 4;
+      depMap.set(idx, {
+        id: "",
+        element: null,
+        partnerType: null,
+        version: NaN,
+        versionNonce: -1,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        angle: 0,
+        strokeWidth: 0,
+        pointsRef: null,
+        pointsLen: 0,
+        labelPosition: undefined,
+        roundnessType,
+        roundnessValue,
+        elbowed,
+        roughness: el.roughness,
+        seed: el.seed,
+        strokeStyle: el.strokeStyle,
+        backgroundColor: el.backgroundColor,
+        fillStyle: el.fillStyle,
+        polygon,
+        shapeRef,
+      });
+    }
+    cache.metaFlags[idx] = flags;
+    return;
+  }
+
+  if (cache.depEntries !== null) {
+    cache.depEntries.delete(idx);
+  }
+  cache.metaFlags[idx] = flags;
+};
+
+const isVisibilityDepClean = (
+  el: NonDeletedExcalidrawElement,
+  idx: number,
+  depKind: number,
+  depEntries: Map<number, DepEntry> | null,
+  elementsMap: NonDeletedElementsMap,
+  getShape: typeof ShapeCache.get,
+): boolean => {
+  const dep = depEntries?.get(idx);
+  if (dep === undefined) {
+    return false;
+  }
+
+  if (depKind === 1) {
+    if (
+      el.type !== "text" ||
+      el.containerId === null ||
+      el.containerId !== dep.id ||
+      el.labelPosition !== dep.labelPosition
+    ) {
+      return false;
+    }
+    const partner = elementsMap.get(el.containerId) ?? null;
+    if (
+      partner === null ||
+      partner !== dep.element ||
+      partner.type !== "arrow" ||
+      partner.isDeleted ||
+      partner.version !== dep.version ||
+      partner.versionNonce !== dep.versionNonce ||
+      partner.x !== dep.x ||
+      partner.y !== dep.y ||
+      partner.width !== dep.width ||
+      partner.height !== dep.height ||
+      partner.angle !== dep.angle ||
+      partner.strokeWidth !== dep.strokeWidth ||
+      partner.points !== dep.pointsRef ||
+      partner.points.length !== dep.pointsLen
+    ) {
+      return false;
+    }
+    const pr = partner.roundness;
+    if (
+      (pr ? pr.type : null) !== dep.roundnessType ||
+      (pr ? pr.value ?? null : null) !== dep.roundnessValue ||
+      ("elbowed" in partner && Boolean(partner.elbowed)) !== dep.elbowed ||
+      partner.roughness !== dep.roughness ||
+      partner.seed !== dep.seed ||
+      partner.strokeStyle !== dep.strokeStyle ||
+      partner.backgroundColor !== dep.backgroundColor ||
+      partner.fillStyle !== dep.fillStyle ||
+      (getShape(partner, null)?.[0] ?? null) !== dep.shapeRef
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (depKind === 2) {
+    if (
+      el.type !== "text" ||
+      el.containerId === null ||
+      el.containerId !== dep.id
+    ) {
+      return false;
+    }
+    const partner = elementsMap.get(el.containerId) ?? null;
+    return (
+      partner === dep.element && (partner === null || partner.type !== "arrow")
+    );
+  }
+
+  // depKind === 3 (linear with bound text) or depKind === 4 (linear without bound text)
+  if (el.type !== "line" && el.type !== "arrow") {
+    return false;
+  }
+  const r = el.roundness;
+  if (
+    (r ? r.type : null) !== dep.roundnessType ||
+    (r ? r.value ?? null : null) !== dep.roundnessValue ||
+    (el.type === "arrow" && "elbowed" in el && Boolean(el.elbowed)) !==
+      dep.elbowed ||
+    el.roughness !== dep.roughness ||
+    el.seed !== dep.seed ||
+    el.strokeStyle !== dep.strokeStyle ||
+    el.backgroundColor !== dep.backgroundColor ||
+    el.fillStyle !== dep.fillStyle ||
+    (el.type === "line" && "polygon" in el && Boolean(el.polygon)) !==
+      dep.polygon ||
+    (getShape(el, null)?.[0] ?? null) !== dep.shapeRef
+  ) {
+    return false;
+  }
+
+  if (depKind === 4) {
+    return findBoundTextId(el.boundElements) === null;
+  }
+
+  const boundTextId = findBoundTextId(el.boundElements);
+  if (boundTextId === null || boundTextId !== dep.id) {
+    return false;
+  }
+  const partner = elementsMap.get(boundTextId) ?? null;
+  if (
+    partner !== dep.element ||
+    (partner !== null &&
+      (partner.isDeleted ||
+        partner.type !== dep.partnerType ||
+        partner.version !== dep.version ||
+        partner.versionNonce !== dep.versionNonce ||
+        partner.x !== dep.x ||
+        partner.y !== dep.y ||
+        partner.width !== dep.width ||
+        partner.height !== dep.height ||
+        partner.angle !== dep.angle ||
+        (partner.type === "text" &&
+          partner.labelPosition !== dep.labelPosition)))
+  ) {
+    return false;
+  }
+  return true;
 };
 
 export class Renderer {
@@ -276,84 +763,159 @@ export class Renderer {
     width: AppState["width"];
   }): readonly NonDeletedExcalidrawElement[] {
     const zoomValue = zoom.value;
+    const frameTitleBleed = computeFrameTitleBleed(zoomValue);
     const cache = this.viewportVisibilityCache;
     if (
       cache &&
       cache.elementsMap === elementsMap &&
-      cache.elements.length === elementsMap.size &&
-      cache.zoomValue === zoomValue &&
-      cache.offsetLeft === offsetLeft &&
-      cache.offsetTop === offsetTop &&
-      cache.scrollX === scrollX &&
-      cache.scrollY === scrollY &&
-      cache.width === width &&
-      cache.height === height
+      cache.elements.length === elementsMap.size
     ) {
-      const {
-        elements,
-        versions,
-        versionNonces,
-        visibleFlags,
-        hasExternalDeps,
-        viewportSceneBounds,
-      } = cache;
-      const count = elements.length;
-      let viewTransformations: {
-        zoom: AppState["zoom"];
-        offsetLeft: AppState["offsetLeft"];
-        offsetTop: AppState["offsetTop"];
-        scrollX: AppState["scrollX"];
-        scrollY: AppState["scrollY"];
-      } | null = null;
-      let visibilityChanged = false;
+      const zoomChanged = cache.zoomValue !== zoomValue;
+      const viewportChanged =
+        zoomChanged ||
+        cache.offsetLeft !== offsetLeft ||
+        cache.offsetTop !== offsetTop ||
+        cache.scrollX !== scrollX ||
+        cache.scrollY !== scrollY ||
+        cache.width !== width ||
+        cache.height !== height;
 
-      for (let i = 0; i < count; i++) {
-        const element = elements[i];
-        const version = element.version;
-        const versionNonce = element.versionNonce;
-        if (
-          hasExternalDeps[i] === 0 &&
-          version !== 0 &&
-          version === versions[i] &&
-          versionNonce === versionNonces[i]
-        ) {
-          continue;
-        }
-
-        if (!viewTransformations) {
-          viewTransformations = {
-            zoom,
-            offsetLeft,
-            offsetTop,
-            scrollX,
-            scrollY,
-          };
-        }
-
-        versions[i] = version;
-        versionNonces[i] = versionNonce;
-        hasExternalDeps[i] = hasExternalVisibilityDeps(element, elementsMap)
-          ? 1
-          : 0;
-
-        const nextVisible = isElementInViewport(
-          element,
+      let viewportSceneBounds = cache.viewportSceneBounds;
+      const cullBounds = cache.cullBounds;
+      if (viewportChanged) {
+        viewportSceneBounds = computeViewportSceneBounds(
+          zoom,
+          offsetLeft,
+          offsetTop,
+          scrollX,
+          scrollY,
           width,
           height,
-          viewTransformations,
-          elementsMap,
-          viewportSceneBounds,
-        )
-          ? 1
-          : 0;
+        );
+        if (zoomChanged && cache.frameEntries !== null) {
+          for (const [frameIdx, entry] of cache.frameEntries) {
+            const topBleed =
+              entry.baseBleed > frameTitleBleed
+                ? entry.baseBleed
+                : frameTitleBleed;
+            cullBounds[frameIdx * CULL_BOUNDS_STRIDE + 1] =
+              entry.rawY1 - topBleed;
+          }
+        }
+        cache.zoomValue = zoomValue;
+        cache.offsetLeft = offsetLeft;
+        cache.offsetTop = offsetTop;
+        cache.scrollX = scrollX;
+        cache.scrollY = scrollY;
+        cache.width = width;
+        cache.height = height;
+        cache.viewportSceneBounds = viewportSceneBounds;
+      }
 
-        if (nextVisible !== visibleFlags[i]) {
-          visibleFlags[i] = nextVisible;
-          visibilityChanged = true;
+      const viewMinX = viewportSceneBounds[0];
+      const viewMinY = viewportSceneBounds[1];
+      const viewMaxX = viewportSceneBounds[2];
+      const viewMaxY = viewportSceneBounds[3];
+
+      const {
+        elements,
+        types,
+        hotNums,
+        visibleFlags,
+        metaFlags,
+        pointsRefs,
+        pointsLengths,
+      } = cache;
+      const count = elements.length;
+      const getShape = ShapeCache.get;
+      let anyElementRecomputed = false;
+      let visibilityChanged = false;
+
+      for (
+        let i = 0, h = 0, b = 0;
+        i < count;
+        i++, h += HOT_NUM_STRIDE, b += CULL_BOUNDS_STRIDE
+      ) {
+        const el = elements[i];
+        const flags = metaFlags[i];
+        let isClean =
+          el.version === hotNums[h] &&
+          el.versionNonce === hotNums[h + 1] &&
+          el.x === hotNums[h + 2] &&
+          el.y === hotNums[h + 3] &&
+          el.width === hotNums[h + 4] &&
+          el.height === hotNums[h + 5] &&
+          el.angle === hotNums[h + 6] &&
+          el.strokeWidth === hotNums[h + 7] &&
+          el.type === types[i];
+
+        if (isClean && (flags & META_HOT_CHECK_MASK) !== 0) {
+          if (
+            (flags & META_HAS_POINTS_BIT) !== 0 &&
+            (!(
+              el.type === "line" ||
+              el.type === "arrow" ||
+              el.type === "freedraw"
+            ) ||
+              el.points !== pointsRefs[i] ||
+              el.points.length !== pointsLengths[i])
+          ) {
+            isClean = false;
+          } else if (
+            el.type === "arrow" &&
+            Boolean(el.startArrowhead || el.endArrowhead) !==
+              ((flags & META_HAS_ARROWHEAD_BIT) !== 0)
+          ) {
+            isClean = false;
+          } else {
+            const depKind = flags & META_DEP_KIND_MASK;
+            if (depKind === 0) {
+              if (
+                (flags & META_IS_TEXT_BIT) !== 0 &&
+                (el.type !== "text" || el.containerId !== null)
+              ) {
+                isClean = false;
+              }
+            } else {
+              isClean = isVisibilityDepClean(
+                el,
+                i,
+                depKind,
+                cache.depEntries,
+                elementsMap,
+                getShape,
+              );
+            }
+          }
+        }
+
+        if (!isClean) {
+          populateVisibilityElementState(
+            cache,
+            i,
+            el,
+            elementsMap,
+            frameTitleBleed,
+          );
+          anyElementRecomputed = true;
+        }
+
+        if (viewportChanged || !isClean) {
+          const nextVisible =
+            viewMinX <= cullBounds[b + 2] &&
+            viewMinY <= cullBounds[b + 3] &&
+            viewMaxX >= cullBounds[b] &&
+            viewMaxY >= cullBounds[b + 1]
+              ? 1
+              : 0;
+          if (nextVisible !== visibleFlags[i]) {
+            visibleFlags[i] = nextVisible;
+            visibilityChanged = true;
+          }
         }
       }
 
-      if (viewTransformations !== null) {
+      if (anyElementRecomputed) {
         this.viewportVisibilityRevision++;
       }
 
@@ -371,68 +933,23 @@ export class Renderer {
       return nextVisibleElements;
     }
 
-    const viewTransformations = {
+    const viewportSceneBounds = computeViewportSceneBounds(
       zoom,
       offsetLeft,
       offsetTop,
       scrollX,
       scrollY,
-    };
-    const topLeftSceneCoords = viewportCoordsToSceneCoords(
-      {
-        clientX: offsetLeft,
-        clientY: offsetTop,
-      },
-      viewTransformations,
+      width,
+      height,
     );
-    const bottomRightSceneCoords = viewportCoordsToSceneCoords(
-      {
-        clientX: offsetLeft + width,
-        clientY: offsetTop + height,
-      },
-      viewTransformations,
-    );
-    const viewportSceneBounds: Bounds = [
-      topLeftSceneCoords.x,
-      topLeftSceneCoords.y,
-      bottomRightSceneCoords.x,
-      bottomRightSceneCoords.y,
-    ];
+    const viewMinX = viewportSceneBounds[0];
+    const viewMinY = viewportSceneBounds[1];
+    const viewMaxX = viewportSceneBounds[2];
+    const viewMaxY = viewportSceneBounds[3];
 
     const count = elementsMap.size;
-    const elements = new Array<NonDeletedExcalidrawElement>(count);
-    const versions = new Float64Array(count);
-    const versionNonces = new Float64Array(count);
-    const visibleFlags = new Uint8Array(count);
-    const hasExternalDeps = new Uint8Array(count);
     const visibleElements: NonDeletedExcalidrawElement[] = [];
-
-    let idx = 0;
-    for (const element of elementsMap.values()) {
-      elements[idx] = element;
-      versions[idx] = element.version;
-      versionNonces[idx] = element.versionNonce;
-      hasExternalDeps[idx] = hasExternalVisibilityDeps(element, elementsMap)
-        ? 1
-        : 0;
-
-      if (
-        isElementInViewport(
-          element,
-          width,
-          height,
-          viewTransformations,
-          elementsMap,
-          viewportSceneBounds,
-        )
-      ) {
-        visibleFlags[idx] = 1;
-        visibleElements.push(element);
-      }
-      idx++;
-    }
-
-    this.viewportVisibilityCache = {
+    const nextCache: ViewportVisibilityCache = {
       elementsMap,
       zoomValue,
       offsetLeft,
@@ -442,13 +959,45 @@ export class Renderer {
       width,
       height,
       viewportSceneBounds,
-      elements,
-      versions,
-      versionNonces,
-      visibleFlags,
-      hasExternalDeps,
+      elements: new Array<NonDeletedExcalidrawElement>(count),
+      types: new Array<ExcalidrawElement["type"]>(count),
+      hotNums: new Float64Array(count * HOT_NUM_STRIDE),
+      cullBounds: new Float64Array(count * CULL_BOUNDS_STRIDE),
+      visibleFlags: new Uint8Array(count),
+      metaFlags: new Uint8Array(count),
+      pointsRefs: new Array<readonly LocalPoint[] | null>(count),
+      pointsLengths: new Int32Array(count),
+      depEntries: null,
+      frameEntries: null,
       visibleElements,
     };
+
+    const cullBounds = nextCache.cullBounds;
+    const visibleFlags = nextCache.visibleFlags;
+    let idx = 0;
+    let cullBase = 0;
+    for (const element of elementsMap.values()) {
+      populateVisibilityElementState(
+        nextCache,
+        idx,
+        element,
+        elementsMap,
+        frameTitleBleed,
+      );
+      if (
+        viewMinX <= cullBounds[cullBase + 2] &&
+        viewMinY <= cullBounds[cullBase + 3] &&
+        viewMaxX >= cullBounds[cullBase] &&
+        viewMaxY >= cullBounds[cullBase + 1]
+      ) {
+        visibleFlags[idx] = 1;
+        visibleElements.push(element);
+      }
+      idx++;
+      cullBase += CULL_BOUNDS_STRIDE;
+    }
+
+    this.viewportVisibilityCache = nextCache;
     this.viewportVisibilityRevision++;
 
     return visibleElements;

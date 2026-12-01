@@ -48,7 +48,12 @@ import type {
 
 import { getCreatePath, getRenderEnvironment } from "./renderEnvironment";
 
-import { getElementAbsoluteCoords, getElementBounds } from "./bounds";
+import {
+  getElementAbsoluteCoords,
+  getElementBounds,
+  getFreeDrawElementLocalBounds,
+  getLinearElementLocalBounds,
+} from "./bounds";
 import { getUncroppedImageElement } from "./cropElement";
 import { LinearElementEditor } from "./linearElementEditor";
 import {
@@ -67,7 +72,6 @@ import {
   isArrowElement,
   hasBoundTextElement,
   isMagicFrameElement,
-  isFrameLikeElement,
   isImageElement,
 } from "./typeChecks";
 import { getContainingFrame } from "./frame";
@@ -87,6 +91,7 @@ import type { RenderEnvironment } from "./renderEnvironment";
 
 import type {
   ExcalidrawElement,
+  ExcalidrawTextContainer,
   ExcalidrawTextElement,
   NonDeleted,
   NonDeletedExcalidrawElement,
@@ -124,7 +129,11 @@ const getCanvasPadding = (element: ExcalidrawElement) => {
 
 export type RenderPositionOffset = Readonly<{ x: number; y: number }>;
 
-const ZERO_RENDER_OFFSET: RenderPositionOffset = { x: 0, y: 0 };
+const ZERO_RENDER_OFFSET: RenderPositionOffset = Object.freeze({ x: 0, y: 0 });
+const DEFAULT_RENDER_STATE: Readonly<ElementRenderState> = Object.freeze({
+  opacity: 1,
+  offset: ZERO_RENDER_OFFSET,
+});
 
 /** Bound labels follow their container; a label's own offset is ignored. */
 export const getElementRenderOffset = (
@@ -132,10 +141,14 @@ export const getElementRenderOffset = (
   elementsMap: ElementsMap,
   overrides: ElementRenderOverrides | undefined,
 ): RenderPositionOffset | undefined => {
-  const container = isTextElement(element)
-    ? getContainerElement(element, elementsMap)
-    : null;
-  return overrides?.get((container ?? element).id)?.offset;
+  if (!overrides || overrides.size === 0) {
+    return undefined;
+  }
+  const container =
+    element.type === "text" && element.containerId
+      ? getContainerElement(element, elementsMap)
+      : null;
+  return overrides.get((container ?? element).id)?.offset;
 };
 
 export const getRenderElementWithPositionOverride = <
@@ -178,6 +191,15 @@ export const resolveElementRenderState = (
     elementsPendingErasure,
     pendingFlowchartNodes,
   } = renderConfig;
+  if (
+    (!elementRenderOverrides || elementRenderOverrides.size === 0) &&
+    elementsPendingErasure.size === 0 &&
+    (!pendingFlowchartNodes || pendingFlowchartNodes.length === 0) &&
+    element.frameId === null &&
+    element.opacity === 100
+  ) {
+    return DEFAULT_RENDER_STATE;
+  }
   const override = elementRenderOverrides?.get(element.id);
   const containingFrame = getContainingFrame(element, elementsMap);
   const frameOpacity = containingFrame
@@ -193,9 +215,11 @@ export const resolveElementRenderState = (
     (frameOpacity * clamp(override?.opacity ?? element.opacity, 0, 100)) /
     10000;
   if (
-    elementsPendingErasure.has(element.id) ||
-    pendingFlowchartNodes?.some((node) => node.id === element.id) ||
-    (containingFrame && elementsPendingErasure.has(containingFrame.id))
+    (elementsPendingErasure.size > 0 &&
+      (elementsPendingErasure.has(element.id) ||
+        (containingFrame !== null &&
+          elementsPendingErasure.has(containingFrame.id)))) ||
+    pendingFlowchartNodes?.some((node) => node.id === element.id)
   ) {
     opacity *= ELEMENT_READY_TO_ERASE_OPACITY / 100;
   }
@@ -214,6 +238,10 @@ export interface ExcalidrawElementWithCanvas {
   theme: AppState["theme"];
   canvasBackgroundColor: StaticCanvasRenderConfig["canvasBackgroundColor"];
   scale: number;
+  /** Cached `canvas.width / scale` to avoid DOM getter reads on every blit */
+  drawWidth?: number;
+  /** Cached `canvas.height / scale` to avoid DOM getter reads on every blit */
+  drawHeight?: number;
   /** backing-store scale the bitmap was rasterized at, see StaticCanvasRenderConfig["scale"] */
   deviceScale: number;
   environment: RenderEnvironment;
@@ -337,6 +365,8 @@ const generateElementCanvas = (
     theme: appState.theme,
     canvasBackgroundColor: renderConfig.canvasBackgroundColor,
     scale,
+    drawWidth: canvas.width / scale,
+    drawHeight: canvas.height / scale,
     deviceScale: renderConfig.scale,
     environment,
     zoomValue: zoom.value,
@@ -737,9 +767,8 @@ const generateElementWithCanvas = (
   appState: StaticCanvasAppState | InteractiveCanvasAppState,
 ) => {
   const zoom: Zoom = renderConfig ? appState.zoom : DEFAULT_ZOOM;
-  const renderEnvironment = getRenderEnvironment(
-    renderConfig.renderEnvironment,
-  );
+  const renderEnvironment =
+    renderConfig.renderEnvironment ?? getRenderEnvironment();
   const prevElementWithCanvas = elementWithCanvasCache.get(element);
   const shouldRegenerateBecauseZoom =
     prevElementWithCanvas &&
@@ -747,10 +776,10 @@ const generateElementWithCanvas = (
     !appState?.shouldCacheIgnoreZoom;
   const shouldRegenerateBecauseBackground =
     prevElementWithCanvas &&
-    doesElementShapeDependOnCanvasBackgroundColor(element) &&
     prevElementWithCanvas.canvasBackgroundColor !==
-      renderConfig.canvasBackgroundColor;
-  const imageCrop = isImageElement(element) ? element.crop : null;
+      renderConfig.canvasBackgroundColor &&
+    doesElementShapeDependOnCanvasBackgroundColor(element);
+  const imageCrop = element.type === "image" ? element.crop : null;
 
   if (
     !prevElementWithCanvas ||
@@ -827,13 +856,59 @@ const drawElementFromCanvas = (
   // is the render config's, not the owner window's
   const devicePixelRatio = renderConfig.scale;
   const padding = getCanvasPadding(element);
-  const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, allElementsMap);
 
-  const boundTextElement = isArrowElement(element)
-    ? getBoundTextElement(element, allElementsMap)
-    : null;
+  let x1: number;
+  let y1: number;
+  let x2: number;
+  let y2: number;
+  let textContainer: ExcalidrawTextContainer | null = null;
+  if (element.type === "freedraw") {
+    const lb = getFreeDrawElementLocalBounds(element);
+    x1 = lb[0] + element.x;
+    y1 = lb[1] + element.y;
+    x2 = lb[2] + element.x;
+    y2 = lb[3] + element.y;
+  } else if (element.type === "line" || element.type === "arrow") {
+    const lb = getLinearElementLocalBounds(element);
+    x1 = lb[0] + element.x;
+    y1 = lb[1] + element.y;
+    x2 = lb[2] + element.x;
+    y2 = lb[3] + element.y;
+  } else if (element.type === "text") {
+    textContainer = element.containerId
+      ? getContainerElement(element, allElementsMap)
+      : null;
+    if (isArrowElement(textContainer)) {
+      const pos = LinearElementEditor.getBoundTextElementPosition(
+        textContainer,
+        element as ExcalidrawTextElementWithContainer,
+        allElementsMap,
+      );
+      x1 = pos.x;
+      y1 = pos.y;
+      x2 = pos.x + element.width;
+      y2 = pos.y + element.height;
+    } else {
+      x1 = element.x;
+      y1 = element.y;
+      x2 = element.x + element.width;
+      y2 = element.y + element.height;
+    }
+  } else {
+    x1 = element.x;
+    y1 = element.y;
+    x2 = element.x + element.width;
+    y2 = element.y + element.height;
+  }
+
+  const boundTextElement =
+    element.type === "arrow" &&
+    element.boundElements != null &&
+    element.boundElements.length > 0
+      ? getBoundTextElement(element, allElementsMap)
+      : null;
   const hasNonIdentityScale =
-    "scale" in element &&
+    element.type === "image" &&
     !isPendingImageElement(element, renderConfig) &&
     (element.scale[0] !== 1 || element.scale[1] !== 1);
   const isDebugBBox =
@@ -842,8 +917,10 @@ const drawElementFromCanvas = (
   const hasValidDpr = devicePixelRatio > 0 && Number.isFinite(devicePixelRatio);
 
   const canvas = elementWithCanvas.canvas;
-  const drawWidth = canvas.width / elementWithCanvas.scale;
-  const drawHeight = canvas.height / elementWithCanvas.scale;
+  const drawWidth =
+    elementWithCanvas.drawWidth ?? canvas.width / elementWithCanvas.scale;
+  const drawHeight =
+    elementWithCanvas.drawHeight ?? canvas.height / elementWithCanvas.scale;
 
   // Fast path: axis-aligned, unflipped, no arrow label clip or debug overlay.
   // Skips `save()`/`restore()`, `scale()`, and closure allocation.
@@ -871,12 +948,10 @@ const drawElementFromCanvas = (
         const c = baseC * invDpr;
         const d = baseD * invDpr;
 
-        const container = isTextElement(element)
-          ? getContainerElement(element, allElementsMap)
-          : null;
         // A bound label shares its unrotated container's offset and anchor.
         // Other bitmaps anchor to themselves.
-        const anchor = container && !container.angle ? container : element;
+        const anchor =
+          textContainer && !textContainer.angle ? textContainer : element;
         let snappedE: number;
         let snappedF: number;
         if (anchor === element) {
@@ -889,9 +964,20 @@ const drawElementFromCanvas = (
           snappedE = Math.round(a * anchorX + c * anchorY + baseE);
           snappedF = Math.round(b * anchorX + d * anchorY + baseF);
         } else {
-          const anchorCoords = getElementAbsoluteCoords(anchor, allElementsMap);
-          const anchorSceneX = anchorCoords[0];
-          const anchorSceneY = anchorCoords[1];
+          let anchorSceneX: number;
+          let anchorSceneY: number;
+          if (isLinearElement(anchor)) {
+            const lb = getLinearElementLocalBounds(anchor);
+            anchorSceneX = lb[0] + anchor.x;
+            anchorSceneY = lb[1] + anchor.y;
+          } else if (isFreeDrawElement(anchor)) {
+            const lb = getFreeDrawElementLocalBounds(anchor);
+            anchorSceneX = lb[0] + anchor.x;
+            anchorSceneY = lb[1] + anchor.y;
+          } else {
+            anchorSceneX = anchor.x;
+            anchorSceneY = anchor.y;
+          }
           const anchorPadding = getCanvasPadding(anchor);
           const anchorX =
             (anchorSceneX + positionOffset.x + appState.scrollX) *
@@ -943,15 +1029,18 @@ const drawElementFromCanvas = (
       context.scale(1 / devicePixelRatio, 1 / devicePixelRatio);
     }
 
-    if (boundTextElement) {
+    if (boundTextElement && isArrowElement(element)) {
       // punch the label "hole" by clipping the arrow's blit out of the label
       // rect (even-odd) instead of baking a rotated arrow copy with a cleared
       // hole into a separate (`maxDim`-squared!) canvas. The hole stays
       // axis-aligned in scene space while the blit below rotates.
-      const [, , , , boundTextCx, boundTextCy] = getElementAbsoluteCoords(
+      const boundTextPos = LinearElementEditor.getBoundTextElementPosition(
+        element,
         boundTextElement,
         allElementsMap,
       );
+      const boundTextCx = boundTextPos.x + boundTextElement.width / 2;
+      const boundTextCy = boundTextPos.y + boundTextElement.height / 2;
       // generously covers the arrow's blit at any rotation
       const outerHalf =
         Math.max(distance(x1, x2), distance(y1, y2)) * devicePixelRatio +
@@ -991,7 +1080,7 @@ const drawElementFromCanvas = (
         context.rotate(element.angle);
       }
 
-      if (hasNonIdentityScale && "scale" in element) {
+      if (hasNonIdentityScale && element.type === "image") {
         context.scale(element.scale[0], element.scale[1]);
       }
 
@@ -1024,18 +1113,26 @@ const drawElementFromCanvas = (
       // matrix. Rounding `drawX` itself only lands on device pixels at 100%
       // zoom.
       const { a, b, c, d, e, f } = transform;
-      const container = isTextElement(element)
-        ? getContainerElement(element, allElementsMap)
-        : null;
       // A bound label shares its unrotated container's offset and anchor.
       // Other bitmaps anchor to themselves.
-      const anchor = container && !container.angle ? container : element;
-      const anchorCoords =
-        anchor === element
-          ? null
-          : getElementAbsoluteCoords(anchor, allElementsMap);
-      const anchorSceneX = anchorCoords?.[0] ?? x1;
-      const anchorSceneY = anchorCoords?.[1] ?? y1;
+      const anchor =
+        textContainer && !textContainer.angle ? textContainer : element;
+      let anchorSceneX = x1;
+      let anchorSceneY = y1;
+      if (anchor !== element) {
+        if (isLinearElement(anchor)) {
+          const lb = getLinearElementLocalBounds(anchor);
+          anchorSceneX = lb[0] + anchor.x;
+          anchorSceneY = lb[1] + anchor.y;
+        } else if (isFreeDrawElement(anchor)) {
+          const lb = getFreeDrawElementLocalBounds(anchor);
+          anchorSceneX = lb[0] + anchor.x;
+          anchorSceneY = lb[1] + anchor.y;
+        } else {
+          anchorSceneX = anchor.x;
+          anchorSceneY = anchor.y;
+        }
+      }
       const anchorPadding =
         anchor === element ? padding : getCanvasPadding(anchor);
       const anchorX =
@@ -1146,7 +1243,11 @@ export const renderElement = (
     renderState.opacity *
     (reduceAlphaForSelection ? DEFAULT_REDUCED_GLOBAL_ALPHA : 1);
 
-  if (renderConfig.isExporting || isFrameLikeElement(element)) {
+  if (
+    renderConfig.isExporting ||
+    element.type === "frame" ||
+    element.type === "magicframe"
+  ) {
     context.save();
     context.globalAlpha = nextAlpha;
     // Cached bitmaps apply the offset before pixel snapping. Moving it into

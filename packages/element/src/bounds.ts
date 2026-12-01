@@ -136,6 +136,168 @@ type ElementBoundsCacheEntry = {
   boundTextY: number;
 };
 
+const EMPTY_LOCAL_BOUNDS: Readonly<Bounds> = Object.freeze([
+  0, 0, 0, 0,
+] as const);
+
+const curveDrawableBoundsCache = new WeakMap<
+  Drawable,
+  Readonly<Bounds> | null
+>();
+
+export const getCurveDrawableBounds = (
+  drawable: Drawable | undefined,
+): Readonly<Bounds> | null => {
+  if (!drawable) {
+    return null;
+  }
+  const cached = curveDrawableBoundsCache.get(drawable);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const ops = getCurvePathOps(drawable);
+  const bounds = ops.length > 0 ? getMinMaxXYFromCurvePathOps(ops) : null;
+  curveDrawableBoundsCache.set(drawable, bounds);
+  return bounds;
+};
+
+export const getLinearElementLocalBounds = (
+  element: ExcalidrawLinearElement,
+): Readonly<Bounds> => {
+  const shape = ShapeCache.generateElementShape(element, null);
+  const curveBounds = getCurveDrawableBounds(shape[0]);
+  return curveBounds !== null
+    ? curveBounds
+    : getBoundsFromPoints(element.points);
+};
+
+type FreeDrawLocalBoundsCacheEntry = {
+  bounds: Readonly<Bounds>;
+  points: readonly LocalPoint[];
+  pointsLength: number;
+  version: number;
+  versionNonce: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  p0x: number;
+  p0y: number;
+  pLastX: number;
+  pLastY: number;
+};
+
+const freeDrawLocalBoundsCache = new WeakMap<
+  ExcalidrawFreeDrawElement,
+  FreeDrawLocalBoundsCacheEntry
+>();
+
+export const getFreeDrawElementLocalBounds = (
+  element: ExcalidrawFreeDrawElement,
+): Readonly<Bounds> => {
+  const pts = element.points;
+  const len = pts.length;
+  if (len === 0) {
+    return EMPTY_LOCAL_BOUNDS;
+  }
+
+  const p0 = pts[0];
+  const pLast = pts[len - 1];
+  const p0x = p0[0];
+  const p0y = p0[1];
+  const pLastX = pLast[0];
+  const pLastY = pLast[1];
+  const version = element.version;
+  const versionNonce = element.versionNonce;
+  const cached = freeDrawLocalBoundsCache.get(element);
+
+  if (
+    cached !== undefined &&
+    Number.isFinite(version) &&
+    version !== 0 &&
+    cached.points === pts &&
+    cached.pointsLength === len &&
+    cached.width === element.width &&
+    cached.height === element.height &&
+    cached.p0x === p0x &&
+    cached.p0y === p0y &&
+    cached.pLastX === pLastX &&
+    cached.pLastY === pLastY
+  ) {
+    // Tier 1: Exact hit (0 allocations)
+    if (
+      cached.version === version &&
+      cached.versionNonce === versionNonce &&
+      cached.x === element.x &&
+      cached.y === element.y
+    ) {
+      return cached.bounds;
+    }
+
+    // Tier 2: Pure finite (x, y) translation hit (drag)
+    if (
+      Number.isFinite(element.x) &&
+      Number.isFinite(element.y) &&
+      (cached.x !== element.x || cached.y !== element.y)
+    ) {
+      cached.x = element.x;
+      cached.y = element.y;
+      cached.version = version;
+      cached.versionNonce = versionNonce;
+      return cached.bounds;
+    }
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < len; i++) {
+    const pt = pts[i];
+    const x = pt[0];
+    const y = pt[1];
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  }
+  const bounds: Bounds = [minX, minY, maxX, maxY];
+
+  if (cached !== undefined) {
+    cached.bounds = bounds;
+    cached.points = pts;
+    cached.pointsLength = len;
+    cached.version = version;
+    cached.versionNonce = versionNonce;
+    cached.x = element.x;
+    cached.y = element.y;
+    cached.width = element.width;
+    cached.height = element.height;
+    cached.p0x = p0x;
+    cached.p0y = p0y;
+    cached.pLastX = pLastX;
+    cached.pLastY = pLastY;
+  } else {
+    freeDrawLocalBoundsCache.set(element, {
+      bounds,
+      points: pts,
+      pointsLength: len,
+      version,
+      versionNonce,
+      x: element.x,
+      y: element.y,
+      width: element.width,
+      height: element.height,
+      p0x,
+      p0y,
+      pLastX,
+      pLastY,
+    });
+  }
+
+  return bounds;
+};
+
 export class ElementBounds {
   private static boundsCache = new WeakMap<
     ExcalidrawElement,
@@ -433,32 +595,21 @@ export class ElementBounds {
     elementsMap: ElementsMap,
     effectiveAngle: Radians,
     boundTextElement: NonDeleted<ExcalidrawTextElementWithContainer> | null,
-  ): Bounds {
+  ): Readonly<Bounds> {
     if (isFreeDrawElement(element)) {
+      const localBounds = getFreeDrawElementLocalBounds(element);
+      if (effectiveAngle === 0) {
+        return localBounds;
+      }
+
       const pts = element.points;
       const len = pts.length;
       if (len === 0) {
-        return [0, 0, 0, 0];
+        return localBounds;
       }
 
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (let i = 0; i < len; i++) {
-        const pt = pts[i];
-        minX = Math.min(minX, pt[0]);
-        minY = Math.min(minY, pt[1]);
-        maxX = Math.max(maxX, pt[0]);
-        maxY = Math.max(maxY, pt[1]);
-      }
-
-      if (effectiveAngle === 0) {
-        return [minX, minY, maxX, maxY];
-      }
-
-      const localCx = (minX + maxX) / 2;
-      const localCy = (minY + maxY) / 2;
+      const localCx = (localBounds[0] + localBounds[2]) / 2;
+      const localCy = (localBounds[1] + localBounds[3]) / 2;
       const cos = Math.cos(effectiveAngle);
       const sin = Math.sin(effectiveAngle);
       let rMinX = Infinity;
@@ -482,13 +633,13 @@ export class ElementBounds {
 
     if (isLinearElement(element)) {
       const shape = ShapeCache.generateElementShape(element, null);
-      const ops = shape[0] ? getCurvePathOps(shape[0]) : [];
+      const curveBounds = getCurveDrawableBounds(shape[0]);
       const rawBounds =
-        ops.length > 0
-          ? getMinMaxXYFromCurvePathOps(ops)
+        curveBounds !== null
+          ? curveBounds
           : getBoundsFromPoints(element.points);
 
-      let coords: Bounds;
+      let coords: Readonly<Bounds>;
       if (element.points.length < 2) {
         const [pointX, pointY] = element.points[0] ?? [0, 0];
         if (effectiveAngle === 0) {
@@ -506,6 +657,8 @@ export class ElementBounds {
       } else if (effectiveAngle === 0) {
         coords = rawBounds;
       } else {
+        const ops =
+          curveBounds !== null && shape[0] ? getCurvePathOps(shape[0]) : [];
         const localCenter = pointFrom<GlobalPoint>(
           (rawBounds[0] + rawBounds[2]) / 2,
           (rawBounds[1] + rawBounds[3]) / 2,
@@ -1185,17 +1338,27 @@ export const getCubicBezierCurveBound = (
   let maxX = Math.max(p0[0], p3[0]);
 
   if (solX) {
-    const xs = solX.filter((x) => x !== null) as number[];
-    minX = Math.min(minX, ...xs);
-    maxX = Math.max(maxX, ...xs);
+    if (solX[0] !== null) {
+      minX = Math.min(minX, solX[0]);
+      maxX = Math.max(maxX, solX[0]);
+    }
+    if (solX[1] !== null) {
+      minX = Math.min(minX, solX[1]);
+      maxX = Math.max(maxX, solX[1]);
+    }
   }
 
   let minY = Math.min(p0[1], p3[1]);
   let maxY = Math.max(p0[1], p3[1]);
   if (solY) {
-    const ys = solY.filter((y) => y !== null) as number[];
-    minY = Math.min(minY, ...ys);
-    maxY = Math.max(maxY, ...ys);
+    if (solY[0] !== null) {
+      minY = Math.min(minY, solY[0]);
+      maxY = Math.max(maxY, solY[0]);
+    }
+    if (solY[1] !== null) {
+      minY = Math.min(minY, solY[1]);
+      maxY = Math.max(maxY, solY[1]);
+    }
   }
   return [minX, minY, maxX, maxY];
 };
@@ -1238,83 +1401,70 @@ export const getMinMaxXYFromCurvePathOps = (
   ops: Op[],
   transformXY?: (p: GlobalPoint) => GlobalPoint,
 ): Bounds => {
-  if (!ops.length) {
+  const len = ops.length;
+  if (len === 0) {
     return [0, 0, 0, 0];
   }
 
   let currentP: GlobalPoint = pointFrom(0, 0);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
 
-  const { minX, minY, maxX, maxY } = ops.reduce(
-    (limits, { op, data }) => {
-      // There are only four operation types:
-      // move, bcurveTo, lineTo, and curveTo
-      if (op === "move") {
-        // change starting point
-        const p: GlobalPoint | undefined = pointFromArray(data);
-        invariant(p != null, "Op data is not a point");
-        currentP = p;
-        // move operation does not draw anything; so, it always
-        // returns false
-      } else if (op === "bcurveTo") {
-        const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
-        const _p2 = pointFrom<GlobalPoint>(data[2], data[3]);
-        const _p3 = pointFrom<GlobalPoint>(data[4], data[5]);
+  for (let i = 0; i < len; i++) {
+    const { op, data } = ops[i];
+    // There are only four operation types:
+    // move, bcurveTo, lineTo, and qcurveTo
+    if (op === "move") {
+      // change starting point
+      const p: GlobalPoint | undefined = pointFromArray(data);
+      invariant(p != null, "Op data is not a point");
+      currentP = p;
+      // move operation does not draw anything
+    } else if (op === "bcurveTo") {
+      const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
+      const _p2 = pointFrom<GlobalPoint>(data[2], data[3]);
+      const _p3 = pointFrom<GlobalPoint>(data[4], data[5]);
 
-        const p1 = transformXY ? transformXY(_p1) : _p1;
-        const p2 = transformXY ? transformXY(_p2) : _p2;
-        const p3 = transformXY ? transformXY(_p3) : _p3;
+      const p1 = transformXY ? transformXY(_p1) : _p1;
+      const p2 = transformXY ? transformXY(_p2) : _p2;
+      const p3 = transformXY ? transformXY(_p3) : _p3;
 
-        const p0 = transformXY ? transformXY(currentP) : currentP;
-        currentP = _p3;
+      const p0 = transformXY ? transformXY(currentP) : currentP;
+      currentP = _p3;
 
-        const [minX, minY, maxX, maxY] = getCubicBezierCurveBound(
-          p0,
-          p1,
-          p2,
-          p3,
-        );
+      const bound = getCubicBezierCurveBound(p0, p1, p2, p3);
+      minX = Math.min(minX, bound[0]);
+      minY = Math.min(minY, bound[1]);
+      maxX = Math.max(maxX, bound[2]);
+      maxY = Math.max(maxY, bound[3]);
+    } else if (op === "lineTo") {
+      const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
+      const p0 = transformXY ? transformXY(currentP) : currentP;
+      const p1 = transformXY ? transformXY(_p1) : _p1;
+      currentP = _p1;
 
-        limits.minX = Math.min(limits.minX, minX);
-        limits.minY = Math.min(limits.minY, minY);
+      minX = Math.min(minX, p0[0], p1[0]);
+      minY = Math.min(minY, p0[1], p1[1]);
+      maxX = Math.max(maxX, p0[0], p1[0]);
+      maxY = Math.max(maxY, p0[1], p1[1]);
+    } else if (op === "qcurveTo") {
+      const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
+      const _p2 = pointFrom<GlobalPoint>(data[2], data[3]);
 
-        limits.maxX = Math.max(limits.maxX, maxX);
-        limits.maxY = Math.max(limits.maxY, maxY);
-      } else if (op === "lineTo") {
-        const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
-        const p0 = transformXY ? transformXY(currentP) : currentP;
-        const p1 = transformXY ? transformXY(_p1) : _p1;
-        currentP = _p1;
+      const p0 = transformXY ? transformXY(currentP) : currentP;
+      const p1 = transformXY ? transformXY(_p1) : _p1;
+      const p2 = transformXY ? transformXY(_p2) : _p2;
+      currentP = _p2;
 
-        limits.minX = Math.min(limits.minX, p0[0], p1[0]);
-        limits.minY = Math.min(limits.minY, p0[1], p1[1]);
-
-        limits.maxX = Math.max(limits.maxX, p0[0], p1[0]);
-        limits.maxY = Math.max(limits.maxY, p0[1], p1[1]);
-      } else if (op === "qcurveTo") {
-        const _p1 = pointFrom<GlobalPoint>(data[0], data[1]);
-        const _p2 = pointFrom<GlobalPoint>(data[2], data[3]);
-
-        const p0 = transformXY ? transformXY(currentP) : currentP;
-        const p1 = transformXY ? transformXY(_p1) : _p1;
-        const p2 = transformXY ? transformXY(_p2) : _p2;
-        currentP = _p2;
-
-        const [minX, minY, maxX, maxY] = getQuadraticBezierCurveBound(
-          p0,
-          p1,
-          p2,
-        );
-
-        limits.minX = Math.min(limits.minX, minX);
-        limits.minY = Math.min(limits.minY, minY);
-
-        limits.maxX = Math.max(limits.maxX, maxX);
-        limits.maxY = Math.max(limits.maxY, maxY);
-      }
-      return limits;
-    },
-    { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
-  );
+      const bound = getQuadraticBezierCurveBound(p0, p1, p2);
+      minX = Math.min(minX, bound[0]);
+      minY = Math.min(minY, bound[1]);
+      maxX = Math.max(maxX, bound[2]);
+      maxY = Math.max(maxY, bound[3]);
+    }
+  }
 
   if (
     !Number.isFinite(minX) ||
@@ -1326,7 +1476,8 @@ export const getMinMaxXYFromCurvePathOps = (
     let moveMinY = Infinity;
     let moveMaxX = -Infinity;
     let moveMaxY = -Infinity;
-    for (const { op, data } of ops) {
+    for (let i = 0; i < len; i++) {
+      const { op, data } = ops[i];
       if (op === "move") {
         const raw = pointFromArray<GlobalPoint>(data);
         if (raw) {
@@ -1351,7 +1502,8 @@ export const getBoundsFromPoints = <P extends GlobalPoint | LocalPoint>(
   points: readonly P[],
   padding: number = 0,
 ): Bounds => {
-  if (!points.length) {
+  const len = points.length;
+  if (len === 0) {
     return [0, 0, 0, 0];
   }
 
@@ -1360,7 +1512,10 @@ export const getBoundsFromPoints = <P extends GlobalPoint | LocalPoint>(
   let maxX = -Infinity;
   let maxY = -Infinity;
 
-  for (const [x, y] of points) {
+  for (let i = 0; i < len; i++) {
+    const pt = points[i];
+    const x = pt[0];
+    const y = pt[1];
     minX = Math.min(minX, x);
     minY = Math.min(minY, y);
     maxX = Math.max(maxX, x);
@@ -1373,11 +1528,11 @@ export const getBoundsFromPoints = <P extends GlobalPoint | LocalPoint>(
 const getFreeDrawElementAbsoluteCoords = (
   element: ExcalidrawFreeDrawElement,
 ): [number, number, number, number, number, number] => {
-  const [minX, minY, maxX, maxY] = getBoundsFromPoints(element.points);
-  const x1 = minX + element.x;
-  const y1 = minY + element.y;
-  const x2 = maxX + element.x;
-  const y2 = maxY + element.y;
+  const localBounds = getFreeDrawElementLocalBounds(element);
+  const x1 = localBounds[0] + element.x;
+  const y1 = localBounds[1] + element.y;
+  const x2 = localBounds[2] + element.x;
+  const y2 = localBounds[3] + element.y;
   return [x1, y1, x2, y2, (x1 + x2) / 2, (y1 + y2) / 2];
 };
 
