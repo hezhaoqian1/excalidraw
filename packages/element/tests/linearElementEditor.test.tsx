@@ -27,6 +27,8 @@ import {
 
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
+import type { NormalizedZoomValue } from "@excalidraw/excalidraw/types";
+
 import { hasBoundingBox, wrapText } from "../src";
 import * as textElementUtils from "../src/textElement";
 import { getBoundTextElementPosition, getBoundTextMaxWidth } from "../src";
@@ -49,8 +51,10 @@ import type {
   ExcalidrawArrowElement,
   ExcalidrawElement,
   ExcalidrawLinearElement,
+  ExcalidrawLineElement,
   ExcalidrawTextElementWithContainer,
   FontString,
+  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "../src/types";
 
@@ -2365,6 +2369,322 @@ describe("Test Linear Elements", () => {
         h.app.actionManager.executeAction(actionToggleLinearEditor);
       });
       expect(h.state.selectedLinearElement).toBeNull();
+    });
+  });
+
+  describe("handlePointerUp loop-close polygon invariants (#89)", () => {
+    const makeDragUpEvent = () =>
+      new h.app.ownerWindow.MouseEvent("pointerup") as PointerEvent;
+
+    it("does not collapse a 3-point open line into a 4-point duplicate-vertex polygon (#89)", () => {
+      const line = API.createElement({
+        type: "line",
+        id: "s89-3pt",
+        x: 50,
+        y: 50,
+        width: 100,
+        height: 0,
+        polygon: false,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(3, 0),
+        ],
+      }) as NonDeleted<ExcalidrawLineElement>;
+      API.setElements([line]);
+
+      const editor: LinearElementEditor = {
+        ...new LinearElementEditor(line, h.scene.getNonDeletedElementsMap()),
+        isEditing: true,
+        isDragging: true,
+        selectedPointsIndices: [2],
+      };
+
+      act(() => {
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          editor,
+          h.state,
+          h.scene,
+        );
+      });
+
+      const updated = h.scene.getNonDeletedElement(
+        line.id,
+      ) as NonDeleted<ExcalidrawLineElement>;
+      expect(updated.points).toHaveLength(3);
+      expect(updated.points[2]).toEqual([0, 0]);
+      expect(updated.polygon).toBe(false);
+    });
+
+    it("closes a 4-point line zoomed out without appending a duplicate 5th vertex (#89)", () => {
+      const line = API.createElement({
+        type: "line",
+        id: "s89-4pt-zoom",
+        x: 50,
+        y: 50,
+        width: 100,
+        height: 80,
+        polygon: false,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(50, 80),
+          pointFrom<LocalPoint>(22, 0),
+        ],
+      }) as NonDeleted<ExcalidrawLineElement>;
+      API.setElements([line]);
+      API.setAppState({ zoom: { value: 0.25 as NormalizedZoomValue } });
+
+      const editor: LinearElementEditor = {
+        ...new LinearElementEditor(line, h.scene.getNonDeletedElementsMap()),
+        isEditing: true,
+        isDragging: true,
+        selectedPointsIndices: [3],
+      };
+
+      act(() => {
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          editor,
+          h.state,
+          h.scene,
+        );
+      });
+
+      const updated = h.scene.getNonDeletedElement(
+        line.id,
+      ) as NonDeleted<ExcalidrawLineElement>;
+      expect(updated.points).toHaveLength(4);
+      expect(updated.points[0]).toEqual([0, 0]);
+      expect(updated.points[3]).toEqual([0, 0]);
+      expect(updated.polygon).toBe(true);
+    });
+
+    it("preserves stationary lastPoint world anchor when dragging point[0] onto it (#89)", () => {
+      const line = API.createElement({
+        type: "line",
+        id: "s89-p0-anchor",
+        x: 100,
+        y: 100,
+        width: 100,
+        height: 80,
+        polygon: false,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(50, 80),
+          pointFrom<LocalPoint>(5, 4),
+        ],
+      }) as NonDeleted<ExcalidrawLineElement>;
+      API.setElements([line]);
+
+      const editor: LinearElementEditor = {
+        ...new LinearElementEditor(line, h.scene.getNonDeletedElementsMap()),
+        isEditing: true,
+        isDragging: true,
+        selectedPointsIndices: [0],
+      };
+
+      act(() => {
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          editor,
+          h.state,
+          h.scene,
+        );
+      });
+
+      const updated = h.scene.getNonDeletedElement(
+        line.id,
+      ) as NonDeleted<ExcalidrawLineElement>;
+      expect(updated.points).toHaveLength(4);
+      expect(updated.polygon).toBe(true);
+      // Stationary lastPoint was at world (105, 104); dragging point[0] snaps to (105, 104)
+      expect(updated.x).toBeCloseTo(105, 5);
+      expect(updated.y).toBeCloseTo(104, 5);
+      expect(updated.points[0]).toEqual([0, 0]);
+      expect(updated.points[3]).toEqual([0, 0]);
+    });
+
+    it("skips loop-snapping for elbow arrows, co-dragged [0, last] endpoints, and already-closed polygons (#89)", () => {
+      // 1. Elbow arrow must never be loop-snapped
+      const elbow = API.createElement({
+        type: "arrow",
+        id: "s89-elbow",
+        x: 50,
+        y: 50,
+        width: 60,
+        height: 40,
+        elbowed: true,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(60, 0),
+          pointFrom<LocalPoint>(60, 40),
+          pointFrom<LocalPoint>(4, 4),
+        ],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      // 2. Open line with BOTH endpoints [0, 3] selected & dragged together must stay open
+      const bothEnds = API.createElement({
+        type: "line",
+        id: "s89-both-ends",
+        x: 200,
+        y: 50,
+        width: 100,
+        height: 80,
+        polygon: false,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(50, 80),
+          pointFrom<LocalPoint>(4, 3),
+        ],
+      }) as NonDeleted<ExcalidrawLineElement>;
+
+      // 3. Already-closed polygon must not incur redundant mutations on pointerUp
+      const closedPoly = API.createElement({
+        type: "line",
+        id: "s89-closed-poly",
+        x: 400,
+        y: 50,
+        width: 100,
+        height: 80,
+        polygon: true,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(50, 80),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+      }) as NonDeleted<ExcalidrawLineElement>;
+
+      // 4. Bound simple arrow (e.g. flowchart self-loop) must never be loop-snapped
+      const boundTarget = API.createElement({
+        type: "rectangle",
+        id: "s89-bound-rect",
+        x: 520,
+        y: 50,
+        width: 40,
+        height: 40,
+      });
+      const boundSelfLoop = API.createElement({
+        type: "arrow",
+        id: "s89-bound-self-loop",
+        x: 540,
+        y: 50,
+        width: 50,
+        height: 40,
+        elbowed: false,
+        startBinding: {
+          elementId: boundTarget.id,
+          mode: "orbit",
+          fixedPoint: [0.5, 0],
+        },
+        endBinding: {
+          elementId: boundTarget.id,
+          mode: "orbit",
+          fixedPoint: [0.6, 0],
+        },
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, -30),
+          pointFrom<LocalPoint>(4, 0),
+        ],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      API.setElements([
+        elbow,
+        bothEnds,
+        closedPoly,
+        boundTarget,
+        boundSelfLoop,
+      ]);
+      const elbowVerBefore = h.scene.getNonDeletedElement(elbow.id)!.version;
+      const bothVerBefore = h.scene.getNonDeletedElement(bothEnds.id)!.version;
+      const polyVerBefore = h.scene.getNonDeletedElement(
+        closedPoly.id,
+      )!.version;
+      const boundLoopVerBefore = h.scene.getNonDeletedElement(
+        boundSelfLoop.id,
+      )!.version;
+
+      act(() => {
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          {
+            ...new LinearElementEditor(
+              elbow,
+              h.scene.getNonDeletedElementsMap(),
+            ),
+            isEditing: true,
+            isDragging: true,
+            selectedPointsIndices: [3],
+          },
+          h.state,
+          h.scene,
+        );
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          {
+            ...new LinearElementEditor(
+              bothEnds,
+              h.scene.getNonDeletedElementsMap(),
+            ),
+            isEditing: true,
+            isDragging: true,
+            selectedPointsIndices: [0, 3],
+          },
+          h.state,
+          h.scene,
+        );
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          {
+            ...new LinearElementEditor(
+              closedPoly,
+              h.scene.getNonDeletedElementsMap(),
+            ),
+            isEditing: true,
+            isDragging: true,
+            selectedPointsIndices: [0],
+          },
+          h.state,
+          h.scene,
+        );
+        LinearElementEditor.handlePointerUp(
+          makeDragUpEvent(),
+          {
+            ...new LinearElementEditor(
+              boundSelfLoop,
+              h.scene.getNonDeletedElementsMap(),
+            ),
+            isEditing: true,
+            isDragging: true,
+            selectedPointsIndices: [2],
+          },
+          h.state,
+          h.scene,
+        );
+      });
+
+      expect(h.scene.getNonDeletedElement(elbow.id)!.version).toBe(
+        elbowVerBefore,
+      );
+      const bothAfter = h.scene.getNonDeletedElement(
+        bothEnds.id,
+      ) as NonDeleted<ExcalidrawLineElement>;
+      expect(bothAfter.version).toBe(bothVerBefore);
+      expect(bothAfter.polygon).toBe(false);
+      expect(bothAfter.points[3]).toEqual([4, 3]);
+      expect(h.scene.getNonDeletedElement(closedPoly.id)!.version).toBe(
+        polyVerBefore,
+      );
+      const boundLoopAfter = h.scene.getNonDeletedElement(
+        boundSelfLoop.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      expect(boundLoopAfter.version).toBe(boundLoopVerBefore);
+      expect(boundLoopAfter.points[2]).toEqual([4, 0]);
     });
   });
 });

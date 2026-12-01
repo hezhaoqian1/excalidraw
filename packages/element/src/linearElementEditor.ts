@@ -73,11 +73,11 @@ import { mutateElement } from "./mutateElement";
 import { getBoundTextElement, handleBindTextResize } from "./textElement";
 import { isArrowElement, isBindingElement, isElbowArrow } from "./typeChecks";
 
-import { ShapeCache, toggleLinePolygonState } from "./shape";
+import { ShapeCache } from "./shape";
 
 import { getLockedLinearCursorAlignSize } from "./sizeHelpers";
 
-import { canBecomePolygon, isLineElement } from "./typeChecks";
+import { canBecomePolygon, isLineElement, isValidPolygon } from "./typeChecks";
 
 import type { RenderEnvironment } from "./renderEnvironment";
 import type { Scene } from "./Scene";
@@ -761,41 +761,68 @@ export class LinearElementEditor {
       return editingLinearElement;
     }
 
-    if (isDragging && selectedPointsIndices) {
-      for (const selectedPoint of selectedPointsIndices) {
+    if (
+      isDragging &&
+      selectedPointsIndices &&
+      !isElbowArrow(element) &&
+      !(
+        isBindingElement(element) &&
+        (element.startBinding || element.endBinding)
+      )
+    ) {
+      const lastPointIndex = element.points.length - 1;
+      const hasStart = selectedPointsIndices.includes(0);
+      const hasEnd = selectedPointsIndices.includes(lastPointIndex);
+      if (
+        hasStart !== hasEnd &&
+        isPathALoop(element.points, appState.zoom.value) &&
+        !(
+          isLineElement(element) &&
+          element.polygon &&
+          isValidPolygon(element.points)
+        )
+      ) {
+        const endpointToSnap = hasStart ? 0 : lastPointIndex;
+        const targetPoint =
+          endpointToSnap === 0
+            ? element.points[lastPointIndex]
+            : element.points[0];
+        const shouldSetPolygon =
+          isLineElement(element) &&
+          !element.polygon &&
+          element.points.length > 3;
+
+        if (!pointsEqual(element.points[endpointToSnap], targetPoint)) {
+          LinearElementEditor.movePoints(
+            element,
+            scene,
+            new Map([
+              [
+                endpointToSnap,
+                {
+                  point: pointFrom(targetPoint[0], targetPoint[1]),
+                },
+              ],
+            ]),
+            undefined,
+            {
+              informMutation: !shouldSetPolygon,
+            },
+          );
+        }
+
         if (
-          selectedPoint === 0 ||
-          selectedPoint === element.points.length - 1
+          isLineElement(element) &&
+          !element.polygon &&
+          isValidPolygon(element.points)
         ) {
-          if (isPathALoop(element.points, appState.zoom.value)) {
-            if (isLineElement(element)) {
-              scene.mutateElement(
-                element,
-                {
-                  ...toggleLinePolygonState(element, true),
-                },
-                {
-                  informMutation: false,
-                  isDragging: false,
-                },
-              );
-            }
-            LinearElementEditor.movePoints(
-              element,
-              scene,
-              new Map([
-                [
-                  selectedPoint,
-                  {
-                    point:
-                      selectedPoint === 0
-                        ? element.points[element.points.length - 1]
-                        : element.points[0],
-                  },
-                ],
-              ]),
-            );
-          }
+          scene.mutateElement(
+            element,
+            { polygon: true },
+            { informMutation: true, isDragging: false },
+          );
+        } else if (shouldSetPolygon) {
+          scene.triggerUpdate();
         }
       }
     }
