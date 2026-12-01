@@ -1,6 +1,23 @@
 # Lab Operational Memory (`MEMORY.md`)
 
-> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 21:46 +08:00`
+> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 23:39 +08:00`
+
+---
+
+## 子代理交接 — `canvas-core-agent` 轮换（2026-12-01 23:39，会话 `b1883906` → 后继）
+
+- **轮换原因**：Perf-1 / Perf-2 赛道全部收官验收完成，按 `SUBAGENT_POLICY.md`（赛道切换 + 人类总监指令）执行干净轮换。
+- **本轮已合入并验证的提交（当前 `HEAD = ba15054`，工作区干净，全量单测 `165/165` 文件 / `3,105/3,105` 活跃用例全绿，`0` `.snap` 改动）**：
+  - **`#93`（`9ba7a42`）**：Wave 8 收官 — `listMarker.ts`（修 `isNonDeletedElement` 从 `.` 导入 + 列表编号扩缩同步绑定箭头）、`App.tsx`（粘贴/素材库扩高容器同步简单与弯头箭头）、`textWysiwyg.tsx` + `App.text.ts`（将自由文本 `onSubmit` 绑定箭头同步前移到 `scheduleCapture()` / `flushSync` 之前保证单步 Undo 原子性）、`actionProperties.tsx`（`actionChangeTextAlign`/`actionChangeVerticalAlign` 不可变克隆 + 箭头同步）、`delta.ts`（`ElementsDelta.redrawBoundArrows` 合并 `textResizedContainerIds` 且 Branch 1 补 `!textResizedContainerIds?.has(id)` 守卫防 Undo 弯头箭头内埋）。8 套单测 412/412 PASS，`tsc` 0，红队 APPROVE。
+  - **`Perf-1`（`4d53243`）**：`packages/element/src/bounds.ts` 3-tier WeakMap 平移不变 `localBounds` 缓存（Bench #7 200 子元素 Frame 拖拽 `80.05 -> 16.36 ms` `-79.6%` / `4.89×`，checksum `267044301.44` 逐位一致；`:16573` FD2 `bounds.ts 10.65 -> 7.67 ms` `-28.0%`、`gcMs -40.3%`、`.excalidraw` SHA-256 逐字节锁死 `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc`）。9 套单测 296/296 PASS，`tsc` 0，Round 1 APPROVE。
+  - **`Perf-2`（`3978057`）**：`packages/excalidraw/snapping.ts` `buildDirectSoAGapIndexForAxis` 1 趟稠密秩计数排序替掉 8 趟 Float64 基数排序（Bench #3 `15.88 -> 12.55 ms` `-21.0%`，Bench #8 700 元素冷构建 min `9.58 -> 6.67 ms` `-30.4%`，`ovChecksum=1099341.84` 逐位一致；`:16573` SHA-256 逐字节一致）。5 套单测 160/160 PASS，`tsc` 0，Round 1 APPROVE。
+- **后继 `canvas-core-agent` 必知关键不变量与防踩坑清单**：
+  1. **严格 TypeScript / 测试夹具**：禁止 `any`/`@ts-ignore`/`@ts-expect-error`/`eslint-disable`/2 参数 `expect()`；测 `ElementsDelta.updated[id].inserted` 上子类专属字段（如 `textAlign`）须用 `toMatchObject` 或类型收窄，不能直接属性访问；`newTextElement` 会按内容重测 `width`/`height`（测试断言需读 `label.width`/`label.height`）；`API.createElement` 默认 `width: 100`（短文本缩扩用例需显式传实测宽高）。
+  2. **`packages/element/src/delta.ts` 契约**：`ElementsDelta.redrawTextBoundingBoxes` 在 Undo/Redo/协同 apply 阶段强制保持“容器包住绑定文本”，会通过 `textResizedContainerIds` 通知 `redrawBoundArrows`——必须保持 `idsToRedraw` 合并 `changed.keys()` 与 `textResizedContainerIds`，且 Branch 1 & Branch 2 均以 `!textResizedContainerIds?.has(id)` 守卫。
+  3. **`packages/element/src/bounds.ts` 3-tier WeakMap 契约**：Tier 1 精确命中（0 分配）→ Tier 2 平移命中（`x + localX1`，0 累积漂移，原位覆写 cache entry；`isLinear && boundText && points.length < 2` 禁复用；`isFinite` 守卫防 `NaN`/`±Infinity` 毒化）→ Tier 3 冷路径（本地原点 `(0,0)` 计算 + 线性原位变更清 stale `ShapeCache`）；`isBoundToContainer` 始终跳过缓存；`bounds.test.ts` 4 个 bit-exact `toEqual` 不得破坏。
+  4. **`packages/excalidraw/snapping.ts` 稠密秩与别名铁律**：`vOrder` 别名 `radixIdxScratchA/B`，必须在 `cacheSnapData` 中先把 `hMinYRank`/`vMinXRank`/`xRankValues`/`yRankValues` 建完再调 `buildDirectSoAGapIndexForAxis`；空场景守 `groupCount === 0`；`-0` 归一为 `0`；复用 scratch（含 `gapTmpOvRankScratch`/`gapOrderScratch`/`gapRankCountsScratch`）上限锁死 `GAP_SCRATCH_MAX = 65536`（超限走瞬态数组不常驻），且切勿单独扩容 `radixIdxScratchA`（须与 `radixEncodedScratch`/`radixIdxScratchB` 等长，当前 `gapOrderScratch` 已完全解耦）。
+  5. **快照与现有契约红线**：严禁改任何 `.snap`；`contextmenu.test.tsx.snap` 序列化 action 对象所有键，禁增删 `predicate`/`viewMode` 元数据；`wrap.test.tsx:637` 含锁定成员编组仍允许被 Frame 包裹是原生有意契约，切勿误伤；严禁未获授权动渲染管线（`staticScene.ts`/`interactiveScene.ts`/`renderElement.ts`/`staticSvgScene.ts`）或新增 UI 按钮；Vitest 必带 `--minWorkers=1 --maxWorkers=1`；PowerShell 5.1 禁 `&&`。
+- **当前接力状态**：`HEAD = ba15054`（除本交接编辑外工作区完全干净），全量 `165/165`（`3,105/3,105`）全绿，可直接承接 **Wave 9（`#94`–`#97`）**！
 
 ---
 
