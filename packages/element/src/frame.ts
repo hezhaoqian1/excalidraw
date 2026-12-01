@@ -31,7 +31,11 @@ import {
 } from "./bounds";
 import { getCornerRadius } from "./utils";
 import { mutateElement } from "./mutateElement";
-import { getBoundTextElement, getContainerElement } from "./textElement";
+import {
+  getBoundTextElement,
+  getBoundTextElementId,
+  getContainerElement,
+} from "./textElement";
 import { syncMovedIndices } from "./fractionalIndex";
 import { LinearElementEditor } from "./linearElementEditor";
 import {
@@ -832,25 +836,20 @@ export const removeElementsFromFrame = (
     ExcalidrawElement
   >();
 
-  const toRemoveElementsByFrame = new Map<
-    ExcalidrawFrameLikeElement["id"],
-    ExcalidrawElement[]
-  >();
-
   for (const element of elementsToRemove) {
-    if (element.frameId) {
-      _elementsToRemove.set(element.id, element);
+    if (element.isDeleted || !element.frameId) {
+      continue;
+    }
+    _elementsToRemove.set(element.id, element);
 
-      const arr = toRemoveElementsByFrame.get(element.frameId) || [];
-      arr.push(element);
-
-      const boundTextElement = getBoundTextElement(element, elementsMap);
-      if (boundTextElement) {
-        _elementsToRemove.set(boundTextElement.id, boundTextElement);
-        arr.push(boundTextElement);
-      }
-
-      toRemoveElementsByFrame.set(element.frameId, arr);
+    const boundTextId = getBoundTextElementId(element);
+    const boundTextElement = boundTextId ? elementsMap.get(boundTextId) : null;
+    if (
+      boundTextElement &&
+      !boundTextElement.isDeleted &&
+      boundTextElement.frameId
+    ) {
+      _elementsToRemove.set(boundTextElement.id, boundTextElement);
     }
   }
 
@@ -929,7 +928,9 @@ export const removeAllElementsFromFrame = <T extends ExcalidrawElement>(
   allElements: readonly T[],
   frame: ExcalidrawFrameLikeElement,
 ) => {
-  const elementsInFrame = getFrameChildren(allElements, frame.id);
+  const elementsInFrame = getNonDeletedElements(
+    getFrameChildren(allElements, frame.id),
+  );
   removeElementsFromFrame(elementsInFrame, arrayToMap(allElements));
   return allElements;
 };
@@ -939,12 +940,42 @@ export const replaceAllElementsInFrame = <T extends ExcalidrawElement>(
   nextElementsInFrame: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
 ): T[] => {
+  const elementsMap = arrayToMap(allElements);
+  const nextInFrameIds = new Set<ExcalidrawElement["id"]>();
+  for (const element of omitGroupsContainingFrameLikes(
+    allElements,
+    nextElementsInFrame,
+  )) {
+    if (element.isDeleted || isFrameLikeElement(element)) {
+      continue;
+    }
+    nextInFrameIds.add(element.id);
+    const boundTextId = getBoundTextElementId(element);
+    const boundText = boundTextId ? elementsMap.get(boundTextId) : null;
+    if (boundText && !boundText.isDeleted) {
+      nextInFrameIds.add(boundText.id);
+    }
+  }
+
+  const currentChildren = getNonDeletedElements(
+    getFrameChildren(allElements, frame.id),
+  );
+  const elementsToRemove = currentChildren.filter(
+    (element) => !nextInFrameIds.has(element.id),
+  );
+  if (elementsToRemove.length > 0) {
+    removeElementsFromFrame(elementsToRemove, elementsMap);
+  }
+
   const nextElements = addElementsToFrame(
-    removeAllElementsFromFrame(allElements, frame),
+    allElements,
     nextElementsInFrame,
     frame,
   ).slice();
-  removeArrowsWithoutEndInFrame(nextElementsInFrame, arrayToMap(nextElements));
+  removeArrowsWithoutEndInFrame(
+    [...nextElementsInFrame, ...elementsToRemove],
+    arrayToMap(nextElements),
+  );
   return nextElements;
 };
 

@@ -1,17 +1,18 @@
 import {
   getBoundTextElement,
+  getBoundTextElementId,
   getNonDeletedElements,
+  isArrowElement,
   isBoundToContainer,
   isFrameLikeElement,
   newElementWith,
 } from "@excalidraw/element";
 
 import {
+  elementOverlapsWithFrame,
   frameAndChildrenSelectedTogether,
-  getElementsInResizingFrame,
-  getFrameLikeElements,
   getRootElements,
-  replaceAllElementsInFrame,
+  isArrowEndInFrame,
 } from "@excalidraw/element";
 
 import { KEYS, randomId, arrayToMap } from "@excalidraw/common";
@@ -31,7 +32,6 @@ import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
-  ExcalidrawTextElement,
   OrderedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -44,7 +44,7 @@ import { isSomeElementSelected } from "../scene";
 
 import { getShortcutKey } from "../shortcut";
 
-import { selectGroupsForSelectedElements } from "../components/App.selection";
+import { getSelectionStateForElements } from "../components/App.selection";
 
 import { register } from "./register";
 
@@ -356,29 +356,47 @@ export const actionGroup = register({
   ),
 });
 
+const canUngroup = (
+  elements: readonly ExcalidrawElement[],
+  appState: UIAppState,
+) => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
+  const groupIds = getSelectedGroupIds(appState);
+  if (groupIds.length === 0) {
+    return false;
+  }
+  const groupIdSet = new Set(groupIds);
+  for (const element of elements) {
+    if (
+      !element.isDeleted &&
+      element.locked &&
+      element.groupIds.some((gid) => groupIdSet.has(gid))
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
 export const actionUngroup = register({
   name: "ungroup",
   label: "labels.ungroup",
   icon: (appState) => <UngroupIcon theme={appState.theme} />,
   trackEvent: { category: "element" },
-  perform: (elements, appState, _, app) => {
-    const groupIds = getSelectedGroupIds(appState);
-    const elementsMap = arrayToMap(elements);
-
-    if (groupIds.length === 0) {
-      return {
-        appState,
-        elements,
-        captureUpdate: CaptureUpdateAction.EVENTUALLY,
-      };
+  perform: (elements, appState) => {
+    if (!canUngroup(elements, appState)) {
+      return false;
     }
 
-    let nextElements = [...elements];
-
-    const boundTextElementIds: ExcalidrawTextElement["id"][] = [];
-    nextElements = nextElements.map((element) => {
-      if (isBoundToContainer(element)) {
-        boundTextElementIds.push(element.id);
+    const nextGroupIdsByElementId = new Map<
+      ExcalidrawElement["id"],
+      readonly ExcalidrawElement["groupIds"][number][]
+    >();
+    const previewElements: ExcalidrawElement[] = elements.map((element) => {
+      if (element.isDeleted) {
+        return element;
       }
       const nextGroupIds = removeFromSelectedGroups(
         element.groupIds,
@@ -387,56 +405,160 @@ export const actionUngroup = register({
       if (nextGroupIds.length === element.groupIds.length) {
         return element;
       }
-      return newElementWith(element, {
+      nextGroupIdsByElementId.set(element.id, nextGroupIds);
+      return {
+        ...element,
         groupIds: nextGroupIds,
+      };
+    });
+
+    if (nextGroupIdsByElementId.size === 0) {
+      return {
+        appState,
+        elements,
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      };
+    }
+
+    // Re-evaluate frame membership ONLY for ungrouped elements already in a
+    // live frame (never hijacking unframed overlays or mutating untouched
+    // siblings / deleted tombstones).
+    const previewNonDeleted = getNonDeletedElements(previewElements);
+    const previewMap = arrayToMap(previewNonDeleted);
+    const idsToUnframe = new Set<ExcalidrawElement["id"]>();
+    const checkedRemainingGroups = new Map<string, boolean>();
+
+    for (const elementId of nextGroupIdsByElementId.keys()) {
+      const element = previewMap.get(elementId);
+      if (
+        !element ||
+        !element.frameId ||
+        isFrameLikeElement(element) ||
+        isBoundToContainer(element)
+      ) {
+        continue;
+      }
+      const frame = previewMap.get(element.frameId);
+      if (!frame || !isFrameLikeElement(frame)) {
+        continue;
+      }
+
+      let staysInFrame = false;
+      if (element.groupIds.length > 0) {
+        const outerGid = element.groupIds[element.groupIds.length - 1];
+        const cacheKey = `${frame.id}:${outerGid}`;
+        const cached = checkedRemainingGroups.get(cacheKey);
+        if (cached !== undefined) {
+          staysInFrame = cached;
+        } else {
+          const groupMembers = getElementsInGroup(
+            previewNonDeleted,
+            outerGid,
+          ).filter(
+            (member) =>
+              member.frameId === frame.id && !isBoundToContainer(member),
+          );
+          staysInFrame = groupMembers.some((member) =>
+            elementOverlapsWithFrame(member, frame, previewMap),
+          );
+          checkedRemainingGroups.set(cacheKey, staysInFrame);
+        }
+      } else if (isArrowElement(element)) {
+        // Ungrouped arrows are evaluated after non-arrow unframing below so
+        // arrows bound to unframed targets leave the frame too.
+        staysInFrame = true;
+      } else {
+        staysInFrame = elementOverlapsWithFrame(element, frame, previewMap);
+      }
+
+      if (!staysInFrame) {
+        idsToUnframe.add(element.id);
+        const boundTextId = getBoundTextElementId(element);
+        const boundText = boundTextId ? previewMap.get(boundTextId) : null;
+        if (boundText && boundText.frameId === frame.id) {
+          idsToUnframe.add(boundText.id);
+        }
+      }
+    }
+
+    // Re-evaluate ungrouped arrows and arrows bound to newly unframed elements
+    // against post-unframe membership.
+    const postUnframeMap = new Map(previewMap);
+    for (const id of idsToUnframe) {
+      const el = postUnframeMap.get(id);
+      if (el) {
+        postUnframeMap.set(id, { ...el, frameId: null });
+      }
+    }
+
+    const candidateArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (const elementId of nextGroupIdsByElementId.keys()) {
+      const el = postUnframeMap.get(elementId);
+      if (el && isArrowElement(el) && el.frameId && el.groupIds.length === 0) {
+        candidateArrowIds.add(el.id);
+      }
+    }
+    for (const unframedId of idsToUnframe) {
+      const el = previewMap.get(unframedId);
+      for (const bound of el?.boundElements ?? []) {
+        if (bound.type === "arrow") {
+          const arrow = postUnframeMap.get(bound.id);
+          if (
+            arrow &&
+            isArrowElement(arrow) &&
+            arrow.frameId &&
+            arrow.groupIds.length === 0
+          ) {
+            candidateArrowIds.add(arrow.id);
+          }
+        }
+      }
+    }
+
+    for (const arrowId of candidateArrowIds) {
+      const arrow = postUnframeMap.get(arrowId);
+      if (!arrow || !isArrowElement(arrow) || !arrow.frameId) {
+        continue;
+      }
+      const frame = postUnframeMap.get(arrow.frameId);
+      if (
+        frame &&
+        isFrameLikeElement(frame) &&
+        !isArrowEndInFrame(arrow, frame, postUnframeMap)
+      ) {
+        idsToUnframe.add(arrow.id);
+        const boundTextId = getBoundTextElementId(arrow);
+        const boundText = boundTextId ? postUnframeMap.get(boundTextId) : null;
+        if (boundText && boundText.frameId === frame.id) {
+          idsToUnframe.add(boundText.id);
+        }
+      }
+    }
+
+    const nextElements = elements.map((element) => {
+      if (element.isDeleted) {
+        return element;
+      }
+      const nextGroupIds = nextGroupIdsByElementId.get(element.id);
+      const shouldUnframe = idsToUnframe.has(element.id);
+      if (!nextGroupIds && !shouldUnframe) {
+        return element;
+      }
+      return newElementWith(element, {
+        ...(nextGroupIds ? { groupIds: nextGroupIds } : null),
+        ...(shouldUnframe ? { frameId: null } : null),
       });
     });
 
-    const updateAppState = selectGroupsForSelectedElements(
+    const nonDeletedNextElements = getNonDeletedElements(nextElements);
+    const nextSelectedElements = nonDeletedNextElements.filter(
+      (element) =>
+        appState.selectedElementIds[element.id] && !isBoundToContainer(element),
+    );
+    const updateAppState = getSelectionStateForElements(
+      nextSelectedElements,
+      nonDeletedNextElements,
       appState,
-      getNonDeletedElements(nextElements),
-      appState,
-      null,
-    );
-
-    const selectedElements = app.scene.getSelectedElements(appState);
-
-    const selectedElementFrameIds = new Set(
-      selectedElements
-        .filter((element) => element.frameId)
-        .map((element) => element.frameId!),
-    );
-
-    const targetFrames = getFrameLikeElements(elements).filter((frame) =>
-      selectedElementFrameIds.has(frame.id),
-    );
-
-    targetFrames.forEach((frame) => {
-      if (frame) {
-        nextElements = replaceAllElementsInFrame(
-          nextElements,
-          getElementsInResizingFrame(
-            nextElements,
-            frame,
-            appState,
-            elementsMap,
-          ),
-          frame,
-        );
-      }
-    });
-
-    // remove binded text elements from selection
-    updateAppState.selectedElementIds = Object.entries(
-      updateAppState.selectedElementIds,
-    ).reduce(
-      (acc: { [key: ExcalidrawElement["id"]]: true }, [id, selected]) => {
-        if (selected && !boundTextElementIds.includes(id)) {
-          acc[id] = true;
-        }
-        return acc;
-      },
-      {},
     );
 
     return {
@@ -449,12 +571,12 @@ export const actionUngroup = register({
     event.shiftKey &&
     event[KEYS.CTRL_OR_CMD] &&
     event.key === KEYS.G.toUpperCase(),
-  predicate: (elements, appState) => getSelectedGroupIds(appState).length > 0,
+  predicate: (elements, appState) => canUngroup(elements, appState),
 
   PanelComponent: ({ elements, appState, updateData }) => (
     <IconButton
       type="button"
-      hidden={getSelectedGroupIds(appState).length === 0}
+      hidden={!canUngroup(elements, appState)}
       icon={<UngroupIcon theme={appState.theme} />}
       onClick={() => updateData(null)}
       title={`${t("labels.ungroup")} — ${getShortcutKey("CtrlOrCmd+Shift+G")}`}

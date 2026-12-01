@@ -7,7 +7,6 @@ import {
   isArrowElement,
   isBindableElement,
   isBoundToContainer,
-  isFrameLikeElement,
   isTextBindableContainer,
   isTextElement,
   normalizeStickyNoteFontSize,
@@ -37,6 +36,7 @@ import {
   wrapTextsInContainers,
 } from "../actions/actionBoundText";
 import {
+  canWrapElementsInFrame,
   getFrameToUnwrap,
   unwrapFrame,
   wrapInFrame,
@@ -198,18 +198,13 @@ export class AppWrap {
       return this.unwrap(elements, appState, labeledContainers, last?.created);
     }
 
-    const frameToUnwrap = getFrameToUnwrap(
-      selectedElements,
-      this.app.scene.getNonDeletedElementsMap(),
-    );
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
     if (frameToUnwrap) {
       return unwrapFrame(elements, appState, frameToUnwrap, this.app);
     }
 
-    if (
-      selectedElements.length &&
-      !selectedElements.some((element) => isFrameLikeElement(element))
-    ) {
+    if (canWrapElementsInFrame(selectedElements, elementsMap)) {
       return wrapInFrame(elements, appState, selectedElements, this.app);
     }
 

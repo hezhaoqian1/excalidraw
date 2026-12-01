@@ -99,10 +99,13 @@ export const actionRemoveAllElementsFromFrame = register({
   label: "labels.removeAllElementsFromFrame",
   trackEvent: { category: "history" },
   perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElement =
       app.scene.getSelectedElements(appState).at(0) || null;
 
-    if (isFrameLikeElement(selectedElement)) {
+    if (isFrameLikeElement(selectedElement) && !selectedElement.locked) {
       return {
         elements: removeAllElementsFromFrame(elements, selectedElement),
         appState: {
@@ -121,8 +124,13 @@ export const actionRemoveAllElementsFromFrame = register({
       captureUpdate: CaptureUpdateAction.EVENTUALLY,
     };
   },
-  predicate: (elements, appState, _, app) =>
-    isSingleFrameSelected(appState, app),
+  predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled || !isSingleFrameSelected(appState, app)) {
+      return false;
+    }
+    const selectedElement = app.scene.getSelectedElements(appState)[0];
+    return !selectedElement?.locked;
+  },
 });
 
 export const actionupdateFrameRendering = register({
@@ -167,7 +175,7 @@ export const getFrameToUnwrap = (
 
   const frameId = frames[0]?.id ?? elements[0]?.frameId;
   const frame = frameId ? elementsMap.get(frameId) : null;
-  if (!frame || frame.isDeleted || !isFrameLikeElement(frame)) {
+  if (!frame || frame.isDeleted || frame.locked || !isFrameLikeElement(frame)) {
     return null;
   }
 
@@ -419,6 +427,18 @@ export const wrapInFrame = (
   };
 };
 
+export const canWrapElementsInFrame = (
+  selectedElements: readonly ExcalidrawElement[],
+  elementsMap: ElementsMap,
+) =>
+  selectedElements.length > 0 &&
+  !selectedElements.some(
+    (element) =>
+      isFrameLikeElement(element) ||
+      element.locked ||
+      Boolean(element.frameId && elementsMap.get(element.frameId)?.locked),
+  );
+
 export const actionWrapSelectionInFrame = register({
   name: "wrapSelectionInFrame",
   label: (elements, appState, app) =>
@@ -430,23 +450,32 @@ export const actionWrapSelectionInFrame = register({
       : "labels.wrapSelectionInFrame",
   trackEvent: { category: "element" },
   predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     const selectedElements = getSelectedElements(elements, appState);
-
-    return (
-      selectedElements.length > 0 &&
-      !selectedElements.some((element) => isFrameLikeElement(element))
-    );
-  },
-  perform: (elements, appState, _, app) => {
-    const selectedElements = getSelectedElements(elements, appState);
-    // selecting all of a frame's children unwraps them instead
-    const frameToUnwrap = getFrameToUnwrap(
+    return canWrapElementsInFrame(
       selectedElements,
       app.scene.getNonDeletedElementsMap(),
     );
+  },
+  perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const selectedElements = getSelectedElements(elements, appState);
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    // selecting all of a frame's children unwraps them instead
+    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
 
-    return frameToUnwrap
-      ? unwrapFrame(elements, appState, frameToUnwrap, app)
-      : wrapInFrame(elements, appState, selectedElements, app);
+    if (frameToUnwrap) {
+      return unwrapFrame(elements, appState, frameToUnwrap, app);
+    }
+
+    if (!canWrapElementsInFrame(selectedElements, elementsMap)) {
+      return false;
+    }
+
+    return wrapInFrame(elements, appState, selectedElements, app);
   },
 });

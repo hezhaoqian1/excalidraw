@@ -2,8 +2,15 @@ import {
   convertToExcalidrawElements,
   Excalidraw,
 } from "@excalidraw/excalidraw";
-import { actionGroup } from "@excalidraw/excalidraw/actions";
-import { actionWrapSelectionInFrame } from "@excalidraw/excalidraw/actions/actionFrame";
+import { actionGroup, actionUngroup } from "@excalidraw/excalidraw/actions";
+import {
+  createRedoAction,
+  createUndoAction,
+} from "@excalidraw/excalidraw/actions/actionHistory";
+import {
+  actionRemoveAllElementsFromFrame,
+  actionWrapSelectionInFrame,
+} from "@excalidraw/excalidraw/actions/actionFrame";
 import { arrayToMap, ELEMENT_TRANSLATE_AMOUNT, KEYS } from "@excalidraw/common";
 import { pointFrom } from "@excalidraw/math";
 
@@ -21,10 +28,12 @@ import { exportScene } from "@excalidraw/excalidraw/scene/export";
 
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
+import { CaptureUpdateAction } from "../src";
 import { validateFractionalIndices } from "../src/fractionalIndex";
 import {
   elementOverlapsWithFrame,
   getElementsOverlappingFrame,
+  replaceAllElementsInFrame,
   shouldApplyFrameClip,
 } from "../src/frame";
 import { LinearElementEditor } from "../src/linearElementEditor";
@@ -2472,5 +2481,416 @@ describe("grouping elements with frames (actionGroup z-order & contiguity)", () 
         includeBoundTextValidation: true,
       }),
     ).not.toThrow();
+  });
+
+  it("ungroups framed groups without hijacking unframed overlays, mutating siblings/tombstones, or breaking Undo/Redo (#86)", () => {
+    const f1 = API.createElement({
+      type: "frame",
+      id: "s86-f1",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+    });
+    const inRect = API.createElement({
+      type: "rectangle",
+      id: "s86-in",
+      x: 20,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+      groupIds: ["s86-g1"],
+    });
+    const outRect = API.createElement({
+      type: "rectangle",
+      id: "s86-out",
+      x: 320,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+      groupIds: ["s86-g1"],
+      boundElements: [{ type: "text", id: "s86-out-text" }],
+    });
+    const outText = API.createElement({
+      type: "text",
+      id: "s86-out-text",
+      x: 330,
+      y: 35,
+      width: 30,
+      height: 20,
+      text: "Out",
+      containerId: outRect.id,
+      frameId: f1.id,
+      groupIds: ["s86-g1"],
+    });
+    const sibRect = API.createElement({
+      type: "rectangle",
+      id: "s86-sib",
+      x: 100,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+    });
+    const tombRect = API.createElement({
+      type: "rectangle",
+      id: "s86-tomb",
+      x: 320,
+      y: 120,
+      width: 40,
+      height: 40,
+      frameId: f1.id,
+      groupIds: ["s86-g1"],
+      isDeleted: true,
+    });
+    // Floating unframed overlay visually inside f1 — MUST NOT be hijacked into f1
+    const unframedOverlay = API.createElement({
+      type: "rectangle",
+      id: "s86-overlay",
+      x: 20,
+      y: 110,
+      width: 40,
+      height: 40,
+      frameId: null,
+    });
+
+    API.updateScene({
+      elements: [
+        inRect,
+        outRect,
+        outText,
+        sibRect,
+        tombRect,
+        f1,
+        unframedOverlay,
+      ],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    const sibVersionBefore = h.app.scene.getElement(sibRect.id)!.version;
+    const tombVersionBefore = h.app.scene.getElement(tombRect.id)!.version;
+
+    API.setSelectedElements([inRect, outRect]);
+    expect(h.state.selectedGroupIds).toEqual({ "s86-g1": true });
+
+    API.executeAction(actionUngroup);
+
+    expect(h.app.scene.getElement(inRect.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(inRect.id)?.groupIds).toEqual([]);
+    expect(h.app.scene.getElement(outRect.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(outRect.id)?.groupIds).toEqual([]);
+    expect(h.app.scene.getElement(outText.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(outText.id)?.groupIds).toEqual([]);
+    expect(h.app.scene.getElement(unframedOverlay.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(sibRect.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(sibRect.id)?.version).toBe(sibVersionBefore);
+    expect(h.app.scene.getElement(tombRect.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(tombRect.id)?.groupIds).toEqual(["s86-g1"]);
+    expect(h.app.scene.getElement(tombRect.id)?.version).toBe(
+      tombVersionBefore,
+    );
+
+    // Undo / Redo round-trip restores frameId and groupIds cleanly
+    API.executeAction(createUndoAction(h.history));
+    expect(h.app.scene.getElement(outRect.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(outRect.id)?.groupIds).toEqual(["s86-g1"]);
+    expect(h.app.scene.getElement(outText.id)?.frameId).toBe(f1.id);
+    API.executeAction(createRedoAction(h.history));
+    expect(h.app.scene.getElement(outRect.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(outRect.id)?.groupIds).toEqual([]);
+    expect(h.app.scene.getElement(outText.id)?.frameId).toBeNull();
+  });
+
+  it("blocks actionUngroup on locked groups and handles nested subgroups + bound arrows leaving frame (#86)", () => {
+    const lockedA = API.createElement({
+      type: "rectangle",
+      id: "s86-la",
+      x: 10,
+      y: 10,
+      width: 40,
+      height: 40,
+      locked: true,
+      groupIds: ["s86-lg"],
+    });
+    const lockedB = API.createElement({
+      type: "rectangle",
+      id: "s86-lb",
+      x: 70,
+      y: 10,
+      width: 40,
+      height: 40,
+      locked: true,
+      groupIds: ["s86-lg"],
+    });
+    API.setElements([lockedA, lockedB]);
+    API.setSelectedElements([lockedA, lockedB]);
+    expect(actionUngroup.predicate!(h.elements, h.state)).toBe(false);
+    API.executeAction(actionUngroup);
+    expect(h.app.scene.getElement(lockedA.id)?.groupIds).toEqual(["s86-lg"]);
+    expect(h.app.scene.getElement(lockedB.id)?.groupIds).toEqual(["s86-lg"]);
+
+    // Nested subgroup outside frame + arrow bound to it leave frame when outer group ungroups
+    const f1 = API.createElement({
+      type: "frame",
+      id: "s86-f2",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+    });
+    const anchorIn = API.createElement({
+      type: "rectangle",
+      id: "s86-anchor",
+      x: 20,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+      groupIds: ["s86-outer"],
+    });
+    const innerA = API.createElement({
+      type: "rectangle",
+      id: "s86-ia",
+      x: 320,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+      groupIds: ["s86-inner", "s86-outer"],
+      boundElements: [{ type: "arrow", id: "s86-arr" }],
+    });
+    const innerB = API.createElement({
+      type: "rectangle",
+      id: "s86-ib",
+      x: 390,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: f1.id,
+      groupIds: ["s86-inner", "s86-outer"],
+    });
+    const outArrow = API.createElement({
+      type: "arrow",
+      id: "s86-arr",
+      x: 345,
+      y: 75,
+      width: 0,
+      height: 60,
+      frameId: f1.id,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 60)],
+      startBinding: {
+        elementId: innerA.id,
+        mode: "orbit",
+        fixedPoint: [0.5, 1],
+      },
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([anchorIn, innerA, innerB, outArrow, f1]);
+    API.setSelectedElements([anchorIn, innerA, innerB]);
+    API.executeAction(actionUngroup);
+
+    expect(h.app.scene.getElement(anchorIn.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(anchorIn.id)?.groupIds).toEqual([]);
+    expect(h.app.scene.getElement(innerA.id)?.groupIds).toEqual(["s86-inner"]);
+    expect(h.app.scene.getElement(innerB.id)?.groupIds).toEqual(["s86-inner"]);
+    expect(h.app.scene.getElement(innerA.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(innerB.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(outArrow.id)?.frameId).toBeNull();
+  });
+
+  it("skips deleted tombstones in removeAllElementsFromFrame / replaceAllElementsInFrame, avoids double-bumping retained children, and blocks locked frames (#86)", () => {
+    const f1 = API.createElement({
+      type: "frame",
+      id: "s86-rm-f1",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+    });
+    const liveChild = API.createElement({
+      type: "rectangle",
+      id: "s86-rm-c1",
+      x: 20,
+      y: 20,
+      width: 40,
+      height: 40,
+      frameId: f1.id,
+    });
+    const leavingChild = API.createElement({
+      type: "rectangle",
+      id: "s86-rm-c2",
+      x: 90,
+      y: 20,
+      width: 40,
+      height: 40,
+      frameId: f1.id,
+    });
+    const deletedChild = API.createElement({
+      type: "rectangle",
+      id: "s86-rm-del",
+      x: 20,
+      y: 90,
+      width: 40,
+      height: 40,
+      frameId: f1.id,
+      isDeleted: true,
+    });
+    API.setElements([liveChild, leavingChild, deletedChild, f1]);
+
+    const c1VerBefore = h.app.scene.getElement(liveChild.id)!.version;
+    const delVerBefore = h.app.scene.getElement(deletedChild.id)!.version;
+
+    // 1. replaceAllElementsInFrame retaining liveChild while dropping leavingChild
+    const replaced = replaceAllElementsInFrame(
+      h.app.scene.getElementsIncludingDeleted(),
+      [h.app.scene.getElement(liveChild.id)!],
+      h.app.scene.getElement(f1.id) as ExcalidrawFrameLikeElement,
+    );
+    expect(replaced.find((el) => el.id === liveChild.id)?.frameId).toBe(f1.id);
+    expect(replaced.find((el) => el.id === liveChild.id)?.version).toBe(
+      c1VerBefore,
+    );
+    expect(
+      replaced.find((el) => el.id === leavingChild.id)?.frameId,
+    ).toBeNull();
+    expect(replaced.find((el) => el.id === deletedChild.id)?.frameId).toBe(
+      f1.id,
+    );
+    expect(replaced.find((el) => el.id === deletedChild.id)?.version).toBe(
+      delVerBefore,
+    );
+
+    // 2. actionRemoveAllElementsFromFrame skips deletedChild tombstone
+    API.setSelectedElements([f1]);
+    API.executeAction(actionRemoveAllElementsFromFrame);
+    expect(h.app.scene.getElement(liveChild.id)?.frameId).toBeNull();
+    expect(h.app.scene.getElement(deletedChild.id)?.frameId).toBe(f1.id);
+    expect(h.app.scene.getElement(deletedChild.id)?.version).toBe(delVerBefore);
+
+    // 3. Locked frame blocks actionRemoveAllElementsFromFrame
+    const fLocked = API.createElement({
+      type: "frame",
+      id: "s86-locked-frame",
+      x: 300,
+      y: 0,
+      width: 200,
+      height: 200,
+      locked: true,
+    });
+    const cLocked = API.createElement({
+      type: "rectangle",
+      id: "s86-locked-child",
+      x: 320,
+      y: 20,
+      width: 40,
+      height: 40,
+      frameId: fLocked.id,
+      locked: true,
+    });
+    API.setElements([cLocked, fLocked]);
+    API.setAppState({ selectedElementIds: { [fLocked.id]: true } });
+    expect(
+      actionRemoveAllElementsFromFrame.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    API.executeAction(actionRemoveAllElementsFromFrame);
+    expect(h.app.scene.getElement(cLocked.id)?.frameId).toBe(fLocked.id);
+  });
+
+  it("blocks actionWrapSelectionInFrame and AppWrap.toggle on locked frames, locked-frame children, and viewMode (red-team #86)", () => {
+    const fLocked = API.createElement({
+      type: "frame",
+      id: "rt86-flocked",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+      locked: true,
+    });
+    const cLocked = API.createElement({
+      type: "rectangle",
+      id: "rt86-clocked",
+      x: 20,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: fLocked.id,
+      locked: true,
+    });
+    const cUnlockedInLockedFrame = API.createElement({
+      type: "rectangle",
+      id: "rt86-cunlocked",
+      x: 90,
+      y: 20,
+      width: 50,
+      height: 50,
+      frameId: fLocked.id,
+      locked: false,
+    });
+    const unlockedFree = API.createElement({
+      type: "rectangle",
+      id: "rt86-free",
+      x: 300,
+      y: 20,
+      width: 50,
+      height: 50,
+    });
+
+    API.setElements([cLocked, cUnlockedInLockedFrame, fLocked, unlockedFree]);
+    const initialCount = h.elements.length;
+
+    // 1. Selected locked frame must NOT fall through into wrapInFrame
+    API.setAppState({ selectedElementIds: { [fLocked.id]: true } });
+    expect(
+      actionWrapSelectionInFrame.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    API.executeAction(actionWrapSelectionInFrame);
+    expect(h.elements.length).toBe(initialCount);
+    expect(h.app.scene.getElement(fLocked.id)?.isDeleted).toBe(false);
+
+    // 2. Selected child of locked frame (locked or unlocked) must NOT be stolen into a new frame
+    API.setAppState({
+      selectedElementIds: { [cUnlockedInLockedFrame.id]: true },
+    });
+    expect(
+      actionWrapSelectionInFrame.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    API.executeAction(actionWrapSelectionInFrame);
+    expect(h.elements.length).toBe(initialCount);
+    expect(h.app.scene.getElement(cUnlockedInLockedFrame.id)?.frameId).toBe(
+      fLocked.id,
+    );
+    expect(h.app.wrap.toggle(h.elements, h.state)).toBe(false);
+
+    // 3. viewModeEnabled blocks actionWrapSelectionInFrame even on unlocked free element
+    API.setAppState({
+      viewModeEnabled: true,
+      selectedElementIds: { [unlockedFree.id]: true },
+    });
+    expect(
+      actionWrapSelectionInFrame.predicate!(
+        h.elements,
+        h.state,
+        h.app.props,
+        h.app,
+      ),
+    ).toBe(false);
+    API.executeAction(actionWrapSelectionInFrame);
+    expect(h.elements.length).toBe(initialCount);
   });
 });
