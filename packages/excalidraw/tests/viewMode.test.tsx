@@ -1,8 +1,18 @@
 import React from "react";
 import { vi } from "vitest";
 
-import { CURSOR_TYPE, KEYS } from "@excalidraw/common";
+import { CURSOR_TYPE, FONT_FAMILY, FONT_SIZES, KEYS } from "@excalidraw/common";
+import { CaptureUpdateAction, isTextElement } from "@excalidraw/element";
 
+import {
+  actionChangeBackgroundColor,
+  actionChangeFontFamily,
+  actionChangeFontSize,
+  actionChangeStrokeColor,
+  actionCopyStyles,
+  actionPasteStyles,
+} from "../actions";
+import { actionIncreaseFontSize } from "../actions/actionProperties";
 import { Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
@@ -186,5 +196,92 @@ describe("view mode", () => {
     expect(h.elements.find((element) => element.id === frame.id)).toMatchObject(
       { name: "committed" },
     );
+  });
+
+  it("blocks actionPasteStyles and actionProperties mutations when viewModeEnabled is true (#91b-1)", () => {
+    const sourceRect = API.createElement({
+      type: "rectangle",
+      id: "vm-style-src",
+      x: 10,
+      y: 10,
+      width: 80,
+      height: 60,
+      strokeColor: "#e03131",
+      backgroundColor: "#a5d8ff",
+    });
+    const targetRect = API.createElement({
+      type: "rectangle",
+      id: "vm-style-dst",
+      x: 120,
+      y: 10,
+      width: 80,
+      height: 60,
+      strokeColor: "#1e1e1e",
+      backgroundColor: "transparent",
+    });
+    const textEl = API.createElement({
+      type: "text",
+      id: "vm-style-text",
+      x: 20,
+      y: 100,
+      width: 80,
+      height: 25,
+      text: "hello",
+      fontSize: FONT_SIZES.md,
+      fontFamily: FONT_FAMILY.Excalifont,
+    });
+
+    API.updateScene({
+      elements: [sourceRect, targetRect, textEl],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    API.setSelectedElements([h.scene.getNonDeletedElement(sourceRect.id)!]);
+    API.executeAction(actionCopyStyles);
+
+    API.setAppState({ viewModeEnabled: true });
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(targetRect.id)!,
+      h.scene.getNonDeletedElement(textEl.id)!,
+    ]);
+    expect(API.getSelectedElements().length).toBe(2);
+
+    const rectVersionBefore = h.scene.getNonDeletedElement(
+      targetRect.id,
+    )!.version;
+    const textVersionBefore = h.scene.getNonDeletedElement(textEl.id)!.version;
+    const undoLenBefore = API.getUndoStack().length;
+
+    act(() => {
+      h.app.actionManager.executeAction(actionPasteStyles, "api");
+      h.app.actionManager.executeAction(actionChangeStrokeColor, "api", {
+        color: "#2f9e44",
+      });
+      h.app.actionManager.executeAction(actionChangeBackgroundColor, "api", {
+        color: "#ffc9c9",
+      });
+      h.app.actionManager.executeAction(
+        actionChangeFontSize,
+        "api",
+        FONT_SIZES.xl,
+      );
+      h.app.actionManager.executeAction(actionIncreaseFontSize, "api");
+      h.app.actionManager.executeAction(actionChangeFontFamily, "api", {
+        currentItemFontFamily: FONT_FAMILY.Helvetica,
+        currentHoveredFontFamily: null,
+      });
+    });
+
+    const afterRect = h.scene.getNonDeletedElement(targetRect.id)!;
+    const afterText = h.scene.getNonDeletedElement(textEl.id);
+    if (!afterText || !isTextElement(afterText)) {
+      throw new Error("Expected text element");
+    }
+    expect(afterRect.strokeColor).toBe("#1e1e1e");
+    expect(afterRect.backgroundColor).toBe("transparent");
+    expect(afterRect.version).toBe(rectVersionBefore);
+    expect(afterText.fontSize).toBe(FONT_SIZES.md);
+    expect(afterText.fontFamily).toBe(FONT_FAMILY.Excalifont);
+    expect(afterText.version).toBe(textVersionBefore);
+    expect(API.getUndoStack().length).toBe(undoLenBefore);
   });
 });

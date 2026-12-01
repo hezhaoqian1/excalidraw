@@ -53,6 +53,10 @@ import { paintIcon } from "../components/icons";
 import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "./actionDeleteSelected";
 import { register } from "./register";
 
 // `copiedStyles` is exported only for tests.
@@ -95,6 +99,10 @@ export const actionPasteStyles = register({
   icon: paintIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, formData, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+
     const elementsCopied = JSON.parse(copiedStyles);
     const pastedElement = elementsCopied[0];
     const boundTextElement = elementsCopied[1];
@@ -102,13 +110,19 @@ export const actionPasteStyles = register({
       return { elements, captureUpdate: CaptureUpdateAction.EVENTUALLY };
     }
 
+    const elementsMap = arrayToMap(elements);
     const selectedElements = getSelectedElements(elements, appState, {
       includeBoundTextElement: true,
     });
-    const selectedElementIdSet = new Set(
-      selectedElements.map((element) => element.id),
+    const mutableSelectedElements = selectedElements.filter(
+      (element) => !isElementEffectivelyLocked(element, elementsMap),
     );
-    const elementsMap = arrayToMap(elements);
+    if (mutableSelectedElements.length === 0) {
+      return false;
+    }
+    const selectedElementIdSet = new Set(
+      mutableSelectedElements.map((element) => element.id),
+    );
     // whether the copied text was a sticky label is decided by the copied
     // snapshot — its container may be gone from the live scene by now
     const copiedElementsMap = arrayToMap(
@@ -132,10 +146,15 @@ export const actionPasteStyles = register({
         if (!elementStylesToCopyFrom) {
           return element;
         }
+        const preserveLockedStickyInk =
+          isStickyNoteElement(element) &&
+          isElementOrBoundTextLocked(element, elementsMap);
         let newElement = newElementWith(element, {
           backgroundColor: elementStylesToCopyFrom?.backgroundColor,
           strokeWidth: elementStylesToCopyFrom?.strokeWidth,
-          strokeColor: elementStylesToCopyFrom?.strokeColor,
+          strokeColor: preserveLockedStickyInk
+            ? element.strokeColor
+            : elementStylesToCopyFrom?.strokeColor,
           strokeStyle: elementStylesToCopyFrom?.strokeStyle,
           fillStyle: elementStylesToCopyFrom?.fillStyle,
           opacity: elementStylesToCopyFrom?.opacity,
@@ -247,6 +266,9 @@ export const actionPasteStyles = register({
         const containerIdx = pass2IndexById.get(textElement.containerId);
         if (containerIdx !== undefined) {
           const existingContainer = pass2Elements[containerIdx];
+          if (isElementEffectivelyLocked(existingContainer, elementsMap)) {
+            continue;
+          }
           let resolvedContainer = existingContainer;
           if (
             existingContainer === elementsMap.get(existingContainer.id) &&
@@ -420,7 +442,8 @@ export const actionPasteStyles = register({
       const existingLabel = finalElements[labelIdx];
       if (
         !isTextElement(existingLabel) ||
-        !isNonDeletedElement(existingLabel)
+        !isNonDeletedElement(existingLabel) ||
+        isElementEffectivelyLocked(existingLabel, elementsMap)
       ) {
         continue;
       }

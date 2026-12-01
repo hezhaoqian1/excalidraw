@@ -10,7 +10,11 @@ import {
   isShallowEqual,
 } from "@excalidraw/common";
 
-import { getColorUpdate, mutateElement } from "@excalidraw/element";
+import {
+  getColorUpdate,
+  isStickyNoteElement,
+  mutateElement,
+} from "@excalidraw/element";
 
 import { showSelectedShapeActions } from "@excalidraw/element";
 
@@ -19,6 +23,10 @@ import { ShapeCache } from "@excalidraw/element";
 import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
 
 import { actionToggleMinimap, actionToggleStats } from "../actions";
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "../actions/actionDeleteSelected";
 import { trackEvent } from "../analytics";
 import { TunnelsContext, useInitializeTunnels } from "../context/tunnels";
 import { UIAppStateContext } from "../context/ui-appState";
@@ -533,6 +541,7 @@ const LayerUI = ({
         </ErrorDialog>
       )}
       {defaultUIEnabled &&
+        !appState.viewModeEnabled &&
         eyeDropperState &&
         editorInterface.formFactor !== "phone" && (
           <EyeDropper
@@ -547,8 +556,9 @@ const LayerUI = ({
               { altKey },
             ) => {
               if (
-                colorPickerType !== "elementBackground" &&
-                colorPickerType !== "elementStroke"
+                appState.viewModeEnabled ||
+                (colorPickerType !== "elementBackground" &&
+                  colorPickerType !== "elementStroke")
               ) {
                 return;
               }
@@ -568,7 +578,18 @@ const LayerUI = ({
                 // include bound labels
                 const targets = getSelectedElements(elements, appState, {
                   includeBoundTextElement: property === "strokeColor",
-                });
+                }).filter(
+                  (element) =>
+                    !isElementEffectivelyLocked(element, elementsMap) &&
+                    !(
+                      property === "strokeColor" &&
+                      isStickyNoteElement(element) &&
+                      isElementOrBoundTextLocked(element, elementsMap)
+                    ),
+                );
+                if (!targets.length) {
+                  return;
+                }
                 for (const element of targets) {
                   mutateElement(
                     element,

@@ -6,7 +6,6 @@ import {
   DEFAULT_SIDEBAR,
   EVENT,
   KEYS,
-  arrayToMap,
   isWritableElement,
 } from "@excalidraw/common";
 
@@ -21,6 +20,11 @@ import {
   actionToggleSearchMenu,
   actionToggleTheme,
 } from "../../actions";
+import {
+  getLockedBoundContainerIds,
+  isElementDeletionBlocked,
+  isElementEffectivelyLocked,
+} from "../../actions/actionDeleteSelected";
 import {
   actionCopyElementLink,
   actionLinkToElement,
@@ -80,7 +84,25 @@ import type { ToolbarToolType } from "../Tools";
 import type { AppProps, AppState, LibraryItem, UIAppState } from "../../types";
 import type { ShortcutName } from "../../actions/shortcuts";
 import type { TranslationKeys } from "../../i18n";
-import type { Action } from "../../actions/types";
+import type { Action, ActionName } from "../../actions/types";
+
+const READ_ONLY_ELEMENT_COMMAND_NAMES = new Set<ActionName>([
+  "copy",
+  "copyStyles",
+  "zoomToFitSelection",
+  "zoomToFitSelectionInViewport",
+  "copyElementLink",
+]);
+
+const ATOMIC_LOCK_GUARDED_COMMAND_NAMES = new Set<ActionName>([
+  "cut",
+  "flipHorizontal",
+  "flipVertical",
+  "sendBackward",
+  "bringForward",
+  "sendToBack",
+  "bringToFront",
+]);
 
 const lastUsedPaletteItem = atom<CommandPaletteItem | null>(null);
 
@@ -344,18 +366,59 @@ function CommandPaletteInner({
         actionToCommand(
           action,
           DEFAULT_CATEGORIES.elements,
-          (command, action) => ({
-            ...command,
-            predicate: action.predicate
-              ? action.predicate
-              : (elements, appState, appProps, app) => {
-                  const selectedElements = getSelectedElements(
-                    elements,
-                    appState,
-                  );
-                  return selectedElements.length > 0;
-                },
-          }),
+          (command, action) => {
+            const isReadOnly = READ_ONLY_ELEMENT_COMMAND_NAMES.has(action.name);
+            return {
+              ...command,
+              viewMode: command.viewMode ?? isReadOnly,
+              predicate: action.predicate
+                ? action.predicate
+                : (elements, appState, appProps, app) => {
+                    const selectedElements = getSelectedElements(
+                      elements,
+                      appState,
+                    );
+                    if (selectedElements.length === 0) {
+                      return false;
+                    }
+                    if (isReadOnly) {
+                      return true;
+                    }
+                    if (appState.viewModeEnabled) {
+                      return false;
+                    }
+                    const elementsMap = app.scene.getNonDeletedElementsMap();
+                    if (ATOMIC_LOCK_GUARDED_COMMAND_NAMES.has(action.name)) {
+                      const expandedSelected = app.scene.getSelectedElements({
+                        selectedElementIds: appState.selectedElementIds,
+                        includeBoundTextElement: true,
+                        includeElementsInFrames: true,
+                      });
+                      return (
+                        expandedSelected.length > 0 &&
+                        !expandedSelected.some((el) =>
+                          isElementEffectivelyLocked(el, elementsMap),
+                        )
+                      );
+                    }
+                    if (action.name === "deleteSelectedElements") {
+                      const lockedBoundContainerIds =
+                        getLockedBoundContainerIds(elementsMap);
+                      return selectedElements.some(
+                        (el) =>
+                          !isElementDeletionBlocked(
+                            el,
+                            elementsMap,
+                            lockedBoundContainerIds,
+                          ),
+                      );
+                    }
+                    return selectedElements.some(
+                      (el) => !isElementEffectivelyLocked(el, elementsMap),
+                    );
+                  },
+            };
+          },
         ),
       );
       const editorCommands: CommandPaletteItem[] = [
@@ -467,8 +530,15 @@ function CommandPaletteInner({
           category: DEFAULT_CATEGORIES.elements,
           icon: bucketFillIcon,
           viewMode: false,
-          predicate: (elements, appState) => {
-            const selectedElements = getSelectedElements(elements, appState);
+          predicate: (elements, appState, _, app) => {
+            if (appState.viewModeEnabled) {
+              return false;
+            }
+            const elementsMap = app.scene.getNonDeletedElementsMap();
+            const selectedElements = getSelectedElements(
+              elements,
+              appState,
+            ).filter((el) => !isElementEffectivelyLocked(el, elementsMap));
             return (
               selectedElements.length > 0 &&
               canChangeStrokeColor(appState, selectedElements)
@@ -486,15 +556,18 @@ function CommandPaletteInner({
           icon: bucketFillIcon,
           category: DEFAULT_CATEGORIES.elements,
           viewMode: false,
-          predicate: (elements, appState) => {
-            const selectedElements = getSelectedElements(elements, appState);
+          predicate: (elements, appState, _, app) => {
+            if (appState.viewModeEnabled) {
+              return false;
+            }
+            const elementsMap = app.scene.getNonDeletedElementsMap();
+            const selectedElements = getSelectedElements(
+              elements,
+              appState,
+            ).filter((el) => !isElementEffectivelyLocked(el, elementsMap));
             return (
               selectedElements.length > 0 &&
-              canChangeBackgroundColor(
-                appState,
-                selectedElements,
-                arrayToMap(elements),
-              )
+              canChangeBackgroundColor(appState, selectedElements, elementsMap)
             );
           },
           perform: () => {

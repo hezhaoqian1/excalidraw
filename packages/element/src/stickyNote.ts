@@ -144,6 +144,17 @@ export const getColorUpdate = (
  * the text the user styled. A transparent label always takes the note's
  * color. Returns the same array when nothing needs to change.
  */
+const isInLockedFrame = (
+  element: ExcalidrawElement,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (!element.frameId) {
+    return false;
+  }
+  const frame = elementsMap.get(element.frameId);
+  return Boolean(frame && !frame.isDeleted && frame.locked);
+};
+
 export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   elements: readonly T[],
   prevElementsMap: ElementsMap,
@@ -151,11 +162,21 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   const elementsMap = arrayToMap(elements);
   const inkById = new Map<string, string>();
   for (const container of elements) {
-    if (!isStickyNoteElement(container) || container.isDeleted) {
+    if (
+      !isStickyNoteElement(container) ||
+      container.isDeleted ||
+      container.locked ||
+      isInLockedFrame(container, elementsMap)
+    ) {
       continue;
     }
     const label = getBoundTextElement(container, elementsMap);
-    if (!label || label.strokeColor === container.strokeColor) {
+    if (
+      !label ||
+      label.locked ||
+      isInLockedFrame(label, elementsMap) ||
+      label.strokeColor === container.strokeColor
+    ) {
       continue;
     }
     const containerChanged =
@@ -966,6 +987,14 @@ export const relayoutStickyNotes = <T extends ExcalidrawElement>(
   for (const id of containerIds) {
     const container = elementsMap.get(id) as ExcalidrawStickyNoteElement;
     const textElement = getBoundTextElement(container, elementsMap);
+    if (
+      container.locked ||
+      isInLockedFrame(container, elementsMap) ||
+      textElement?.locked ||
+      (textElement && isInLockedFrame(textElement, elementsMap))
+    ) {
+      continue;
+    }
     if (
       opts?.prevElementsMap &&
       !hasStickyNoteLayoutInputChanged(

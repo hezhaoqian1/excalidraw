@@ -22,6 +22,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { alignActionsPredicate } from "../actions/actionAlign";
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import {
   canChangeRoundness,
   canHaveArrowheads,
@@ -101,10 +102,35 @@ export const getShapeActionPredicates = (
     predicate(activeToolType) ||
     targetElements.some((element) => predicate(element.type));
 
-  const singleSelected = targetElements.length === 1;
+  const rawSelectedElements =
+    elementsMap === app.scene.getNonDeletedElementsMap()
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elementsMap, appState);
+
+  const expandedSelectedElements =
+    elementsMap === app.scene.getNonDeletedElementsMap()
+      ? app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        })
+      : getSelectedElements(elementsMap, appState, {
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        });
+  const hasLockedInSelection = expandedSelectedElements.some((element) =>
+    isElementEffectivelyLocked(element, elementsMap),
+  );
+
+  const singleSelected =
+    rawSelectedElements.length === 1 &&
+    !isElementEffectivelyLocked(rawSelectedElements[0], elementsMap) &&
+    targetElements.length === 1;
 
   // a container + its bound text read as a single logical element (2 selected)
   const isSingleElementBoundContainer =
+    rawSelectedElements.length === 1 &&
+    !isElementEffectivelyLocked(rawSelectedElements[0], elementsMap) &&
     targetElements.length === 2 &&
     (hasBoundTextElement(targetElements[0]) ||
       hasBoundTextElement(targetElements[1]));
@@ -158,15 +184,13 @@ export const getShapeActionPredicates = (
 
     // arrangement
     // z-order controls are hidden while the freedraw or drawShape tool is
-    // active without an actual selection
+    // active without an actual selection, or when any selected element is locked
     layers:
-      (activeToolType !== "freedraw" &&
+      !hasLockedInSelection &&
+      ((activeToolType !== "freedraw" &&
         activeToolType !== "autoshape" &&
         !targetElements.some((element) => element.type === "freedraw")) ||
-      (elementsMap === app.scene.getNonDeletedElementsMap()
-        ? app.scene.getSelectedElements(appState)
-        : getSelectedElements(elementsMap, appState)
-      ).some((element) => element.type === "freedraw"),
+        rawSelectedElements.some((element) => element.type === "freedraw")),
     align:
       !isSingleElementBoundContainer && alignActionsPredicate(appState, app),
     distribute: targetElements.length > 2,

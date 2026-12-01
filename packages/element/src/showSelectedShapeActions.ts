@@ -1,6 +1,50 @@
 import type { UIAppState } from "@excalidraw/excalidraw/types";
 
+import { isBoundToContainer } from "./typeChecks";
+
 import type { NonDeletedExcalidrawElement } from "./types";
+
+const isElementInLockedFrame = (
+  frameId: string,
+  elements: readonly NonDeletedExcalidrawElement[],
+): boolean => {
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const candidate = elements[i];
+    if (candidate.id === frameId) {
+      return !candidate.isDeleted && candidate.locked;
+    }
+  }
+  return false;
+};
+
+const isSelectedElementUnlocked = (
+  element: NonDeletedExcalidrawElement,
+  elements: readonly NonDeletedExcalidrawElement[],
+): boolean => {
+  if (element.locked) {
+    return false;
+  }
+  if (element.frameId && isElementInLockedFrame(element.frameId, elements)) {
+    return false;
+  }
+  if (isBoundToContainer(element)) {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const container = elements[i];
+      if (container.id === element.containerId) {
+        if (
+          !container.isDeleted &&
+          (container.locked ||
+            (container.frameId &&
+              isElementInLockedFrame(container.frameId, elements)))
+        ) {
+          return false;
+        }
+        break;
+      }
+    }
+  }
+  return true;
+};
 
 const hasSelectedNonDeletedElement = (
   elements: readonly NonDeletedExcalidrawElement[],
@@ -18,7 +62,11 @@ const hasSelectedNonDeletedElement = (
   }
   for (let i = 0, len = elements.length; i < len; i++) {
     const element = elements[i];
-    if (selectedElementIds[element.id] && !element.isDeleted) {
+    if (
+      selectedElementIds[element.id] &&
+      !element.isDeleted &&
+      isSelectedElementUnlocked(element, elements)
+    ) {
       return true;
     }
   }

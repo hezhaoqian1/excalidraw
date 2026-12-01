@@ -25,8 +25,9 @@ import { getShortcutKey } from "../shortcut";
 import { useAppStateValue } from "../hooks/useAppStateValue";
 
 import { t } from "../i18n";
-import { getTargetElements } from "../scene";
+import { getSelectedElements, getTargetElements } from "../scene";
 
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { getFormValue } from "../actions/actionProperties";
 
 import { useTextEditorFocus } from "../hooks/useTextEditorFocus";
@@ -143,13 +144,20 @@ const getTargetElementsForPanel = (
 ) => {
   if (
     !appState.editingTextElement &&
-    !(appState.newElement && appState.activeTool.type !== "autoshape") &&
-    elementsMap === app.scene.getNonDeletedElementsMap()
+    !(appState.newElement && appState.activeTool.type !== "autoshape")
   ) {
-    return app.scene.getSelectedElements({
-      selectedElementIds: appState.selectedElementIds,
-      includeBoundTextElement: true,
-    });
+    const selectedElements =
+      elementsMap === app.scene.getNonDeletedElementsMap()
+        ? app.scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+            includeBoundTextElement: true,
+          })
+        : getSelectedElements(elementsMap, appState, {
+            includeBoundTextElement: true,
+          });
+    return selectedElements.filter(
+      (element) => !isElementEffectivelyLocked(element, elementsMap),
+    );
   }
   return getTargetElements(elementsMap, appState);
 };
@@ -887,12 +895,12 @@ export const MobileShapeActions = ({
       >
         <div className="compact-action-item">{renderAction("undo")}</div>
         <div className="compact-action-item">{renderAction("redo")}</div>
-        {showDuplicateOutside && (
+        {predicates.showExtraActions && showDuplicateOutside && (
           <div className="compact-action-item">
             {renderAction("duplicateSelection")}
           </div>
         )}
-        {showDeleteOutside && (
+        {predicates.showExtraActions && showDeleteOutside && (
           <div className="compact-action-item">
             {renderAction("deleteSelectedElements")}
           </div>

@@ -289,6 +289,7 @@ import {
   getLockedBoundContainerIds,
   isElementDeletionBlocked,
   isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
 } from "../actions/actionDeleteSelected";
 import { actionCopyElementLink } from "../actions/actionElementLink";
 import { actionUnlockAllElements } from "../actions/actionElementLock";
@@ -3454,11 +3455,18 @@ class App extends React.Component<AppProps, AppState> {
   };
 
   private openEyeDropper = ({ type }: { type: "stroke" | "background" }) => {
+    if (this.state.viewModeEnabled) {
+      return;
+    }
+
     this.host.setActiveEyeDropper({
       swapPreviewOnAlt: true,
       colorPickerType:
         type === "stroke" ? "elementStroke" : "elementBackground",
       onSelect: (color, event) => {
+        if (this.state.viewModeEnabled) {
+          return;
+        }
         const property =
           (type === "background" && event.altKey) ||
           (type === "stroke" && !event.altKey)
@@ -3467,7 +3475,7 @@ class App extends React.Component<AppProps, AppState> {
         const selectedElements = this.scene.getSelectedElements(this.state);
         if (
           !selectedElements.length ||
-          this.state.activeTool.type !== "selection"
+          !isSelectionLikeTool(this.state.activeTool.type)
         ) {
           // no target: the pick becomes the default of whichever color
           // domain (regular / sticky note) the active tool draws in
@@ -3494,8 +3502,20 @@ class App extends React.Component<AppProps, AppState> {
                 selectedElementIds: this.state.selectedElementIds,
                 includeBoundTextElement: property === "strokeColor",
               })
+              .filter(
+                (element) =>
+                  !isElementEffectivelyLocked(element, elementsMap) &&
+                  !(
+                    property === "strokeColor" &&
+                    isStickyNoteElement(element) &&
+                    isElementOrBoundTextLocked(element, elementsMap)
+                  ),
+              )
               .map((element) => element.id),
           );
+          if (!targetIds.size) {
+            return;
+          }
           this.updateScene({
             elements: this.scene
               .getElementsIncludingDeleted()
@@ -6756,10 +6776,14 @@ class App extends React.Component<AppProps, AppState> {
         !event.altKey &&
         !event[KEYS.CTRL_OR_CMD]
       ) {
-        const selectedElements = this.scene.getSelectedElements(this.state);
+        const elementsMap = this.scene.getNonDeletedElementsMap();
+        const rawSelectedElements = this.scene.getSelectedElements(this.state);
+        const mutableSelectedElements = rawSelectedElements.filter(
+          (element) => !isElementEffectivelyLocked(element, elementsMap),
+        );
         if (
-          this.state.activeTool.type === "selection" &&
-          !selectedElements.length
+          isSelectionLikeTool(this.state.activeTool.type) &&
+          !mutableSelectedElements.length
         ) {
           return;
         }
@@ -6767,7 +6791,9 @@ class App extends React.Component<AppProps, AppState> {
         if (
           event.key === KEYS.G &&
           (hasBackground(this.state.activeTool.type) ||
-            selectedElements.some((element) => hasBackground(element.type)))
+            mutableSelectedElements.some((element) =>
+              hasBackground(element.type),
+            ))
         ) {
           this.setState({ openPopup: "elementBackground" });
           event.stopPropagation();
@@ -6783,25 +6809,30 @@ class App extends React.Component<AppProps, AppState> {
         event.shiftKey &&
         event.key.toLowerCase() === KEYS.F
       ) {
-        const selectedElements = this.scene.getSelectedElements(this.state);
+        const elementsMap = this.scene.getNonDeletedElementsMap();
+        const rawSelectedElements = this.scene.getSelectedElements(this.state);
+        const mutableSelectedElements = rawSelectedElements.filter(
+          (element) => !isElementEffectivelyLocked(element, elementsMap),
+        );
 
         if (
-          this.state.activeTool.type === "selection" &&
-          !selectedElements.length
+          isSelectionLikeTool(this.state.activeTool.type) &&
+          !mutableSelectedElements.length
         ) {
           return;
         }
 
         if (
           this.state.activeTool.type === "text" ||
-          selectedElements.find(
-            (element) =>
-              isTextElement(element) ||
-              getBoundTextElement(
-                element,
-                this.scene.getNonDeletedElementsMap(),
-              ),
-          )
+          mutableSelectedElements.find((element) => {
+            if (isTextElement(element)) {
+              return true;
+            }
+            const boundText = getBoundTextElement(element, elementsMap);
+            return Boolean(
+              boundText && !isElementEffectivelyLocked(boundText, elementsMap),
+            );
+          })
         ) {
           event.preventDefault();
           this.setState({ openPopup: "fontFamily" });
@@ -6824,6 +6855,17 @@ class App extends React.Component<AppProps, AppState> {
         event.key === KEYS.I || (lowerCased === KEYS.G && event.shiftKey);
 
       if (isPickingStroke || isPickingBackground) {
+        const elementsMap = this.scene.getNonDeletedElementsMap();
+        const rawSelectedElements = this.scene.getSelectedElements(this.state);
+        if (
+          isSelectionLikeTool(this.state.activeTool.type) &&
+          rawSelectedElements.length > 0 &&
+          !rawSelectedElements.some(
+            (element) => !isElementEffectivelyLocked(element, elementsMap),
+          )
+        ) {
+          return;
+        }
         this.openEyeDropper({
           type: isPickingStroke ? "stroke" : "background",
         });
@@ -12861,7 +12903,16 @@ class App extends React.Component<AppProps, AppState> {
       );
     }
 
+    const allSelectedElementsEffectivelyLocked =
+      selectedElements.length > 0 &&
+      selectedElements.every((el) =>
+        isElementEffectivelyLocked(el, elementsMap),
+      );
+
     const cutActions: ContextMenuItems = hasLockedElement ? [] : [actionCut];
+
+    const pasteStylesActions: ContextMenuItems =
+      allSelectedElementsEffectivelyLocked ? [] : [actionPasteStyles];
 
     const zIndexActions: ContextMenuItems =
       this.editorInterface.formFactor === "desktop" && !hasLockedElement
@@ -12897,7 +12948,7 @@ class App extends React.Component<AppProps, AppState> {
       ...options,
       CONTEXT_MENU_SEPARATOR,
       actionCopyStyles,
-      actionPasteStyles,
+      ...pasteStylesActions,
       CONTEXT_MENU_SEPARATOR,
       actionGroup,
       actionTextAutoResize,

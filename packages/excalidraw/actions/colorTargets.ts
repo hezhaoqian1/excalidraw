@@ -29,6 +29,8 @@ import type {
 
 import { getSelectedElements } from "../scene";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
+
 import type { AppState } from "../types";
 
 export type ColorProperty = "strokeColor" | "backgroundColor";
@@ -119,11 +121,17 @@ export const resolveColorTarget = (
       ? hasStrokeColor(element.type)
       : hasBackground(element.type);
 
-  const selectedElements =
+  const rawSelectedElements =
     opts?.selectedElements ??
     getSelectedElements(elements, appState, {
       includeBoundTextElement: property === "strokeColor",
     });
+  const unlockedSelectedElements = rawSelectedElements.filter(
+    (element) => !isElementEffectivelyLocked(element, elementsMap),
+  );
+  const selectedElements = unlockedSelectedElements.length
+    ? unlockedSelectedElements
+    : rawSelectedElements;
   const targets: ExcalidrawElement[] = selectedElements.filter(supports);
   const editingText =
     appState.editingTextElement &&
@@ -133,6 +141,7 @@ export const resolveColorTarget = (
   if (
     editing &&
     !editing.isDeleted &&
+    !isElementEffectivelyLocked(editing, elementsMap) &&
     supports(editing) &&
     !targets.some((element) => element.id === editing.id)
   ) {

@@ -9,7 +9,10 @@ import { getNonDeletedElements } from "@excalidraw/element";
 import { fixBindingsAfterDeletion } from "@excalidraw/element";
 import { LinearElementEditor } from "@excalidraw/element";
 import { newElementWith } from "@excalidraw/element";
-import { getContainerElement } from "@excalidraw/element";
+import {
+  getContainerElement,
+  getBoundTextElementId,
+} from "@excalidraw/element";
 import {
   isBoundToContainer,
   isElbowArrow,
@@ -65,6 +68,25 @@ export const isElementEffectivelyLocked = (
     }
   }
   return false;
+};
+
+export const isElementOrBoundTextLocked = (
+  element: ExcalidrawElement,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (isElementEffectivelyLocked(element, elementsMap)) {
+    return true;
+  }
+  const boundTextId = getBoundTextElementId(element);
+  if (!boundTextId) {
+    return false;
+  }
+  const boundText = elementsMap.get(boundTextId);
+  return Boolean(
+    boundText &&
+      !boundText.isDeleted &&
+      isElementEffectivelyLocked(boundText, elementsMap),
+  );
 };
 
 export const getLockedBoundContainerIds = (
