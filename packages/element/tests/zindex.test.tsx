@@ -1145,7 +1145,7 @@ describe("z-index manipulation", () => {
     ]);
   });
 
-  it("group-selected duplication should includes deleted elements that weren't selected on account of being deleted", () => {
+  it("group-selected duplication should skip deleted tombstones while preserving z-order (#82)", () => {
     populateElements([
       { id: "A", groupIds: ["g1"], isDeleted: true },
       { id: "B", groupIds: ["g1"], isSelected: true },
@@ -1154,11 +1154,11 @@ describe("z-index manipulation", () => {
     ]);
     expect(h.state.selectedGroupIds).toEqual({ g1: true });
     API.executeAction(actionDuplicateSelection);
+    expect(getCloneByOrigId("A", true)).toBeNull();
     expect(h.elements.map((element) => element.id)).toEqual([
       "A",
       "B",
       "C",
-      getCloneByOrigId("A").id,
       getCloneByOrigId("B").id,
       getCloneByOrigId("C").id,
       "D",
