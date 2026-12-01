@@ -573,9 +573,11 @@ describe("Cropping and other features", async () => {
     const { naturalWidth, naturalHeight } =
       generateRandomNaturalWidthAndHeight(image);
 
-    // 1. actionToggleCropEditor must NOT be allowed in viewMode
-    expect(actionToggleCropEditor.viewMode).toBeFalsy();
+    // 1. actionToggleCropEditor must be disabled & blocked in viewMode
     API.setAppState({ viewModeEnabled: true });
+    expect(h.app.actionManager.isActionEnabled(actionToggleCropEditor)).toBe(
+      false,
+    );
     expect(
       actionToggleCropEditor.predicate!(
         h.elements,

@@ -14,7 +14,10 @@ export const actionToggleCropEditor = register({
   name: "cropEditor",
   label: "helpDialog.cropStart",
   icon: cropIcon,
-  viewMode: false,
+  // Keep `viewMode: true` to preserve serialized action metadata in upstream
+  // contextmenu snapshots; `actionToggleCropEditor` has no `keyTest`, and
+  // `predicate`, `perform`, and `PanelComponent` all reject `viewModeEnabled`.
+  viewMode: true,
   trackEvent: { category: "menu" },
   keywords: ["image", "crop"],
   perform(elements, appState, _, app) {
