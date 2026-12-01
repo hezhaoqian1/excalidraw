@@ -1,7 +1,8 @@
 import React from "react";
 import { vi } from "vitest";
 
-import { KEYS, cloneJSON } from "@excalidraw/common";
+import { KEYS, arrayToMap, cloneJSON } from "@excalidraw/common";
+import { pointFrom, pointRotateRads } from "@excalidraw/math";
 
 import { Excalidraw, exportScene } from "@excalidraw/excalidraw";
 import {
@@ -20,8 +21,16 @@ import {
   unmountComponent,
 } from "@excalidraw/excalidraw/tests/test-utils";
 
+import type { Radians } from "@excalidraw/math";
 import type { NormalizedZoomValue } from "@excalidraw/excalidraw/types";
 
+import {
+  cropElement,
+  getFlipAdjustedCropPosition,
+  getUncroppedImageElement,
+  getUncroppedWidthAndHeight,
+  uncropElementSides,
+} from "../src/cropElement";
 import { duplicateElement } from "../src/duplicate";
 
 import type {
@@ -760,5 +769,552 @@ describe("Cropping and other features", async () => {
     API.setAppState({ selectedElementIds: { [unlockedBox.id]: true } });
     mouse.doubleClickOn(unlockedBox);
     expect(h.state.editingTextElement).toBeNull();
+  });
+
+  describe("zero-dimension guards and flipped-crop adjustCropPosition parity (#97)", () => {
+    const expectFiniteCropResult = (result: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      crop: ImageCrop | null;
+    }) => {
+      expect(Number.isFinite(result.x)).toBe(true);
+      expect(Number.isFinite(result.y)).toBe(true);
+      expect(Number.isFinite(result.width)).toBe(true);
+      expect(Number.isFinite(result.height)).toBe(true);
+      if (result.crop) {
+        expect(Number.isFinite(result.crop.x)).toBe(true);
+        expect(Number.isFinite(result.crop.y)).toBe(true);
+        expect(Number.isFinite(result.crop.width)).toBe(true);
+        expect(Number.isFinite(result.crop.height)).toBe(true);
+        expect(Number.isFinite(result.crop.naturalWidth)).toBe(true);
+        expect(Number.isFinite(result.crop.naturalHeight)).toBe(true);
+      }
+    };
+
+    it("cropElement never emits NaN or Infinity on zero/negative/non-finite dimensions or natural sizes", () => {
+      const degenerateImages = [
+        API.createElement({
+          type: "image",
+          id: "zero-w",
+          x: 20,
+          y: 30,
+          width: 0,
+          height: 100,
+        }),
+        API.createElement({
+          type: "image",
+          id: "zero-h",
+          x: 20,
+          y: 30,
+          width: 100,
+          height: 0,
+        }),
+        API.createElement({
+          type: "image",
+          id: "zero-both",
+          x: 20,
+          y: 30,
+          width: 0,
+          height: 0,
+        }),
+        API.createElement({
+          type: "image",
+          id: "neg-w",
+          x: 20,
+          y: 30,
+          width: -10,
+          height: 100,
+        }),
+      ];
+
+      for (const img of degenerateImages) {
+        const elementsMap = arrayToMap([img]);
+        for (const shouldMaintainAspectRatio of [false, true]) {
+          for (const handle of ["se", "e", "n", "nw"] as const) {
+            const res = cropElement(
+              img,
+              elementsMap,
+              handle,
+              400,
+              200,
+              60,
+              70,
+              { shouldMaintainAspectRatio },
+            );
+            expectFiniteCropResult(res);
+            expect(res).toEqual({
+              x: img.x,
+              y: img.y,
+              width: img.width,
+              height: img.height,
+              crop: img.crop,
+            });
+          }
+        }
+      }
+
+      const validImg = API.createElement({
+        type: "image",
+        id: "valid-img-bad-nat",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 80,
+      });
+      const validMap = arrayToMap([validImg]);
+      for (const [natW, natH, px, py] of [
+        [0, 200, 50, 50],
+        [400, 0, 50, 50],
+        [Number.NaN, 200, 50, 50],
+        [400, Number.POSITIVE_INFINITY, 50, 50],
+        [400, 200, Number.NaN, 50],
+        [400, 200, 50, Number.POSITIVE_INFINITY],
+      ] as const) {
+        for (const shouldMaintainAspectRatio of [false, true]) {
+          const res = cropElement(
+            validImg,
+            validMap,
+            "se",
+            natW,
+            natH,
+            px,
+            py,
+            { shouldMaintainAspectRatio },
+          );
+          expectFiniteCropResult(res);
+          expect(res).toEqual({
+            x: validImg.x,
+            y: validImg.y,
+            width: validImg.width,
+            height: validImg.height,
+            crop: validImg.crop,
+          });
+        }
+      }
+    });
+
+    it("uncropElementSides and getUncroppedImageElement stay finite on zero-dimension cropped images (including rotated)", () => {
+      const baseCrop: ImageCrop = {
+        x: 40,
+        y: 50,
+        width: 100,
+        height: 100,
+        naturalWidth: 200,
+        naturalHeight: 200,
+      };
+
+      const zeroDimCropped = [
+        {
+          ...API.createElement({
+            type: "image",
+            id: "uncrop-zero-w",
+            x: 50,
+            y: 40,
+            width: 0,
+            height: 100,
+            angle: (Math.PI / 4) as Radians,
+          }),
+          crop: baseCrop,
+        },
+        {
+          ...API.createElement({
+            type: "image",
+            id: "uncrop-zero-h",
+            x: 50,
+            y: 40,
+            width: 100,
+            height: 0,
+            angle: (Math.PI / 4) as Radians,
+          }),
+          crop: baseCrop,
+        },
+        {
+          ...API.createElement({
+            type: "image",
+            id: "uncrop-zero-both",
+            x: 50,
+            y: 40,
+            width: 0,
+            height: 0,
+            angle: (Math.PI / 6) as Radians,
+          }),
+          crop: baseCrop,
+        },
+      ];
+
+      for (const img of zeroDimCropped) {
+        const map = arrayToMap([img]);
+        expect(uncropElementSides(img, map, "se", false)).toBeNull();
+        expect(uncropElementSides(img, map, "nw", true)).toBeNull();
+
+        const uncropped = getUncroppedImageElement(img, map);
+        expect(uncropped.crop).toBeNull();
+        expect(Number.isFinite(uncropped.x)).toBe(true);
+        expect(Number.isFinite(uncropped.y)).toBe(true);
+        expect(Number.isFinite(uncropped.width)).toBe(true);
+        expect(Number.isFinite(uncropped.height)).toBe(true);
+      }
+
+      // Non-finite natural crop returns finite values for getFlipAdjustedCropPosition(..., true)
+      const nanCropImg: ExcalidrawImageElement = {
+        ...API.createElement({
+          type: "image",
+          id: "nan-crop-img",
+          x: 10,
+          y: 20,
+          width: 100,
+          height: 80,
+          scale: [-1, -1],
+        }),
+        crop: {
+          x: Number.NaN,
+          y: Number.POSITIVE_INFINITY,
+          width: 50,
+          height: 50,
+          naturalWidth: 200,
+          naturalHeight: 200,
+        },
+      };
+      const natPos = getFlipAdjustedCropPosition(nanCropImg, true);
+      expect(natPos).not.toBeNull();
+      expect(Number.isFinite(natPos!.x)).toBe(true);
+      expect(Number.isFinite(natPos!.y)).toBe(true);
+      const dispPos = getFlipAdjustedCropPosition(nanCropImg, false);
+      expect(dispPos).not.toBeNull();
+      expect(Number.isFinite(dispPos!.x)).toBe(true);
+      expect(Number.isFinite(dispPos!.y)).toBe(true);
+
+      // Degenerate crop dimensions (zero/negative/NaN crop.width, crop.height, naturalWidth, naturalHeight)
+      const degenerateCrops: readonly ImageCrop[] = [
+        {
+          x: 10,
+          y: 10,
+          width: 0,
+          height: 50,
+          naturalWidth: 200,
+          naturalHeight: 200,
+        },
+        {
+          x: 10,
+          y: 10,
+          width: 50,
+          height: -10,
+          naturalWidth: 200,
+          naturalHeight: 200,
+        },
+        {
+          x: 10,
+          y: 10,
+          width: 50,
+          height: 50,
+          naturalWidth: 0,
+          naturalHeight: 200,
+        },
+        {
+          x: 10,
+          y: 10,
+          width: 50,
+          height: 50,
+          naturalWidth: 200,
+          naturalHeight: Number.NaN,
+        },
+      ];
+      for (const badCrop of degenerateCrops) {
+        const img: ExcalidrawImageElement = {
+          ...API.createElement({
+            type: "image",
+            x: 20,
+            y: 30,
+            width: 100,
+            height: 80,
+          }),
+          crop: badCrop,
+        };
+        const map = arrayToMap([img]);
+        expect(uncropElementSides(img, map, "se", false)).toBeNull();
+        for (const shouldMaintainAspectRatio of [false, true]) {
+          const cropped = cropElement(img, map, "se", 200, 200, 70, 70, {
+            shouldMaintainAspectRatio,
+          });
+          expect(Number.isFinite(cropped.x)).toBe(true);
+          expect(Number.isFinite(cropped.y)).toBe(true);
+          expect(Number.isFinite(cropped.width)).toBe(true);
+          expect(Number.isFinite(cropped.height)).toBe(true);
+          expect(cropped.crop).toBe(badCrop);
+        }
+        const dims = getUncroppedWidthAndHeight(img);
+        expect(Number.isFinite(dims.width)).toBe(true);
+        expect(Number.isFinite(dims.height)).toBe(true);
+        const pos = getFlipAdjustedCropPosition(img, false);
+        expect(pos).not.toBeNull();
+        expect(Number.isFinite(pos!.x)).toBe(true);
+        expect(Number.isFinite(pos!.y)).toBe(true);
+        const uncropped = getUncroppedImageElement(img, map);
+        expect(Number.isFinite(uncropped.x)).toBe(true);
+        expect(Number.isFinite(uncropped.y)).toBe(true);
+        expect(Number.isFinite(uncropped.width)).toBe(true);
+        expect(Number.isFinite(uncropped.height)).toBe(true);
+      }
+
+      // Out-of-bounds crop.x / crop.y must never synthesize zero or negative dimensions
+      const oobCases: readonly {
+        scale: [1 | -1, 1 | -1];
+        handle: "e" | "s" | "se";
+        crop: ImageCrop;
+      }[] = [
+        {
+          scale: [1, 1],
+          handle: "e",
+          crop: {
+            x: 200,
+            y: 0,
+            width: 100,
+            height: 100,
+            naturalWidth: 200,
+            naturalHeight: 200,
+          },
+        },
+        {
+          scale: [1, 1],
+          handle: "e",
+          crop: {
+            x: 250,
+            y: 0,
+            width: 100,
+            height: 100,
+            naturalWidth: 200,
+            naturalHeight: 200,
+          },
+        },
+        {
+          scale: [-1, 1],
+          handle: "e",
+          crop: {
+            x: -250,
+            y: 0,
+            width: 100,
+            height: 100,
+            naturalWidth: 200,
+            naturalHeight: 200,
+          },
+        },
+        {
+          scale: [1, 1],
+          handle: "s",
+          crop: {
+            x: 0,
+            y: 250,
+            width: 100,
+            height: 100,
+            naturalWidth: 200,
+            naturalHeight: 200,
+          },
+        },
+        {
+          scale: [1, -1],
+          handle: "s",
+          crop: {
+            x: 0,
+            y: -250,
+            width: 100,
+            height: 100,
+            naturalWidth: 200,
+            naturalHeight: 200,
+          },
+        },
+      ];
+      for (const { scale, handle, crop } of oobCases) {
+        const img: ExcalidrawImageElement = {
+          ...API.createElement({
+            type: "image",
+            x: 40,
+            y: 40,
+            width: 100,
+            height: 100,
+            scale: [...scale],
+          }),
+          crop,
+        };
+        const map = arrayToMap([img]);
+        expect(uncropElementSides(img, map, handle, false)).toBeNull();
+        expect(uncropElementSides(img, map, "se", false)).toBeNull();
+
+        for (const shouldMaintainAspectRatio of [false, true]) {
+          const cropped = cropElement(img, map, "se", 200, 200, 90, 90, {
+            shouldMaintainAspectRatio,
+          });
+          expectFiniteCropResult(cropped);
+          expect(cropped.width).toBeGreaterThan(0);
+          expect(cropped.height).toBeGreaterThan(0);
+          if (cropped.crop) {
+            expect(cropped.crop.width).toBeGreaterThan(0);
+            expect(cropped.crop.height).toBeGreaterThan(0);
+          }
+        }
+      }
+
+      // Extreme scale underflow (width * scaleX -> 0) rejects cleanly without synthesizing crop.width === 0
+      const underflowImg: ExcalidrawImageElement = {
+        ...API.createElement({
+          type: "image",
+          x: 0,
+          y: 0,
+          width: 1e160,
+          height: 100,
+        }),
+        crop: {
+          x: 0,
+          y: 0,
+          width: 1e-150,
+          height: 100,
+          naturalWidth: 2e-150,
+          naturalHeight: 200,
+        },
+      };
+      const underflowMap = arrayToMap([underflowImg]);
+      const underflowCropped = cropElement(
+        underflowImg,
+        underflowMap,
+        "se",
+        2e-150,
+        200,
+        1e-20,
+        50,
+      );
+      expectFiniteCropResult(underflowCropped);
+      expect(underflowCropped.width).toBeGreaterThan(0);
+      expect(underflowCropped.height).toBeGreaterThan(0);
+      if (underflowCropped.crop) {
+        expect(underflowCropped.crop.width).toBeGreaterThan(0);
+        expect(underflowCropped.crop.height).toBeGreaterThan(0);
+      }
+
+      // Non-finite element x/y/width/height fallback in getUncroppedImageElement
+      const nonFinitePosImg: ExcalidrawImageElement = {
+        ...API.createElement({
+          type: "image",
+          x: Number.NaN,
+          y: Number.POSITIVE_INFINITY,
+          width: 100,
+          height: 80,
+        }),
+        crop: baseCrop,
+      };
+      const uncroppedNonFinite = getUncroppedImageElement(
+        nonFinitePosImg,
+        arrayToMap([nonFinitePosImg]),
+      );
+      expect(Number.isFinite(uncroppedNonFinite.x)).toBe(true);
+      expect(Number.isFinite(uncroppedNonFinite.y)).toBe(true);
+      expect(Number.isFinite(uncroppedNonFinite.width)).toBe(true);
+      expect(Number.isFinite(uncroppedNonFinite.height)).toBe(true);
+    });
+
+    it("getUncroppedImageElement matches getFlipAdjustedCropPosition on flipped cropped images with signed negative offsets and positive controls", () => {
+      const scales: readonly [1 | -1, 1 | -1][] = [
+        [1, 1],
+        [-1, 1],
+        [1, -1],
+        [-1, -1],
+      ];
+      const angles: readonly Radians[] = [
+        0 as Radians,
+        (Math.PI / 6) as Radians,
+      ];
+      const cropCases: readonly ImageCrop[] = [
+        // Signed negative offsets (e.g. out-of-bounds or -1e-9 float drift)
+        {
+          x: -20,
+          y: -15,
+          width: 200,
+          height: 100,
+          naturalWidth: 400,
+          naturalHeight: 200,
+        },
+        {
+          x: -1e-9,
+          y: -1e-9,
+          width: 200,
+          height: 100,
+          naturalWidth: 400,
+          naturalHeight: 200,
+        },
+        // Positive control: standard positive interior crop
+        {
+          x: 60,
+          y: 30,
+          width: 200,
+          height: 100,
+          naturalWidth: 400,
+          naturalHeight: 200,
+        },
+      ];
+
+      for (const scale of scales) {
+        for (const angle of angles) {
+          for (const crop of cropCases) {
+            const img: ExcalidrawImageElement = {
+              ...API.createElement({
+                type: "image",
+                x: 120,
+                y: 80,
+                width: 100,
+                height: 50,
+                scale: [...scale],
+                angle,
+              }),
+              crop,
+            };
+            const map = arrayToMap([img]);
+            const flipAdjusted = getFlipAdjustedCropPosition(img)!;
+            const uncropped = getUncroppedImageElement(img, map);
+
+            expect(uncropped.width).toBeCloseTo(200, 8);
+            expect(uncropped.height).toBeCloseTo(100, 8);
+
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            const imgCenter = pointFrom(
+              img.x + img.width / 2,
+              img.y + img.height / 2,
+            );
+            const imgRotatedTopLeft = pointRotateRads(
+              pointFrom(img.x, img.y),
+              imgCenter,
+              angle,
+            );
+            const expectedRotatedTopLeft = [
+              imgRotatedTopLeft[0] -
+                flipAdjusted.x * cos -
+                flipAdjusted.y * -sin,
+              imgRotatedTopLeft[1] -
+                flipAdjusted.x * sin -
+                flipAdjusted.y * cos,
+            ];
+
+            const uncroppedCenter = pointFrom(
+              uncropped.x + uncropped.width / 2,
+              uncropped.y + uncropped.height / 2,
+            );
+            const actualRotatedTopLeft = pointRotateRads(
+              pointFrom(uncropped.x, uncropped.y),
+              uncroppedCenter,
+              angle,
+            );
+
+            expect(actualRotatedTopLeft[0]).toBeCloseTo(
+              expectedRotatedTopLeft[0],
+              8,
+            );
+            expect(actualRotatedTopLeft[1]).toBeCloseTo(
+              expectedRotatedTopLeft[1],
+              8,
+            );
+          }
+        }
+      }
+    });
   });
 });
