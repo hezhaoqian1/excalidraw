@@ -1,10 +1,80 @@
 # Lab Operational Memory (`MEMORY.md`)
 
-> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-11-29 03:33 +08:00`
+> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 17:52 +08:00`
 
 ---
 
-## 1. Active Execution Protocol (Updated `2026-11-29`)
+## 会话交接（2026-12-01）
+
+### 1. 做完了什么（当前 `HEAD = f401ae5`，工作区完全干净）
+- **大画布拖拽与渲染性能（`#20`–`#38`, `#47`；`6990581`..`53f108a`）**：完成直通 Canvas 绕过 React（含 `snapLines` / `frameToHighlight` / Frame 缩放与带子元素 Frame 拖拽）、多块 z-order 精确背景板缓存、零分配逆序命中探测、隐式最大线段树 + SoA 吸附与 Float64 基数排序、增量视口可见性缓存、2-pass 批量移动/旋转/对齐/分布/微调/翻转。`:16573` 2,000 元素基准实测 `0` 掉帧、`0` LongTasks、`.excalidraw` 导出逐字节 SHA-256 锁定为 `6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc`。
+- **协同、Undo/Redo 与全链路正确性（Waves 1–7 `#39`–`#87` + `#88`–`#90`）**：
+  - 全量单测（`ce101ff` 后）：**`164/164` 测试文件、`3,037/3,037` 活跃用例全绿**，`0` `.snap` 改动；Waves 3–7 连续 **29/29 提交** 经只读回顾审计均 `CLEAN`（零渲染管线改动）。
+  - 协同与状态机关键提交：`aaf10af`/`09fd78e`/`f6e438c`/`0a7118f`/`0c38ae0`/`6117e6e`（`reconcile.ts` 活跃手势保护、不可变确定性重排、去伪造版本回滚、零分配同步指纹）。
+  - 最近一批已合提交（`#82`–`#90`）：
+    - `#82`/`#82b`（`90acc0c` / `ce101ff`）：`selection.ts`/`duplicate.ts` 跳过删除墓碑、保留框内箭头标签，对齐 `zindex.test.tsx`。
+    - `#83`（`54c2d00`）：`actionDeselect.ts` / `App.tsx` 手势中途 `Escape` 保护与统一退组。
+    - `#84`（`8b3d360`）：`Stats/*` 2-pass `moveElementsWithBindings`、防弯头箭头崩溃、锁定元素拦截、裁剪拖拽与 `FontSize` 绑定箭头同步。
+    - `#85a`/`#85b`/`#85c`（`ee8ec4d` / `5b8a40f` / `fef895c`）：修复 `actionToggleLinearEditor` `invariant` 崩溃与 `selectedLinearElement` 传递；裁剪/Frame 改名/文本锁定与只读保护（保 `contextmenu.test.tsx.snap` 0 改动）。
+    - `#86`（`abea064`）：`actionUngroup` 改为纯不可变 Frame 重算，堵上锁定 Frame 包裹/解包/移除绕过。
+    - `#87`（`d099735`）：`textWysiwyg.tsx`/`App.text.ts` 容器自动回缩钳位到原始高度（防 `200px->35px` 塌缩）、锁定保护、小容器扩高同步绑定箭头、绑定文本继承 `container.frameId`。
+    - `#88`（`ddbdebe`）：中文/CJK IME 组字态保护（`textWysiwyg.tsx` + Frame 改名 `<input>` + 全局 `App.onKeyDown` 拦截 `Esc`/`Enter`/`Tab`/`Ctrl+S`(含 Windows `key:"Process", code:"KeyS"`)、Alt-Tab 失焦复位防锁死、延迟 `.value` 归一化与 `followsScene` 防覆写），已在 `:16573` 实机通过。
+    - `#89`（`c0c783a`）：`linearElementEditor.ts` 折线拖回起点闭环改为先吸附再按 `isValidPolygon` 置 `polygon: true`，消除 3 点退化 4 点、缩放多插第 5 点、`point[0]` 锚点偏移与绑定自环箭头误吸附。
+    - `#90`（`7e8caa7`）：`Hyperlink.tsx` / `ElementLinkDialog.tsx` / `actionLink.tsx` / `actionElementLink.ts` / `types.ts` 修复编辑态点垃圾桶复活链接、补全 `app.scheduleCapture()` Undo/Redo、Embeddable 视频改尺寸调 `updateBoundElements`、锁定/只读保护与 `app.ownerWindow`。
+
+### 2. 手上没做完的 & 遗留状态
+- **工作区与后台任务**：`git status` 100% 干净（0 未提交代码）；所有旧子代理均为 `idle`（0 运行中）；旧 15 分钟心跳已停，新会话如需可自建。
+- **远端推送阻塞（需用户操作）**：`025ad5b` 及以前已推 `github/ai-lab/excalidraw-pro`；本地 `ef8f96d..HEAD`（约 155 个提交）因本地 GitHub CLI 凭证过期未推，等用户执行 `gh auth refresh -h github.com` 后再 `git push github ai-lab/excalidraw-pro`（绝不推 `origin`、绝不动 `master`）。
+- **已剖析完成、待用户拍板二选一的下一步（尚未动代码）**：
+  - **方向 1 — Frame 拖拽性能非渲染小刀**（已跑完 `HEAD` V8 CPU Profile `scratch/frame_drag_frame_drag_after_88.json`：20 子元素 Frame 无插桩已 `0` 掉帧，JS 仅 `3.6–4.4ms/步`，Chromium Skia `programMs` 占 4–5 倍；`react_ui` 已见底，拖拽中途 0 React 渲染）：
+    - **小刀 A（推荐优先，1 文件）**：`packages/element/src/bounds.ts` 给 `ElementBounds.getBounds` 加平移不变 `localBounds` 缓存（FD1 第一 JS 函数，`10.7%`，大子元素 Frame 收益随子元素数线性放大）。
+    - **小刀 B（1 文件）**：`packages/excalidraw/snapping.ts` 用 1 趟稠密计数排序替掉 `buildDirectSoAGapIndexForAxis` 的 8 趟基数排序（FD2 第一 JS 文件，`16.3%`，削起步尖峰）。
+    - **渲染管线红线**：`staticScene.ts`（合并 Frame 子元素 `roundRect/clip`）和 `interactiveScene.ts`（每帧 2,000 次空数组分配）**必须先经用户明确同意才能改**。
+  - **方向 2 — Wave 8 剩余 `[P0]`/`[P1]` 缺陷队列**（均不碰渲染管线）：
+    - **`#91a` `[P0]` 锁定元素右键破坏性操作绕过**（已读完代码，未改）：`actionDeleteSelected.tsx`、`actionClipboard.tsx`（`actionCut`）、`actionFlip.ts`、`actionZindex.tsx`、`App.tsx:12806-12865`（右键选中锁定元素后仍能删/剪/翻/改图层）。**注意**：这 8 个 action 在 `contextmenu.test.tsx.snap` 里都没有 `predicate` 键，绝不能给它们加 `predicate`，要守住 `perform` 与 `getContextMenuItems`！
+    - **`#91b` `[P0]` 锁定元素样式/面板绕过**：`actionStyles.ts`（`actionPasteStyles`）、`actionBoundText.tsx`、`actionProperties.tsx`、`actionGroup.tsx`、`actionAlign.tsx`、`actionDistribute.tsx`、`showSelectedShapeActions.ts`。
+    - **`#92` `[P1]` 导出裁切缺陷**：`packages/excalidraw/scene/export.ts:709-711,1361`（未裁切的框内箭头/标签及 `frames.clip: false` 导出 bbox 被 `getRootElements` 截断；PNG `embedScene` 未过滤删除墓碑）。
+    - **`#93` `[P1]` 绑定箭头脱节**：`packages/excalidraw/components/App.tsx:5303-5316`（粘贴/素材库）与 `packages/element/src/listMarker.ts:207-232` 调完 `redrawTextBoundingBox` 撑大容器后漏调 `updateBoundElements`。
+
+### 3. 踩过的坑（新会话铁律）
+1. **快照禁区**：`contextmenu.test.tsx.snap` 会序列化 action 对象的所有键，增删 `predicate`/`viewMode` 元数据必炸快照（参考 `#85c` `fef895c`）；严禁修改任何原生 `.snap` 文件。
+2. **内存与并发红线**：同一时刻严格只跑 **1 个重进程**（`tsc` / Vitest / build / Chromium 绝不重叠）；Vitest 必带 `--minWorkers=1 --maxWorkers=1`（全量最多 `--maxWorkers=2`）；`:16573` Vite 用完必在 `finally` 里 `taskkill /PID ... /T /F` 并验 `PORT_16573_OPEN=False`。
+3. **开发流程红线**：一小刀一提交（不攒大改动），严格 TDD RED → GREEN；每次提交前过 Prettier → ESLint `--max-warnings=0` → `tsc --noEmit` → 定向 Vitest → 只读红队子代理 `APPROVE`；合完立刻更新并提交 `HOURLY_BRIEF.md`；UI 按钮冻结；渲染管线改前必须先通知用户；子代理按角色长期复用（见 `AGENTS.md`）。
+4. **Windows & 代码细节坑**：
+   - PowerShell 5.1 禁 `&&`，串联用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE };`，二进制用 `.\node_modules\.bin\<tool>.cmd`。
+   - 新 DOM API 必须用 `app.ownerDocument` / `app.ownerWindow`；类型覆写用 `Merge<Base, Overrides>`；禁 `any` / `@ts-ignore` / `eslint-disable` / 2 参数 `expect()` / `.skip`。
+   - Windows 中文 IME 按 `Ctrl+S` 会发 `key: "Process", code: "KeyS", keyCode: 229`，快捷键拦截需同时判 `event.code === CODES.S`。
+   - `isTextBindableContainer(el, false)` 本身已排除 `locked: true`；`App.tsx` 关 `viewModeEnabled` 会清选区；`API.setSelectedElements` 不维护 `selectedLinearElement`（用 `h.app.selection.select`）；`API.createElement` 不透传 `link`（用 `{ ...API.createElement(...), link }`）。
+   - `:16573` Vite 必须以 `-WorkingDirectory "D:\oss-labs\excalidraw\excalidraw-app"` 启动；Playwright 必须传 `executablePath: "C:\\Users\\hezha\\AppData\\Local\\ms-playwright\\chromium-1248\\chrome-win64\\chrome.exe"`。
+
+### 4. 怎么跑测试与 `:16573` 基准（直接复制运行）
+- **静态门禁 + 定向单测**（把 `<files>` 和 `<tests>` 换成改动项）：
+  ```powershell
+  .\node_modules\.bin\prettier.cmd --write <files>; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\node_modules\.bin\eslint.cmd --max-warnings=0 <files>; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\node_modules\.bin\tsc.cmd --noEmit; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\node_modules\.bin\vitest.cmd run --minWorkers=1 --maxWorkers=1 <tests>
+  ```
+- **全量单测**（单跑，不与 Chromium 并行）：
+  ```powershell
+  .\node_modules\.bin\vitest.cmd run --minWorkers=1 --maxWorkers=2
+  ```
+- **`:16573` 导出逐字节 SHA-256 + 实机点击 + Frame 拖拽 V8 CPU Profile**（脚本均在旧会话 scratch 目录 `C:\Users\hezha\.gemini\antigravity-cli\brain\9079c920-2e04-49fe-9d82-55f8f770f9cb\scratch\`）：
+  ```powershell
+  $scratch = "C:\Users\hezha\.gemini\antigravity-cli\brain\9079c920-2e04-49fe-9d82-55f8f770f9cb\scratch"
+  $vite = Start-Process -FilePath "D:\oss-labs\excalidraw\node_modules\.bin\vite.cmd" -ArgumentList "--host","127.0.0.1","--port","16573","--strictPort" -WorkingDirectory "D:\oss-labs\excalidraw\excalidraw-app" -PassThru -WindowStyle Hidden
+  try {
+    for ($i = 0; $i -lt 60; $i++) { try { if ((Invoke-WebRequest "http://127.0.0.1:16573" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { break } } catch {}; Start-Sleep -Milliseconds 500 }
+    node (Join-Path $scratch "verify_16573_large_canvas_drag.mjs") "http://127.0.0.1:16573" $scratch "tag_name"
+    node (Join-Path $scratch "profile_16573_frame_drag.mjs") "http://127.0.0.1:16573" "frame_drag_tag"
+  } finally {
+    if ($vite -and -not $vite.HasExited) { cmd /c "taskkill /PID $($vite.Id) /T /F" | Out-Null }
+    Start-Sleep -Milliseconds 500
+    Write-Host ("PORT_16573_OPEN=" + (Test-NetConnection -ComputerName 127.0.0.1 -Port 16573 -WarningAction SilentlyContinue).TcpTestSucceeded)
+  }
+  ```
+  验收基线：`exportHash === "6c1d7f13f2e5e23bbe73ed8e0db17dca681276a261d4828921d004d9573a09dc"`、`exportedElementCount === 2000`、`0` Console/Page/HTTP 错误、`0` LongTasks、截图目视检查、`PORT_16573_OPEN=False`。
+
+---
+
+## 1. Historical Protocol Archive (`2026-11-29`)
 
 - **Long-Lived Subagent Policy (`AGENTS.md`, `2026-11-29`)**:
   - **One long-lived conversation per role** — reuse via `send_message`, **NEVER rotate on a timer or to "refresh state"**.

@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 17:33 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 8 `#89`–`#90` `[P0]` LANDED · awaiting user pick on Frame-drag perf shot)**
+> Updated: `2026-12-01 17:52 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Session Handoff written to `MEMORY.md` — Wave 7 `#82`–`#87` 8/8 CLEAN + `#88` CJK IME + Wave 8 `#89`–`#90` `[P0]` LANDED, 0 running subagents, heartbeat stopped)**
 
 ---
 
@@ -158,7 +158,8 @@
 | `c52ed3f` | Recorded `#89` (`c0c783a`) linear loop-close polygon fix in `HOURLY_BRIEF.md` | Local |
 | `7e8caa7` (`#90` **`[P0]` Hyperlink & ElementLinkDialog — Trash Link Resurrection, Undo Capture, Embeddable Bound Arrows, Locked/ViewMode Guards & `ownerWindow` — `Hyperlink.tsx`, `ElementLinkDialog.tsx`, `actionLink.tsx`, `actionElementLink.ts`, `types.ts`**) | Scoped `Hyperlink.tsx` `useLayoutEffect` cleanup to `[isEditing, element.id, scene]` with `submittedRef`/`inputValRef`/`handleSubmitRef`, syncing live `element.link` on every edit re-entry (closing `c1bb5ec7` Round 1 Blocker #1 post-Undo `Ctrl+K` resurrection) and setting `submittedRef.current = true` in both `handleRemove` (eliminating Trash-button resurrection) and `"Link to object"` handoff (closing Blocker #2 aborted-draft persistence on dialog cancel); exposed `App.scheduleCapture` on `AppClassProperties` and called `app.scheduleCapture()` on every link mutation in `Hyperlink.tsx` & `ElementLinkDialog.tsx` (changing popup/dialog open actions to `CaptureUpdateAction.EVENTUALLY`); called `updateBoundElements` when embeddable video URLs resize; guarded `actionLink`, `actionLinkToElement`, `Hyperlink`, and `ElementLinkDialog` against `locked` & `viewModeEnabled` (keeping read-only links clickable & fixing `actionLink.PanelComponent` to inspect `selectedElements[0]`); normalized manual URLs, stopped Enter double-confirm, guarded CJK IME composition, and switched `ElementLinkDialog` to `app.ownerWindow`; added 5 TDD suites in `hyperlink.test.tsx` (`5/5`, 0 `act()` warnings) | Local (all RED -> GREEN confirmed incl. Blockers #1–#2 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`183/183` PASS** incl. `hyperlink.test.tsx` `5/5`, `embeddable.test.tsx` `1/1`, `contextmenu.test.tsx` `17/17`, `selection.test.tsx` `75/75`, `history.test.tsx` `70/70`, `elementLocking.test.tsx` `15/15`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (155 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Session Handoff (`2026-12-01`)**: Full clean handoff recorded at the top of `MEMORY.md` (`## 会话交接（2026-12-01）`). Working tree is 100% clean, all subagents are idle, `:16573` is closed (`PORT_16573_OPEN=False`), and the 15-minute daemon heartbeat (`task-10912`) has been cancelled for clean session rotation.
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (156 commits incl. this handoff commit) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
