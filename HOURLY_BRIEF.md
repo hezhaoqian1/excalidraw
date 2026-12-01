@@ -1,6 +1,6 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 23:36 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Full Monorepo `165/165` / `3,105/3,105` PASS · 7/7 session commits audited CLEAN -> 36/36 consecutive CLEAN · advancing to Wave 9 `#94`)**
+> Updated: `2026-12-02 00:08 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 9 `#94` `a5c27f2` LANDED & red-team APPROVED -> advancing to Wave 9 `#95`)**
 
 ---
 
@@ -275,8 +275,8 @@
   | `:16573` Standard 2,000-El `.excalidraw` Export SHA-256 | `6c1d7f13...` (`0` err, `0` LT) | `6c1d7f13...` (`0` err, `0` LT) | **`6c1d7f13...`** (`0` err, `0` LT) | **100% byte-for-byte identical**, `PORT_16573_OPEN=False` |
 - **Full Monorepo Regression Sweep (`3978057`, `--minWorkers=1 --maxWorkers=2`)**: **`165/165` test files PASS, `3,105/3,105` active tests PASS** (`47` upstream skipped, `1` todo, **`0` failures**, **`0` `.snap` diffs**, `+68` active tests since `ce101ff`); Read-Only Retrospective Audit (`5433775c`) verified **7/7 session commits CLEAN** (**36/36 consecutive commits CLEAN**, `0` render-pipeline touches).
 - **Wave 9 Ranked `[P0]`/`[P1]` Bug Queue (`5433775c`, zero render-pipeline touches, `0` `.snap` diffs)**:
-  1. **`#94` `[P0]` (IN PROGRESS)**: `actionFrame.ts` (`actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`/`unwrapFrame`/`actionWrapSelectionInFrame`, `canWrapElementsInFrame`, `getElementsFramedWithSelection`, `actionSelectAllElementsInFrame`) + `App.tsx:onMagicframeToolSelect` locked-child / locked-bound-text / `viewModeEnabled` hardening.
-  2. **`#95` `[P0]` (`#91c`)**: Remaining `viewModeEnabled` & locked-element bypasses (`actionCanvas.tsx`, `actionElementLock.ts`, `actionClipboard.tsx` + `App.clipboard.ts` paste & paste-split toast, `actionHistory.tsx`, `actionCropEditor.tsx`, `actionLinearEditor.tsx`, `actionLink.tsx`).
+  1. **`#94` `[P0]` (`a5c27f2`, LANDED & Red-Team Round 2 `APPROVE`)**: Hardened `actionFrame.ts` (`hasLockedFrameChild`, `actionSelectAllElementsInFrame`, `actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`, `unwrapFrame`, `wrapInFrame`, `canWrapElementsInFrame`, `getElementsFramedWithSelection` preserving `wrap.test.tsx:637`) and `App.tsx` (MagicFrame `"Convert to code"` canvas button `!viewModeEnabled && !locked`, `onMagicFrameGenerate`, `onMagicframeToolSelect` viewMode/lock/boundText sync). Verified 5 suites **164/164 active PASS**, `tsc` 0, ESLint 0, 0 `.snap` diffs.
+  2. **`#95` `[P0]` (`#91c`, IN PROGRESS)**: Remaining `viewModeEnabled` & locked-element bypasses (`actionCanvas.tsx`, `actionElementLock.ts`, `actionClipboard.tsx` + `App.clipboard.ts` paste & paste-split toast, `actionHistory.tsx`, `actionCropEditor.tsx`, `actionLinearEditor.tsx`, `actionLink.tsx`).
   3. **`#96` `[P1]`**: `data/index.ts` UI PNG `exportCanvas` & `resaveAsImageWithScene` invisible-element / `embedScene` parity with `#92`.
   4. **`#97` `[P1]`**: `packages/element/src/cropElement.ts` zero-dimension `NaN`/`Infinity` guard & flipped-crop `adjustCropPosition` parity.
   - *(Render-Pipeline Perf-3 `staticScene.ts` + `interactiveScene.ts` remains strictly gated on explicit user approval.)*
