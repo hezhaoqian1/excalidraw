@@ -11,6 +11,7 @@ import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import type { Scene } from "@excalidraw/element";
 
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 
@@ -70,13 +71,16 @@ const ElementLinkDialog = ({
   ]);
 
   const handleConfirm = useCallback(() => {
-    if (appState.viewModeEnabled) {
+    if (appState.viewModeEnabled || app.state.viewModeEnabled) {
       onClose?.();
       return;
     }
     const latestElementsMap = scene.getNonDeletedElementsMap();
     const elementToLink = latestElementsMap.get(sourceElementId);
-    if (!elementToLink || elementToLink.locked) {
+    if (
+      !elementToLink ||
+      isElementEffectivelyLocked(elementToLink, latestElementsMap)
+    ) {
       onClose?.();
       return;
     }

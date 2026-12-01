@@ -41,6 +41,7 @@ import type {
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
+import { isElementEffectivelyLocked } from "../../actions/actionDeleteSelected";
 import { trackEvent } from "../../analytics";
 import {
   TOOLTIP_VISIBLE_CLASS,
@@ -148,14 +149,22 @@ export const Hyperlink = ({
   inputValRef.current = inputVal;
   const inputRef = useRef<HTMLInputElement>(null);
   const submittedRef = useRef(false);
-  const isEditing = appState.showHyperlinkPopup === "editor" && !element.locked;
+  const isEffectivelyLocked = isElementEffectivelyLocked(element, elementsMap);
+  const isEditing =
+    appState.showHyperlinkPopup === "editor" && !isEffectivelyLocked;
 
   const handleSubmit = useCallback(() => {
     if (submittedRef.current) {
       return;
     }
-    const latestElement = scene.getNonDeletedElement(element.id);
-    if (!latestElement || latestElement.locked || appState.viewModeEnabled) {
+    const latestElementsMap = scene.getNonDeletedElementsMap();
+    const latestElement = latestElementsMap.get(element.id);
+    if (
+      !latestElement ||
+      isElementEffectivelyLocked(latestElement, latestElementsMap) ||
+      appState.viewModeEnabled ||
+      app.state.viewModeEnabled
+    ) {
       return;
     }
     submittedRef.current = true;
@@ -329,8 +338,14 @@ export const Hyperlink = ({
 
   const handleRemove = useCallback(() => {
     submittedRef.current = true;
-    const latestElement = scene.getNonDeletedElement(element.id);
-    if (!latestElement || latestElement.locked || appState.viewModeEnabled) {
+    const latestElementsMap = scene.getNonDeletedElementsMap();
+    const latestElement = latestElementsMap.get(element.id);
+    if (
+      !latestElement ||
+      isElementEffectivelyLocked(latestElement, latestElementsMap) ||
+      appState.viewModeEnabled ||
+      app.state.viewModeEnabled
+    ) {
       setAppState({ showHyperlinkPopup: false });
       return;
     }
@@ -343,10 +358,17 @@ export const Hyperlink = ({
   }, [setAppState, element.id, scene, app, appState.viewModeEnabled]);
 
   const onEdit = () => {
-    if (element.locked || appState.viewModeEnabled) {
+    const latestElementsMap = scene.getNonDeletedElementsMap();
+    const latestElement = latestElementsMap.get(element.id);
+    if (
+      !latestElement ||
+      isElementEffectivelyLocked(latestElement, latestElementsMap) ||
+      appState.viewModeEnabled ||
+      app.state.viewModeEnabled
+    ) {
       return;
     }
-    setInputVal(element.link || "");
+    setInputVal(latestElement.link || "");
     trackEvent("hyperlink", "edit", "popup-ui");
     setAppState({ showHyperlinkPopup: "editor" });
   };
@@ -434,7 +456,7 @@ export const Hyperlink = ({
           {t("labels.link.empty")}
         </div>
       )}
-      {!element.locked && (
+      {!isEffectivelyLocked && (
         <div className="excalidraw-hyperlinkContainer__buttons">
           {!isEditing && (
             <IconButton
@@ -453,7 +475,14 @@ export const Hyperlink = ({
             aria-label={t("labels.linkToElement")}
             label={t("labels.linkToElement")}
             onClick={() => {
-              if (element.locked || appState.viewModeEnabled) {
+              const latestElementsMap = scene.getNonDeletedElementsMap();
+              const latestElement = latestElementsMap.get(element.id);
+              if (
+                !latestElement ||
+                isElementEffectivelyLocked(latestElement, latestElementsMap) ||
+                appState.viewModeEnabled ||
+                app.state.viewModeEnabled
+              ) {
                 return;
               }
               submittedRef.current = true;

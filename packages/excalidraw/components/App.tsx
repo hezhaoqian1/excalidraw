@@ -5077,7 +5077,10 @@ class App extends React.Component<AppProps, AppState> {
         this.updateLanguage();
       }
 
-      if (isEraserActive(prevState) && !isEraserActive(this.state)) {
+      if (
+        (isEraserActive(prevState) && !isEraserActive(this.state)) ||
+        (!prevState.viewModeEnabled && this.state.viewModeEnabled)
+      ) {
         this.eraserTrail.endPath();
         if (this.elementsPendingErasure.size > 0) {
           this.restoreReadyToEraseElements();
@@ -5176,15 +5179,13 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (this.state.croppingElementId) {
-        const sceneElement = this.scene.getElement(
-          this.state.croppingElementId,
-        );
+        const elementsMap = this.scene.getNonDeletedElementsMap();
+        const sceneElement = elementsMap.get(this.state.croppingElementId);
         if (
           this.state.viewModeEnabled ||
           !sceneElement ||
-          sceneElement.isDeleted ||
           !isImageElement(sceneElement) ||
-          sceneElement.locked
+          isElementEffectivelyLocked(sceneElement, elementsMap)
         ) {
           this.setState({ croppingElementId: null, isCropping: false });
         }
@@ -6813,11 +6814,13 @@ class App extends React.Component<AppProps, AppState> {
         const selectedElements = this.scene.getSelectedElements(this.state);
         if (selectedElements.length === 1) {
           const selectedElement = selectedElements[0];
+          const elementsMap = this.scene.getNonDeletedElementsMap();
           if (event[KEYS.CTRL_OR_CMD] || isLineElement(selectedElement)) {
             if (
               !this.state.viewModeEnabled &&
               isLinearElement(selectedElement) &&
-              !selectedElement.locked
+              !isElbowArrow(selectedElement) &&
+              !isElementOrBoundTextLocked(selectedElement, elementsMap)
             ) {
               if (
                 !this.state.selectedLinearElement?.isEditing ||
@@ -6825,27 +6828,17 @@ class App extends React.Component<AppProps, AppState> {
                   selectedElement.id
               ) {
                 this.store.scheduleCapture();
-                if (!isElbowArrow(selectedElement)) {
-                  this.actionManager.executeAction(actionToggleLinearEditor);
-                }
+                this.actionManager.executeAction(actionToggleLinearEditor);
               }
             }
           } else if (
             !this.state.viewModeEnabled &&
-            !selectedElement.locked &&
+            !isElementOrBoundTextLocked(selectedElement, elementsMap) &&
             (isTextElement(selectedElement) ||
               isValidTextContainer(selectedElement))
           ) {
-            const elementsMap = this.scene.getNonDeletedElementsMap();
             let container;
             if (!isTextElement(selectedElement)) {
-              const boundText = getBoundTextElement(
-                selectedElement,
-                elementsMap,
-              );
-              if (boundText?.locked) {
-                return;
-              }
               container = selectedElement as ExcalidrawTextContainer;
             }
             const midPoint = getContainerCenter(selectedElement, elementsMap);
@@ -6860,7 +6853,7 @@ class App extends React.Component<AppProps, AppState> {
             return;
           } else if (
             !this.state.viewModeEnabled &&
-            !selectedElement.locked &&
+            !isElementEffectivelyLocked(selectedElement, elementsMap) &&
             isFrameLikeElement(selectedElement)
           ) {
             this.setState({
@@ -7646,7 +7639,11 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   private startImageCropping = (image: ExcalidrawImageElement) => {
-    if (this.state.viewModeEnabled || image.locked || image.isDeleted) {
+    if (
+      this.state.viewModeEnabled ||
+      image.isDeleted ||
+      isElementEffectivelyLocked(image, this.scene.getNonDeletedElementsMap())
+    ) {
       return;
     }
     this.store.scheduleCapture();
@@ -7744,7 +7741,13 @@ class App extends React.Component<AppProps, AppState> {
       const selectedLinearElement: ExcalidrawLinearElement =
         selectedElements[0];
 
-      if (this.state.viewModeEnabled || selectedLinearElement.locked) {
+      if (
+        this.state.viewModeEnabled ||
+        isElementOrBoundTextLocked(
+          selectedLinearElement,
+          this.scene.getNonDeletedElementsMap(),
+        )
+      ) {
         return;
       }
 
@@ -7831,7 +7834,13 @@ class App extends React.Component<AppProps, AppState> {
     }
 
     if (selectedElements.length === 1 && isImageElement(selectedElements[0])) {
-      if (this.state.viewModeEnabled || selectedElements[0].locked) {
+      if (
+        this.state.viewModeEnabled ||
+        isElementEffectivelyLocked(
+          selectedElements[0],
+          this.scene.getNonDeletedElementsMap(),
+        )
+      ) {
         return;
       }
       if (
@@ -7891,10 +7900,11 @@ class App extends React.Component<AppProps, AppState> {
       // shouldn't edit/create text when inside line editor (often false positive)
 
       if (!this.state.selectedLinearElement?.isEditing) {
+        const elementsMap = this.scene.getNonDeletedElementsMap();
         if (
           selectedElements.length === 1 &&
           isTextElement(selectedElements[0]) &&
-          selectedElements[0].locked
+          isElementEffectivelyLocked(selectedElements[0], elementsMap)
         ) {
           return;
         }
@@ -7911,12 +7921,7 @@ class App extends React.Component<AppProps, AppState> {
             : this.text.getTextBindableContainerAtPosition(sceneX, sceneY));
 
         if (container) {
-          if (
-            getBoundTextElement(
-              container,
-              this.scene.getNonDeletedElementsMap(),
-            )?.locked
-          ) {
+          if (isElementOrBoundTextLocked(container, elementsMap)) {
             return;
           }
           if (
@@ -8961,6 +8966,14 @@ class App extends React.Component<AppProps, AppState> {
     event: PointerEvent,
     scenePointer: { x: number; y: number },
   ) => {
+    if (this.state.viewModeEnabled) {
+      this.eraserTrail.endPath();
+      if (this.elementsPendingErasure.size > 0) {
+        this.restoreReadyToEraseElements();
+      }
+      return;
+    }
+
     const elementsToErase = this.eraserTrail.addPointToPath(
       scenePointer.x,
       scenePointer.y,
@@ -9313,6 +9326,7 @@ class App extends React.Component<AppProps, AppState> {
       // must not switch tools while non-interactive (reachable when the
       // active tool is allowed via `interaction.enabled.tools`) or while
       // the active tool is host-controlled
+      !this.state.viewModeEnabled &&
       this.isInteractionEnabled() &&
       !this.props.activeTool &&
       this.state.activeTool.type !== TOOL_TYPE.eraser
@@ -9518,7 +9532,10 @@ class App extends React.Component<AppProps, AppState> {
       event,
     );
 
-    if (this.state.activeTool.type === "eraser") {
+    if (
+      this.state.activeTool.type === "eraser" &&
+      !this.state.viewModeEnabled
+    ) {
       this.eraserTrail.startPath(
         pointerDownState.lastCoords.x,
         pointerDownState.lastCoords.y,
@@ -11821,6 +11838,13 @@ class App extends React.Component<AppProps, AppState> {
       if (isEraserActive(this.state) && pointerStart && pointerEnd) {
         this.eraserTrail.endPath();
 
+        if (this.state.viewModeEnabled) {
+          if (this.elementsPendingErasure.size > 0) {
+            this.restoreReadyToEraseElements();
+          }
+          return;
+        }
+
         const draggedDistance = pointDistance(
           pointFrom(pointerStart.clientX, pointerStart.clientY),
           pointFrom(pointerEnd.clientX, pointerEnd.clientY),
@@ -11839,10 +11863,14 @@ class App extends React.Component<AppProps, AppState> {
             scenePointer.y,
           );
           const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+          const lockedBoundContainerIds = getLockedBoundContainerIds(
+            nonDeletedElementsMap,
+          );
           for (const hitElement of hitElements) {
             for (const id of collectErasableRelatedElements(
               hitElement,
               nonDeletedElementsMap,
+              lockedBoundContainerIds,
             )) {
               this.elementsPendingErasure.add(id);
             }
@@ -11871,6 +11899,7 @@ class App extends React.Component<AppProps, AppState> {
         );
 
       if (
+        !this.state.viewModeEnabled &&
         activeTool.type === this.state.preferredSelectionTool.type &&
         !this.state.editingTextElement &&
         !pointerDownState.drag.hasOccurred &&
@@ -11881,6 +11910,7 @@ class App extends React.Component<AppProps, AppState> {
         childEvent.pointerType !== "touch" &&
         hitElement &&
         ((isTextElement(hitElement) &&
+          !isElementEffectivelyLocked(hitElement, elementsMap) &&
           this.state.selectedElementIds[hitElement.id] &&
           this.scene.getSelectedElements(this.state).length === 1) ||
           selectedTextEditingContainer)
@@ -12006,12 +12036,30 @@ class App extends React.Component<AppProps, AppState> {
 
   private eraseElements = () => {
     const hadPendingErasure = this.elementsPendingErasure.size > 0;
+    if (this.state.viewModeEnabled) {
+      if (hadPendingErasure) {
+        this.restoreReadyToEraseElements();
+      }
+      return;
+    }
+
     const currentElements = this.scene.getElementsIncludingDeleted();
+    const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+    const lockedBoundContainerIds = getLockedBoundContainerIds(
+      nonDeletedElementsMap,
+    );
+    const isDeletionBlocked = (ele: ExcalidrawElement) =>
+      isElementDeletionBlocked(
+        ele,
+        nonDeletedElementsMap,
+        lockedBoundContainerIds,
+      );
+
     const erasedFrameIds = new Set<ExcalidrawElement["id"]>();
     const deletedIds = new Set<ExcalidrawElement["id"]>();
 
     for (const ele of currentElements) {
-      if (ele.isDeleted || ele.locked) {
+      if (ele.isDeleted || isDeletionBlocked(ele)) {
         continue;
       }
       if (this.elementsPendingErasure.has(ele.id)) {
@@ -12024,7 +12072,7 @@ class App extends React.Component<AppProps, AppState> {
 
     if (erasedFrameIds.size > 0) {
       for (const ele of currentElements) {
-        if (ele.isDeleted || ele.locked) {
+        if (ele.isDeleted || isDeletionBlocked(ele)) {
           continue;
         }
         if (ele.frameId && erasedFrameIds.has(ele.frameId)) {
@@ -12036,7 +12084,7 @@ class App extends React.Component<AppProps, AppState> {
     // Cascade deletion to unlocked bound text of any erased element (including
     // framed arrows/containers whose bound text label has frameId: null).
     for (const ele of currentElements) {
-      if (ele.isDeleted || ele.locked) {
+      if (ele.isDeleted || isDeletionBlocked(ele)) {
         continue;
       }
       if (isBoundToContainer(ele) && deletedIds.has(ele.containerId)) {
@@ -12082,6 +12130,13 @@ class App extends React.Component<AppProps, AppState> {
     placeholderImageElement: ExcalidrawImageElement,
     imageFile: File,
   ) => {
+    if (
+      this.unmounted ||
+      this.state.viewModeEnabled ||
+      !this.isInteractionEnabled()
+    ) {
+      return placeholderImageElement as NonDeleted<InitializedExcalidrawImageElement>;
+    }
     // at this point this should be guaranteed image file, but we do this check
     // to satisfy TS down the line
     if (!isSupportedImageFile(imageFile)) {
@@ -12108,6 +12163,14 @@ class App extends React.Component<AppProps, AppState> {
     const fileId = await ((this.props.generateIdForFile?.(
       imageFile,
     ) as Promise<FileId>) || generateIdFromFile(imageFile));
+
+    if (
+      this.unmounted ||
+      this.state.viewModeEnabled ||
+      !this.isInteractionEnabled()
+    ) {
+      return placeholderImageElement as NonDeleted<InitializedExcalidrawImageElement>;
+    }
 
     if (!fileId) {
       console.warn(
@@ -12150,6 +12213,15 @@ class App extends React.Component<AppProps, AppState> {
             placeholderImageElement,
             fileId,
           );
+
+          if (
+            this.unmounted ||
+            this.state.viewModeEnabled ||
+            !this.isInteractionEnabled()
+          ) {
+            resolve(initializedImageElement);
+            return;
+          }
 
           this.addMissingFiles([
             {
@@ -12397,6 +12469,9 @@ class App extends React.Component<AppProps, AppState> {
     sceneX: number,
     sceneY: number,
   ) => {
+    if (this.state.viewModeEnabled || !this.isInteractionEnabled()) {
+      return;
+    }
     const gridPadding = 50 / this.state.zoom.value;
     // Create, position, and insert placeholders
     const placeholders = positionElementsOnGrid(
@@ -12416,15 +12491,52 @@ class App extends React.Component<AppProps, AppState> {
             await normalizeFile(imageFiles[i]),
           );
         } catch (error: any) {
-          this.setState({
-            errorMessage: error.message || t("errors.imageInsertError"),
-          });
+          if (
+            !this.unmounted &&
+            !this.state.viewModeEnabled &&
+            this.isInteractionEnabled()
+          ) {
+            this.setState({
+              errorMessage: error.message || t("errors.imageInsertError"),
+            });
+          }
           return newElementWith(placeholder as ExcalidrawImageElement, {
             isDeleted: true,
           });
         }
       }),
     );
+
+    if (this.unmounted) {
+      return;
+    }
+
+    if (this.state.viewModeEnabled || !this.isInteractionEnabled()) {
+      const placeholderIds = new Set(placeholders.map((el) => el.id));
+      const remainingElements = this.scene
+        .getElementsIncludingDeleted()
+        .filter((el) => !placeholderIds.has(el.id));
+      const hasSelectedPlaceholder = placeholders.some(
+        (el) => this.state.selectedElementIds[el.id],
+      );
+      const nextSelectedElementIds = hasSelectedPlaceholder
+        ? Object.fromEntries(
+            Object.entries(this.state.selectedElementIds).filter(
+              ([id]) => !placeholderIds.has(id),
+            ),
+          )
+        : undefined;
+      this.updateScene({
+        elements: remainingElements,
+        appState: nextSelectedElementIds
+          ? { selectedElementIds: nextSelectedElementIds }
+          : undefined,
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      this.cursor.reset();
+      return;
+    }
+
     const initializedMap = arrayToMap(initialized);
 
     const positioned = positionElementsOnGrid(
@@ -12467,6 +12579,9 @@ class App extends React.Component<AppProps, AppState> {
       this.state,
     );
     const dataTransferList = await parseDataTransferEvent(event);
+    if (this.unmounted || !this.isFileDropEnabled()) {
+      return;
+    }
 
     // must be retrieved first, in the same frame
     const fileItems = dataTransferList.getFiles();
@@ -12487,10 +12602,16 @@ class App extends React.Component<AppProps, AppState> {
             fileHandle,
           );
         } catch (error: any) {
+          if (this.unmounted || !this.isFileDropEnabled()) {
+            return;
+          }
           if (error.name !== "EncodingError") {
             throw new Error(t("alerts.couldNotLoadInvalidFile"));
           }
           // if EncodingError, fall through to insert as regular image
+        }
+        if (this.unmounted || !this.isFileDropEnabled()) {
+          return;
         }
         if (scene) {
           if (insertPosition) {
@@ -12539,6 +12660,9 @@ class App extends React.Component<AppProps, AppState> {
             excalidrawLibrary_ids,
           ) as ExcalidrawLibraryIds;
           const allLibraryItems = await this.library.getLatestLibrary();
+          if (this.unmounted || !this.isFileDropEnabled()) {
+            return;
+          }
           libraryItems = allLibraryItems.filter((item) =>
             itemIds.includes(item.id),
           );
@@ -12565,7 +12689,9 @@ class App extends React.Component<AppProps, AppState> {
           });
         }
       } catch (error: any) {
-        this.setState({ errorMessage: error.message });
+        if (!this.unmounted && this.isFileDropEnabled()) {
+          this.setState({ errorMessage: error.message });
+        }
       }
       return;
     }
@@ -12574,10 +12700,18 @@ class App extends React.Component<AppProps, AppState> {
       const { file, fileHandle } = fileItems[0];
       if (file) {
         // Attempt to parse an excalidraw/excalidrawlib file
-        if (await this.loadFileToCanvas(file, fileHandle, insertPosition)) {
+        if (
+          (await this.loadFileToCanvas(file, fileHandle, insertPosition)) &&
+          !this.unmounted &&
+          this.isFileDropEnabled()
+        ) {
           this.showSceneReplacedToast();
         }
       }
+    }
+
+    if (this.unmounted || !this.isFileDropEnabled()) {
+      return;
     }
 
     const textItem = dataTransferList.findByType(MIME_TYPES.text);
@@ -12609,7 +12743,13 @@ class App extends React.Component<AppProps, AppState> {
     fileHandle: FileSystemFileHandle | null,
     insertPosition?: { clientX: number; clientY: number },
   ) => {
+    if (this.unmounted || !this.isFileDropEnabled()) {
+      return false;
+    }
     file = await normalizeFile(file);
+    if (this.unmounted || !this.isFileDropEnabled()) {
+      return false;
+    }
     try {
       const elements = this.scene.getElementsIncludingDeleted();
       let ret;
@@ -12621,6 +12761,9 @@ class App extends React.Component<AppProps, AppState> {
           fileHandle,
         );
       } catch (error: any) {
+        if (this.unmounted || !this.isFileDropEnabled()) {
+          return false;
+        }
         const imageSceneDataError = error instanceof ImageSceneDataError;
         if (
           imageSceneDataError &&
@@ -12641,8 +12784,8 @@ class App extends React.Component<AppProps, AppState> {
           errorMessage,
         });
       }
-      if (!ret) {
-        return;
+      if (!ret || this.unmounted || !this.isFileDropEnabled()) {
+        return false;
       }
 
       if (ret.type === MIME_TYPES.excalidraw) {
@@ -12687,11 +12830,15 @@ class App extends React.Component<AppProps, AppState> {
           })
           .catch((error) => {
             console.error(error);
-            this.setState({ errorMessage: t("errors.importLibraryError") });
+            if (!this.unmounted && this.isFileDropEnabled()) {
+              this.setState({ errorMessage: t("errors.importLibraryError") });
+            }
           });
       }
     } catch (error: any) {
-      this.setState({ isLoading: false, errorMessage: error.message });
+      if (!this.unmounted && this.isFileDropEnabled()) {
+        this.setState({ isLoading: false, errorMessage: error.message });
+      }
     }
   };
 

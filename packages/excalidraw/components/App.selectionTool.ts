@@ -72,6 +72,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionToggleLinearEditor } from "../actions";
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { getElementsWithinSelection } from "../scene";
 
 import {
@@ -453,16 +454,15 @@ export class AppSelectionTool {
       event[KEYS.CTRL_OR_CMD] ? null : this.app.getEffectiveGridSize(),
     );
 
-    const croppingElement = this.app.scene
-      .getNonDeletedElementsMap()
-      .get(this.app.state.croppingElementId);
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const croppingElement = elementsMap.get(this.app.state.croppingElementId);
 
     if (
       transformHandleType &&
       transformHandleType !== "rotation" &&
       croppingElement &&
       isImageElement(croppingElement) &&
-      !croppingElement.locked
+      !isElementEffectivelyLocked(croppingElement, elementsMap)
     ) {
       const croppingAtStateStart = pointerDownState.originalElements.get(
         croppingElement.id,
@@ -550,7 +550,11 @@ export class AppSelectionTool {
     sceneY: number,
     mirrored: boolean,
   ): boolean => {
-    if (this.app.state.viewModeEnabled || image.locked) {
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    if (
+      this.app.state.viewModeEnabled ||
+      isElementEffectivelyLocked(image, elementsMap)
+    ) {
       return false;
     }
     const handle =
@@ -782,12 +786,15 @@ export class AppSelectionTool {
       !isSelectingPointsInLineEditor &&
       !pointerDownState.drag.blockDragging
     ) {
+      const elementsMap = this.app.scene.getNonDeletedElementsMap();
       const selectedElements = this.app.scene.getSelectedElements(
         this.app.state,
       );
       if (
         selectedElements.length > 0 &&
-        selectedElements.every((element) => element.locked)
+        selectedElements.every((element) =>
+          isElementEffectivelyLocked(element, elementsMap),
+        )
       ) {
         return true;
       }
@@ -888,14 +895,22 @@ export class AppSelectionTool {
             this.app.state.croppingElementId &&
             !this.app.state.viewModeEnabled
           ) {
-            const croppingElement = this.app.scene
-              .getNonDeletedElementsMap()
-              .get(this.app.state.croppingElementId);
+            const croppingElementsMap =
+              this.app.scene.getNonDeletedElementsMap();
+            const croppingElement = croppingElementsMap.get(
+              this.app.state.croppingElementId,
+            );
+
+            if (
+              croppingElement &&
+              isElementEffectivelyLocked(croppingElement, croppingElementsMap)
+            ) {
+              return true;
+            }
 
             if (
               croppingElement &&
               isImageElement(croppingElement) &&
-              !croppingElement.locked &&
               croppingElement.crop !== null &&
               pointerDownState.hit.element === croppingElement
             ) {

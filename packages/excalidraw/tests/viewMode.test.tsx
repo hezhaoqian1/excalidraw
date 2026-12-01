@@ -2,7 +2,13 @@ import React from "react";
 import { render as rtlRender } from "@testing-library/react";
 import { vi } from "vitest";
 
-import { CURSOR_TYPE, FONT_FAMILY, FONT_SIZES, KEYS } from "@excalidraw/common";
+import {
+  CURSOR_TYPE,
+  FONT_FAMILY,
+  FONT_SIZES,
+  KEYS,
+  MIME_TYPES,
+} from "@excalidraw/common";
 import {
   CaptureUpdateAction,
   LinearElementEditor,
@@ -14,6 +20,7 @@ import {
 import { pointFrom } from "@excalidraw/math";
 
 import type { LocalPoint } from "@excalidraw/math";
+import type { FileId } from "@excalidraw/element/types";
 
 import {
   actionAlignLeft,
@@ -1344,6 +1351,270 @@ describe("view mode", () => {
       Object.assign(h.app.ownerDocument, {
         elementFromPoint: origElementFromPoint,
       });
+    }
+  });
+
+  it("blocks insertImages and handleAppOnDrop in viewModeEnabled and cleans up placeholders on mid-flight viewMode toggle (#98)", async () => {
+    const createPngFile = (name: string) =>
+      new File([new Uint8Array([137, 80, 78, 71])], name, {
+        type: MIME_TYPES.png,
+      });
+
+    // 1. Direct insertImages in viewModeEnabled: true is a complete no-op
+    const generateIdMock = vi.fn(async () => "vm98-should-not-run" as FileId);
+    await render(
+      <Excalidraw
+        handleKeyboardGlobally={true}
+        generateIdForFile={generateIdMock}
+      />,
+    );
+    await waitFor(() => expect(h.state.width).toBe(200));
+
+    const existingRect = API.createElement({
+      type: "rectangle",
+      id: "vm98-base-rect",
+      x: 10,
+      y: 10,
+      width: 60,
+      height: 40,
+    });
+    API.updateScene({
+      elements: [existingRect],
+      appState: { viewModeEnabled: true, errorMessage: null },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    const undoBeforeSync = API.getUndoStack().length;
+
+    await act(async () => {
+      await h.app.insertImages([createPngFile("blocked.png")], 80, 80);
+    });
+    expect(generateIdMock).not.toHaveBeenCalled();
+    expect(h.elements).toHaveLength(1);
+    expect(h.app.scene.getElementsIncludingDeleted()).toHaveLength(1);
+    expect(h.state.errorMessage).toBeNull();
+    expect(API.getUndoStack().length).toBe(undoBeforeSync);
+
+    // 2. Mid-flight viewMode toggle while initializeImage is pending (resolve path)
+    let resolveFileId: ((id: FileId) => void) | undefined;
+    const deferredResolveGen = vi.fn(
+      () =>
+        new Promise<FileId>((resolve) => {
+          resolveFileId = resolve;
+        }),
+    );
+    await render(
+      <Excalidraw
+        handleKeyboardGlobally={true}
+        generateIdForFile={deferredResolveGen}
+      />,
+    );
+    await waitFor(() => expect(h.state.width).toBe(200));
+    API.updateScene({
+      elements: [existingRect],
+      appState: { viewModeEnabled: false, errorMessage: null },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    const undoBeforeAsyncResolve = API.getUndoStack().length;
+
+    let resolveInsertPromise: Promise<void> | undefined;
+    act(() => {
+      resolveInsertPromise = h.app.insertImages(
+        [createPngFile("mid-resolve.png")],
+        100,
+        100,
+      );
+    });
+    await waitFor(() => {
+      expect(resolveFileId).toBeDefined();
+    });
+    // Placeholder exists while still in edit mode
+    expect(h.elements.length).toBeGreaterThan(1);
+
+    // Flip to viewModeEnabled: true before initializeImage settles
+    API.setAppState({ viewModeEnabled: true });
+    expect(h.state.viewModeEnabled).toBe(true);
+
+    await act(async () => {
+      resolveFileId!("vm98-mid-resolve" as FileId);
+      await resolveInsertPromise;
+    });
+
+    expect(h.state.viewModeEnabled).toBe(true);
+    expect(h.elements).toHaveLength(1);
+    expect(h.app.scene.getElementsIncludingDeleted()).toHaveLength(1);
+    expect(h.elements[0].id).toBe(existingRect.id);
+    expect(h.state.errorMessage).toBeNull();
+    expect(Object.keys(h.app.files)).toHaveLength(0);
+    expect(API.getUndoStack().length).toBe(undoBeforeAsyncResolve);
+
+    // 3. Mid-flight viewMode toggle while initializeImage rejects -> cleans up placeholder & suppresses errorMessage
+    let rejectFileId: ((err: Error) => void) | undefined;
+    const deferredRejectGen = vi.fn(
+      () =>
+        new Promise<FileId>((_resolve, reject) => {
+          rejectFileId = reject;
+        }),
+    );
+    await render(
+      <Excalidraw
+        handleKeyboardGlobally={true}
+        generateIdForFile={deferredRejectGen}
+      />,
+    );
+    await waitFor(() => expect(h.state.width).toBe(200));
+    API.updateScene({
+      elements: [existingRect],
+      appState: { viewModeEnabled: false, errorMessage: null },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    const undoBeforeAsyncReject = API.getUndoStack().length;
+
+    let rejectInsertPromise: Promise<void> | undefined;
+    act(() => {
+      rejectInsertPromise = h.app.insertImages(
+        [createPngFile("mid-reject.png")],
+        100,
+        100,
+      );
+    });
+    await waitFor(() => {
+      expect(rejectFileId).toBeDefined();
+    });
+    API.setAppState({ viewModeEnabled: true });
+    await act(async () => {
+      rejectFileId!(new Error("simulated decode error"));
+      await rejectInsertPromise;
+    });
+
+    expect(h.state.viewModeEnabled).toBe(true);
+    expect(h.elements).toHaveLength(1);
+    expect(h.app.scene.getElementsIncludingDeleted()).toHaveLength(1);
+    expect(h.state.errorMessage).toBeNull();
+    expect(API.getUndoStack().length).toBe(undoBeforeAsyncReject);
+
+    // 4. Mid-flight viewMode toggle during handleAppOnDrop (async parseDataTransferEvent -> text embeddable URL)
+    API.setAppState({ viewModeEnabled: false, errorMessage: null });
+    const undoBeforeDrop = API.getUndoStack().length;
+    let resolveDropString: ((val: string) => void) | undefined;
+    const containerEl = queryContainer(".excalidraw")!;
+    expect(containerEl).not.toBeNull();
+
+    const dropDataTransfer = {
+      files: [],
+      types: [MIME_TYPES.text],
+      items: [
+        {
+          kind: "string",
+          type: MIME_TYPES.text,
+          getAsString: (cb: (val: string) => void) => {
+            resolveDropString = cb;
+          },
+        },
+      ],
+      getData: () => "",
+    };
+    fireEvent.drop(containerEl, {
+      clientX: 100,
+      clientY: 100,
+      dataTransfer: dropDataTransfer,
+    });
+    await waitFor(() => {
+      expect(resolveDropString).toBeDefined();
+    });
+    API.setAppState({ viewModeEnabled: true });
+    await act(async () => {
+      resolveDropString!("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(h.state.viewModeEnabled).toBe(true);
+    expect(h.elements).toHaveLength(1);
+    expect(h.app.scene.getElementsIncludingDeleted()).toHaveLength(1);
+    expect(h.state.errorMessage).toBeNull();
+    expect(API.getUndoStack().length).toBe(undoBeforeDrop);
+
+    // 5. Mid-flight viewMode toggle during handleAppOnDrop -> loadFileToCanvas (.excalidraw drop)
+    //    must NOT replace the scene, show scene-replaced toast, set errorMessage, or pollute Undo
+    API.setAppState({
+      viewModeEnabled: false,
+      errorMessage: null,
+      toast: null,
+    });
+    const undoBeforeSceneDrop = API.getUndoStack().length;
+    const droppedRect = API.createElement({
+      type: "rectangle",
+      id: "vm98-dropped-rect",
+      x: 20,
+      y: 20,
+      width: 90,
+      height: 50,
+    });
+    const excalidrawFile = new File(
+      [
+        JSON.stringify({
+          type: "excalidraw",
+          version: 2,
+          elements: [droppedRect],
+          appState: {},
+        }),
+      ],
+      "dropped.excalidraw",
+      { type: MIME_TYPES.excalidraw },
+    );
+
+    const origReadAsText = FileReader.prototype.readAsText;
+    let resumeFileRead: (() => void) | undefined;
+    const readAsTextSpy = vi
+      .spyOn(FileReader.prototype, "readAsText")
+      .mockImplementation(function (
+        this: FileReader,
+        blob: Blob,
+        encoding?: string,
+      ) {
+        resumeFileRead = () => {
+          origReadAsText.call(this, blob, encoding);
+        };
+      });
+
+    try {
+      const sceneDropDataTransfer = {
+        files: [excalidrawFile],
+        types: ["Files"],
+        items: [
+          {
+            kind: "file",
+            type: MIME_TYPES.excalidraw,
+            getAsFile: () => excalidrawFile,
+          },
+        ],
+        getData: () => "",
+      };
+      fireEvent.drop(containerEl, {
+        clientX: 100,
+        clientY: 100,
+        dataTransfer: sceneDropDataTransfer,
+      });
+      await waitFor(() => {
+        expect(resumeFileRead).toBeDefined();
+      });
+
+      // Flip to viewModeEnabled: true while loadFileToCanvas is awaiting FileReader
+      API.setAppState({ viewModeEnabled: true });
+      expect(h.state.viewModeEnabled).toBe(true);
+
+      await act(async () => {
+        resumeFileRead!();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+
+      expect(h.state.viewModeEnabled).toBe(true);
+      expect(h.elements).toHaveLength(1);
+      expect(h.elements[0].id).toBe(existingRect.id);
+      expect(h.state.toast).toBeNull();
+      expect(h.state.errorMessage).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoBeforeSceneDrop);
+    } finally {
+      readAsTextSpy.mockRestore();
     }
   });
 });

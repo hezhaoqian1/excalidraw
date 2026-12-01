@@ -57,12 +57,27 @@ interface MultiDimensionProps {
 
 const STEP_SIZE = 10;
 
+const isPositiveFinite = (value: number): boolean =>
+  Number.isFinite(value) && value > 0;
+
 const getResizedUpdates = (
   anchorX: number,
   anchorY: number,
   scale: number,
   origElement: NonDeletedExcalidrawElement,
 ) => {
+  if (
+    !isPositiveFinite(scale) ||
+    !Number.isFinite(anchorX) ||
+    !Number.isFinite(anchorY) ||
+    !Number.isFinite(origElement.x) ||
+    !Number.isFinite(origElement.y) ||
+    !Number.isFinite(origElement.width) ||
+    !Number.isFinite(origElement.height)
+  ) {
+    return null;
+  }
+
   const offsetX = origElement.x - anchorX;
   const offsetY = origElement.y - anchorY;
   const nextWidth = origElement.width * scale;
@@ -70,15 +85,31 @@ const getResizedUpdates = (
   const x = anchorX + offsetX * scale;
   const y = anchorY + offsetY * scale;
 
+  if (
+    !Number.isFinite(nextWidth) ||
+    !Number.isFinite(nextHeight) ||
+    nextWidth < 0 ||
+    nextHeight < 0 ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y)
+  ) {
+    return null;
+  }
+
+  const nextFontSize = isTextElement(origElement)
+    ? origElement.fontSize * scale
+    : undefined;
+  if (nextFontSize !== undefined && !isPositiveFinite(nextFontSize)) {
+    return null;
+  }
+
   return {
     width: nextWidth,
     height: nextHeight,
     x,
     y,
     ...rescalePointsInElement(origElement, nextWidth, nextHeight, false),
-    ...(isTextElement(origElement)
-      ? { fontSize: origElement.fontSize * scale }
-      : {}),
+    ...(nextFontSize !== undefined ? { fontSize: nextFontSize } : {}),
   };
 };
 
@@ -105,6 +136,9 @@ const resizeElementInGroup = (
   }
 
   const updates = getResizedUpdates(anchorX, anchorY, scale, origElement);
+  if (!updates) {
+    return;
+  }
 
   scene.mutateElement(latestElement, updates, {
     informMutation: false,
@@ -136,7 +170,11 @@ const resizeElementInGroup = (
   if (boundTextElement) {
     const newFontSize = boundTextElement.fontSize * scale;
     const latestBoundTextElement = elementsMap.get(boundTextElement.id);
-    if (latestBoundTextElement && isTextElement(latestBoundTextElement)) {
+    if (
+      latestBoundTextElement &&
+      isTextElement(latestBoundTextElement) &&
+      isPositiveFinite(newFontSize)
+    ) {
       scene.mutateElement(
         latestBoundTextElement,
         {
@@ -161,8 +199,8 @@ const resizeElementInGroup = (
 const resizeGroup = (
   nextWidth: number,
   nextHeight: number,
+  initialWidth: number,
   initialHeight: number,
-  aspectRatio: number,
   anchor: GlobalPoint,
   property: MultiDimensionProps["property"],
   latestElements: NonDeletedExcalidrawElement[],
@@ -171,14 +209,22 @@ const resizeGroup = (
   scene: Scene,
   renderEnvironment?: RenderEnvironment,
 ) => {
-  // keep aspect ratio for groups
-  if (property === "width") {
-    nextHeight = Math.round((nextWidth / aspectRatio) * 100) / 100;
-  } else {
-    nextWidth = Math.round(nextHeight * aspectRatio * 100) / 100;
+  // keep aspect ratio for groups by scaling uniformly along the edited axis
+  const initialSize = property === "width" ? initialWidth : initialHeight;
+  const targetSize = property === "width" ? nextWidth : nextHeight;
+  if (
+    !isPositiveFinite(initialSize) ||
+    !isPositiveFinite(targetSize) ||
+    !Number.isFinite(anchor[0]) ||
+    !Number.isFinite(anchor[1])
+  ) {
+    return;
   }
 
-  const scale = nextHeight / initialHeight;
+  const scale = targetSize / initialSize;
+  if (!isPositiveFinite(scale)) {
+    return;
+  }
 
   // Pass 1a: scale all non-elbow elements first so bindable targets settle
   // before any grouped elbow arrow routes against them inside mutateElement.
@@ -253,6 +299,9 @@ const handleDimensionChange: DragInputCallbackType<
   const elementsMap = scene.getNonDeletedElementsMap();
   const atomicUnits = getAtomicUnits(originalElements, originalAppState);
   if (nextValue !== undefined) {
+    if (!Number.isFinite(nextValue)) {
+      return;
+    }
     for (const atomicUnit of atomicUnits) {
       const elementsInUnit = getElementsInAtomicUnit(
         atomicUnit,
@@ -271,7 +320,6 @@ const handleDimensionChange: DragInputCallbackType<
         const [x1, y1, x2, y2] = getCommonBounds(originalElements);
         const initialWidth = x2 - x1;
         const initialHeight = y2 - y1;
-        const aspectRatio = initialWidth / initialHeight;
         const nextWidth = Math.max(
           MIN_WIDTH_OR_HEIGHT,
           property === "width" ? Math.max(0, nextValue) : initialWidth,
@@ -284,8 +332,8 @@ const handleDimensionChange: DragInputCallbackType<
         resizeGroup(
           nextWidth,
           nextHeight,
+          initialWidth,
           initialHeight,
-          aspectRatio,
           pointFrom(x1, y1),
           property,
           latestElements,
@@ -305,7 +353,11 @@ const handleDimensionChange: DragInputCallbackType<
           isPropertyEditable(latestElement, property)
         ) {
           let nextWidth =
-            property === "width" ? Math.max(0, nextValue) : latestElement.width;
+            property === "width"
+              ? Math.max(0, nextValue)
+              : Number.isFinite(latestElement.width)
+              ? latestElement.width
+              : 0;
           if (property === "width") {
             if (shouldChangeByStepSize) {
               nextWidth = getStepSizedValue(nextWidth, STEP_SIZE);
@@ -317,7 +369,9 @@ const handleDimensionChange: DragInputCallbackType<
           let nextHeight =
             property === "height"
               ? Math.max(0, nextValue)
-              : latestElement.height;
+              : Number.isFinite(latestElement.height)
+              ? latestElement.height
+              : 0;
           if (property === "height") {
             if (shouldChangeByStepSize) {
               nextHeight = getStepSizedValue(nextHeight, STEP_SIZE);
@@ -328,6 +382,9 @@ const handleDimensionChange: DragInputCallbackType<
 
           nextWidth = Math.max(MIN_WIDTH_OR_HEIGHT, nextWidth);
           nextHeight = Math.max(MIN_WIDTH_OR_HEIGHT, nextHeight);
+          if (!isPositiveFinite(nextWidth) || !isPositiveFinite(nextHeight)) {
+            continue;
+          }
 
           resizeSingleElement(
             nextWidth,
@@ -369,6 +426,10 @@ const handleDimensionChange: DragInputCallbackType<
     return;
   }
 
+  if (!Number.isFinite(accumulatedChange)) {
+    return;
+  }
+
   const changeInWidth = property === "width" ? accumulatedChange : 0;
   const changeInHeight = property === "height" ? accumulatedChange : 0;
   const elementsToHighlight: NonDeletedExcalidrawElement[] = [];
@@ -392,7 +453,6 @@ const handleDimensionChange: DragInputCallbackType<
       const [x1, y1, x2, y2] = getCommonBounds(originalElements);
       const initialWidth = x2 - x1;
       const initialHeight = y2 - y1;
-      const aspectRatio = initialWidth / initialHeight;
       let nextWidth = Math.max(0, initialWidth + changeInWidth);
       if (property === "width") {
         if (shouldChangeByStepSize) {
@@ -417,8 +477,8 @@ const handleDimensionChange: DragInputCallbackType<
       resizeGroup(
         nextWidth,
         nextHeight,
+        initialWidth,
         initialHeight,
-        aspectRatio,
         pointFrom(x1, y1),
         property,
         latestElements,
@@ -437,7 +497,13 @@ const handleDimensionChange: DragInputCallbackType<
         origElement &&
         isPropertyEditable(latestElement, property)
       ) {
-        let nextWidth = Math.max(0, origElement.width + changeInWidth);
+        const origWidth = Number.isFinite(origElement.width)
+          ? origElement.width
+          : 0;
+        const origHeight = Number.isFinite(origElement.height)
+          ? origElement.height
+          : 0;
+        let nextWidth = Math.max(0, origWidth + changeInWidth);
         if (property === "width") {
           if (shouldChangeByStepSize) {
             nextWidth = getStepSizedValue(nextWidth, STEP_SIZE);
@@ -446,7 +512,7 @@ const handleDimensionChange: DragInputCallbackType<
           }
         }
 
-        let nextHeight = Math.max(0, origElement.height + changeInHeight);
+        let nextHeight = Math.max(0, origHeight + changeInHeight);
         if (property === "height") {
           if (shouldChangeByStepSize) {
             nextHeight = getStepSizedValue(nextHeight, STEP_SIZE);
@@ -457,6 +523,9 @@ const handleDimensionChange: DragInputCallbackType<
 
         nextWidth = Math.max(MIN_WIDTH_OR_HEIGHT, nextWidth);
         nextHeight = Math.max(MIN_WIDTH_OR_HEIGHT, nextHeight);
+        if (!isPositiveFinite(nextWidth) || !isPositiveFinite(nextHeight)) {
+          continue;
+        }
 
         resizeSingleElement(
           nextWidth,
@@ -582,7 +651,9 @@ const MultiDimension = ({
             ) / 100
           );
         })
-        .filter((size): size is number => size !== null),
+        .filter(
+          (size): size is number => size !== null && Number.isFinite(size),
+        ),
     [elementsMap, atomicUnits, property],
   );
 

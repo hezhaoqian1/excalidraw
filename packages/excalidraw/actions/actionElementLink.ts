@@ -1,3 +1,4 @@
+import { arrayToMap } from "@excalidraw/common";
 import {
   canCreateLinkFromElements,
   defaultGetElementLinkFromSelection,
@@ -11,6 +12,7 @@ import { copyIcon, elementLinkIcon } from "../components/icons";
 import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 
+import { isElementEffectivelyLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 export const actionCopyElementLink = register({
@@ -78,11 +80,18 @@ export const actionLinkToElement = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements = getSelectedElements(elements, appState);
+    const isSceneElements =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap = isSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
 
     if (
       selectedElements.length !== 1 ||
-      selectedElements[0].locked ||
+      isElementEffectivelyLocked(selectedElements[0], elementsMap) ||
       !canCreateLinkFromElements(selectedElements)
     ) {
       return false;
@@ -103,12 +112,19 @@ export const actionLinkToElement = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements = getSelectedElements(elements, appState);
+    const isSceneElements =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap = isSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
 
     return (
       appState.openDialog?.name !== "elementLinkSelector" &&
       selectedElements.length === 1 &&
-      !selectedElements[0].locked &&
+      !isElementEffectivelyLocked(selectedElements[0], elementsMap) &&
       canCreateLinkFromElements(selectedElements)
     );
   },

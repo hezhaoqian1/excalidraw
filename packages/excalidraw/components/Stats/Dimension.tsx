@@ -37,11 +37,13 @@ interface DimensionDragInputProps {
 }
 
 const STEP_SIZE = 10;
+const isPositiveFinite = (value: number): boolean =>
+  Number.isFinite(value) && value > 0;
 const _shouldKeepAspectRatio = (element: ExcalidrawElement) => {
   return element.type === "image";
 };
 
-const handleDimensionChange: DragInputCallbackType<
+export const handleDimensionChange: DragInputCallbackType<
   DimensionDragInputProps["property"]
 > = ({
   accumulatedChange,
@@ -57,6 +59,14 @@ const handleDimensionChange: DragInputCallbackType<
   app,
   setAppState,
 }) => {
+  if (
+    (nextValue !== undefined && !Number.isFinite(nextValue)) ||
+    (nextValue === undefined &&
+      (!Number.isFinite(accumulatedChange) || !Number.isFinite(instantChange)))
+  ) {
+    return;
+  }
+
   const elementsMap = scene.getNonDeletedElementsMap();
   const origElement = originalElements[0];
   const latestElement = origElement && elementsMap.get(origElement.id);
@@ -67,7 +77,16 @@ const handleDimensionChange: DragInputCallbackType<
   ) {
     const keepAspectRatio =
       shouldKeepAspectRatio || _shouldKeepAspectRatio(origElement);
-    const aspectRatio = origElement.width / origElement.height;
+    const rawAspectRatio =
+      isPositiveFinite(origElement.width) &&
+      isPositiveFinite(origElement.height)
+        ? origElement.width / origElement.height
+        : null;
+    const aspectRatio =
+      rawAspectRatio !== null && isPositiveFinite(rawAspectRatio)
+        ? rawAspectRatio
+        : null;
+    const effectiveKeepAspectRatio = keepAspectRatio && aspectRatio !== null;
 
     if (originalAppState.croppingElementId === origElement.id) {
       const element = elementsMap.get(origElement.id);
@@ -89,16 +108,40 @@ const handleDimensionChange: DragInputCallbackType<
       const naturalToUncroppedHeightRatio =
         crop.naturalHeight / uncroppedHeight;
 
-      const MAX_POSSIBLE_WIDTH = isFlippedByX
-        ? crop.width + crop.x
-        : crop.naturalWidth - crop.x;
+      if (
+        !isPositiveFinite(element.width) ||
+        !isPositiveFinite(element.height) ||
+        !isPositiveFinite(crop.width) ||
+        !isPositiveFinite(crop.height) ||
+        !isPositiveFinite(crop.naturalWidth) ||
+        !isPositiveFinite(crop.naturalHeight) ||
+        !Number.isFinite(crop.x) ||
+        !Number.isFinite(crop.y) ||
+        !isPositiveFinite(uncroppedWidth) ||
+        !isPositiveFinite(uncroppedHeight) ||
+        !isPositiveFinite(naturalToUncroppedWidthRatio) ||
+        !isPositiveFinite(naturalToUncroppedHeightRatio)
+      ) {
+        return;
+      }
 
-      const MAX_POSSIBLE_HEIGHT = isFlippedByY
-        ? crop.height + crop.y
-        : crop.naturalHeight - crop.y;
+      const MIN_WIDTH = Math.min(
+        MINIMAL_CROP_SIZE * naturalToUncroppedWidthRatio,
+        crop.width,
+      );
+      const MIN_HEIGHT = Math.min(
+        MINIMAL_CROP_SIZE * naturalToUncroppedHeightRatio,
+        crop.height,
+      );
 
-      const MIN_WIDTH = MINIMAL_CROP_SIZE * naturalToUncroppedWidthRatio;
-      const MIN_HEIGHT = MINIMAL_CROP_SIZE * naturalToUncroppedHeightRatio;
+      const MAX_POSSIBLE_WIDTH = Math.max(
+        MIN_WIDTH,
+        isFlippedByX ? crop.width + crop.x : crop.naturalWidth - crop.x,
+      );
+      const MAX_POSSIBLE_HEIGHT = Math.max(
+        MIN_HEIGHT,
+        isFlippedByY ? crop.height + crop.y : crop.naturalHeight - crop.y,
+      );
 
       if (nextValue !== undefined) {
         if (property === "width") {
@@ -130,12 +173,26 @@ const handleDimensionChange: DragInputCallbackType<
           };
         }
 
+        const nextElementWidth = nextCrop.width / naturalToUncroppedWidthRatio;
+        const nextElementHeight =
+          nextCrop.height / naturalToUncroppedHeightRatio;
+        if (
+          !isPositiveFinite(nextCrop.width) ||
+          !isPositiveFinite(nextCrop.height) ||
+          !Number.isFinite(nextCrop.x) ||
+          !Number.isFinite(nextCrop.y) ||
+          !isPositiveFinite(nextElementWidth) ||
+          !isPositiveFinite(nextElementHeight)
+        ) {
+          return;
+        }
+
         scene.mutateElement(
           element,
           {
             crop: nextCrop,
-            width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
-            height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+            width: nextElementWidth,
+            height: nextElementHeight,
           },
           { informMutation: false, isDragging: false },
         );
@@ -154,32 +211,49 @@ const handleDimensionChange: DragInputCallbackType<
         (property === "height" ? instantChange : 0) *
         naturalToUncroppedHeightRatio;
 
-      const nextCropWidth = clamp(
-        crop.width + changeInWidth,
-        MIN_WIDTH,
-        MAX_POSSIBLE_WIDTH,
-      );
+      const nextCropWidth =
+        property === "width"
+          ? clamp(crop.width + changeInWidth, MIN_WIDTH, MAX_POSSIBLE_WIDTH)
+          : crop.width;
 
-      const nextCropHeight = clamp(
-        crop.height + changeInHeight,
-        MIN_HEIGHT,
-        MAX_POSSIBLE_HEIGHT,
-      );
+      const nextCropHeight =
+        property === "height"
+          ? clamp(crop.height + changeInHeight, MIN_HEIGHT, MAX_POSSIBLE_HEIGHT)
+          : crop.height;
 
       nextCrop = {
         ...crop,
-        x: isFlippedByX ? crop.x + crop.width - nextCropWidth : crop.x,
-        y: isFlippedByY ? crop.y + crop.height - nextCropHeight : crop.y,
+        x:
+          property === "width" && isFlippedByX
+            ? crop.x + crop.width - nextCropWidth
+            : crop.x,
+        y:
+          property === "height" && isFlippedByY
+            ? crop.y + crop.height - nextCropHeight
+            : crop.y,
         width: nextCropWidth,
         height: nextCropHeight,
       };
+
+      const nextElementWidth = nextCrop.width / naturalToUncroppedWidthRatio;
+      const nextElementHeight = nextCrop.height / naturalToUncroppedHeightRatio;
+      if (
+        !isPositiveFinite(nextCrop.width) ||
+        !isPositiveFinite(nextCrop.height) ||
+        !Number.isFinite(nextCrop.x) ||
+        !Number.isFinite(nextCrop.y) ||
+        !isPositiveFinite(nextElementWidth) ||
+        !isPositiveFinite(nextElementHeight)
+      ) {
+        return;
+      }
 
       scene.mutateElement(
         element,
         {
           crop: nextCrop,
-          width: nextCrop.width / (crop.naturalWidth / uncroppedWidth),
-          height: nextCrop.height / (crop.naturalHeight / uncroppedHeight),
+          width: nextElementWidth,
+          height: nextElementHeight,
         },
         { informMutation: false, isDragging: false },
       );
@@ -192,24 +266,35 @@ const handleDimensionChange: DragInputCallbackType<
       return;
     }
 
+    const origWidth = Number.isFinite(origElement.width)
+      ? origElement.width
+      : 0;
+    const origHeight = Number.isFinite(origElement.height)
+      ? origElement.height
+      : 0;
+
     // User types in a value to stats then presses Enter
     if (nextValue !== undefined) {
       const nextWidth = Math.max(
         property === "width"
           ? nextValue
-          : keepAspectRatio
+          : effectiveKeepAspectRatio
           ? nextValue * aspectRatio
-          : origElement.width,
+          : origWidth,
         MIN_WIDTH_OR_HEIGHT,
       );
       const nextHeight = Math.max(
         property === "height"
           ? nextValue
-          : keepAspectRatio
+          : effectiveKeepAspectRatio
           ? nextValue / aspectRatio
-          : origElement.height,
+          : origHeight,
         MIN_WIDTH_OR_HEIGHT,
       );
+
+      if (!isPositiveFinite(nextWidth) || !isPositiveFinite(nextHeight)) {
+        return;
+      }
 
       resizeSingleElement(
         nextWidth,
@@ -220,7 +305,7 @@ const handleDimensionChange: DragInputCallbackType<
         scene,
         property === "width" ? "e" : "s",
         {
-          shouldMaintainAspectRatio: keepAspectRatio,
+          shouldMaintainAspectRatio: effectiveKeepAspectRatio,
         },
       );
 
@@ -250,7 +335,7 @@ const handleDimensionChange: DragInputCallbackType<
       const changeInWidth = property === "width" ? accumulatedChange : 0;
       const changeInHeight = property === "height" ? accumulatedChange : 0;
 
-      let nextWidth = Math.max(0, origElement.width + changeInWidth);
+      let nextWidth = Math.max(0, origWidth + changeInWidth);
       if (property === "width") {
         if (shouldChangeByStepSize) {
           nextWidth = getStepSizedValue(nextWidth, STEP_SIZE);
@@ -259,7 +344,7 @@ const handleDimensionChange: DragInputCallbackType<
         }
       }
 
-      let nextHeight = Math.max(0, origElement.height + changeInHeight);
+      let nextHeight = Math.max(0, origHeight + changeInHeight);
       if (property === "height") {
         if (shouldChangeByStepSize) {
           nextHeight = getStepSizedValue(nextHeight, STEP_SIZE);
@@ -268,7 +353,7 @@ const handleDimensionChange: DragInputCallbackType<
         }
       }
 
-      if (keepAspectRatio) {
+      if (effectiveKeepAspectRatio) {
         if (property === "width") {
           nextHeight = Math.round((nextWidth / aspectRatio) * 100) / 100;
         } else {
@@ -279,6 +364,10 @@ const handleDimensionChange: DragInputCallbackType<
       nextHeight = Math.max(MIN_WIDTH_OR_HEIGHT, nextHeight);
       nextWidth = Math.max(MIN_WIDTH_OR_HEIGHT, nextWidth);
 
+      if (!isPositiveFinite(nextWidth) || !isPositiveFinite(nextHeight)) {
+        return;
+      }
+
       resizeSingleElement(
         nextWidth,
         nextHeight,
@@ -288,7 +377,7 @@ const handleDimensionChange: DragInputCallbackType<
         scene,
         property === "width" ? "e" : "s",
         {
-          shouldMaintainAspectRatio: keepAspectRatio,
+          shouldMaintainAspectRatio: effectiveKeepAspectRatio,
         },
       );
 
@@ -354,7 +443,8 @@ const DimensionDragInput = ({
   scene,
   appState,
 }: DimensionDragInputProps) => {
-  let value = round(property === "width" ? element.width : element.height, 2);
+  const rawDim = property === "width" ? element.width : element.height;
+  let value = round(Number.isFinite(rawDim) ? rawDim : 0, 2);
 
   if (
     appState.croppingElementId &&
@@ -364,13 +454,29 @@ const DimensionDragInput = ({
   ) {
     const { width: uncroppedWidth, height: uncroppedHeight } =
       getUncroppedWidthAndHeight(element);
-    if (property === "width") {
+    if (
+      property === "width" &&
+      isPositiveFinite(element.crop.naturalWidth) &&
+      isPositiveFinite(uncroppedWidth) &&
+      Number.isFinite(element.crop.width)
+    ) {
       const ratio = uncroppedWidth / element.crop.naturalWidth;
-      value = round(element.crop.width * ratio, 2);
+      const nextVal = round(element.crop.width * ratio, 2);
+      if (Number.isFinite(nextVal)) {
+        value = nextVal;
+      }
     }
-    if (property === "height") {
+    if (
+      property === "height" &&
+      isPositiveFinite(element.crop.naturalHeight) &&
+      isPositiveFinite(uncroppedHeight) &&
+      Number.isFinite(element.crop.height)
+    ) {
       const ratio = uncroppedHeight / element.crop.naturalHeight;
-      value = round(element.crop.height * ratio, 2);
+      const nextVal = round(element.crop.height * ratio, 2);
+      if (Number.isFinite(nextVal)) {
+        value = nextVal;
+      }
     }
   }
 

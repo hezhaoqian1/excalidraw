@@ -1,4 +1,4 @@
-import { arrayToMap, easeOut, THEME } from "@excalidraw/common";
+import { easeOut, THEME } from "@excalidraw/common";
 
 import {
   computeBoundTextPosition,
@@ -37,6 +37,10 @@ import type {
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
+import {
+  getLockedBoundContainerIds,
+  isElementDeletionBlocked,
+} from "../actions/actionDeleteSelected";
 import { AnimatedTrail } from "../animatedTrail";
 
 import type App from "../components/App";
@@ -44,25 +48,35 @@ import type App from "../components/App";
 export const collectErasableRelatedElements = (
   element: ExcalidrawElement,
   nonDeletedElementsMap: NonDeletedSceneElementsMap,
+  lockedBoundContainerIds: ReadonlySet<
+    ExcalidrawElement["id"]
+  > = getLockedBoundContainerIds(nonDeletedElementsMap),
 ): Set<ExcalidrawElement["id"]> => {
   const elementIds = new Set<ExcalidrawElement["id"]>();
-  if (element.isDeleted || element.locked) {
+  const isDeletionBlocked = (el: ExcalidrawElement) =>
+    isElementDeletionBlocked(
+      el,
+      nonDeletedElementsMap,
+      lockedBoundContainerIds,
+    );
+
+  if (element.isDeleted || isDeletionBlocked(element)) {
     return elementIds;
   }
 
   elementIds.add(element.id);
 
-  let unlockedContainer: NonDeletedExcalidrawElement | undefined;
+  let erasableContainer: NonDeletedExcalidrawElement | undefined;
   if (isBoundToContainer(element)) {
     const container = nonDeletedElementsMap.get(element.containerId);
-    if (container && !container.locked) {
-      unlockedContainer = container;
+    if (container && !isDeletionBlocked(container)) {
+      erasableContainer = container;
       elementIds.add(container.id);
     }
   }
 
   const shallowestGroupId =
-    unlockedContainer?.groupIds.at(-1) ?? element.groupIds.at(-1);
+    erasableContainer?.groupIds.at(-1) ?? element.groupIds.at(-1);
 
   if (shallowestGroupId) {
     const elementsInGroup = getElementsInGroup(
@@ -70,7 +84,7 @@ export const collectErasableRelatedElements = (
       shallowestGroupId,
     );
     for (const elementInGroup of elementsInGroup) {
-      if (!elementInGroup.locked) {
+      if (!isDeletionBlocked(elementInGroup)) {
         elementIds.add(elementInGroup.id);
       }
     }
@@ -78,20 +92,20 @@ export const collectErasableRelatedElements = (
 
   for (const id of Array.from(elementIds)) {
     const current = nonDeletedElementsMap.get(id);
-    if (!current || current.locked) {
+    if (!current || isDeletionBlocked(current)) {
       continue;
     }
 
     if (hasBoundTextElement(current)) {
       const boundText = getBoundTextElement(current, nonDeletedElementsMap);
-      if (boundText && !boundText.locked) {
+      if (boundText && !isDeletionBlocked(boundText)) {
         elementIds.add(boundText.id);
       }
     }
 
     if (isBoundToContainer(current)) {
       const container = nonDeletedElementsMap.get(current.containerId);
-      if (container && !container.locked) {
+      if (container && !isDeletionBlocked(container)) {
         elementIds.add(container.id);
       }
     }
@@ -136,6 +150,11 @@ export class EraserTrail extends AnimatedTrail {
   }
 
   addPointToPath(x: number, y: number, restore = false) {
+    if (this.app.state.viewModeEnabled) {
+      this.endPath();
+      return [];
+    }
+
     super.addPointToPath(x, y);
 
     const elementsToEraser = this.updateElementsToBeErased(restore);
@@ -144,6 +163,11 @@ export class EraserTrail extends AnimatedTrail {
   }
 
   private updateElementsToBeErased(restoreToErase?: boolean) {
+    if (this.app.state.viewModeEnabled) {
+      this.elementsToErase.clear();
+      return [];
+    }
+
     const eraserPath: GlobalPoint[] =
       super
         .getCurrentTrail()
@@ -160,12 +184,27 @@ export class EraserTrail extends AnimatedTrail {
       eraserPath[eraserPath.length - 2],
     );
 
-    const candidateElements = this.app.visibleElements.filter(
-      (el) => !el.locked,
-    );
-
-    const candidateElementsMap = arrayToMap(candidateElements);
     const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
+    const lockedBoundContainerIds = getLockedBoundContainerIds(
+      nonDeletedElementsMap,
+    );
+    const isDeletionBlocked = (el: ExcalidrawElement) =>
+      isElementDeletionBlocked(
+        el,
+        nonDeletedElementsMap,
+        lockedBoundContainerIds,
+      );
+
+    for (const id of Array.from(this.elementsToErase)) {
+      const existing = nonDeletedElementsMap.get(id);
+      if (!existing || isDeletionBlocked(existing)) {
+        this.elementsToErase.delete(id);
+      }
+    }
+
+    const candidateElements = this.app.visibleElements.filter(
+      (el) => !isDeletionBlocked(el),
+    );
 
     for (const element of candidateElements) {
       // restore only if already added to the to-be-erased set
@@ -173,7 +212,7 @@ export class EraserTrail extends AnimatedTrail {
         const intersects = eraserTest(
           pathSegment,
           element,
-          candidateElementsMap,
+          nonDeletedElementsMap,
           this.app.state.zoom.value,
         );
 
@@ -181,6 +220,7 @@ export class EraserTrail extends AnimatedTrail {
           for (const id of collectErasableRelatedElements(
             element,
             nonDeletedElementsMap,
+            lockedBoundContainerIds,
           )) {
             this.elementsToErase.delete(id);
           }
@@ -189,7 +229,7 @@ export class EraserTrail extends AnimatedTrail {
         const intersects = eraserTest(
           pathSegment,
           element,
-          candidateElementsMap,
+          nonDeletedElementsMap,
           this.app.state.zoom.value,
         );
 
@@ -197,6 +237,7 @@ export class EraserTrail extends AnimatedTrail {
           for (const id of collectErasableRelatedElements(
             element,
             nonDeletedElementsMap,
+            lockedBoundContainerIds,
           )) {
             this.elementsToErase.add(id);
           }
