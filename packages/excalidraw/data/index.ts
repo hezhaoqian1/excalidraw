@@ -30,7 +30,12 @@ import {
 
 import { t } from "../i18n";
 import { getSelectedElements, isSomeElementSelected } from "../scene";
-import { exportScene, getExportConfigFromAppState } from "../scene/export";
+import {
+  exportScene,
+  exportToCanvasWithSceneData,
+  getExportConfigFromAppState,
+  sanitizeElementsForExport,
+} from "../scene/export";
 
 import { canvasToBlob } from "./blob";
 import { fileSave } from "./filesystem";
@@ -116,7 +121,8 @@ export const exportCanvas = async (
     renderEnvironment?: RenderEnvironment;
   },
 ) => {
-  if (elements.length === 0) {
+  const sanitizedElements = sanitizeElementsForExport(elements);
+  if (sanitizedElements.length === 0) {
     throw new Error(t("alerts.cannotExportEmptyCanvas"));
   }
 
@@ -130,7 +136,7 @@ export const exportCanvas = async (
     const svgPromise = exportScene({
       type: "svg",
       data: {
-        elements,
+        elements: sanitizedElements,
         appState,
         files,
       },
@@ -169,10 +175,14 @@ export const exportCanvas = async (
     }
   }
 
-  const tempCanvas = exportScene({
-    type: "canvas",
+  if (type !== "png" && type !== "clipboard") {
+    // shouldn't happen
+    throw new Error("Unsupported export type");
+  }
+
+  const canvasExportPromise = exportToCanvasWithSceneData({
     data: {
-      elements,
+      elements: sanitizedElements,
       appState,
       files,
     },
@@ -180,18 +190,30 @@ export const exportCanvas = async (
   });
 
   if (type === "png") {
-    let blob = canvasToBlob(tempCanvas);
+    const blob = canvasExportPromise.then(
+      async ({
+        canvas,
+        elements: exportedElements,
+        appState: exportedAppState,
+      }) => {
+        const pngBlob = await canvasToBlob(canvas);
 
-    if (appState.exportEmbedScene) {
-      blob = blob.then((blob) =>
-        import("./image").then(({ encodePngMetadata }) =>
-          encodePngMetadata({
-            blob,
-            metadata: serializeAsJSON(elements, appState, files, "local"),
-          }),
-        ),
-      );
-    }
+        if (appState.exportEmbedScene) {
+          const { encodePngMetadata } = await import("./image");
+          return encodePngMetadata({
+            blob: pngBlob,
+            metadata: serializeAsJSON(
+              exportedElements,
+              exportedAppState,
+              files,
+              "local",
+            ),
+          });
+        }
+
+        return pngBlob;
+      },
+    );
 
     return fileSave(blob, {
       description: "Export to PNG",
@@ -200,29 +222,26 @@ export const exportCanvas = async (
       mimeTypes: [IMAGE_MIME_TYPES.png],
       fileHandle,
     });
-  } else if (type === "clipboard") {
-    try {
-      const blob = canvasToBlob(tempCanvas);
-      await copyBlobToClipboardAsPng(blob);
-    } catch (error: any) {
-      console.warn(error);
-      if (error.name === "CANVAS_POSSIBLY_TOO_BIG") {
-        throw new Error(t("canvasError.canvasTooBig"));
-      }
-      // TypeError *probably* suggests ClipboardItem not defined, which
-      // people on Firefox can enable through a flag, so let's tell them.
-      if (isFirefox && error.name === "TypeError") {
-        throw new Error(
-          `${t("alerts.couldNotCopyToClipboard")}\n\n${t(
-            "hints.firefox_clipboard_write",
-          )}`,
-        );
-      } else {
-        throw new Error(t("alerts.couldNotCopyToClipboard"));
-      }
+  }
+
+  try {
+    const blob = canvasToBlob(canvasExportPromise.then(({ canvas }) => canvas));
+    await copyBlobToClipboardAsPng(blob);
+  } catch (error: any) {
+    console.warn(error);
+    if (error.name === "CANVAS_POSSIBLY_TOO_BIG") {
+      throw new Error(t("canvasError.canvasTooBig"));
     }
-  } else {
-    // shouldn't happen
-    throw new Error("Unsupported export type");
+    // TypeError *probably* suggests ClipboardItem not defined, which
+    // people on Firefox can enable through a flag, so let's tell them.
+    if (isFirefox && error.name === "TypeError") {
+      throw new Error(
+        `${t("alerts.couldNotCopyToClipboard")}\n\n${t(
+          "hints.firefox_clipboard_write",
+        )}`,
+      );
+    } else {
+      throw new Error(t("alerts.couldNotCopyToClipboard"));
+    }
   }
 };

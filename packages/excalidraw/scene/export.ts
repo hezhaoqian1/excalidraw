@@ -544,6 +544,13 @@ export const getExportConfigFromAppState = (
     : { name: false, outline: false, clip: false },
 });
 
+export const sanitizeElementsForExport = (
+  elements: readonly ExcalidrawElement[],
+): readonly NonDeletedExcalidrawElement[] =>
+  getNonDeletedElements(
+    restoreElements(elements, null, { deleteInvisibleElements: true }),
+  );
+
 // ---------------------------------------------------------------------------
 // Internal helper to configure export dimensions
 // ---------------------------------------------------------------------------
@@ -569,10 +576,8 @@ const configExportDimension = async ({
   // restore elements (normalizes & drops invisible elements) and filter out
   // deleted ones. The type contract requires non-deleted elements already,
   // but types alone don't protect JS consumers passing raw scene data.
-  // These are also what SVG export embeds (`embedScene`).
-  const elements = getNonDeletedElements(
-    restoreElements(data.elements, null, { deleteInvisibleElements: true }),
-  );
+  // These are also what SVG/PNG export embed (`embedScene`).
+  const elements = sanitizeElementsForExport(data.elements);
 
   // initialize defaults
   // ---------------------------------------------------------------------------
@@ -882,7 +887,7 @@ const configExportDimension = async ({
 // exportToCanvas
 // ---------------------------------------------------------------------------
 
-const exportToCanvasWithSceneData = async ({
+export const exportToCanvasWithSceneData = async ({
   data,
   config,
 }: {
