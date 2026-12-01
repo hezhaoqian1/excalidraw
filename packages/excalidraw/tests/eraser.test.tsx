@@ -535,7 +535,17 @@ describe("Eraser tool", () => {
       h.elements.find((el) => el.id === groupedPartner.id)?.isDeleted,
     ).toBe(true);
 
-    // Drag across unlockedTextInLocked -> lockedContainer must survive with clean boundElements
+    // Drag across unlockedTextInLocked -> unified #91a effective-lock policy:
+    // bound text of a locked container is effectively locked, so neither the
+    // text nor lockedContainer.boundElements is mutated.
+    const lockedVersionBefore = h.elements.find(
+      (el) => el.id === lockedContainer.id,
+    )!.version;
+    const textVersionBefore = h.elements.find(
+      (el) => el.id === unlockedTextInLocked.id,
+    )!.version;
+    const undoLenBefore = API.getUndoStack().length;
+
     mouse.downAt(120, 275);
     mouse.moveTo(120, 325);
     mouse.upAt(120, 325);
@@ -543,15 +553,18 @@ describe("Eraser tool", () => {
     const lockedContainerAfter = h.elements.find(
       (el) => el.id === lockedContainer.id,
     )!;
+    const unlockedTextAfter = h.elements.find(
+      (el) => el.id === unlockedTextInLocked.id,
+    ) as ExcalidrawTextElement;
     expect(lockedContainerAfter.isDeleted).toBe(false);
-    expect(
-      lockedContainerAfter.boundElements?.some(
-        (b) => b.id === unlockedTextInLocked.id,
-      ) ?? false,
-    ).toBe(false);
-    expect(
-      h.elements.find((el) => el.id === unlockedTextInLocked.id)?.isDeleted,
-    ).toBe(true);
+    expect(lockedContainerAfter.version).toBe(lockedVersionBefore);
+    expect(lockedContainerAfter.boundElements).toEqual([
+      { id: unlockedTextInLocked.id, type: "text" },
+    ]);
+    expect(unlockedTextAfter.isDeleted).toBe(false);
+    expect(unlockedTextAfter.version).toBe(textVersionBefore);
+    expect(unlockedTextAfter.containerId).toBe(lockedContainer.id);
+    expect(API.getUndoStack().length).toBe(undoLenBefore);
   });
 
   it("Alt-dragging restores a grouped arrow, its bound label, and its unlocked sibling without erasing them", () => {
@@ -666,6 +679,521 @@ describe("Eraser tool", () => {
       expect(afterPointerUpCall?.renderConfig.elementsPendingErasure.size).toBe(
         0,
       );
+    } finally {
+      staticRenderSpy.mockRestore();
+    }
+  });
+
+  it("blocks drag-erase and click-erase (including preview dimming and Undo entries) on unlocked children and arrow labels inside a locked frame", () => {
+    const { h } = window;
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "lf-101",
+      x: 40,
+      y: 40,
+      width: 400,
+      height: 300,
+      locked: true,
+    });
+    const unlockedChild = API.createElement({
+      type: "rectangle",
+      id: "lf-101-rect",
+      x: 80,
+      y: 80,
+      width: 100,
+      height: 80,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    const framedArrow = API.createElement({
+      type: "arrow",
+      id: "lf-101-arrow",
+      x: 80,
+      y: 240,
+      width: 240,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+      frameId: lockedFrame.id,
+      locked: false,
+      boundElements: [{ id: "lf-101-arrow-label", type: "text" }],
+    });
+    const framedArrowLabel = API.createElement({
+      type: "text",
+      id: "lf-101-arrow-label",
+      x: 170,
+      y: 225,
+      width: 60,
+      height: 30,
+      text: "label",
+      containerId: framedArrow.id,
+      frameId: null,
+      locked: false,
+    });
+
+    API.updateScene({
+      elements: [unlockedChild, framedArrow, lockedFrame, framedArrowLabel],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    const childVersionBefore = h.elements.find(
+      (el) => el.id === unlockedChild.id,
+    )!.version;
+    const arrowVersionBefore = h.elements.find(
+      (el) => el.id === framedArrow.id,
+    )!.version;
+    const labelVersionBefore = h.elements.find(
+      (el) => el.id === framedArrowLabel.id,
+    )!.version;
+    const undoLenBefore = API.getUndoStack().length;
+
+    const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+    try {
+      UI.clickTool("eraser");
+      staticRenderSpy.mockClear();
+
+      // Drag across unlockedChild and framedArrowLabel inside lockedFrame
+      mouse.downAt(60, 120);
+      mouse.moveTo(200, 120);
+      mouse.moveTo(200, 260);
+
+      // Neither element may be marked pending erasure mid-drag
+      for (const call of staticRenderSpy.mock.calls) {
+        expect(call[0].renderConfig.elementsPendingErasure.size).toBe(0);
+      }
+
+      mouse.upAt(200, 260);
+
+      // Click-erase directly on unlockedChild and framedArrowLabel
+      mouse.clickAt(130, 120);
+      mouse.clickAt(200, 240);
+
+      const childAfter = h.elements.find((el) => el.id === unlockedChild.id)!;
+      const arrowAfter = h.elements.find((el) => el.id === framedArrow.id)!;
+      const labelAfter = h.elements.find(
+        (el) => el.id === framedArrowLabel.id,
+      ) as ExcalidrawTextElement;
+
+      expect(childAfter.isDeleted).toBe(false);
+      expect(childAfter.version).toBe(childVersionBefore);
+      expect(childAfter.frameId).toBe(lockedFrame.id);
+      expect(arrowAfter.isDeleted).toBe(false);
+      expect(arrowAfter.version).toBe(arrowVersionBefore);
+      expect(labelAfter.isDeleted).toBe(false);
+      expect(labelAfter.version).toBe(labelVersionBefore);
+      expect(labelAfter.containerId).toBe(framedArrow.id);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+    } finally {
+      staticRenderSpy.mockRestore();
+    }
+  });
+
+  it("erasing an external unlocked group sibling deletes only the external sibling and spares group siblings in locked frames or with locked bound text", () => {
+    const { h } = window;
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "grp-lf-101",
+      x: 300,
+      y: 40,
+      width: 200,
+      height: 200,
+      locked: true,
+    });
+    const extSiblingDrag = API.createElement({
+      type: "rectangle",
+      id: "grp-ext-drag",
+      x: 40,
+      y: 60,
+      width: 80,
+      height: 80,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      groupIds: ["g-101-drag"],
+    });
+    const framedSiblingDrag = API.createElement({
+      type: "rectangle",
+      id: "grp-framed-drag",
+      x: 340,
+      y: 80,
+      width: 80,
+      height: 80,
+      backgroundColor: "blue",
+      fillStyle: "solid",
+      frameId: lockedFrame.id,
+      groupIds: ["g-101-drag"],
+      locked: false,
+    });
+    const containerSiblingDrag = API.createElement({
+      type: "rectangle",
+      id: "grp-ctr-drag",
+      x: 40,
+      y: 220,
+      width: 100,
+      height: 80,
+      groupIds: ["g-101-drag"],
+      boundElements: [{ id: "grp-ctr-locked-lbl", type: "text" }],
+      locked: false,
+    });
+    const containerLockedLabel = API.createElement({
+      type: "text",
+      id: "grp-ctr-locked-lbl",
+      x: 60,
+      y: 245,
+      width: 60,
+      height: 30,
+      text: "pinned",
+      containerId: containerSiblingDrag.id,
+      groupIds: ["g-101-drag"],
+      locked: true,
+    });
+
+    const extSiblingClick = API.createElement({
+      type: "rectangle",
+      id: "grp-ext-click",
+      x: 40,
+      y: 380,
+      width: 80,
+      height: 80,
+      backgroundColor: "green",
+      fillStyle: "solid",
+      groupIds: ["g-101-click"],
+    });
+    const framedSiblingClick = API.createElement({
+      type: "rectangle",
+      id: "grp-framed-click",
+      x: 340,
+      y: 170,
+      width: 60,
+      height: 50,
+      backgroundColor: "yellow",
+      fillStyle: "solid",
+      frameId: lockedFrame.id,
+      groupIds: ["g-101-click"],
+      locked: false,
+    });
+
+    API.updateScene({
+      elements: [
+        extSiblingDrag,
+        framedSiblingDrag,
+        framedSiblingClick,
+        lockedFrame,
+        containerSiblingDrag,
+        containerLockedLabel,
+        extSiblingClick,
+      ],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    const framedDragVersionBefore = h.elements.find(
+      (el) => el.id === framedSiblingDrag.id,
+    )!.version;
+    const ctrDragVersionBefore = h.elements.find(
+      (el) => el.id === containerSiblingDrag.id,
+    )!.version;
+    const lblVersionBefore = h.elements.find(
+      (el) => el.id === containerLockedLabel.id,
+    )!.version;
+
+    UI.clickTool("eraser");
+
+    // Drag across extSiblingDrag
+    mouse.downAt(20, 100);
+    mouse.moveTo(140, 100);
+    mouse.upAt(140, 100);
+
+    expect(
+      h.elements.find((el) => el.id === extSiblingDrag.id)?.isDeleted,
+    ).toBe(true);
+    const framedDragAfter = h.elements.find(
+      (el) => el.id === framedSiblingDrag.id,
+    )!;
+    const ctrDragAfter = h.elements.find(
+      (el) => el.id === containerSiblingDrag.id,
+    )!;
+    const lblAfter = h.elements.find(
+      (el) => el.id === containerLockedLabel.id,
+    ) as ExcalidrawTextElement;
+
+    expect(framedDragAfter.isDeleted).toBe(false);
+    expect(framedDragAfter.version).toBe(framedDragVersionBefore);
+    expect(ctrDragAfter.isDeleted).toBe(false);
+    expect(ctrDragAfter.version).toBe(ctrDragVersionBefore);
+    expect(lblAfter.isDeleted).toBe(false);
+    expect(lblAfter.version).toBe(lblVersionBefore);
+    expect(lblAfter.containerId).toBe(containerSiblingDrag.id);
+
+    // Click-erase extSiblingClick
+    mouse.clickAt(80, 420);
+
+    expect(
+      h.elements.find((el) => el.id === extSiblingClick.id)?.isDeleted,
+    ).toBe(true);
+    expect(
+      h.elements.find((el) => el.id === framedSiblingClick.id)?.isDeleted,
+    ).toBe(false);
+  });
+
+  it("blocks erasing unlocked containers/arrows with locked bound text (drag, click, and unlocked-frame cascade detach)", () => {
+    const { h } = window;
+    const rectWithLockedText = API.createElement({
+      type: "rectangle",
+      id: "rect-locked-lbl-101",
+      x: 50,
+      y: 50,
+      width: 120,
+      height: 80,
+      backgroundColor: "red",
+      fillStyle: "solid",
+      boundElements: [{ id: "locked-lbl-rect-101", type: "text" }],
+      locked: false,
+    });
+    const lockedRectLabel = API.createElement({
+      type: "text",
+      id: "locked-lbl-rect-101",
+      x: 80,
+      y: 75,
+      width: 60,
+      height: 30,
+      text: "locked",
+      containerId: rectWithLockedText.id,
+      locked: true,
+    });
+
+    const arrowWithLockedText = API.createElement({
+      type: "arrow",
+      id: "arrow-locked-lbl-101",
+      x: 50,
+      y: 200,
+      width: 200,
+      height: 0,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+      boundElements: [{ id: "locked-lbl-arrow-101", type: "text" }],
+      locked: false,
+    });
+    const lockedArrowLabel = API.createElement({
+      type: "text",
+      id: "locked-lbl-arrow-101",
+      x: 120,
+      y: 185,
+      width: 60,
+      height: 30,
+      text: "pinned",
+      containerId: arrowWithLockedText.id,
+      locked: true,
+    });
+
+    // Unlocked frame containing a normal child + an unlocked container with locked bound text
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "uf-101",
+      x: 350,
+      y: 50,
+      width: 300,
+      height: 240,
+      locked: false,
+    });
+    const normalChild = API.createElement({
+      type: "rectangle",
+      id: "uf-normal-child",
+      x: 380,
+      y: 100,
+      width: 60,
+      height: 60,
+      frameId: unlockedFrame.id,
+      locked: false,
+    });
+    const framedCtrWithLockedText = API.createElement({
+      type: "rectangle",
+      id: "uf-ctr-locked-lbl",
+      x: 490,
+      y: 100,
+      width: 120,
+      height: 80,
+      frameId: unlockedFrame.id,
+      boundElements: [{ id: "uf-locked-lbl", type: "text" }],
+      locked: false,
+    });
+    const framedLockedLabel = API.createElement({
+      type: "text",
+      id: "uf-locked-lbl",
+      x: 520,
+      y: 125,
+      width: 60,
+      height: 30,
+      text: "stay",
+      frameId: unlockedFrame.id,
+      containerId: framedCtrWithLockedText.id,
+      locked: true,
+    });
+
+    API.updateScene({
+      elements: [
+        rectWithLockedText,
+        lockedRectLabel,
+        arrowWithLockedText,
+        lockedArrowLabel,
+        normalChild,
+        framedCtrWithLockedText,
+        framedLockedLabel,
+        unlockedFrame,
+      ],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    const rectVerBefore = h.elements.find(
+      (el) => el.id === rectWithLockedText.id,
+    )!.version;
+    const rectLblVerBefore = h.elements.find(
+      (el) => el.id === lockedRectLabel.id,
+    )!.version;
+    const arrowVerBefore = h.elements.find(
+      (el) => el.id === arrowWithLockedText.id,
+    )!.version;
+    const arrowLblVerBefore = h.elements.find(
+      (el) => el.id === lockedArrowLabel.id,
+    )!.version;
+    const undoLenBefore = API.getUndoStack().length;
+
+    const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+    try {
+      UI.clickTool("eraser");
+      staticRenderSpy.mockClear();
+
+      // Drag across rectWithLockedText and arrowWithLockedText
+      mouse.downAt(30, 90);
+      mouse.moveTo(190, 90);
+      mouse.moveTo(150, 220);
+
+      for (const call of staticRenderSpy.mock.calls) {
+        expect(call[0].renderConfig.elementsPendingErasure.size).toBe(0);
+      }
+      mouse.upAt(150, 220);
+
+      // Click-erase directly on rectWithLockedText and arrowWithLockedText
+      mouse.clickAt(110, 90);
+      mouse.clickAt(100, 200);
+
+      const rectAfter = h.elements.find(
+        (el) => el.id === rectWithLockedText.id,
+      )!;
+      const rectLblAfter = h.elements.find(
+        (el) => el.id === lockedRectLabel.id,
+      ) as ExcalidrawTextElement;
+      const arrowAfter = h.elements.find(
+        (el) => el.id === arrowWithLockedText.id,
+      )!;
+      const arrowLblAfter = h.elements.find(
+        (el) => el.id === lockedArrowLabel.id,
+      ) as ExcalidrawTextElement;
+
+      expect(rectAfter.isDeleted).toBe(false);
+      expect(rectAfter.version).toBe(rectVerBefore);
+      expect(rectLblAfter.isDeleted).toBe(false);
+      expect(rectLblAfter.version).toBe(rectLblVerBefore);
+      expect(rectLblAfter.containerId).toBe(rectWithLockedText.id);
+
+      expect(arrowAfter.isDeleted).toBe(false);
+      expect(arrowAfter.version).toBe(arrowVerBefore);
+      expect(arrowLblAfter.isDeleted).toBe(false);
+      expect(arrowLblAfter.version).toBe(arrowLblVerBefore);
+      expect(arrowLblAfter.containerId).toBe(arrowWithLockedText.id);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+    } finally {
+      staticRenderSpy.mockRestore();
+    }
+
+    // Erasing unlockedFrame deletes unlockedFrame & normalChild, and detaches
+    // framedCtrWithLockedText + framedLockedLabel without breaking their binding
+    mouse.downAt(450, 20);
+    mouse.moveTo(450, 70);
+    mouse.upAt(450, 70);
+
+    expect(h.elements.find((el) => el.id === unlockedFrame.id)?.isDeleted).toBe(
+      true,
+    );
+    expect(h.elements.find((el) => el.id === normalChild.id)?.isDeleted).toBe(
+      true,
+    );
+
+    const detachedCtr = h.elements.find(
+      (el) => el.id === framedCtrWithLockedText.id,
+    )!;
+    const detachedLbl = h.elements.find(
+      (el) => el.id === framedLockedLabel.id,
+    ) as ExcalidrawTextElement;
+    expect(detachedCtr.isDeleted).toBe(false);
+    expect(detachedCtr.frameId).toBeNull();
+    expect(detachedCtr.boundElements).toEqual([
+      { id: framedLockedLabel.id, type: "text" },
+    ]);
+    expect(detachedLbl.isDeleted).toBe(false);
+    expect(detachedLbl.frameId).toBeNull();
+    expect(detachedLbl.containerId).toBe(framedCtrWithLockedText.id);
+  });
+
+  it("blocks eraser deletion and clears pending erasure when viewModeEnabled is true (including mid-drag toggle)", () => {
+    const { h } = window;
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "vm-eraser-rect",
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 100,
+      backgroundColor: "red",
+      fillStyle: "solid",
+    });
+
+    API.updateScene({
+      elements: [rect],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    const versionBefore = h.elements.find((el) => el.id === rect.id)!.version;
+    const undoLenBefore = API.getUndoStack().length;
+
+    const staticRenderSpy = vi.spyOn(StaticScene, "renderStaticScene");
+    try {
+      UI.clickTool("eraser");
+      staticRenderSpy.mockClear();
+
+      // Start dragging across rect, then flip viewModeEnabled mid-drag
+      mouse.downAt(80, 150);
+      mouse.moveTo(150, 150);
+
+      const midDragCall = staticRenderSpy.mock.calls.at(-1)?.[0];
+      expect(
+        midDragCall?.renderConfig.elementsPendingErasure.has(rect.id),
+      ).toBe(true);
+
+      API.setAppState({ viewModeEnabled: true });
+
+      const afterViewModeCall = staticRenderSpy.mock.calls.at(-1)?.[0];
+      expect(afterViewModeCall?.renderConfig.elementsPendingErasure.size).toBe(
+        0,
+      );
+
+      // Moving further and releasing pointer in viewMode must not erase
+      mouse.moveTo(180, 150);
+      mouse.upAt(180, 150);
+
+      // Direct click-erase while viewModeEnabled + eraser active tool must not erase
+      API.setAppState({
+        viewModeEnabled: true,
+        activeTool: {
+          ...h.state.activeTool,
+          type: "eraser",
+          customType: null,
+        },
+      });
+      mouse.clickAt(150, 150);
+
+      const rectAfter = h.elements.find((el) => el.id === rect.id)!;
+      expect(rectAfter.isDeleted).toBe(false);
+      expect(rectAfter.version).toBe(versionBefore);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
     } finally {
       staticRenderSpy.mockRestore();
     }

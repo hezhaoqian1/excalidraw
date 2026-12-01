@@ -5077,7 +5077,10 @@ class App extends React.Component<AppProps, AppState> {
         this.updateLanguage();
       }
 
-      if (isEraserActive(prevState) && !isEraserActive(this.state)) {
+      if (
+        (isEraserActive(prevState) && !isEraserActive(this.state)) ||
+        (!prevState.viewModeEnabled && this.state.viewModeEnabled)
+      ) {
         this.eraserTrail.endPath();
         if (this.elementsPendingErasure.size > 0) {
           this.restoreReadyToEraseElements();
@@ -8963,6 +8966,14 @@ class App extends React.Component<AppProps, AppState> {
     event: PointerEvent,
     scenePointer: { x: number; y: number },
   ) => {
+    if (this.state.viewModeEnabled) {
+      this.eraserTrail.endPath();
+      if (this.elementsPendingErasure.size > 0) {
+        this.restoreReadyToEraseElements();
+      }
+      return;
+    }
+
     const elementsToErase = this.eraserTrail.addPointToPath(
       scenePointer.x,
       scenePointer.y,
@@ -9315,6 +9326,7 @@ class App extends React.Component<AppProps, AppState> {
       // must not switch tools while non-interactive (reachable when the
       // active tool is allowed via `interaction.enabled.tools`) or while
       // the active tool is host-controlled
+      !this.state.viewModeEnabled &&
       this.isInteractionEnabled() &&
       !this.props.activeTool &&
       this.state.activeTool.type !== TOOL_TYPE.eraser
@@ -9520,7 +9532,10 @@ class App extends React.Component<AppProps, AppState> {
       event,
     );
 
-    if (this.state.activeTool.type === "eraser") {
+    if (
+      this.state.activeTool.type === "eraser" &&
+      !this.state.viewModeEnabled
+    ) {
       this.eraserTrail.startPath(
         pointerDownState.lastCoords.x,
         pointerDownState.lastCoords.y,
@@ -11823,6 +11838,13 @@ class App extends React.Component<AppProps, AppState> {
       if (isEraserActive(this.state) && pointerStart && pointerEnd) {
         this.eraserTrail.endPath();
 
+        if (this.state.viewModeEnabled) {
+          if (this.elementsPendingErasure.size > 0) {
+            this.restoreReadyToEraseElements();
+          }
+          return;
+        }
+
         const draggedDistance = pointDistance(
           pointFrom(pointerStart.clientX, pointerStart.clientY),
           pointFrom(pointerEnd.clientX, pointerEnd.clientY),
@@ -11841,10 +11863,14 @@ class App extends React.Component<AppProps, AppState> {
             scenePointer.y,
           );
           const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+          const lockedBoundContainerIds = getLockedBoundContainerIds(
+            nonDeletedElementsMap,
+          );
           for (const hitElement of hitElements) {
             for (const id of collectErasableRelatedElements(
               hitElement,
               nonDeletedElementsMap,
+              lockedBoundContainerIds,
             )) {
               this.elementsPendingErasure.add(id);
             }
@@ -12010,12 +12036,30 @@ class App extends React.Component<AppProps, AppState> {
 
   private eraseElements = () => {
     const hadPendingErasure = this.elementsPendingErasure.size > 0;
+    if (this.state.viewModeEnabled) {
+      if (hadPendingErasure) {
+        this.restoreReadyToEraseElements();
+      }
+      return;
+    }
+
     const currentElements = this.scene.getElementsIncludingDeleted();
+    const nonDeletedElementsMap = this.scene.getNonDeletedElementsMap();
+    const lockedBoundContainerIds = getLockedBoundContainerIds(
+      nonDeletedElementsMap,
+    );
+    const isDeletionBlocked = (ele: ExcalidrawElement) =>
+      isElementDeletionBlocked(
+        ele,
+        nonDeletedElementsMap,
+        lockedBoundContainerIds,
+      );
+
     const erasedFrameIds = new Set<ExcalidrawElement["id"]>();
     const deletedIds = new Set<ExcalidrawElement["id"]>();
 
     for (const ele of currentElements) {
-      if (ele.isDeleted || ele.locked) {
+      if (ele.isDeleted || isDeletionBlocked(ele)) {
         continue;
       }
       if (this.elementsPendingErasure.has(ele.id)) {
@@ -12028,7 +12072,7 @@ class App extends React.Component<AppProps, AppState> {
 
     if (erasedFrameIds.size > 0) {
       for (const ele of currentElements) {
-        if (ele.isDeleted || ele.locked) {
+        if (ele.isDeleted || isDeletionBlocked(ele)) {
           continue;
         }
         if (ele.frameId && erasedFrameIds.has(ele.frameId)) {
@@ -12040,7 +12084,7 @@ class App extends React.Component<AppProps, AppState> {
     // Cascade deletion to unlocked bound text of any erased element (including
     // framed arrows/containers whose bound text label has frameId: null).
     for (const ele of currentElements) {
-      if (ele.isDeleted || ele.locked) {
+      if (ele.isDeleted || isDeletionBlocked(ele)) {
         continue;
       }
       if (isBoundToContainer(ele) && deletedIds.has(ele.containerId)) {
