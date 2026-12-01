@@ -1,8 +1,10 @@
+import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
 
 import {
   DEFAULT_FONT_FAMILY,
   ROUNDNESS,
+  THEME,
   arrayToMap,
   toBrandedType,
 } from "@excalidraw/common";
@@ -18,6 +20,7 @@ import {
   elementsOverlappingBBox,
   getCommonBounds,
   getDraggedElementsBounds,
+  getElementAbsoluteCoords,
   getElementBounds,
   getElementLineSegments,
   getElementsOverlappingFrame,
@@ -37,8 +40,10 @@ import {
   newFrameElement,
   newFreeDrawElement,
   newLinearElement,
+  newStickyNoteElement,
   newTextElement,
   omitGroupsContainingFrameLikes,
+  renderElement,
   selectGroupsFromGivenElements,
   syncInvalidIndices,
 } from "@excalidraw/element";
@@ -54,6 +59,7 @@ import {
 import type { Bounds, EditorInterface } from "@excalidraw/common";
 import type { Mutable } from "@excalidraw/common/utility-types";
 import type {
+  Arrowhead,
   ElementsMap,
   ExcalidrawArrowElement,
   ExcalidrawBindableElement,
@@ -63,8 +69,12 @@ import type {
   ExcalidrawEllipseElement,
   ExcalidrawFrameElement,
   ExcalidrawFrameLikeElement,
+  ExcalidrawFreeDrawElement,
   ExcalidrawLineElement,
   ExcalidrawRectangleElement,
+  ExcalidrawStickyNoteElement,
+  ExcalidrawTextElement,
+  ExcalidrawTextElementWithContainer,
   FillStyle,
   FontFamilyValues,
   GroupId,
@@ -94,6 +104,7 @@ import type {
   InteractiveCanvasRenderConfig,
   RenderableElementsMap,
   ScrollBars,
+  StaticCanvasRenderConfig,
 } from "../../scene/types";
 import type {
   Gap,
@@ -4953,6 +4964,1098 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}, shrunkHWidth=${lastShrunkHWidth.toFixed(
         4,
       )}, checksum=${last10cChecksum.toFixed(4)})`,
+    );
+  });
+
+  it("Bench #11: Renderer Pan/Zoom Culling, Curve/FreeDraw Absolute Coords & Steady-State Blit (5,000 els)", () => {
+    const VIEWPORT_W = 1440;
+    const VIEWPORT_H = 900;
+
+    // =========================================================================
+    // 11a. 5,000-element Pan + Zoom + Drag Viewport Culling (60 frames)
+    // =========================================================================
+    const rand11a = createMulberry32(11011);
+    const raw11a: NonDeletedExcalidrawElement[] = [];
+
+    // 40 named frames to exercise zoom-dependent topBleed = frameTitleHeight / zoomValue
+    for (let f = 0; f < 40; f++) {
+      const seed = 210_000 + f;
+      const frame = newFrameElement({
+        x: -1_500 + (f % 8) * 1_650,
+        y: -1_000 + Math.floor(f / 8) * 1_900,
+        width: 820,
+        height: 580,
+        name: `Perf11 Frame ${f}`,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `perf11a-frame-${f}`;
+      raw11a.push(frame);
+    }
+
+    // 300 curved arrows (roundness type 2) + 150 bound text labels = 450 elements
+    for (let i = 0; i < 300; i++) {
+      const seed = 211_000 + i;
+      const arrowId = `perf11a-carrow-${i}`;
+      const textId = `perf11a-carrow-txt-${i}`;
+      const hasBoundText = i < 150;
+      const x = -1_800 + rand11a() * 13_000;
+      const y = -1_200 + rand11a() * 10_000;
+      const w = 140 + rand11a() * 240;
+      const h = 40 + rand11a() * 140;
+      const pts: LocalPoint[] =
+        i % 2 === 0
+          ? [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w * 0.45, -h * 0.6),
+              pointFrom<LocalPoint>(w, h),
+            ]
+          : [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w * 0.3, h * 0.8),
+              pointFrom<LocalPoint>(w * 0.7, -h * 0.3),
+              pointFrom<LocalPoint>(w, h * 0.5),
+            ];
+      const arrow = newArrowElement({
+        type: "arrow",
+        x,
+        y,
+        width: w,
+        height: h,
+        angle: (i % 4 === 0 ? (rand11a() - 0.5) * 0.8 : 0) as Radians,
+        points: pts,
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        endArrowhead: i % 5 === 0 ? "circle_outline" : "arrow",
+        elbowed: false,
+        boundElements: hasBoundText ? [{ id: textId, type: "text" }] : null,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = arrowId;
+      raw11a.push(arrow);
+
+      if (hasBoundText) {
+        const label = newTextElement({
+          x: x + w * 0.35,
+          y: y + h * 0.25,
+          text: WORDS[i % WORDS.length],
+          originalText: WORDS[i % WORDS.length],
+          containerId: arrowId,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: seed + 10_000,
+          version: 1,
+          versionNonce: seed + 10_000,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        label.id = textId;
+        label.width = 62;
+        label.height = 22;
+        raw11a.push(label);
+      }
+    }
+
+    // 150 straight / elbow arrows (75 elbow, 75 straight)
+    for (let i = 0; i < 150; i++) {
+      const seed = 212_000 + i;
+      const x = -1_800 + rand11a() * 13_000;
+      const y = -1_200 + rand11a() * 10_000;
+      const w = 120 + rand11a() * 200;
+      const h = 60 + rand11a() * 140;
+      const isElbow = i < 75;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x,
+        y,
+        width: w,
+        height: h,
+        points: isElbow
+          ? [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w, 0),
+              pointFrom<LocalPoint>(w, h),
+            ]
+          : [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)],
+        roundness: null,
+        endArrowhead: i % 3 === 0 ? null : "arrow",
+        elbowed: isElbow,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<
+        NonDeleted<ExcalidrawArrowElement | ExcalidrawElbowArrowElement>
+      >;
+      arrow.id = `perf11a-sarrow-${i}`;
+      raw11a.push(arrow);
+    }
+
+    // 200 lines (2–4 points, some rotated)
+    for (let i = 0; i < 200; i++) {
+      const seed = 213_000 + i;
+      const x = -1_800 + rand11a() * 13_000;
+      const y = -1_200 + rand11a() * 10_000;
+      const w = 100 + rand11a() * 220;
+      const h = 40 + rand11a() * 150;
+      const line = newLinearElement({
+        type: "line",
+        x,
+        y,
+        width: w,
+        height: h,
+        angle: (i % 3 === 0 ? (rand11a() - 0.5) * 0.9 : 0) as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(w * 0.5, h * 0.7),
+          pointFrom<LocalPoint>(w, h),
+        ],
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      line.id = `perf11a-line-${i}`;
+      raw11a.push(line);
+    }
+
+    // 200 freedraw strokes with 60–100 points each
+    for (let i = 0; i < 200; i++) {
+      const seed = 214_000 + i;
+      const x = -1_800 + rand11a() * 13_000;
+      const y = -1_200 + rand11a() * 10_000;
+      const ptCount = 60 + (i % 41);
+      const pts: LocalPoint[] = [];
+      let curX = 0;
+      let curY = 0;
+      for (let p = 0; p < ptCount; p++) {
+        pts.push(pointFrom<LocalPoint>(curX, curY));
+        curX += 2.5 + rand11a() * 3.5;
+        curY += (rand11a() - 0.48) * 6;
+      }
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x,
+        y,
+        width: Math.max(20, Math.abs(curX)),
+        height: 80,
+        strokeWidth: 2 + (i % 7),
+        angle: (i % 5 === 0 ? (rand11a() - 0.5) * 0.7 : 0) as Radians,
+        points: pts,
+        pressures: [],
+        simulatePressure: true,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = `perf11a-fd-${i}`;
+      raw11a.push(fd);
+    }
+
+    // 200 standalone text elements
+    for (let i = 0; i < 200; i++) {
+      const seed = 215_000 + i;
+      const txt = newTextElement({
+        x: -1_800 + rand11a() * 13_000,
+        y: -1_200 + rand11a() * 10_000,
+        text: WORDS[i % WORDS.length],
+        originalText: WORDS[i % WORDS.length],
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16 + (i % 3) * 4,
+        angle: (i % 6 === 0 ? 0.3 : 0) as Radians,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `perf11a-txt-${i}`;
+      txt.width = 72;
+      txt.height = 24;
+      raw11a.push(txt);
+    }
+
+    // 1 dedicated drag rectangle along the pan path
+    const dragRect11a = newElement({
+      type: "rectangle",
+      x: 1_800,
+      y: 1_200,
+      width: 140,
+      height: 90,
+      seed: 216_000,
+      version: 1,
+      versionNonce: 216_000,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    dragRect11a.id = "perf11a-drag-rect";
+    raw11a.push(dragRect11a);
+
+    // 3,759 mixed shapes (rectangles, diamonds, ellipses; ~25% rotated) -> total 5,000
+    for (let i = 0; i < 3_759; i++) {
+      const seed = 217_000 + i;
+      const x = -1_800 + rand11a() * 13_000;
+      const y = -1_200 + rand11a() * 10_000;
+      const w = 50 + rand11a() * 170;
+      const h = 36 + rand11a() * 130;
+      const angle = (i % 4 === 0 ? (rand11a() - 0.5) * 1.2 : 0) as Radians;
+      const kind = i % 3;
+      const type =
+        kind === 0 ? "rectangle" : kind === 1 ? "diamond" : "ellipse";
+      const shape = newElement({
+        type,
+        x,
+        y,
+        width: w,
+        height: h,
+        angle,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<
+        NonDeleted<
+          | ExcalidrawRectangleElement
+          | ExcalidrawDiamondElement
+          | ExcalidrawEllipseElement
+        >
+      >;
+      shape.id = `perf11a-shape-${i}`;
+      raw11a.push(shape);
+    }
+
+    const scene11a = new Scene(raw11a, { skipValidation: true });
+    expect(scene11a.getNonDeletedElements()).toHaveLength(5_000);
+    const renderer11a = new Renderer(scene11a);
+    const liveDrag11a = scene11a.getNonDeletedElement(
+      dragRect11a.id,
+    )! as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    const drag11aBaseX = liveDrag11a.x;
+    const drag11aBaseY = liveDrag11a.y;
+    const emptySelected11a: readonly NonDeletedExcalidrawElement[] = [];
+
+    type ViewportFrame = {
+      scrollX: number;
+      scrollY: number;
+      zoom: { value: NormalizedZoomValue };
+      dragStep: number;
+    };
+    const frames11a: ViewportFrame[] = [];
+    // 30 smooth pan frames
+    for (let f = 0; f < 30; f++) {
+      frames11a.push({
+        scrollX: -200 - f * 260,
+        scrollY: -100 - (f % 10) * 240,
+        zoom: { value: 1 as NormalizedZoomValue },
+        dragStep: -1,
+      });
+    }
+    // 15 zoom frames sweeping 0.25 -> 2.0
+    for (let k = 0; k < 15; k++) {
+      frames11a.push({
+        scrollX: -1_200,
+        scrollY: -900,
+        zoom: { value: (0.25 + (k / 14) * 1.75) as NormalizedZoomValue },
+        dragStep: -1,
+      });
+    }
+    // 15 pan + single-element drag frames
+    for (let k = 0; k < 15; k++) {
+      frames11a.push({
+        scrollX: -1_400 - k * 35,
+        scrollY: -950 - k * 20,
+        zoom: { value: 1 as NormalizedZoomValue },
+        dragStep: k,
+      });
+    }
+
+    let last11aVisibleSum = 0;
+    let last11aCoordChecksum = 0;
+    let last11aFinalVisible = 0;
+
+    const bench11a = measureBenchmark(
+      "11a. Renderer Pan+Zoom+Drag Viewport Culling (5k els, 60 frames)",
+      1,
+      3,
+      () => {
+        if (liveDrag11a.x !== drag11aBaseX || liveDrag11a.y !== drag11aBaseY) {
+          scene11a.mutateElement(
+            liveDrag11a,
+            { x: drag11aBaseX, y: drag11aBaseY },
+            { informMutation: true, isDragging: false },
+          );
+        }
+
+        let visibleSum = 0;
+        let coordChecksum = 0;
+        let finalVisible = 0;
+
+        for (let f = 0; f < frames11a.length; f++) {
+          const frame = frames11a[f];
+          if (frame.dragStep >= 0) {
+            scene11a.mutateElement(
+              liveDrag11a,
+              {
+                x: drag11aBaseX + (frame.dragStep + 1) * 24,
+                y: drag11aBaseY + (frame.dragStep + 1) * 14,
+              },
+              { informMutation: true, isDragging: true },
+            );
+          }
+
+          const { visibleElements } = renderer11a.getRenderableElements({
+            zoom: frame.zoom,
+            offsetLeft: 0,
+            offsetTop: 0,
+            scrollX: frame.scrollX,
+            scrollY: frame.scrollY,
+            width: VIEWPORT_W,
+            height: VIEWPORT_H,
+            editingTextElement: null,
+            newElement: null,
+            selectedElements: emptySelected11a,
+            selectedElementsAreBeingDragged: false,
+            frameToHighlight: null,
+          });
+          const len = visibleElements.length;
+          visibleSum += len;
+          finalVisible = len;
+          if (len > 0) {
+            const first = visibleElements[0];
+            const mid = visibleElements[len >> 1];
+            const last = visibleElements[len - 1];
+            coordChecksum +=
+              (f + 1) * (first.x + first.y + mid.x + mid.y + last.x + last.y);
+          }
+        }
+
+        last11aVisibleSum = visibleSum;
+        last11aCoordChecksum = coordChecksum;
+        last11aFinalVisible = finalVisible;
+      },
+    );
+
+    scene11a.mutateElement(
+      liveDrag11a,
+      { x: drag11aBaseX, y: drag11aBaseY },
+      { informMutation: true, isDragging: false },
+    );
+
+    // =========================================================================
+    // 11b. getElementAbsoluteCoords (400 Curved Arrows + 200 High-Point FreeDraws)
+    // =========================================================================
+    const rand11b = createMulberry32(11012);
+    const arrowheads11b: readonly (Arrowhead | null)[] = [
+      null,
+      "arrow",
+      "triangle",
+      "circle_outline",
+      "diamond_outline",
+      "triangle_outline",
+      "cardinality_zero_or_one",
+      "cardinality_zero_or_many",
+    ];
+    const arrows11b: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+    const freedraws11b: Mutable<NonDeleted<ExcalidrawFreeDrawElement>>[] = [];
+    const map11bEntries: [string, NonDeletedExcalidrawElement][] = [];
+
+    for (let i = 0; i < 400; i++) {
+      const seed = 220_000 + i;
+      const arrowId = `perf11b-arrow-${i}`;
+      const btId = `perf11b-arrow-bt-${i}`;
+      const hasBoundText = i < 80;
+      const x = -500 + rand11b() * 4_000;
+      const y = -400 + rand11b() * 3_000;
+      const w = 140 + rand11b() * 260;
+      const h = 50 + rand11b() * 180;
+      const ptCount = 3 + (i % 3); // 3..5 points
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < ptCount; p++) {
+        const t = p / (ptCount - 1);
+        const wave =
+          p === 0 || p === ptCount - 1 ? 0 : (p % 2 === 1 ? -1 : 1) * h * 0.65;
+        pts.push(pointFrom<LocalPoint>(w * t, h * t + wave));
+      }
+      const arrow = newArrowElement({
+        type: "arrow",
+        x,
+        y,
+        width: w,
+        height: h,
+        angle: (i % 3 === 0 ? (rand11b() - 0.5) * 1.1 : 0) as Radians,
+        points: pts,
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        startArrowhead: i % 7 === 0 ? "diamond_outline" : null,
+        endArrowhead: arrowheads11b[i % arrowheads11b.length],
+        elbowed: false,
+        boundElements: hasBoundText ? [{ id: btId, type: "text" }] : null,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = arrowId;
+      arrows11b.push(arrow);
+      map11bEntries.push([arrowId, arrow]);
+
+      if (hasBoundText) {
+        const bt = newTextElement({
+          x: x + w * 0.4,
+          y: y + h * 0.3,
+          text: WORDS[i % WORDS.length],
+          originalText: WORDS[i % WORDS.length],
+          containerId: arrowId,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: seed + 10_000,
+          version: 1,
+          versionNonce: seed + 10_000,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        bt.id = btId;
+        bt.width = 68;
+        bt.height = 22;
+        map11bEntries.push([btId, bt]);
+      }
+
+      // Pre-warm ShapeCache for steady-state measurement
+      ShapeCache.generateElementShape(arrow, null);
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const seed = 225_000 + i;
+      const fdId = `perf11b-fd-${i}`;
+      const x = -500 + rand11b() * 4_000;
+      const y = -400 + rand11b() * 3_000;
+      const ptCount = 80 + (i % 41); // 80..120 points
+      const pts: LocalPoint[] = [];
+      let curX = 0;
+      let curY = 0;
+      for (let p = 0; p < ptCount; p++) {
+        pts.push(pointFrom<LocalPoint>(curX, curY));
+        curX += 2 + rand11b() * 3;
+        curY += (rand11b() - 0.5) * 8;
+      }
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x,
+        y,
+        width: Math.max(20, Math.abs(curX)),
+        height: 90,
+        angle: (i % 3 === 0 ? (rand11b() - 0.5) * 1.1 : 0) as Radians,
+        points: pts,
+        pressures: [],
+        simulatePressure: true,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = fdId;
+      freedraws11b.push(fd);
+      map11bEntries.push([fdId, fd]);
+    }
+
+    const map11b: ElementsMap = new Map(map11bEntries);
+    const targets11b: readonly NonDeletedExcalidrawElement[] = [
+      ...arrows11b,
+      ...freedraws11b,
+    ];
+    const dragged11b: readonly Mutable<NonDeletedExcalidrawElement>[] = [
+      ...arrows11b.slice(0, 50),
+      ...freedraws11b.slice(0, 50),
+    ];
+    const dragged11bOrigins: readonly { x: number; y: number }[] =
+      dragged11b.map((el) => ({ x: el.x, y: el.y }));
+    let drag11bNonce = 600_000;
+    let last11bChecksum = 0;
+
+    const bench11b = measureBenchmark(
+      "11b. getElementAbsoluteCoords (400 curved arrows + 200 freedraws, 40 static + 20 drag passes)",
+      1,
+      5,
+      () => {
+        let checksum = 0;
+        const targetCount = targets11b.length;
+
+        // 40 static passes
+        for (let pass = 0; pass < 40; pass++) {
+          for (let i = 0; i < targetCount; i++) {
+            const c = getElementAbsoluteCoords(targets11b[i], map11b, true);
+            checksum += c[0] + c[1] + c[2] + c[3] + c[4] + c[5];
+          }
+        }
+
+        // 20 pure (x, y) drag passes on 50 arrows + 50 freedraws
+        for (let step = 0; step < 20; step++) {
+          for (let d = 0; d < dragged11b.length; d++) {
+            const el = dragged11b[d];
+            el.x += 3.5;
+            el.y += 2.25;
+            el.version += 1;
+            el.versionNonce = ++drag11bNonce;
+          }
+          for (let i = 0; i < targetCount; i++) {
+            const c = getElementAbsoluteCoords(targets11b[i], map11b, true);
+            checksum += c[0] + c[1] + c[2] + c[3] + c[4] + c[5];
+          }
+        }
+
+        // Restore exact initial coordinates after each round
+        for (let d = 0; d < dragged11b.length; d++) {
+          const el = dragged11b[d];
+          el.x = dragged11bOrigins[d].x;
+          el.y = dragged11bOrigins[d].y;
+          el.version += 1;
+          el.versionNonce = ++drag11bNonce;
+        }
+
+        last11bChecksum = checksum;
+      },
+    );
+
+    // =========================================================================
+    // 11c. renderElement / drawElementFromCanvas Steady-State Blit (1k els x 30 frames)
+    // =========================================================================
+    const buildBlitScene = (
+      seedBase: number,
+      tag: string,
+    ): {
+      scene: Scene;
+      elements: readonly NonDeletedExcalidrawElement[];
+      elementsMap: RenderableElementsMap;
+      allElementsMap: ReturnType<Scene["getNonDeletedElementsMap"]>;
+    } => {
+      const r = createMulberry32(seedBase);
+      const list: NonDeletedExcalidrawElement[] = [];
+
+      // 220 rectangles (first 60 with rect-bound text labels) + 60 bound texts = 280
+      for (let i = 0; i < 220; i++) {
+        const s = seedBase + 1_000 + i;
+        const rectId = `perf11c-${tag}-rect-${i}`;
+        const btId = `perf11c-${tag}-rbt-${i}`;
+        const hasText = i < 60;
+        const x = 20 + r() * 1_220;
+        const y = 20 + r() * 720;
+        const rect = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: 110,
+          height: 64,
+          angle: (i % 5 === 0 ? 0.3 : 0) as Radians,
+          boundElements: hasText ? [{ id: btId, type: "text" }] : null,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = rectId;
+        list.push(rect);
+
+        if (hasText) {
+          const bt = newTextElement({
+            x: x + 16,
+            y: y + 20,
+            text: WORDS[i % WORDS.length],
+            originalText: WORDS[i % WORDS.length],
+            containerId: rectId,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: s + 10_000,
+            version: 1,
+            versionNonce: s + 10_000,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          bt.id = btId;
+          bt.width = 70;
+          bt.height = 20;
+          list.push(bt);
+        }
+      }
+
+      // 120 diamonds
+      for (let i = 0; i < 120; i++) {
+        const s = seedBase + 2_000 + i;
+        const dia = newElement({
+          type: "diamond",
+          x: 20 + r() * 1_220,
+          y: 20 + r() * 720,
+          width: 90,
+          height: 70,
+          angle: (i % 4 === 0 ? 0.25 : 0) as Radians,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+        dia.id = `perf11c-${tag}-dia-${i}`;
+        list.push(dia);
+      }
+
+      // 120 ellipses
+      for (let i = 0; i < 120; i++) {
+        const s = seedBase + 3_000 + i;
+        const ell = newElement({
+          type: "ellipse",
+          x: 20 + r() * 1_220,
+          y: 20 + r() * 720,
+          width: 96,
+          height: 64,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ell.id = `perf11c-${tag}-ell-${i}`;
+        list.push(ell);
+      }
+
+      // 80 stickynotes
+      for (let i = 0; i < 80; i++) {
+        const s = seedBase + 4_000 + i;
+        const note = newStickyNoteElement({
+          type: "stickynote",
+          x: 20 + r() * 1_200,
+          y: 20 + r() * 680,
+          width: 140,
+          height: 140,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawStickyNoteElement>>;
+        note.id = `perf11c-${tag}-sticky-${i}`;
+        list.push(note);
+      }
+
+      // 100 unbound texts
+      for (let i = 0; i < 100; i++) {
+        const s = seedBase + 5_000 + i;
+        const txt = newTextElement({
+          x: 20 + r() * 1_240,
+          y: 20 + r() * 760,
+          text: WORDS[i % WORDS.length],
+          originalText: WORDS[i % WORDS.length],
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 18,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        txt.id = `perf11c-${tag}-txt-${i}`;
+        txt.width = 76;
+        txt.height = 24;
+        list.push(txt);
+      }
+
+      // 80 curved arrows (first 40 with arrow-bound text) + 40 bound texts = 120
+      for (let i = 0; i < 80; i++) {
+        const s = seedBase + 6_000 + i;
+        const arrowId = `perf11c-${tag}-arr-${i}`;
+        const btId = `perf11c-${tag}-abt-${i}`;
+        const hasText = i < 40;
+        const x = 30 + r() * 1_100;
+        const y = 30 + r() * 700;
+        const arrow = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: 180,
+          height: 60,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(90, -30),
+            pointFrom<LocalPoint>(180, 60),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          endArrowhead: "arrow",
+          elbowed: false,
+          boundElements: hasText ? [{ id: btId, type: "text" }] : null,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = arrowId;
+        list.push(arrow);
+
+        if (hasText) {
+          const bt = newTextElement({
+            x: x + 65,
+            y: y + 10,
+            text: WORDS[i % WORDS.length],
+            originalText: WORDS[i % WORDS.length],
+            containerId: arrowId,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: s + 10_000,
+            version: 1,
+            versionNonce: s + 10_000,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          bt.id = btId;
+          bt.width = 60;
+          bt.height = 20;
+          list.push(bt);
+        }
+      }
+
+      // 140 freedraw strokes
+      for (let i = 0; i < 140; i++) {
+        const s = seedBase + 7_000 + i;
+        const pts: LocalPoint[] = [];
+        for (let p = 0; p < 20; p++) {
+          pts.push(pointFrom<LocalPoint>(p * 5, ((p * 7 + i) % 19) - 9));
+        }
+        const fd = newFreeDrawElement({
+          type: "freedraw",
+          x: 20 + r() * 1_200,
+          y: 20 + r() * 740,
+          width: 95,
+          height: 20,
+          points: pts,
+          pressures: [],
+          simulatePressure: true,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fd.id = `perf11c-${tag}-fd-${i}`;
+        list.push(fd);
+      }
+
+      // 40 frames -> total 280 + 120 + 120 + 80 + 100 + 120 + 140 + 40 = 1,000
+      for (let i = 0; i < 40; i++) {
+        const s = seedBase + 8_000 + i;
+        const frame = newFrameElement({
+          x: 20 + (i % 8) * 165,
+          y: 20 + Math.floor(i / 8) * 160,
+          width: 150,
+          height: 130,
+          name: `Blit Frame ${i}`,
+          seed: s,
+          version: 1,
+          versionNonce: s,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        frame.id = `perf11c-${tag}-frame-${i}`;
+        list.push(frame);
+      }
+
+      const scene = new Scene(list, { skipValidation: true });
+      const allElementsMap = scene.getNonDeletedElementsMap();
+      return {
+        scene,
+        elements: scene.getNonDeletedElements(),
+        elementsMap: toBrandedType<RenderableElementsMap>(allElementsMap),
+        allElementsMap,
+      };
+    };
+
+    const createBlitMockContext = () => {
+      let a = 1;
+      let b = 0;
+      let c = 0;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      let globalAlpha = 1;
+      let imageSmoothingEnabled = true;
+      const stack: number[] = [];
+      let drawImageCount = 0;
+      let setTransformCount = 0;
+      let checksum = 0;
+
+      const ctxObj = {
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        fillStyle: "#000000",
+        strokeStyle: "#000000",
+        lineWidth: 1,
+        lineJoin: "round",
+        lineCap: "round",
+        font: "16px sans-serif",
+        textAlign: "left",
+        textBaseline: "alphabetic",
+        save() {
+          stack.push(
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            globalAlpha,
+            imageSmoothingEnabled ? 1 : 0,
+          );
+        },
+        restore() {
+          if (stack.length >= 8) {
+            imageSmoothingEnabled = stack.pop() === 1;
+            globalAlpha = stack.pop()!;
+            f = stack.pop()!;
+            e = stack.pop()!;
+            d = stack.pop()!;
+            c = stack.pop()!;
+            b = stack.pop()!;
+            a = stack.pop()!;
+          }
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          b *= sx;
+          c *= sy;
+          d *= sy;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx + c * ty;
+          f += b * tx + d * ty;
+        },
+        rotate(rad: number) {
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          const nc = c * cos - a * sin;
+          const nd = d * cos - b * sin;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        },
+        getTransform(): DOMMatrix {
+          return { a, b, c, d, e, f } as DOMMatrix;
+        },
+        setTransform(
+          aOrMatrix: number | DOMMatrix2DInit,
+          bArg?: number,
+          cArg?: number,
+          dArg?: number,
+          eArg?: number,
+          fArg?: number,
+        ) {
+          if (typeof aOrMatrix === "number") {
+            a = aOrMatrix;
+            b = bArg ?? 0;
+            c = cArg ?? 0;
+            d = dArg ?? 1;
+            e = eArg ?? 0;
+            f = fArg ?? 0;
+          } else {
+            a = aOrMatrix.a ?? 1;
+            b = aOrMatrix.b ?? 0;
+            c = aOrMatrix.c ?? 0;
+            d = aOrMatrix.d ?? 1;
+            e = aOrMatrix.e ?? 0;
+            f = aOrMatrix.f ?? 0;
+          }
+          setTransformCount++;
+          checksum += a + b + c + d + e * 0.01 + f * 0.01;
+        },
+        drawImage(
+          _image: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw?: number,
+          dh?: number,
+        ) {
+          drawImageCount++;
+          checksum += dx + dy + (dw ?? 0) * 0.1 + (dh ?? 0) * 0.1 + e + f;
+        },
+        beginPath() {},
+        rect() {},
+        roundRect() {},
+        clip() {},
+        stroke() {},
+        closePath() {},
+        strokeRect() {},
+        fillRect() {},
+        fillText() {},
+      };
+
+      return {
+        context: ctxObj as unknown as CanvasRenderingContext2D,
+        resetMetrics() {
+          drawImageCount = 0;
+          setTransformCount = 0;
+          checksum = 0;
+        },
+        resetTransform(scale: number) {
+          a = scale;
+          b = 0;
+          c = 0;
+          d = scale;
+          e = 0;
+          f = 0;
+          stack.length = 0;
+        },
+        getMetrics() {
+          return { drawImageCount, setTransformCount, checksum };
+        },
+      };
+    };
+
+    const blitScale1 = buildBlitScene(11013, "s1");
+    const blitScale2 = buildBlitScene(11013, "s2");
+    expect(blitScale1.elements).toHaveLength(1_000);
+    expect(blitScale2.elements).toHaveLength(1_000);
+
+    const hostCanvas11c = document.createElement("canvas");
+    hostCanvas11c.width = VIEWPORT_W;
+    hostCanvas11c.height = VIEWPORT_H;
+    const ownerDoc11c = hostCanvas11c.ownerDocument;
+    const ownerWin11c = ownerDoc11c.defaultView!;
+    const rc11c = rough.canvas(hostCanvas11c);
+    const blitMock = createBlitMockContext();
+
+    const makeRenderConfig11c = (scale: number): StaticCanvasRenderConfig => ({
+      canvasBackgroundColor: "#ffffff",
+      scale,
+      renderEnvironment: {
+        document: ownerDoc11c,
+        createCanvas: () => ownerDoc11c.createElement("canvas"),
+        createImage: () => new ownerWin11c.Image(),
+      },
+      imageCache: new Map(),
+      renderGrid: false,
+      isExporting: false,
+      embedsValidationStatus: new Map(),
+      elementsPendingErasure: new Set(),
+      pendingFlowchartNodes: null,
+      theme: THEME.LIGHT,
+    });
+    const renderConfigScale1 = makeRenderConfig11c(1);
+    const renderConfigScale2 = makeRenderConfig11c(2);
+
+    const blitStates11c: AppState[] = Array.from({ length: 30 }, (_, f) =>
+      createFullAppState({
+        width: VIEWPORT_W,
+        height: VIEWPORT_H,
+        scrollX: -12.5 + f * 3.25,
+        scrollY: -8.25 + (f % 7) * 4.5,
+        zoom: { value: 1 as NormalizedZoomValue },
+        shouldCacheIgnoreZoom: false,
+      }),
+    );
+
+    // Pre-warm elementWithCanvasCache for both scale=1 and scale=2 scenes ONCE outside timing
+    blitMock.resetTransform(1);
+    for (let i = 0; i < blitScale1.elements.length; i++) {
+      renderElement(
+        blitScale1.elements[i],
+        blitScale1.elementsMap,
+        blitScale1.allElementsMap,
+        rc11c,
+        blitMock.context,
+        renderConfigScale1,
+        blitStates11c[0],
+      );
+    }
+    blitMock.resetTransform(2);
+    for (let i = 0; i < blitScale2.elements.length; i++) {
+      renderElement(
+        blitScale2.elements[i],
+        blitScale2.elementsMap,
+        blitScale2.allElementsMap,
+        rc11c,
+        blitMock.context,
+        renderConfigScale2,
+        blitStates11c[15],
+      );
+    }
+
+    let last11cDrawImages = 0;
+    let last11cSetTransforms = 0;
+    let last11cChecksum = 0;
+
+    const bench11c = measureBenchmark(
+      "11c. renderElement/drawElementFromCanvas Steady-State Blit (1k els x 30 frames, scale 1 & 2)",
+      1,
+      3,
+      () => {
+        blitMock.resetMetrics();
+
+        // 15 frames at scale = 1
+        for (let f = 0; f < 15; f++) {
+          blitMock.resetTransform(1);
+          const state = blitStates11c[f];
+          const els = blitScale1.elements;
+          for (let i = 0; i < els.length; i++) {
+            renderElement(
+              els[i],
+              blitScale1.elementsMap,
+              blitScale1.allElementsMap,
+              rc11c,
+              blitMock.context,
+              renderConfigScale1,
+              state,
+            );
+          }
+        }
+
+        // 15 frames at scale = 2
+        for (let f = 15; f < 30; f++) {
+          blitMock.resetTransform(2);
+          const state = blitStates11c[f];
+          const els = blitScale2.elements;
+          for (let i = 0; i < els.length; i++) {
+            renderElement(
+              els[i],
+              blitScale2.elementsMap,
+              blitScale2.allElementsMap,
+              rc11c,
+              blitMock.context,
+              renderConfigScale2,
+              state,
+            );
+          }
+        }
+
+        const metrics = blitMock.getMetrics();
+        last11cDrawImages = metrics.drawImageCount;
+        last11cSetTransforms = metrics.setTransformCount;
+        last11cChecksum = metrics.checksum;
+      },
+    );
+
+    expect(bench11a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench11b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench11c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(last11aVisibleSum).toBeGreaterThan(0);
+    expect(last11aFinalVisible).toBeGreaterThan(0);
+    expect(Number.isFinite(last11aCoordChecksum)).toBe(true);
+    expect(last11aCoordChecksum).not.toBe(0);
+    expect(Number.isFinite(last11bChecksum)).toBe(true);
+    expect(last11bChecksum).not.toBe(0);
+    // 960 cached non-frame elements x 30 frames = 28,800 drawImage blits
+    expect(last11cDrawImages).toBe(28_800);
+    expect(last11cSetTransforms).toBeGreaterThan(0);
+    expect(Number.isFinite(last11cChecksum)).toBe(true);
+    expect(last11cChecksum).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #3 Baseline: 11a(visibleSum=${last11aVisibleSum}, finalVisible=${last11aFinalVisible}, coordChecksum=${last11aCoordChecksum.toFixed(
+        2,
+      )}), 11b(coordsChecksum=${last11bChecksum.toFixed(
+        2,
+      )}), 11c(drawImages=${last11cDrawImages}, setTransforms=${last11cSetTransforms}, blitChecksum=${last11cChecksum.toFixed(
+        2,
+      )})`,
     );
   });
 });
