@@ -58,6 +58,7 @@ import {
 
 import type { Bounds, EditorInterface } from "@excalidraw/common";
 import type { Mutable } from "@excalidraw/common/utility-types";
+import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 import type {
   Arrowhead,
   ElementsMap,
@@ -80,6 +81,7 @@ import type {
   GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
   OrderedExcalidrawElement,
   SceneElementsMap,
 } from "@excalidraw/element/types";
@@ -96,6 +98,7 @@ import {
 } from "../../snapping";
 import * as RendererHelpers from "../../renderer/helpers";
 import { renderInteractiveScene } from "../../renderer/interactiveScene";
+import { renderStaticScene } from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
@@ -6054,6 +6057,704 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}), 11b(coordsChecksum=${last11bChecksum.toFixed(
         2,
       )}), 11c(drawImages=${last11cDrawImages}, setTransforms=${last11cSetTransforms}, blitChecksum=${last11cChecksum.toFixed(
+        2,
+      )})`,
+    );
+  });
+
+  it("Bench #12: StaticScene Frame Clip Batching & Grid Stroke Batching (1,000 framed els + grid)", () => {
+    const ownerDoc = document;
+    const ownerWin = ownerDoc.defaultView ?? window;
+
+    type ClipRect = {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      r: number;
+    };
+
+    type SavedCtxState = {
+      a: number;
+      b: number;
+      c: number;
+      d: number;
+      e: number;
+      f: number;
+      clip: ClipRect | null;
+      strokeStyle: string;
+      fillStyle: string;
+      lineWidth: number;
+      lineDash: readonly number[];
+      globalAlpha: number;
+      globalCompositeOperation: GlobalCompositeOperation;
+      imageSmoothingEnabled: boolean;
+    };
+
+    const createStaticSceneBenchCanvas = (
+      pixelWidth: number,
+      pixelHeight: number,
+    ) => {
+      const canvas = ownerDoc.createElement("canvas");
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+
+      let a = 1;
+      let b = 0;
+      let c = 0;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      let activeClip: ClipRect | null = null;
+      let pendingClip: ClipRect | null = null;
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let lineDash: readonly number[] = [];
+      let globalAlpha = 1;
+      let globalCompositeOperation: GlobalCompositeOperation = "source-over";
+      let imageSmoothingEnabled = true;
+      let curX = 0;
+      let curY = 0;
+      // Flat quads [x1, y1, x2, y2, ...] for zero-object-allocation path tracking
+      const pendingSegs: number[] = [];
+      const stack: SavedCtxState[] = [];
+
+      let saveCalls = 0;
+      let restoreCalls = 0;
+      let clipCalls = 0;
+      let roundRectCalls = 0;
+      let rectCalls = 0;
+      let drawImageCalls = 0;
+      let strokeCalls = 0;
+      let beginPathCalls = 0;
+      let moveToCalls = 0;
+      let lineToCalls = 0;
+      let segmentCount = 0;
+      let clipDrawChecksum = 0;
+      let gridLineChecksum = 0;
+
+      const styleHash = (color: string): number => {
+        let h = 0;
+        for (let i = 0; i < color.length; i++) {
+          h = (h * 31 + color.charCodeAt(i)) % 1009;
+        }
+        return h;
+      };
+
+      const ctxImpl = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get globalCompositeOperation() {
+          return globalCompositeOperation;
+        },
+        set globalCompositeOperation(v: GlobalCompositeOperation) {
+          globalCompositeOperation = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        save() {
+          saveCalls++;
+          stack.push({
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            clip: activeClip,
+            strokeStyle,
+            fillStyle,
+            lineWidth,
+            lineDash,
+            globalAlpha,
+            globalCompositeOperation,
+            imageSmoothingEnabled,
+          });
+        },
+        restore() {
+          restoreCalls++;
+          const prev = stack.pop();
+          if (prev) {
+            a = prev.a;
+            b = prev.b;
+            c = prev.c;
+            d = prev.d;
+            e = prev.e;
+            f = prev.f;
+            activeClip = prev.clip;
+            strokeStyle = prev.strokeStyle;
+            fillStyle = prev.fillStyle;
+            lineWidth = prev.lineWidth;
+            lineDash = prev.lineDash;
+            globalAlpha = prev.globalAlpha;
+            globalCompositeOperation = prev.globalCompositeOperation;
+            imageSmoothingEnabled = prev.imageSmoothingEnabled;
+          }
+        },
+        setTransform(
+          na: number,
+          nb: number,
+          nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          b = 0;
+          c = 0;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        getTransform() {
+          return { a, b, c, d, e, f } as DOMMatrix;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx + c * ty;
+          f += b * tx + d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          b *= sx;
+          c *= sy;
+          d *= sy;
+        },
+        rotate(angle: number) {
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          const nc = c * cos - a * sin;
+          const nd = d * cos - b * sin;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        },
+        transform(
+          m11: number,
+          m12: number,
+          m21: number,
+          m22: number,
+          dx: number,
+          dy: number,
+        ) {
+          const na = a * m11 + c * m12;
+          const nb = b * m11 + d * m12;
+          const nc = a * m21 + c * m22;
+          const nd = b * m21 + d * m22;
+          const ne = a * dx + c * dy + e;
+          const nf = b * dx + d * dy + f;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        beginPath() {
+          beginPathCalls++;
+          pendingSegs.length = 0;
+          pendingClip = null;
+        },
+        closePath() {},
+        moveTo(x: number, y: number) {
+          moveToCalls++;
+          curX = x;
+          curY = y;
+        },
+        lineTo(x: number, y: number) {
+          lineToCalls++;
+          pendingSegs.push(curX, curY, x, y);
+          curX = x;
+          curY = y;
+        },
+        rect(x: number, y: number, w: number, h: number) {
+          rectCalls++;
+          pendingClip = {
+            x: a * x + e,
+            y: d * y + f,
+            w: a * w,
+            h: d * h,
+            r: 0,
+          };
+        },
+        roundRect(
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          radii?: number | DOMPointInit | Iterable<number | DOMPointInit>,
+        ) {
+          roundRectCalls++;
+          const r = typeof radii === "number" ? radii : 0;
+          pendingClip = {
+            x: a * x + e,
+            y: d * y + f,
+            w: a * w,
+            h: d * h,
+            r: a * r,
+          };
+        },
+        clip() {
+          clipCalls++;
+          if (pendingClip) {
+            activeClip = pendingClip;
+          }
+        },
+        setLineDash(segments: number[]) {
+          lineDash = segments.length > 0 ? segments.slice() : [];
+        },
+        getLineDash() {
+          return lineDash.slice();
+        },
+        stroke() {
+          strokeCalls++;
+          const len = pendingSegs.length;
+          if (len > 0) {
+            const sCode = styleHash(strokeStyle);
+            const dCode =
+              lineDash.length > 0 ? lineDash[0] * 7 + lineDash[1] * 13 : 0;
+            for (let i = 0; i < len; i += 4) {
+              segmentCount++;
+              const segHash =
+                pendingSegs[i] * 1.13 +
+                pendingSegs[i + 1] * 2.27 +
+                pendingSegs[i + 2] * 3.41 +
+                pendingSegs[i + 3] * 4.53 +
+                lineWidth * 17.1 +
+                sCode * 0.19 +
+                dCode * 0.37;
+              gridLineChecksum += Math.round(segHash * 1e3) / 1e3;
+            }
+          }
+        },
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(
+          _image: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw = 0,
+          dh = 0,
+        ) {
+          drawImageCalls++;
+          const wx = a * dx + e;
+          const wy = d * dy + f;
+          const clipVal = activeClip
+            ? activeClip.x * 0.17 +
+              activeClip.y * 0.23 +
+              activeClip.w * 0.29 +
+              activeClip.h * 0.31 +
+              activeClip.r * 0.37
+            : -1;
+          const drawVal =
+            wx * 0.11 + wy * 0.13 + dw * 0.07 + dh * 0.09 + clipVal;
+          clipDrawChecksum += Math.round(drawVal * 1e3) / 1e3;
+        },
+      };
+
+      const context = ctxImpl as unknown as CanvasRenderingContext2D;
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? context : null),
+      });
+
+      return {
+        canvas,
+        context,
+        resetMetrics() {
+          saveCalls = 0;
+          restoreCalls = 0;
+          clipCalls = 0;
+          roundRectCalls = 0;
+          rectCalls = 0;
+          drawImageCalls = 0;
+          strokeCalls = 0;
+          beginPathCalls = 0;
+          moveToCalls = 0;
+          lineToCalls = 0;
+          segmentCount = 0;
+          clipDrawChecksum = 0;
+          gridLineChecksum = 0;
+          stack.length = 0;
+          activeClip = null;
+          pendingClip = null;
+          pendingSegs.length = 0;
+        },
+        getMetrics() {
+          return {
+            saveCalls,
+            restoreCalls,
+            clipCalls,
+            roundRectCalls,
+            rectCalls,
+            drawImageCalls,
+            strokeCalls,
+            beginPathCalls,
+            moveToCalls,
+            lineToCalls,
+            segmentCount,
+            clipDrawChecksum,
+            gridLineChecksum,
+            stackDepth: stack.length,
+          };
+        },
+      };
+    };
+
+    const createDecodedRenderEnv = (): RenderEnvironment => ({
+      document: ownerDoc,
+      createCanvas: () => ownerDoc.createElement("canvas"),
+      createImage: () => {
+        const img = new ownerWin.Image();
+        Object.defineProperties(img, {
+          complete: { value: true, configurable: true },
+          naturalWidth: { value: 16, configurable: true },
+        });
+        return img;
+      },
+    });
+
+    // -------------------------------------------------------------------------
+    // 12a. Contiguous Frame Clip Rendering (10 frames x 80 children + 100 unframed, 20 frames)
+    // -------------------------------------------------------------------------
+    const rng12a = createMulberry32(12012);
+    const elements12a: NonDeletedExcalidrawElement[] = [];
+    let nonce12a = 120_000;
+
+    const FRAME_COUNT = 10;
+    const CHILDREN_PER_FRAME = 80;
+    for (let fIdx = 0; fIdx < FRAME_COUNT; fIdx++) {
+      const fx = (fIdx % 5) * 310 + 16;
+      const fy = Math.floor(fIdx / 5) * 470 + 24;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 290,
+        height: 440,
+        name: `Frame ${fIdx}`,
+        seed: 120_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce12a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `b12-frame-${fIdx}`;
+
+      // Children precede their frame in Excalidraw z-order
+      for (let cIdx = 0; cIdx < CHILDREN_PER_FRAME; cIdx++) {
+        const cx = fx + 12 + (cIdx % 8) * 32;
+        const cy = fy + 16 + Math.floor(cIdx / 8) * 40;
+        const isArrow = cIdx === 25 || cIdx === 55;
+        const isLinked = cIdx === 40;
+        if (isArrow) {
+          const arr = newArrowElement({
+            type: "arrow",
+            x: cx,
+            y: cy,
+            width: 30,
+            height: 16,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(30, 16),
+            ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            frameId: frame.id,
+            strokeColor: STROKE_COLORS[cIdx % STROKE_COLORS.length],
+            seed: 121_000 + fIdx * 100 + cIdx,
+            version: 1,
+            versionNonce: ++nonce12a,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arr.id = `b12-f${fIdx}-arr-${cIdx}`;
+          elements12a.push(arr);
+        } else {
+          const shapeType =
+            cIdx % 3 === 0
+              ? "rectangle"
+              : cIdx % 3 === 1
+              ? "diamond"
+              : "ellipse";
+          const child = newElement({
+            type: shapeType,
+            x: cx,
+            y: cy,
+            width: 24 + Math.floor(rng12a() * 10),
+            height: 20 + Math.floor(rng12a() * 10),
+            frameId: frame.id,
+            link: isLinked ? "https://example.com/excalidraw" : null,
+            strokeColor: STROKE_COLORS[cIdx % STROKE_COLORS.length],
+            backgroundColor:
+              BACKGROUND_COLORS[(fIdx + cIdx) % BACKGROUND_COLORS.length],
+            fillStyle: "solid",
+            roughness: 1,
+            seed: 121_000 + fIdx * 100 + cIdx,
+            version: 1,
+            versionNonce: ++nonce12a,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          child.id = `b12-f${fIdx}-el-${cIdx}`;
+          elements12a.push(child);
+        }
+      }
+      elements12a.push(frame);
+    }
+
+    // 100 unframed elements
+    for (let u = 0; u < 100; u++) {
+      const ux = (u % 20) * 76 + 10;
+      const uy = Math.floor(u / 20) * 185 + 8;
+      const el = newElement({
+        type: u % 2 === 0 ? "rectangle" : "ellipse",
+        x: ux,
+        y: uy,
+        width: 36,
+        height: 24,
+        strokeColor: STROKE_COLORS[u % STROKE_COLORS.length],
+        backgroundColor: BACKGROUND_COLORS[u % BACKGROUND_COLORS.length],
+        fillStyle: "solid",
+        roughness: 1,
+        seed: 129_000 + u,
+        version: 1,
+        versionNonce: ++nonce12a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b12-unframed-${u}`;
+      elements12a.push(el);
+    }
+
+    const ordered12a = syncInvalidIndices(elements12a);
+    const elementsMap12a = toBrandedType<RenderableElementsMap>(
+      arrayToMap(ordered12a),
+    );
+    const allElementsMap12a = toBrandedType<NonDeletedSceneElementsMap>(
+      arrayToMap(ordered12a),
+    );
+
+    const recorder12a = createStaticSceneBenchCanvas(1600, 1000);
+    const rc12a = rough.canvas(recorder12a.canvas);
+    const renderEnv12a = createDecodedRenderEnv();
+    const renderConfig12a: StaticCanvasRenderConfig = {
+      canvasBackgroundColor: "#ffffff",
+      scale: 1,
+      renderEnvironment: renderEnv12a,
+      imageCache: new Map(),
+      renderGrid: false,
+      isExporting: false,
+      embedsValidationStatus: new Map(),
+      elementsPendingErasure: new Set(),
+      pendingFlowchartNodes: null,
+      theme: THEME.LIGHT,
+    };
+    const appState12a: AppState = {
+      ...getDefaultAppState(),
+      width: 1600,
+      height: 1000,
+      offsetLeft: 0,
+      offsetTop: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+      frameRendering: {
+        enabled: true,
+        clip: true,
+        outline: true,
+        name: true,
+      },
+    };
+
+    // Pre-warm elementWithCanvasCache once before timing
+    renderStaticScene({
+      canvas: recorder12a.canvas,
+      rc: rc12a,
+      elementsMap: elementsMap12a,
+      allElementsMap: allElementsMap12a,
+      visibleElements: ordered12a,
+      scale: 1,
+      appState: appState12a,
+      renderConfig: renderConfig12a,
+    });
+
+    let last12aSaveCalls = 0;
+    let last12aRestoreCalls = 0;
+    let last12aClipCalls = 0;
+    let last12aRoundRectCalls = 0;
+    let last12aDrawImageCalls = 0;
+    let last12aClipDrawChecksum = 0;
+
+    const bench12a = measureBenchmark(
+      "12a. StaticScene Contiguous Frame Clip Render (10 frames x 80 children + 100 unframed, 20 frames)",
+      1,
+      3,
+      () => {
+        recorder12a.resetMetrics();
+        for (let frameIdx = 0; frameIdx < 20; frameIdx++) {
+          renderStaticScene({
+            canvas: recorder12a.canvas,
+            rc: rc12a,
+            elementsMap: elementsMap12a,
+            allElementsMap: allElementsMap12a,
+            visibleElements: ordered12a,
+            scale: 1,
+            appState: appState12a,
+            renderConfig: renderConfig12a,
+          });
+        }
+        const m = recorder12a.getMetrics();
+        last12aSaveCalls = m.saveCalls;
+        last12aRestoreCalls = m.restoreCalls;
+        last12aClipCalls = m.clipCalls;
+        last12aRoundRectCalls = m.roundRectCalls;
+        last12aDrawImageCalls = m.drawImageCalls;
+        last12aClipDrawChecksum = m.clipDrawChecksum;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 12b. Grid Rendering (60 frames: 30 @ zoom=1.0 + 30 @ zoom=0.4, scale=2)
+    // -------------------------------------------------------------------------
+    const recorder12b = createStaticSceneBenchCanvas(3200, 2000);
+    const rc12b = rough.canvas(recorder12b.canvas);
+    const renderEnv12b = createDecodedRenderEnv();
+    const emptyMap12b = toBrandedType<RenderableElementsMap>(new Map());
+    const emptyAllMap12b = toBrandedType<NonDeletedSceneElementsMap>(new Map());
+    const renderConfig12b: StaticCanvasRenderConfig = {
+      canvasBackgroundColor: "#ffffff",
+      scale: 2,
+      renderEnvironment: renderEnv12b,
+      imageCache: new Map(),
+      renderGrid: true,
+      isExporting: false,
+      embedsValidationStatus: new Map(),
+      elementsPendingErasure: new Set(),
+      pendingFlowchartNodes: null,
+      theme: THEME.LIGHT,
+    };
+
+    const gridStates12b: AppState[] = [];
+    for (let f = 0; f < 60; f++) {
+      const zoomVal = (f < 30 ? 1.0 : 0.4) as NormalizedZoomValue;
+      gridStates12b.push({
+        ...getDefaultAppState(),
+        width: 1600,
+        height: 1000,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: ((f * 13) % 100) - 50,
+        scrollY: ((f * 17) % 100) - 50,
+        zoom: { value: zoomVal },
+        gridSize: 20,
+        gridStep: 5,
+      });
+    }
+
+    let last12bStrokeCalls = 0;
+    let last12bMoveToCalls = 0;
+    let last12bLineToCalls = 0;
+    let last12bSegmentCount = 0;
+    let last12bGridChecksum = 0;
+
+    const bench12b = measureBenchmark(
+      "12b. StaticScene strokeGrid (60 frames: 30 @ zoom=1.0 + 30 @ zoom=0.4, 1600x1000, scale=2)",
+      1,
+      3,
+      () => {
+        recorder12b.resetMetrics();
+        for (let f = 0; f < 60; f++) {
+          renderStaticScene({
+            canvas: recorder12b.canvas,
+            rc: rc12b,
+            elementsMap: emptyMap12b,
+            allElementsMap: emptyAllMap12b,
+            visibleElements: [],
+            scale: 2,
+            appState: gridStates12b[f],
+            renderConfig: renderConfig12b,
+          });
+        }
+        const m = recorder12b.getMetrics();
+        last12bStrokeCalls = m.strokeCalls;
+        last12bMoveToCalls = m.moveToCalls;
+        last12bLineToCalls = m.lineToCalls;
+        last12bSegmentCount = m.segmentCount;
+        last12bGridChecksum = m.gridLineChecksum;
+      },
+    );
+
+    expect(bench12a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench12b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(last12aSaveCalls).toBe(last12aRestoreCalls);
+    expect(recorder12a.getMetrics().stackDepth).toBe(0);
+    // 900 non-frame elements (800 framed + 100 unframed) + 10 linked icons = 910 drawImages x 20 frames = 18,200
+    expect(last12aDrawImageCalls).toBe(18_200);
+    expect(last12aClipCalls).toBeGreaterThan(0);
+    expect(Number.isFinite(last12aClipDrawChecksum)).toBe(true);
+    expect(last12aClipDrawChecksum).not.toBe(0);
+
+    expect(recorder12b.getMetrics().stackDepth).toBe(0);
+    expect(last12bStrokeCalls).toBeGreaterThan(0);
+    expect(last12bMoveToCalls).toBe(last12bLineToCalls);
+    expect(last12bSegmentCount).toBe(last12bLineToCalls);
+    expect(Number.isFinite(last12bGridChecksum)).toBe(true);
+    expect(last12bGridChecksum).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #4 Baseline: 12a(saves=${last12aSaveCalls}, restores=${last12aRestoreCalls}, clips=${last12aClipCalls}, roundRects=${last12aRoundRectCalls}, drawImages=${last12aDrawImageCalls}, clipDrawChecksum=${last12aClipDrawChecksum.toFixed(
+        2,
+      )}), 12b(strokes=${last12bStrokeCalls}, moveTos=${last12bMoveToCalls}, lineTos=${last12bLineToCalls}, segments=${last12bSegmentCount}, gridLineChecksum=${last12bGridChecksum.toFixed(
         2,
       )})`,
     );

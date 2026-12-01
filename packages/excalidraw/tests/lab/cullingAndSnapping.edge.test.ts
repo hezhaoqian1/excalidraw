@@ -10,6 +10,7 @@ import {
   IMAGE_MIME_TYPES,
   ROUNDNESS,
   THEME,
+  applyDarkModeFilter,
   arrayToMap,
   distance,
   getGlobalCSSVariable,
@@ -98,6 +99,7 @@ import type {
   GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
 import type {
@@ -174,6 +176,7 @@ import type {
   AppState,
   Collaborator,
   ElementRenderOffsets,
+  ElementRenderOverrides,
   ExcalidrawProps,
   InteractiveCanvasAppState,
   KeyboardModifiersObject,
@@ -15203,6 +15206,1834 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
             expect(Number.isInteger(blit.matrix[4])).toBe(true);
             expect(Number.isInteger(blit.matrix[5])).toBe(true);
           }
+        }
+      }
+    });
+  });
+
+  describe("Suite 23: Perf Shot #4 — StaticScene resolved-frame clip batching, unclipped link icons, exception safety, renderOverrides, drag backdrop, and strokeGrid parity", () => {
+    type RecordedClipRect = {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      r: number;
+    };
+
+    type RecordedDrawImage = {
+      source: CanvasImageSource;
+      activeClip: RecordedClipRect | null;
+      dx: number;
+      dy: number;
+      dw: number;
+      dh: number;
+      matrix: readonly [number, number, number, number, number, number];
+    };
+
+    type RecordedGridSegment = {
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      strokeStyle: string;
+      lineWidth: number;
+      dashKey: string;
+    };
+
+    type SavedRecorderState = {
+      a: number;
+      b: number;
+      c: number;
+      d: number;
+      e: number;
+      f: number;
+      clip: RecordedClipRect | null;
+      strokeStyle: string;
+      fillStyle: string;
+      lineWidth: number;
+      lineDash: readonly number[];
+      globalAlpha: number;
+      globalCompositeOperation: GlobalCompositeOperation;
+      imageSmoothingEnabled: boolean;
+    };
+
+    const createStaticSceneRecorder = (
+      ownerDoc: Document,
+      pixelWidth: number,
+      pixelHeight: number,
+      opts?: {
+        scaleFactor?: number;
+        onDrawImage?: (source: CanvasImageSource) => void;
+      },
+    ) => {
+      const canvas = ownerDoc.createElement("canvas");
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+
+      const scaleFactor = opts?.scaleFactor ?? 1;
+      let a = 1;
+      let b = 0;
+      let c = 0;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      let activeClip: RecordedClipRect | null = null;
+      let pendingClip: RecordedClipRect | null = null;
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let lineDash: readonly number[] = [];
+      let globalAlpha = 1;
+      let globalCompositeOperation: GlobalCompositeOperation = "source-over";
+      let imageSmoothingEnabled = true;
+      let curX = 0;
+      let curY = 0;
+      const pendingSegs: Array<[number, number, number, number]> = [];
+      const stack: SavedRecorderState[] = [];
+
+      let saveCount = 0;
+      let restoreCount = 0;
+      let clipCount = 0;
+      let strokeCount = 0;
+      const drawImages: RecordedDrawImage[] = [];
+      const strokedSegments: RecordedGridSegment[] = [];
+      const clipEvents: RecordedClipRect[] = [];
+
+      const toSceneClip = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        r: number,
+      ): RecordedClipRect => ({
+        x: (a * x + e) / scaleFactor,
+        y: (d * y + f) / scaleFactor,
+        w: (a * w) / scaleFactor,
+        h: (d * h) / scaleFactor,
+        r: (a * r) / scaleFactor,
+      });
+
+      const ctxImpl = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get globalCompositeOperation() {
+          return globalCompositeOperation;
+        },
+        set globalCompositeOperation(v: GlobalCompositeOperation) {
+          globalCompositeOperation = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        save() {
+          saveCount++;
+          stack.push({
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            clip: activeClip ? { ...activeClip } : null,
+            strokeStyle,
+            fillStyle,
+            lineWidth,
+            lineDash: lineDash.slice(),
+            globalAlpha,
+            globalCompositeOperation,
+            imageSmoothingEnabled,
+          });
+        },
+        restore() {
+          restoreCount++;
+          const prev = stack.pop();
+          if (prev) {
+            a = prev.a;
+            b = prev.b;
+            c = prev.c;
+            d = prev.d;
+            e = prev.e;
+            f = prev.f;
+            activeClip = prev.clip;
+            strokeStyle = prev.strokeStyle;
+            fillStyle = prev.fillStyle;
+            lineWidth = prev.lineWidth;
+            lineDash = prev.lineDash;
+            globalAlpha = prev.globalAlpha;
+            globalCompositeOperation = prev.globalCompositeOperation;
+            imageSmoothingEnabled = prev.imageSmoothingEnabled;
+          }
+        },
+        setTransform(
+          na: number,
+          nb: number,
+          nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          b = 0;
+          c = 0;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        getTransform() {
+          return { a, b, c, d, e, f } as DOMMatrix;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx + c * ty;
+          f += b * tx + d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          b *= sx;
+          c *= sy;
+          d *= sy;
+        },
+        rotate(angle: number) {
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          const nc = c * cos - a * sin;
+          const nd = d * cos - b * sin;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        },
+        transform(
+          m11: number,
+          m12: number,
+          m21: number,
+          m22: number,
+          dx: number,
+          dy: number,
+        ) {
+          const na = a * m11 + c * m12;
+          const nb = b * m11 + d * m12;
+          const nc = a * m21 + c * m22;
+          const nd = b * m21 + d * m22;
+          const ne = a * dx + c * dy + e;
+          const nf = b * dx + d * dy + f;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        beginPath() {
+          pendingSegs.length = 0;
+          pendingClip = null;
+        },
+        closePath() {},
+        moveTo(x: number, y: number) {
+          curX = x;
+          curY = y;
+        },
+        lineTo(x: number, y: number) {
+          pendingSegs.push([curX, curY, x, y]);
+          curX = x;
+          curY = y;
+        },
+        rect(x: number, y: number, w: number, h: number) {
+          pendingClip = toSceneClip(x, y, w, h, 0);
+        },
+        roundRect(
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          radii?: number | DOMPointInit | Iterable<number | DOMPointInit>,
+        ) {
+          const r = typeof radii === "number" ? radii : 0;
+          pendingClip = toSceneClip(x, y, w, h, r);
+        },
+        clip() {
+          clipCount++;
+          if (pendingClip) {
+            activeClip = { ...pendingClip };
+            clipEvents.push({ ...pendingClip });
+          }
+        },
+        setLineDash(segments: number[]) {
+          lineDash = segments.length > 0 ? segments.slice() : [];
+        },
+        getLineDash() {
+          return lineDash.slice();
+        },
+        stroke() {
+          strokeCount++;
+          const dashKey =
+            lineDash.length > 0
+              ? lineDash.map((n) => n.toFixed(6)).join(",")
+              : "";
+          for (let i = 0; i < pendingSegs.length; i++) {
+            const [x1, y1, x2, y2] = pendingSegs[i];
+            strokedSegments.push({
+              x1,
+              y1,
+              x2,
+              y2,
+              strokeStyle,
+              lineWidth,
+              dashKey,
+            });
+          }
+        },
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(
+          source: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw = 0,
+          dh = 0,
+        ) {
+          opts?.onDrawImage?.(source);
+          drawImages.push({
+            source,
+            activeClip: activeClip ? { ...activeClip } : null,
+            dx,
+            dy,
+            dw,
+            dh,
+            matrix: [a, b, c, d, e, f],
+          });
+        },
+      };
+
+      const context = ctxImpl as unknown as CanvasRenderingContext2D;
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? context : null),
+      });
+
+      return {
+        canvas,
+        context,
+        reset() {
+          saveCount = 0;
+          restoreCount = 0;
+          clipCount = 0;
+          strokeCount = 0;
+          drawImages.length = 0;
+          strokedSegments.length = 0;
+          clipEvents.length = 0;
+          stack.length = 0;
+          activeClip = null;
+          pendingClip = null;
+          pendingSegs.length = 0;
+        },
+        getState() {
+          return {
+            saveCount,
+            restoreCount,
+            clipCount,
+            strokeCount,
+            stackDepth: stack.length,
+            drawImages: drawImages.slice(),
+            strokedSegments: strokedSegments.slice(),
+            clipEvents: clipEvents.slice(),
+          };
+        },
+      };
+    };
+
+    const createDecodedEnv = (
+      ownerDoc: Document,
+      createCanvasImpl?: () => HTMLCanvasElement,
+    ): RenderEnvironment => {
+      const ownerWin = ownerDoc.defaultView ?? window;
+      return {
+        document: ownerDoc,
+        createCanvas:
+          createCanvasImpl ?? (() => ownerDoc.createElement("canvas")),
+        createImage: () => {
+          const img = new ownerWin.Image();
+          Object.defineProperties(img, {
+            complete: { value: true, configurable: true },
+            naturalWidth: { value: 16, configurable: true },
+          });
+          return img;
+        },
+      };
+    };
+
+    const expectClipMatchesFrame = (
+      actual: RecordedClipRect | null,
+      expected: { x: number; y: number; w: number; h: number; r: number },
+    ) => {
+      expect(actual).not.toBeNull();
+      expect(actual!.x).toBeCloseTo(expected.x, 5);
+      expect(actual!.y).toBeCloseTo(expected.y, 5);
+      expect(actual!.w).toBeCloseTo(expected.w, 5);
+      expect(actual!.h).toBeCloseTo(expected.h, 5);
+      expect(actual!.r).toBeCloseTo(expected.r, 5);
+    };
+
+    const makeS23Rect = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawRectangleElement>>,
+    ) => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width: w,
+        height: h,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      if (extra) {
+        Object.assign(rect, extra);
+      }
+      return rect;
+    };
+
+    it("(a) Resolved-frame clip equivalence: contiguous runs, non-clippable arrows, cross-group children, unclipped link icons, frame renderOverrides, frameToHighlight, and bound text", () => {
+      const ownerDoc = document;
+      const scrollX = 15;
+      const scrollY = -10;
+      const zoomValue = 1 as NormalizedZoomValue;
+      const expectedRadius = FRAME_STYLE.radius / zoomValue;
+
+      const frameA = newFrameElement({
+        x: 20,
+        y: 20,
+        width: 420,
+        height: 300,
+        name: "Frame A",
+        seed: 23_001,
+        version: 1,
+        versionNonce: 23_001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frameA.id = "s23a-frame-a";
+
+      const frameB = newFrameElement({
+        x: 500,
+        y: 40,
+        width: 240,
+        height: 200,
+        name: "Frame B",
+        seed: 23_002,
+        version: 1,
+        versionNonce: 23_002,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frameB.id = "s23a-frame-b";
+
+      const frameC = newFrameElement({
+        x: 20,
+        y: 360,
+        width: 300,
+        height: 180,
+        name: "Frame C",
+        seed: 23_003,
+        version: 1,
+        versionNonce: 23_003,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frameC.id = "s23a-frame-c";
+
+      // Companion frame inside cross-group so `isElementInFrame` returns false
+      // when `aCrossGroup` is dragged (group contains a frame-like element!)
+      const crossGroupId = "s23a-cross-group" as GroupId;
+      const groupFrameCompanion = newFrameElement({
+        x: 820,
+        y: 40,
+        width: 120,
+        height: 100,
+        name: "Grouped Frame",
+        groupIds: [crossGroupId],
+        seed: 23_004,
+        version: 1,
+        versionNonce: 23_004,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      groupFrameCompanion.id = "s23a-group-frame";
+
+      // Frame A children (contiguous run with interleaved exceptions)
+      const a1 = makeS23Rect("s23a-a1", 40, 40, 60, 40, 23_010, {
+        frameId: frameA.id,
+      });
+      const a2 = makeS23Rect("s23a-a2", 110, 40, 60, 40, 23_011, {
+        frameId: frameA.id,
+      });
+      const aArrow = newArrowElement({
+        type: "arrow",
+        x: 180,
+        y: 60,
+        width: 180,
+        height: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 20)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: frameA.id,
+        seed: 23_012,
+        version: 1,
+        versionNonce: 23_012,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      aArrow.id = "s23a-a-arrow";
+      const a3 = makeS23Rect("s23a-a3", 40, 100, 60, 40, 23_013, {
+        frameId: frameA.id,
+      });
+      const aCrossGroup = makeS23Rect(
+        "s23a-a-cross",
+        120,
+        100,
+        60,
+        40,
+        23_014,
+        {
+          frameId: frameA.id,
+          groupIds: [crossGroupId],
+        },
+      );
+      const aLinked = makeS23Rect("s23a-a-linked", 200, 100, 60, 40, 23_015, {
+        frameId: frameA.id,
+        link: "https://example.com",
+      });
+      const a4 = makeS23Rect("s23a-a4", 280, 100, 60, 40, 23_016, {
+        frameId: frameA.id,
+      });
+      const a5 = makeS23Rect("s23a-a5", 40, 170, 60, 40, 23_017, {
+        frameId: frameA.id,
+      });
+
+      // Frame B children (frame B will receive elementRenderOverrides offset)
+      const b1 = makeS23Rect("s23a-b1", 520, 70, 60, 40, 23_020, {
+        frameId: frameB.id,
+      });
+      const b2 = makeS23Rect("s23a-b2", 600, 70, 60, 40, 23_021, {
+        frameId: frameB.id,
+      });
+
+      // Frame C child with bound text
+      const cBox = makeS23Rect("s23a-c-box", 50, 390, 140, 70, 23_030, {
+        frameId: frameC.id,
+        boundElements: [{ id: "s23a-c-txt", type: "text" }],
+      });
+      const cBoundTxt = newTextElement({
+        x: 65,
+        y: 410,
+        text: "ClippedLabel",
+        originalText: "ClippedLabel",
+        containerId: cBox.id,
+        frameId: frameC.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 23_031,
+        version: 1,
+        versionNonce: 23_031,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      cBoundTxt.id = "s23a-c-txt";
+      cBoundTxt.width = 110;
+      cBoundTxt.height = 24;
+
+      // Unframed elements: one straddling Frame A's right edge (so isElementIntersectingFrame === true
+      // when dragged with frameToHighlight = frameA), and one completely outside Frame A
+      const unframedDragOver = makeS23Rect(
+        "s23a-drag-over",
+        410,
+        190,
+        70,
+        50,
+        23_040,
+      );
+      const unframedPlain = makeS23Rect(
+        "s23a-unframed",
+        520,
+        380,
+        70,
+        50,
+        23_041,
+      );
+
+      const ordered = syncInvalidIndices([
+        a1,
+        a2,
+        aArrow,
+        a3,
+        aCrossGroup,
+        aLinked,
+        a4,
+        a5,
+        frameA,
+        b1,
+        b2,
+        frameB,
+        cBox,
+        cBoundTxt,
+        frameC,
+        groupFrameCompanion,
+        unframedDragOver,
+        unframedPlain,
+      ]);
+      const elementsMap = toBrandedType<RenderableElementsMap>(
+        arrayToMap(ordered),
+      );
+      const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(ordered),
+      );
+
+      const recorder = createStaticSceneRecorder(ownerDoc, 1000, 600, {
+        scaleFactor: 1,
+      });
+      const rc = rough.canvas(recorder.canvas);
+      const renderEnv = createDecodedEnv(ownerDoc);
+
+      const findBlitByElement = (
+        draws: readonly RecordedDrawImage[],
+        el: NonDeletedExcalidrawElement,
+      ) => {
+        const cachedCanvas = elementWithCanvasCache.get(el)?.canvas;
+        expect(cachedCanvas).toBeDefined();
+        return draws.find((d) => d.source === cachedCanvas);
+      };
+
+      // --- Pass 1: Steady-state render with elementRenderOverrides on Frame B ---
+      const overrides: ElementRenderOverrides = new Map([
+        [frameB.id, { offset: { x: 40, y: -25 } }],
+      ]);
+      const steadyConfig: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        scale: 1,
+        renderEnvironment: renderEnv,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+        elementRenderOverrides: overrides,
+      };
+      const steadyState = createAppState({
+        width: 1000,
+        height: 600,
+        scrollX,
+        scrollY,
+        zoom: { value: zoomValue },
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      });
+
+      StaticScene.renderStaticScene({
+        canvas: recorder.canvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: ordered,
+        scale: 1,
+        appState: steadyState,
+        renderConfig: steadyConfig,
+      });
+
+      const pass1 = recorder.getState();
+      expect(pass1.saveCount).toBe(pass1.restoreCount);
+      expect(pass1.stackDepth).toBe(0);
+
+      const frameAClip = {
+        x: frameA.x + scrollX,
+        y: frameA.y + scrollY,
+        w: frameA.width,
+        h: frameA.height,
+        r: expectedRadius,
+      };
+      const frameBOffsetClip = {
+        x: frameB.x + 40 + scrollX,
+        y: frameB.y - 25 + scrollY,
+        w: frameB.width,
+        h: frameB.height,
+        r: expectedRadius,
+      };
+      const frameCClip = {
+        x: frameC.x + scrollX,
+        y: frameC.y + scrollY,
+        w: frameC.width,
+        h: frameC.height,
+        r: expectedRadius,
+      };
+
+      // Normal contiguous Frame A children are clipped to Frame A
+      for (const child of [a1, a2, a3, aCrossGroup, aLinked, a4, a5]) {
+        const blit = findBlitByElement(pass1.drawImages, child);
+        expect(blit).toBeDefined();
+        expectClipMatchesFrame(blit!.activeClip, frameAClip);
+      }
+
+      // Non-clippable arrow with frameId === frameA.id MUST draw UNCLIPPED!
+      const arrowBlit = findBlitByElement(pass1.drawImages, aArrow);
+      expect(arrowBlit).toBeDefined();
+      expect(arrowBlit!.activeClip).toBeNull();
+
+      // Link icon on aLinked MUST draw immediately AFTER aLinked and UNCLIPPED (activeClip === null),
+      // while a4 immediately after it is clipped to Frame A!
+      const linkedIdx = pass1.drawImages.findIndex(
+        (d) => d.source === elementWithCanvasCache.get(aLinked)?.canvas,
+      );
+      const a4Idx = pass1.drawImages.findIndex(
+        (d) => d.source === elementWithCanvasCache.get(a4)?.canvas,
+      );
+      expect(linkedIdx).toBeGreaterThanOrEqual(0);
+      expect(a4Idx).toBe(linkedIdx + 2);
+      const linkIconDraw = pass1.drawImages[linkedIdx + 1];
+      expect(linkIconDraw.activeClip).toBeNull();
+      expectClipMatchesFrame(pass1.drawImages[a4Idx].activeClip, frameAClip);
+
+      // Frame B children clipped at Frame B's offset position (+40, -25)
+      for (const child of [b1, b2]) {
+        const blit = findBlitByElement(pass1.drawImages, child);
+        expect(blit).toBeDefined();
+        expectClipMatchesFrame(blit!.activeClip, frameBOffsetClip);
+      }
+
+      // Frame C container + bound text both clipped to Frame C
+      const cBoxBlit = findBlitByElement(pass1.drawImages, cBox);
+      const cTxtBlit = findBlitByElement(pass1.drawImages, cBoundTxt);
+      expect(cBoxBlit).toBeDefined();
+      expect(cTxtBlit).toBeDefined();
+      expectClipMatchesFrame(cBoxBlit!.activeClip, frameCClip);
+      expectClipMatchesFrame(cTxtBlit!.activeClip, frameCClip);
+
+      // Unframed elements unclipped
+      expect(
+        findBlitByElement(pass1.drawImages, unframedDragOver)!.activeClip,
+      ).toBeNull();
+      expect(
+        findBlitByElement(pass1.drawImages, unframedPlain)!.activeClip,
+      ).toBeNull();
+
+      // --- Pass 2: Drag pass — cross-group child unclipped, highlighted unframed child clipped ---
+      recorder.reset();
+      const dragConfig: StaticCanvasRenderConfig = {
+        ...steadyConfig,
+        elementRenderOverrides: undefined,
+      };
+      const dragState = createAppState({
+        width: 1000,
+        height: 600,
+        scrollX,
+        scrollY,
+        zoom: { value: zoomValue },
+        selectedElementIds: {
+          [aCrossGroup.id]: true,
+          [unframedDragOver.id]: true,
+        },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: frameA,
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      });
+
+      StaticScene.renderStaticScene({
+        canvas: recorder.canvas,
+        rc,
+        elementsMap,
+        allElementsMap,
+        visibleElements: ordered,
+        scale: 1,
+        appState: dragState,
+        renderConfig: dragConfig,
+      });
+
+      const pass2 = recorder.getState();
+      expect(pass2.saveCount).toBe(pass2.restoreCount);
+      expect(pass2.stackDepth).toBe(0);
+
+      // Cross-group child has frameId === frameA.id, yet shouldApplyFrameClip === false
+      // because its group contains a frame-like element -> MUST draw UNCLIPPED!
+      expect(
+        findBlitByElement(pass2.drawImages, aCrossGroup)!.activeClip,
+      ).toBeNull();
+      // Neighboring Frame A children before & after it remain clipped to Frame A
+      expectClipMatchesFrame(
+        findBlitByElement(pass2.drawImages, a3)!.activeClip,
+        frameAClip,
+      );
+      expectClipMatchesFrame(
+        findBlitByElement(pass2.drawImages, aLinked)!.activeClip,
+        frameAClip,
+      );
+      // Unframed element being dragged over frameToHighlight = frameA IS clipped to Frame A,
+      // while unselected unframed sibling remains unclipped!
+      expectClipMatchesFrame(
+        findBlitByElement(pass2.drawImages, unframedDragOver)!.activeClip,
+        frameAClip,
+      );
+      expect(
+        findBlitByElement(pass2.drawImages, unframedPlain)!.activeClip,
+      ).toBeNull();
+
+      // Pass 3: Phantom / stale-clone `frameToHighlight` must NOT leak into
+      // unselected children's clip or opacity via 1-slot frame cache!
+      {
+        const phantomFrame = newFrameElement({
+          x: 20,
+          y: 20,
+          width: 260,
+          height: 160,
+          opacity: 30,
+          name: "Phantom Frame",
+          seed: 23_080,
+          version: 1,
+          versionNonce: 23_080,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        phantomFrame.id = "s23a-phantom-frame";
+
+        // Straddles phantomFrame's right edge (20+260=280) so shouldApplyFrameClip
+        // returns true and populates the 1-slot cachedTargetFrame with phantomFrame.
+        const draggedIntoPhantom = makeS23Rect(
+          "s23a-dragged-phantom",
+          240,
+          50,
+          80,
+          50,
+          23_081,
+        );
+        const unselectedOrphanChild = makeS23Rect(
+          "s23a-orphan-child",
+          160,
+          50,
+          80,
+          50,
+          23_082,
+          { frameId: phantomFrame.id, opacity: 100 },
+        );
+        // Deliberately omit `phantomFrame` from elementsMap
+        const phantomOrdered = syncInvalidIndices([
+          draggedIntoPhantom,
+          unselectedOrphanChild,
+        ]);
+        const phantomMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(phantomOrdered),
+        );
+        const phantomAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(phantomOrdered),
+        );
+        const phantomRec = createStaticSceneRecorder(ownerDoc, 600, 400, {
+          scaleFactor: 1,
+        });
+        const phantomAlphaBySource = new Map<CanvasImageSource, number>();
+        const origDrawImg = phantomRec.context.drawImage.bind(
+          phantomRec.context,
+        );
+        phantomRec.context.drawImage = ((
+          img: CanvasImageSource,
+          ...rest: number[]
+        ) => {
+          phantomAlphaBySource.set(img, phantomRec.context.globalAlpha);
+          (origDrawImg as (...args: unknown[]) => void)(img, ...rest);
+        }) as CanvasRenderingContext2D["drawImage"];
+
+        StaticScene.renderStaticScene({
+          canvas: phantomRec.canvas,
+          rc: rough.canvas(phantomRec.canvas),
+          elementsMap: phantomMap,
+          allElementsMap: phantomAllMap,
+          visibleElements: phantomOrdered,
+          scale: 1,
+          appState: createAppState({
+            width: 600,
+            height: 400,
+            scrollX: 0,
+            scrollY: 0,
+            zoom: { value: zoomValue },
+            selectedElementIds: { [draggedIntoPhantom.id]: true },
+            selectedElementsAreBeingDragged: true,
+            frameToHighlight: phantomFrame,
+            frameRendering: {
+              enabled: true,
+              clip: true,
+              outline: true,
+              name: true,
+            },
+          }),
+          renderConfig: {
+            canvasBackgroundColor: "#ffffff",
+            scale: 1,
+            renderEnvironment: renderEnv,
+            imageCache: new Map(),
+            renderGrid: false,
+            isExporting: false,
+            embedsValidationStatus: new Map(),
+            elementsPendingErasure: new Set(),
+            pendingFlowchartNodes: null,
+            theme: THEME.LIGHT,
+          },
+        });
+        const pState = phantomRec.getState();
+        expect(pState.saveCount).toBe(pState.restoreCount);
+        expect(pState.stackDepth).toBe(0);
+        // Dragged element clips to frameToHighlight; unselected orphan child must stay UNCLIPPED and opacity=1
+        expectClipMatchesFrame(
+          findBlitByElement(pState.drawImages, draggedIntoPhantom)!.activeClip,
+          {
+            x: phantomFrame.x,
+            y: phantomFrame.y,
+            w: phantomFrame.width,
+            h: phantomFrame.height,
+            r: expectedRadius,
+          },
+        );
+        expect(
+          findBlitByElement(pState.drawImages, unselectedOrphanChild)!
+            .activeClip,
+        ).toBeNull();
+        const orphanCanvas = elementWithCanvasCache.get(
+          unselectedOrphanChild,
+        )!.canvas;
+        expect(phantomAlphaBySource.get(orphanCanvas)).toBe(1);
+
+        // Stale-clone `frameToHighlight`: live frame in elementsMap has different rect & opacity=100
+        const liveFrame = newFrameElement({
+          x: 200,
+          y: 120,
+          width: 300,
+          height: 180,
+          opacity: 100,
+          name: "Live Frame",
+          seed: 23_085,
+          version: 2,
+          versionNonce: 23_085,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        liveFrame.id = "s23a-stale-clone-frame";
+        const staleCloneFrame = {
+          ...liveFrame,
+          x: 10,
+          y: 10,
+          width: 120,
+          height: 90,
+          opacity: 20,
+        };
+        // Straddles staleCloneFrame's right edge (10+120=130) so it populates
+        // cachedTargetFrame with staleCloneFrame right before liveFrameChild.
+        const draggedOverClone = makeS23Rect(
+          "s23a-dragged-clone",
+          90,
+          25,
+          60,
+          40,
+          23_086,
+        );
+        const liveFrameChild = makeS23Rect(
+          "s23a-live-frame-child",
+          240,
+          160,
+          60,
+          40,
+          23_087,
+          { frameId: liveFrame.id, opacity: 100 },
+        );
+        const cloneOrdered = syncInvalidIndices([
+          draggedOverClone,
+          liveFrameChild,
+          liveFrame,
+        ]);
+        const cloneMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(cloneOrdered),
+        );
+        const cloneAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(cloneOrdered),
+        );
+        const cloneRec = createStaticSceneRecorder(ownerDoc, 600, 400, {
+          scaleFactor: 1,
+        });
+        const cloneAlphaBySource = new Map<CanvasImageSource, number>();
+        const origCloneDraw = cloneRec.context.drawImage.bind(cloneRec.context);
+        cloneRec.context.drawImage = ((
+          img: CanvasImageSource,
+          ...rest: number[]
+        ) => {
+          cloneAlphaBySource.set(img, cloneRec.context.globalAlpha);
+          (origCloneDraw as (...args: unknown[]) => void)(img, ...rest);
+        }) as CanvasRenderingContext2D["drawImage"];
+
+        StaticScene.renderStaticScene({
+          canvas: cloneRec.canvas,
+          rc: rough.canvas(cloneRec.canvas),
+          elementsMap: cloneMap,
+          allElementsMap: cloneAllMap,
+          visibleElements: cloneOrdered,
+          scale: 1,
+          appState: createAppState({
+            width: 600,
+            height: 400,
+            scrollX: 0,
+            scrollY: 0,
+            zoom: { value: zoomValue },
+            selectedElementIds: { [draggedOverClone.id]: true },
+            selectedElementsAreBeingDragged: true,
+            frameToHighlight: staleCloneFrame,
+            frameRendering: {
+              enabled: true,
+              clip: true,
+              outline: true,
+              name: true,
+            },
+          }),
+          renderConfig: {
+            canvasBackgroundColor: "#ffffff",
+            scale: 1,
+            renderEnvironment: renderEnv,
+            imageCache: new Map(),
+            renderGrid: false,
+            isExporting: false,
+            embedsValidationStatus: new Map(),
+            elementsPendingErasure: new Set(),
+            pendingFlowchartNodes: null,
+            theme: THEME.LIGHT,
+          },
+        });
+        const cState = cloneRec.getState();
+        expect(cState.saveCount).toBe(cState.restoreCount);
+        expect(cState.stackDepth).toBe(0);
+        expectClipMatchesFrame(
+          findBlitByElement(cState.drawImages, draggedOverClone)!.activeClip,
+          {
+            x: staleCloneFrame.x,
+            y: staleCloneFrame.y,
+            w: staleCloneFrame.width,
+            h: staleCloneFrame.height,
+            r: expectedRadius,
+          },
+        );
+        expectClipMatchesFrame(
+          findBlitByElement(cState.drawImages, liveFrameChild)!.activeClip,
+          {
+            x: liveFrame.x,
+            y: liveFrame.y,
+            w: liveFrame.width,
+            h: liveFrame.height,
+            r: expectedRadius,
+          },
+        );
+        const liveChildCanvas =
+          elementWithCanvasCache.get(liveFrameChild)!.canvas;
+        expect(cloneAlphaBySource.get(liveChildCanvas)).toBe(1);
+      }
+    });
+
+    it("(b) Exception safety mid-batch & multi-slab drag backdrop parity", () => {
+      const ownerDoc = document;
+      const zoomValue = 1 as NormalizedZoomValue;
+      const expectedRadius = FRAME_STYLE.radius / zoomValue;
+
+      // -----------------------------------------------------------------------
+      // Part 1: Mid-batch drawImage throw must preserve sibling clip & zero stack leak
+      // -----------------------------------------------------------------------
+      const frameEx = newFrameElement({
+        x: 30,
+        y: 30,
+        width: 400,
+        height: 220,
+        name: "Exception Frame",
+        seed: 23_100,
+        version: 1,
+        versionNonce: 23_100,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frameEx.id = "s23b-frame-ex";
+
+      const exChildren = [0, 1, 2, 3, 4].map((i) =>
+        makeS23Rect(`s23b-e${i}`, 50 + i * 70, 60, 50, 40, 23_110 + i, {
+          frameId: frameEx.id,
+        }),
+      );
+      const exUnframed1 = makeS23Rect("s23b-u1", 500, 60, 50, 40, 23_120);
+      const exUnframed2 = makeS23Rect("s23b-u2", 570, 60, 50, 40, 23_121);
+      const exOrdered = syncInvalidIndices([
+        ...exChildren,
+        frameEx,
+        exUnframed1,
+        exUnframed2,
+      ]);
+      const exMap = toBrandedType<RenderableElementsMap>(arrayToMap(exOrdered));
+      const exAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(exOrdered),
+      );
+      const exEnv = createDecodedEnv(ownerDoc);
+      const exConfig: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        scale: 1,
+        renderEnvironment: exEnv,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+      };
+      const exState = createAppState({
+        width: 800,
+        height: 400,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: zoomValue },
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      });
+
+      // Warm cache once cleanly
+      const warmRec = createStaticSceneRecorder(ownerDoc, 800, 400);
+      StaticScene.renderStaticScene({
+        canvas: warmRec.canvas,
+        rc: rough.canvas(warmRec.canvas),
+        elementsMap: exMap,
+        allElementsMap: exAllMap,
+        visibleElements: exOrdered,
+        scale: 1,
+        appState: exState,
+        renderConfig: exConfig,
+      });
+
+      const poisonCanvas = elementWithCanvasCache.get(exChildren[2])!.canvas;
+      const throwRec = createStaticSceneRecorder(ownerDoc, 800, 400, {
+        onDrawImage: (source) => {
+          if (source === poisonCanvas) {
+            throw new Error("simulated mid-batch drawImage failure");
+          }
+        },
+      });
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      let recordedErrorCalls: unknown[][] = [];
+      try {
+        StaticScene.renderStaticScene({
+          canvas: throwRec.canvas,
+          rc: rough.canvas(throwRec.canvas),
+          elementsMap: exMap,
+          allElementsMap: exAllMap,
+          visibleElements: exOrdered,
+          scale: 1,
+          appState: exState,
+          renderConfig: exConfig,
+        });
+        recordedErrorCalls = consoleErrorSpy.mock.calls.slice();
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
+
+      const exResult = throwRec.getState();
+      expect(recordedErrorCalls).toHaveLength(1);
+      expect(recordedErrorCalls[0][1]).toBe(exChildren[2].id);
+      expect(exResult.saveCount).toBe(exResult.restoreCount);
+      expect(exResult.stackDepth).toBe(0);
+
+      const expectedExClip = {
+        x: frameEx.x,
+        y: frameEx.y,
+        w: frameEx.width,
+        h: frameEx.height,
+        r: expectedRadius,
+      };
+
+      // e0, e1 before throw AND e3, e4 after throw MUST all draw with FrameEx clip!
+      for (const survivingIdx of [0, 1, 3, 4]) {
+        const c = elementWithCanvasCache.get(exChildren[survivingIdx])!.canvas;
+        const blit = exResult.drawImages.find((d) => d.source === c);
+        expect(blit).toBeDefined();
+        expectClipMatchesFrame(blit!.activeClip, expectedExClip);
+      }
+      // Unframed u1, u2 after frameEx MUST draw unclipped!
+      for (const u of [exUnframed1, exUnframed2]) {
+        const c = elementWithCanvasCache.get(u)!.canvas;
+        const blit = exResult.drawImages.find((d) => d.source === c);
+        expect(blit).toBeDefined();
+        expect(blit!.activeClip).toBeNull();
+      }
+
+      // -----------------------------------------------------------------------
+      // Part 2: Multi-slab drag backdrop parity (130 elements across 2 frames + live middle element)
+      // -----------------------------------------------------------------------
+      const dragFrame1 = newFrameElement({
+        x: 20,
+        y: 20,
+        width: 440,
+        height: 460,
+        name: "Drag Frame 1",
+        seed: 23_200,
+        version: 1,
+        versionNonce: 23_200,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      dragFrame1.id = "s23b-df1";
+
+      const dragFrame2 = newFrameElement({
+        x: 500,
+        y: 20,
+        width: 440,
+        height: 460,
+        name: "Drag Frame 2",
+        seed: 23_201,
+        version: 1,
+        versionNonce: 23_201,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      dragFrame2.id = "s23b-df2";
+
+      const dragEls: NonDeletedExcalidrawElement[] = [];
+      let dSeed = 23_300;
+      for (let i = 0; i < 60; i++) {
+        if (i === 20) {
+          const arr = newArrowElement({
+            type: "arrow",
+            x: 40 + (i % 6) * 60,
+            y: 40 + Math.floor(i / 6) * 40,
+            width: 40,
+            height: 15,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(40, 15),
+            ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            frameId: dragFrame1.id,
+            seed: ++dSeed,
+            version: 1,
+            versionNonce: dSeed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arr.id = `s23b-df1-arr-${i}`;
+          dragEls.push(arr);
+        } else {
+          dragEls.push(
+            makeS23Rect(
+              `s23b-df1-c${i}`,
+              40 + (i % 6) * 60,
+              40 + Math.floor(i / 6) * 40,
+              42,
+              28,
+              ++dSeed,
+              {
+                frameId: dragFrame1.id,
+                link: i === 35 ? "https://example.com/slab" : null,
+              },
+            ),
+          );
+        }
+      }
+      dragEls.push(dragFrame1);
+
+      // Middle dynamic element separating Frame 1 (lower slab) and Frame 2 (upper slab)
+      const dragMid = makeS23Rect("s23b-drag-mid", 455, 220, 44, 44, ++dSeed);
+      dragEls.push(dragMid);
+
+      for (let i = 0; i < 60; i++) {
+        dragEls.push(
+          makeS23Rect(
+            `s23b-df2-c${i}`,
+            520 + (i % 6) * 60,
+            40 + Math.floor(i / 6) * 40,
+            42,
+            28,
+            ++dSeed,
+            { frameId: dragFrame2.id },
+          ),
+        );
+      }
+      dragEls.push(dragFrame2);
+
+      for (let i = 0; i < 7; i++) {
+        dragEls.push(
+          makeS23Rect(`s23b-un-${i}`, 40 + i * 110, 510, 50, 32, ++dSeed),
+        );
+      }
+
+      const dragOrdered = syncInvalidIndices(dragEls);
+      const dragMap = toBrandedType<RenderableElementsMap>(
+        arrayToMap(dragOrdered),
+      );
+      const dragAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(dragOrdered),
+      );
+
+      // Shared renderEnvironment: toggle slab recording ON right before drag render so
+      // element bitmaps stay warm in elementWithCanvasCache and createCanvas() only records slabs
+      let recordSlabCanvases = false;
+      const slabRecorders: Array<ReturnType<typeof createStaticSceneRecorder>> =
+        [];
+      const sharedDragEnv = createDecodedEnv(ownerDoc, () => {
+        if (!recordSlabCanvases) {
+          return ownerDoc.createElement("canvas");
+        }
+        const rec = createStaticSceneRecorder(ownerDoc, 1000, 600);
+        slabRecorders.push(rec);
+        return rec.canvas;
+      });
+
+      // Reference non-drag render to capture ground-truth per-element activeClip
+      const refRec = createStaticSceneRecorder(ownerDoc, 1000, 600);
+      const refConfig: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        scale: 1,
+        renderEnvironment: sharedDragEnv,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+      };
+      const nonDragState = createAppState({
+        width: 1000,
+        height: 600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: zoomValue },
+        selectedElementIds: { [dragMid.id]: true },
+        selectedElementsAreBeingDragged: false,
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      });
+      StaticScene.renderStaticScene({
+        canvas: refRec.canvas,
+        rc: rough.canvas(refRec.canvas),
+        elementsMap: dragMap,
+        allElementsMap: dragAllMap,
+        visibleElements: dragOrdered,
+        scale: 1,
+        appState: nonDragState,
+        renderConfig: refConfig,
+      });
+
+      const refCanvasToId = new Map<CanvasImageSource, string>();
+      for (const el of dragOrdered) {
+        const cached = elementWithCanvasCache.get(el);
+        if (cached) {
+          refCanvasToId.set(cached.canvas, el.id);
+        }
+      }
+      const refClipById = new Map<string, RecordedClipRect | null>();
+      for (const d of refRec.getState().drawImages) {
+        const elId = refCanvasToId.get(d.source);
+        if (elId) {
+          refClipById.set(elId, d.activeClip);
+        }
+      }
+      expect(refClipById.size).toBe(128);
+
+      // Multi-slab drag render (capture offscreen slab canvases via sharedDragEnv.createCanvas)
+      recordSlabCanvases = true;
+      const mainDragRec = createStaticSceneRecorder(ownerDoc, 1000, 600);
+      const dragRenderConfig: StaticCanvasRenderConfig = refConfig;
+      const draggingState = createAppState({
+        ...nonDragState,
+        selectedElementsAreBeingDragged: true,
+      });
+
+      try {
+        // Frame 1: bakes bottom + upper slabs + draws live dragMid
+        StaticScene.renderStaticScene({
+          canvas: mainDragRec.canvas,
+          rc: rough.canvas(mainDragRec.canvas),
+          elementsMap: dragMap,
+          allElementsMap: dragAllMap,
+          visibleElements: dragOrdered,
+          scale: 1,
+          appState: draggingState,
+          renderConfig: dragRenderConfig,
+        });
+
+        // Must have created at least 2 offscreen slab canvases (excluding tiny link-icon cache canvas)
+        const bakedSlabRecorders = slabRecorders.filter(
+          (r) => r.getState().drawImages.length >= 40,
+        );
+        const bakedSlabCanvases = new Set<CanvasImageSource>(
+          bakedSlabRecorders.map((r) => r.canvas),
+        );
+        expect(bakedSlabCanvases.size).toBeGreaterThanOrEqual(2);
+
+        // Every baked slab + main canvas has balanced save/restore and stackDepth === 0
+        for (const rec of bakedSlabRecorders) {
+          const st = rec.getState();
+          expect(st.saveCount).toBe(st.restoreCount);
+          expect(st.stackDepth).toBe(0);
+        }
+        const mainFrame1 = mainDragRec.getState();
+        expect(mainFrame1.saveCount).toBe(mainFrame1.restoreCount);
+        expect(mainFrame1.stackDepth).toBe(0);
+
+        // Collect all element draws across baked slabs + main live slices -> exact parity with non-drag!
+        const dragClipById = new Map<string, RecordedClipRect | null>();
+        const allDragDraws: RecordedDrawImage[] = [];
+        for (const rec of slabRecorders) {
+          if (bakedSlabCanvases.has(rec.canvas)) {
+            allDragDraws.push(...rec.getState().drawImages);
+          }
+        }
+        allDragDraws.push(...mainFrame1.drawImages);
+
+        for (const d of allDragDraws) {
+          const elId = refCanvasToId.get(d.source);
+          if (elId) {
+            dragClipById.set(elId, d.activeClip);
+          }
+        }
+
+        expect(dragClipById.size).toBe(refClipById.size);
+        for (const [elId, expectedClip] of refClipById.entries()) {
+          const actualClip = dragClipById.get(elId) ?? null;
+          if (expectedClip === null) {
+            expect(actualClip).toBeNull();
+          } else {
+            expectClipMatchesFrame(actualClip, expectedClip);
+          }
+        }
+
+        // Frame 2: full slab cache hit — move dragMid and re-render with zero new slab bakes
+        const prevSlabCount = slabRecorders.length;
+        mainDragRec.reset();
+        dragMid.x += 12;
+        dragMid.version += 1;
+        dragMid.versionNonce = ++dSeed;
+        StaticScene.renderStaticScene({
+          canvas: mainDragRec.canvas,
+          rc: rough.canvas(mainDragRec.canvas),
+          elementsMap: dragMap,
+          allElementsMap: dragAllMap,
+          visibleElements: dragOrdered,
+          scale: 1,
+          appState: draggingState,
+          renderConfig: dragRenderConfig,
+        });
+        expect(slabRecorders.length).toBe(prevSlabCount);
+        const mainFrame2 = mainDragRec.getState();
+        expect(mainFrame2.saveCount).toBe(mainFrame2.restoreCount);
+        expect(mainFrame2.stackDepth).toBe(0);
+        expect(
+          mainFrame2.drawImages.some((d) => bakedSlabCanvases.has(d.source)),
+        ).toBe(true);
+        expect(
+          mainFrame2.drawImages.some(
+            (d) => d.source === elementWithCanvasCache.get(dragMid)?.canvas,
+          ),
+        ).toBe(true);
+      } finally {
+        StaticScene.cancelStaticSceneThrottle(mainDragRec.canvas);
+      }
+    });
+
+    it("(c) strokeGrid segment & style parity across zoom, DPR scale, theme, and gridStep", () => {
+      const ownerDoc = document;
+      const emptyMap = toBrandedType<RenderableElementsMap>(new Map());
+      const emptyAllMap = toBrandedType<NonDeletedSceneElementsMap>(new Map());
+      const renderEnv = createDecodedEnv(ownerDoc);
+
+      const referenceStrokeGridSegments = (params: {
+        gridSize: number;
+        gridStep: number;
+        scrollX: number;
+        scrollY: number;
+        zoomValue: number;
+        theme: StaticCanvasRenderConfig["theme"];
+        width: number;
+        height: number;
+        scale: number;
+      }): RecordedGridSegment[] => {
+        const {
+          gridSize,
+          gridStep,
+          scrollX,
+          scrollY,
+          zoomValue,
+          theme,
+          width,
+          height,
+          scale,
+        } = params;
+        const offsetX = (scrollX % gridSize) - gridSize;
+        const offsetY = (scrollY % gridSize) - gridSize;
+        const actualGridSize = gridSize * zoomValue;
+        const spaceWidth = 1 / zoomValue;
+        const devicePixels = zoomValue * scale;
+        const boldColor =
+          theme === THEME.DARK ? applyDarkModeFilter("#dddddd") : "#dddddd";
+        const regularColor =
+          theme === THEME.DARK ? applyDarkModeFilter("#e5e5e5") : "#e5e5e5";
+
+        const snap = (position: number, maxWidthInCssPixels: number) => {
+          const widthInDevicePixels = Math.min(
+            scale,
+            maxWidthInCssPixels * devicePixels,
+          );
+          if (widthInDevicePixels < 1) {
+            return { position, lineWidth: widthInDevicePixels / devicePixels };
+          }
+          const wholeWidth = Math.round(widthInDevicePixels);
+          const center = wholeWidth % 2 ? 0.5 : 0;
+          return {
+            position:
+              (Math.round(position * devicePixels - center) + center) /
+              devicePixels,
+            lineWidth: wholeWidth / devicePixels,
+          };
+        };
+
+        const out: RecordedGridSegment[] = [];
+        for (
+          let x = offsetX;
+          x < offsetX + width + gridSize * 2;
+          x += gridSize
+        ) {
+          const isBold =
+            gridStep > 1 &&
+            Math.round(x - scrollX) % (gridStep * gridSize) === 0;
+          if (!isBold && actualGridSize < 10) {
+            continue;
+          }
+          const { position, lineWidth } = snap(x, isBold ? 4 : 1);
+          const lineDash = isBold
+            ? []
+            : [lineWidth * 3, spaceWidth + (lineWidth + spaceWidth)];
+          out.push({
+            x1: position,
+            y1: offsetY - gridSize,
+            x2: position,
+            y2: Math.ceil(offsetY + height + gridSize * 2),
+            strokeStyle: isBold ? boldColor : regularColor,
+            lineWidth,
+            dashKey: lineDash.map((n) => n.toFixed(6)).join(","),
+          });
+        }
+        for (
+          let y = offsetY;
+          y < offsetY + height + gridSize * 2;
+          y += gridSize
+        ) {
+          const isBold =
+            gridStep > 1 &&
+            Math.round(y - scrollY) % (gridStep * gridSize) === 0;
+          if (!isBold && actualGridSize < 10) {
+            continue;
+          }
+          const { position, lineWidth } = snap(y, isBold ? 4 : 1);
+          const lineDash = isBold
+            ? []
+            : [lineWidth * 3, spaceWidth + (lineWidth + spaceWidth)];
+          out.push({
+            x1: offsetX - gridSize,
+            y1: position,
+            x2: Math.ceil(offsetX + width + gridSize * 2),
+            y2: position,
+            strokeStyle: isBold ? boldColor : regularColor,
+            lineWidth,
+            dashKey: lineDash.map((n) => n.toFixed(6)).join(","),
+          });
+        }
+        return out;
+      };
+
+      const sortSegments = (segs: readonly RecordedGridSegment[]) =>
+        segs.slice().sort((p, q) => {
+          if (p.x1 !== q.x1) {
+            return p.x1 - q.x1;
+          }
+          if (p.y1 !== q.y1) {
+            return p.y1 - q.y1;
+          }
+          if (p.x2 !== q.x2) {
+            return p.x2 - q.x2;
+          }
+          if (p.y2 !== q.y2) {
+            return p.y2 - q.y2;
+          }
+          if (p.strokeStyle !== q.strokeStyle) {
+            return p.strokeStyle < q.strokeStyle ? -1 : 1;
+          }
+          if (p.lineWidth !== q.lineWidth) {
+            return p.lineWidth - q.lineWidth;
+          }
+          return p.dashKey < q.dashKey ? -1 : p.dashKey > q.dashKey ? 1 : 0;
+        });
+
+      const gridCases: Array<{
+        label: string;
+        width: number;
+        height: number;
+        scale: number;
+        zoomValue: NormalizedZoomValue;
+        theme: StaticCanvasRenderConfig["theme"];
+        gridSize: number;
+        gridStep: number;
+        scrollX: number;
+        scrollY: number;
+        expectRegularCount: "nonzero" | "zero";
+        expectBoldCount: "nonzero" | "zero";
+      }> = [
+        {
+          label: "zoom=1 scale=1 light regular+bold",
+          width: 400,
+          height: 300,
+          scale: 1,
+          zoomValue: 1 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 5,
+          scrollX: 13,
+          scrollY: -27,
+          expectRegularCount: "nonzero",
+          expectBoldCount: "nonzero",
+        },
+        {
+          label: "zoom=1 scale=2 dark fractional scroll",
+          width: 400,
+          height: 300,
+          scale: 2,
+          zoomValue: 1 as NormalizedZoomValue,
+          theme: THEME.DARK,
+          gridSize: 20,
+          gridStep: 5,
+          scrollX: -7.5,
+          scrollY: 19.25,
+          expectRegularCount: "nonzero",
+          expectBoldCount: "nonzero",
+        },
+        {
+          label: "zoom=0.4 scale=2 light bold-only (actualGridSize=8 < 10)",
+          width: 600,
+          height: 400,
+          scale: 2,
+          zoomValue: 0.4 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 5,
+          scrollX: 25,
+          scrollY: -15,
+          expectRegularCount: "zero",
+          expectBoldCount: "nonzero",
+        },
+        {
+          label: "zoom=1 scale=1 gridStep=1 regular-only (no bold)",
+          width: 300,
+          height: 200,
+          scale: 1,
+          zoomValue: 1 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 1,
+          scrollX: 0,
+          scrollY: 0,
+          expectRegularCount: "nonzero",
+          expectBoldCount: "zero",
+        },
+        {
+          label: "zoom=0.4 scale=1 gridStep=1 empty grid (0 lines)",
+          width: 300,
+          height: 200,
+          scale: 1,
+          zoomValue: 0.4 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 1,
+          scrollX: 5,
+          scrollY: 5,
+          expectRegularCount: "zero",
+          expectBoldCount: "zero",
+        },
+        {
+          label:
+            "zoom=0.5 scale=1 regular sub-pixel lineWidth branch (0.5 < 1)",
+          width: 400,
+          height: 300,
+          scale: 1,
+          zoomValue: 0.5 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 5,
+          scrollX: 0,
+          scrollY: 0,
+          expectRegularCount: "nonzero",
+          expectBoldCount: "nonzero",
+        },
+        {
+          label: "zoom=0.2 scale=1 bold sub-pixel lineWidth branch (0.8 < 1)",
+          width: 400,
+          height: 300,
+          scale: 1,
+          zoomValue: 0.2 as NormalizedZoomValue,
+          theme: THEME.LIGHT,
+          gridSize: 20,
+          gridStep: 5,
+          scrollX: 0,
+          scrollY: 0,
+          expectRegularCount: "zero",
+          expectBoldCount: "nonzero",
+        },
+      ];
+
+      for (const tc of gridCases) {
+        const rec = createStaticSceneRecorder(
+          ownerDoc,
+          tc.width * tc.scale,
+          tc.height * tc.scale,
+          { scaleFactor: tc.scale * tc.zoomValue },
+        );
+        const rawAppState = createAppState({
+          width: tc.width,
+          height: tc.height,
+          scrollX: tc.scrollX,
+          scrollY: tc.scrollY,
+          zoom: { value: tc.zoomValue },
+          gridSize: tc.gridSize,
+          gridStep: tc.gridStep,
+          theme: tc.theme,
+        });
+        const renderConfig: StaticCanvasRenderConfig = {
+          canvasBackgroundColor: "#ffffff",
+          scale: tc.scale,
+          renderEnvironment: renderEnv,
+          imageCache: new Map(),
+          renderGrid: true,
+          isExporting: false,
+          embedsValidationStatus: new Map(),
+          elementsPendingErasure: new Set(),
+          pendingFlowchartNodes: null,
+          theme: tc.theme,
+        };
+
+        StaticScene.renderStaticScene({
+          canvas: rec.canvas,
+          rc: rough.canvas(rec.canvas),
+          elementsMap: emptyMap,
+          allElementsMap: emptyAllMap,
+          visibleElements: [],
+          scale: tc.scale,
+          appState: rawAppState,
+          renderConfig,
+        });
+
+        const st = rec.getState();
+        expect(st.saveCount).toBe(st.restoreCount);
+        expect(st.stackDepth).toBe(0);
+
+        const snappedState = RendererHelpers.snapScrollToDevicePixels(
+          rawAppState,
+          tc.scale,
+        );
+        const expected = referenceStrokeGridSegments({
+          gridSize: tc.gridSize,
+          gridStep: tc.gridStep,
+          scrollX: snappedState.scrollX,
+          scrollY: snappedState.scrollY,
+          zoomValue: tc.zoomValue,
+          theme: tc.theme,
+          width: tc.width / tc.zoomValue,
+          height: tc.height / tc.zoomValue,
+          scale: tc.scale,
+        });
+
+        const actualSorted = sortSegments(st.strokedSegments);
+        const expectedSorted = sortSegments(expected);
+        expect(actualSorted).toEqual(expectedSorted);
+
+        const boldColor =
+          tc.theme === THEME.DARK ? applyDarkModeFilter("#dddddd") : "#dddddd";
+        const regularColor =
+          tc.theme === THEME.DARK ? applyDarkModeFilter("#e5e5e5") : "#e5e5e5";
+        const boldSegs = actualSorted.filter(
+          (s) => s.strokeStyle === boldColor,
+        );
+        const regularSegs = actualSorted.filter(
+          (s) => s.strokeStyle === regularColor,
+        );
+        if (tc.expectBoldCount === "nonzero") {
+          expect(boldSegs.length).toBeGreaterThan(0);
+          expect(boldSegs.every((s) => s.dashKey === "")).toBe(true);
+        } else {
+          expect(boldSegs.length).toBe(0);
+        }
+        if (tc.expectRegularCount === "nonzero") {
+          expect(regularSegs.length).toBeGreaterThan(0);
+          expect(regularSegs.every((s) => s.dashKey.length > 0)).toBe(true);
+        } else {
+          expect(regularSegs.length).toBe(0);
         }
       }
     });

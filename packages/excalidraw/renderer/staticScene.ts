@@ -109,11 +109,24 @@ const strokeGrid = (
   const offsetY = (scrollY % gridSize) - gridSize;
 
   const actualGridSize = gridSize * zoom.value;
+  const drawRegular = actualGridSize >= 10;
+  const drawBold = gridStep > 1;
+  if (!drawRegular && !drawBold) {
+    return;
+  }
 
   const spaceWidth = 1 / zoom.value;
 
   // scene units → device pixels
   const devicePixels = zoom.value * scale;
+
+  const xEnd = offsetX + width + gridSize * 2;
+  const yEnd = offsetY + height + gridSize * 2;
+  const vY1 = offsetY - gridSize;
+  const vY2 = Math.ceil(yEnd);
+  const hX1 = offsetX - gridSize;
+  const hX2 = Math.ceil(xEnd);
+  const boldMod = gridStep * gridSize;
 
   // A line at least a device pixel wide is drawn a whole number of device
   // pixels wide and centered to cover them exactly — on the half pixel when
@@ -121,71 +134,123 @@ const strokeGrid = (
   // pixels, which is how the grid looked at every zoom but 100%. Thinner
   // lines (zoomed far out) keep their sub-pixel width: their lightness is
   // the point.
-  const snap = (position: number, maxWidthInCssPixels: number) => {
-    // a line is `min(1 / zoom, max)` scene units wide; computed straight in
-    // device pixels, so `(1 / zoom) × zoom` never lands just under 1
-    const widthInDevicePixels = Math.min(
-      scale,
-      maxWidthInCssPixels * devicePixels,
-    );
-    if (widthInDevicePixels < 1) {
-      return { position, lineWidth: widthInDevicePixels / devicePixels };
-    }
-    const wholeWidth = Math.round(widthInDevicePixels);
-    const center = wholeWidth % 2 ? 0.5 : 0;
-    return {
-      position:
-        (Math.round(position * devicePixels - center) + center) / devicePixels,
-      lineWidth: wholeWidth / devicePixels,
-    };
-  };
+  const snapPosition = (
+    position: number,
+    isWhole: boolean,
+    center: number,
+  ): number =>
+    isWhole
+      ? (Math.round(position * devicePixels - center) + center) / devicePixels
+      : position;
 
   context.save();
+  try {
+    // Pass 1: regular lines (single beginPath + stroke)
+    if (drawRegular) {
+      // a line is `min(1 / zoom, max)` scene units wide; computed straight in
+      // device pixels, so `(1 / zoom) × zoom` never lands just under 1
+      const regWidthInDevicePixels = Math.min(scale, devicePixels);
+      const regIsWhole = regWidthInDevicePixels >= 1;
+      const regWholeWidth = Math.round(regWidthInDevicePixels);
+      const regCenter = regWholeWidth % 2 ? 0.5 : 0;
+      const regLineWidth = regIsWhole
+        ? regWholeWidth / devicePixels
+        : regWidthInDevicePixels / devicePixels;
 
-  // vertical lines
-  for (let x = offsetX; x < offsetX + width + gridSize * 2; x += gridSize) {
-    const isBold =
-      gridStep > 1 && Math.round(x - scrollX) % (gridStep * gridSize) === 0;
-    // don't render regular lines when zoomed out and they're barely visible
-    if (!isBold && actualGridSize < 10) {
-      continue;
+      let hasRegular = false;
+      for (let x = offsetX; x < xEnd; x += gridSize) {
+        if (drawBold && Math.round(x - scrollX) % boldMod === 0) {
+          continue;
+        }
+        if (!hasRegular) {
+          hasRegular = true;
+          context.beginPath();
+          context.lineWidth = regLineWidth;
+          context.setLineDash([
+            regLineWidth * 3,
+            spaceWidth + (regLineWidth + spaceWidth),
+          ]);
+          context.strokeStyle = GridLineColor[theme].regular;
+        }
+        const position = snapPosition(x, regIsWhole, regCenter);
+        context.moveTo(position, vY1);
+        context.lineTo(position, vY2);
+      }
+
+      for (let y = offsetY; y < yEnd; y += gridSize) {
+        if (drawBold && Math.round(y - scrollY) % boldMod === 0) {
+          continue;
+        }
+        if (!hasRegular) {
+          hasRegular = true;
+          context.beginPath();
+          context.lineWidth = regLineWidth;
+          context.setLineDash([
+            regLineWidth * 3,
+            spaceWidth + (regLineWidth + spaceWidth),
+          ]);
+          context.strokeStyle = GridLineColor[theme].regular;
+        }
+        const position = snapPosition(y, regIsWhole, regCenter);
+        context.moveTo(hX1, position);
+        context.lineTo(hX2, position);
+      }
+
+      if (hasRegular) {
+        context.stroke();
+      }
     }
 
-    const { position, lineWidth } = snap(x, isBold ? 4 : 1);
-    context.lineWidth = lineWidth;
-    const lineDash = [lineWidth * 3, spaceWidth + (lineWidth + spaceWidth)];
+    // Pass 2: bold lines (single beginPath + stroke)
+    if (drawBold) {
+      const boldWidthInDevicePixels = Math.min(scale, 4 * devicePixels);
+      const boldIsWhole = boldWidthInDevicePixels >= 1;
+      const boldWholeWidth = Math.round(boldWidthInDevicePixels);
+      const boldCenter = boldWholeWidth % 2 ? 0.5 : 0;
+      const boldLineWidth = boldIsWhole
+        ? boldWholeWidth / devicePixels
+        : boldWidthInDevicePixels / devicePixels;
 
-    context.beginPath();
-    context.setLineDash(isBold ? [] : lineDash);
-    context.strokeStyle = isBold
-      ? GridLineColor[theme].bold
-      : GridLineColor[theme].regular;
-    context.moveTo(position, offsetY - gridSize);
-    context.lineTo(position, Math.ceil(offsetY + height + gridSize * 2));
-    context.stroke();
-  }
+      let hasBold = false;
+      for (let x = offsetX; x < xEnd; x += gridSize) {
+        if (Math.round(x - scrollX) % boldMod !== 0) {
+          continue;
+        }
+        if (!hasBold) {
+          hasBold = true;
+          context.beginPath();
+          context.lineWidth = boldLineWidth;
+          context.setLineDash([]);
+          context.strokeStyle = GridLineColor[theme].bold;
+        }
+        const position = snapPosition(x, boldIsWhole, boldCenter);
+        context.moveTo(position, vY1);
+        context.lineTo(position, vY2);
+      }
 
-  for (let y = offsetY; y < offsetY + height + gridSize * 2; y += gridSize) {
-    const isBold =
-      gridStep > 1 && Math.round(y - scrollY) % (gridStep * gridSize) === 0;
-    if (!isBold && actualGridSize < 10) {
-      continue;
+      for (let y = offsetY; y < yEnd; y += gridSize) {
+        if (Math.round(y - scrollY) % boldMod !== 0) {
+          continue;
+        }
+        if (!hasBold) {
+          hasBold = true;
+          context.beginPath();
+          context.lineWidth = boldLineWidth;
+          context.setLineDash([]);
+          context.strokeStyle = GridLineColor[theme].bold;
+        }
+        const position = snapPosition(y, boldIsWhole, boldCenter);
+        context.moveTo(hX1, position);
+        context.lineTo(hX2, position);
+      }
+
+      if (hasBold) {
+        context.stroke();
+      }
     }
-
-    const { position, lineWidth } = snap(y, isBold ? 4 : 1);
-    context.lineWidth = lineWidth;
-    const lineDash = [lineWidth * 3, spaceWidth + (lineWidth + spaceWidth)];
-
-    context.beginPath();
-    context.setLineDash(isBold ? [] : lineDash);
-    context.strokeStyle = isBold
-      ? GridLineColor[theme].bold
-      : GridLineColor[theme].regular;
-    context.moveTo(offsetX - gridSize, position);
-    context.lineTo(Math.ceil(offsetX + width + gridSize * 2), position);
-    context.stroke();
+  } finally {
+    context.restore();
   }
-  context.restore();
 };
 
 export const frameClip = (
@@ -842,6 +907,13 @@ const splitSpanAtFrameBoundaries = (
   return [leftSpan, rightSpan];
 };
 
+const DEFAULT_RENDER_OFFSET = Object.freeze({ x: 0, y: 0 } as const);
+const DEFAULT_ELEMENT_RENDER_STATE: Readonly<ElementRenderState> =
+  Object.freeze({
+    opacity: 1,
+    offset: DEFAULT_RENDER_OFFSET,
+  });
+
 const _renderStaticScene = ({
   canvas,
   rc,
@@ -871,42 +943,139 @@ const _renderStaticScene = ({
     scale,
   );
 
-  const getRenderState = (element: ExcalidrawElement) =>
-    resolveElementRenderState(
+  const hasNoRenderConfigModifiers =
+    (!renderConfig.elementRenderOverrides ||
+      renderConfig.elementRenderOverrides.size === 0) &&
+    renderConfig.elementsPendingErasure.size === 0 &&
+    (!renderConfig.pendingFlowchartNodes ||
+      renderConfig.pendingFlowchartNodes.length === 0);
+
+  const canClipFrames =
+    appState.frameRendering.enabled && appState.frameRendering.clip;
+  const isDraggingSelected = appState.selectedElementsAreBeingDragged;
+
+  let cachedTargetFrame: ExcalidrawFrameLikeElement | null = null;
+  let cachedTargetFrameFromMap = false;
+  let cachedResolvedFrame: ExcalidrawFrameLikeElement | null = null;
+  let cachedFrameIsTranslated = false;
+
+  const getRenderState = (element: ExcalidrawElement): ElementRenderState => {
+    if (hasNoRenderConfigModifiers && element.opacity === 100) {
+      const frameId = element.frameId;
+      if (!frameId) {
+        return DEFAULT_ELEMENT_RENDER_STATE;
+      }
+      const containingFrame =
+        cachedTargetFrameFromMap &&
+        cachedTargetFrame !== null &&
+        cachedTargetFrame.id === frameId
+          ? cachedTargetFrame
+          : elementsMap.get(frameId) ?? null;
+      if (containingFrame === null || containingFrame.opacity === 100) {
+        return DEFAULT_ELEMENT_RENDER_STATE;
+      }
+    }
+    return resolveElementRenderState(
       element,
       elementsMap,
       renderConfig,
       allElementsMap,
     );
+  };
 
-  const clipElementToFrame = (
-    targetContext: CanvasRenderingContext2D,
-    element: NonDeletedExcalidrawElement,
-    renderState: ElementRenderState,
-    inFrameGroupsMap: Map<string, boolean>,
-  ): boolean => {
-    if (
-      !(element.frameId || appState.frameToHighlight?.id) ||
-      !appState.frameRendering.enabled ||
-      !appState.frameRendering.clip ||
-      !isFrameClippable(element, elementsMap)
-    ) {
-      return false;
-    }
-    const targetFrame = getTargetFrame(element, elementsMap, appState);
-    if (!targetFrame) {
-      return false;
+  const resolveFrameWithOverride = (
+    targetFrame: ExcalidrawFrameLikeElement,
+    fromElementsMap: boolean,
+  ): {
+    frame: ExcalidrawFrameLikeElement;
+    isFrameTranslated: boolean;
+  } => {
+    if (cachedTargetFrame === targetFrame && cachedResolvedFrame !== null) {
+      if (fromElementsMap) {
+        cachedTargetFrameFromMap = true;
+      }
+      return {
+        frame: cachedResolvedFrame,
+        isFrameTranslated: cachedFrameIsTranslated,
+      };
     }
     const frameState = getRenderState(targetFrame);
     const frame = getRenderElementWithPositionOverride(
       targetFrame,
       frameState.offset,
     );
-    const isTranslated = (state: ElementRenderState) =>
-      state.offset.x !== 0 || state.offset.y !== 0;
+    const isFrameTranslated =
+      frameState.offset.x !== 0 || frameState.offset.y !== 0;
+    cachedTargetFrame = targetFrame;
+    cachedTargetFrameFromMap = fromElementsMap;
+    cachedResolvedFrame = frame;
+    cachedFrameIsTranslated = isFrameTranslated;
+    return { frame, isFrameTranslated };
+  };
+
+  const resolveActiveClipFrame = (
+    element: NonDeletedExcalidrawElement,
+    renderState: ElementRenderState,
+    inFrameGroupsMap: Map<string, boolean>,
+  ): ExcalidrawFrameLikeElement | null => {
+    if (!canClipFrames) {
+      return null;
+    }
+    const type = element.type;
+    if (type === "arrow") {
+      return null;
+    }
+
+    // Fast path: when not dragging (or for unselected, ungrouped elements
+    // during drag), a non-arrow non-bound-text element's clip target is
+    // strictly its containing frame (if any) and `shouldApplyFrameClip` always
+    // evaluates to true without mutating or reading `inFrameGroupsMap`.
+    if (
+      (type !== "text" || !element.containerId) &&
+      (!isDraggingSelected ||
+        (!appState.selectedElementIds[element.id] &&
+          element.groupIds.length === 0))
+    ) {
+      const frameId = element.frameId;
+      if (!frameId) {
+        return null;
+      }
+      if (
+        cachedTargetFrameFromMap &&
+        cachedTargetFrame !== null &&
+        cachedTargetFrame.id === frameId &&
+        cachedResolvedFrame !== null
+      ) {
+        return cachedResolvedFrame;
+      }
+      const targetFrame = elementsMap.get(frameId) as
+        | ExcalidrawFrameLikeElement
+        | undefined;
+      if (!targetFrame) {
+        return null;
+      }
+      return resolveFrameWithOverride(targetFrame, true).frame;
+    }
+
+    if (
+      !(element.frameId || appState.frameToHighlight?.id) ||
+      !isFrameClippable(element, elementsMap)
+    ) {
+      return null;
+    }
+    const targetFrame = getTargetFrame(element, elementsMap, appState);
+    if (!targetFrame) {
+      return null;
+    }
+    const { frame, isFrameTranslated } = resolveFrameWithOverride(
+      targetFrame,
+      elementsMap.get(targetFrame.id) === targetFrame,
+    );
+    const isElementTranslated =
+      renderState.offset.x !== 0 || renderState.offset.y !== 0;
     if (
       (element.frameId === frame.id &&
-        (isTranslated(renderState) || isTranslated(frameState))) ||
+        (isElementTranslated || isFrameTranslated)) ||
       shouldApplyFrameClip(
         getRenderElementWithPositionOverride(element, renderState.offset),
         frame,
@@ -915,77 +1084,163 @@ const _renderStaticScene = ({
         inFrameGroupsMap,
       )
     ) {
+      return frame;
+    }
+    return null;
+  };
+
+  const clipElementToFrame = (
+    targetContext: CanvasRenderingContext2D,
+    element: NonDeletedExcalidrawElement,
+    renderState: ElementRenderState,
+    inFrameGroupsMap: Map<string, boolean>,
+  ): boolean => {
+    const frame = resolveActiveClipFrame(
+      element,
+      renderState,
+      inFrameGroupsMap,
+    );
+    if (!frame) {
+      return false;
+    }
+    targetContext.save();
+    try {
+      frameClip(frame, targetContext, renderConfig, appState);
+    } catch (error) {
+      targetContext.restore();
+      throw error;
+    }
+    return true;
+  };
+
+  const renderBatchedElements = (
+    targetContext: CanvasRenderingContext2D,
+    elements: readonly NonDeletedExcalidrawElement[],
+    startIdx: number,
+    endIdx: number,
+    inFrameGroupsMap: Map<string, boolean>,
+    iframeElementsOut: NonDeletedExcalidrawElement[] | null,
+  ) => {
+    let activeClipId: string | null = null;
+    let activeClipX = 0;
+    let activeClipY = 0;
+    let activeClipWidth = 0;
+    let activeClipHeight = 0;
+
+    const closeActiveClip = () => {
+      if (activeClipId !== null) {
+        activeClipId = null;
+        targetContext.restore();
+      }
+    };
+
+    const ensureActiveClip = (nextFrame: ExcalidrawFrameLikeElement | null) => {
+      if (!nextFrame) {
+        closeActiveClip();
+        return;
+      }
+      if (
+        activeClipId === nextFrame.id &&
+        activeClipX === nextFrame.x &&
+        activeClipY === nextFrame.y &&
+        activeClipWidth === nextFrame.width &&
+        activeClipHeight === nextFrame.height
+      ) {
+        return;
+      }
+      closeActiveClip();
       targetContext.save();
       try {
-        frameClip(frame, targetContext, renderConfig, appState);
+        frameClip(nextFrame, targetContext, renderConfig, appState);
       } catch (error) {
         targetContext.restore();
         throw error;
       }
-      return true;
-    }
-    return false;
-  };
+      activeClipId = nextFrame.id;
+      activeClipX = nextFrame.x;
+      activeClipY = nextFrame.y;
+      activeClipWidth = nextFrame.width;
+      activeClipHeight = nextFrame.height;
+    };
 
-  const renderPaintableElement = (
-    targetContext: CanvasRenderingContext2D,
-    element: NonDeletedExcalidrawElement,
-    inFrameGroupsMap: Map<string, boolean>,
-  ) => {
     try {
-      const boundTextElement = element.boundElements?.length
-        ? getBoundTextElement(element, elementsMap)
-        : null;
+      for (let i = startIdx; i < endIdx; i++) {
+        const element = elements[i];
+        if (iframeElementsOut !== null) {
+          if (element.type === "iframe" || element.type === "embeddable") {
+            iframeElementsOut.push(element);
+            continue;
+          }
+          if (
+            element.type === "text" &&
+            element.containerId &&
+            elementsMap.has(element.containerId)
+          ) {
+            // will be rendered with the container
+            continue;
+          }
+        }
 
-      const renderState = getRenderState(element);
-      const didClip = clipElementToFrame(
-        targetContext,
-        element,
-        renderState,
-        inFrameGroupsMap,
-      );
-      try {
-        renderElement(
-          element,
-          elementsMap,
-          allElementsMap,
-          rc,
-          targetContext,
-          renderConfig,
-          appState,
-          renderState,
-        );
+        try {
+          const boundTextElement = element.boundElements?.length
+            ? getBoundTextElement(element, elementsMap)
+            : null;
 
-        if (boundTextElement) {
+          const renderState = getRenderState(element);
+          const clipFrame = resolveActiveClipFrame(
+            element,
+            renderState,
+            inFrameGroupsMap,
+          );
+          ensureActiveClip(clipFrame);
+
           renderElement(
-            boundTextElement,
+            element,
             elementsMap,
             allElementsMap,
             rc,
             targetContext,
             renderConfig,
             appState,
+            renderState,
           );
-        }
-      } finally {
-        if (didClip) {
-          targetContext.restore();
-        }
-      }
 
-      if (!isExporting && renderLinks && element.link) {
-        renderLinkIcon(
-          element,
-          targetContext,
-          appState,
-          elementsMap,
-          renderState,
-          scale,
-          renderEnvironment,
-        );
+          if (boundTextElement) {
+            renderElement(
+              boundTextElement,
+              elementsMap,
+              allElementsMap,
+              rc,
+              targetContext,
+              renderConfig,
+              appState,
+            );
+          }
+
+          if (
+            !isExporting &&
+            renderLinks &&
+            element.link &&
+            !appState.selectedElementIds[element.id]
+          ) {
+            closeActiveClip();
+            renderLinkIcon(
+              element,
+              targetContext,
+              appState,
+              elementsMap,
+              renderState,
+              scale,
+              renderEnvironment,
+            );
+          }
+        } catch (error) {
+          closeActiveClip();
+          logElementRenderError(error, element);
+        }
       }
-    } catch (error) {
-      logElementRenderError(error, element);
+    } finally {
+      closeActiveClip();
     }
   };
 
@@ -996,9 +1251,14 @@ const _renderStaticScene = ({
     endIdx: number,
     inFrameGroupsMap: Map<string, boolean>,
   ) => {
-    for (let i = startIdx; i < endIdx; i++) {
-      renderPaintableElement(targetContext, slice[i], inFrameGroupsMap);
-    }
+    renderBatchedElements(
+      targetContext,
+      slice,
+      startIdx,
+      endIdx,
+      inFrameGroupsMap,
+      null,
+    );
   };
 
   const renderIframeElements = (
@@ -1922,21 +2182,14 @@ const _renderStaticScene = ({
 
   // Paint visible elements (collecting iframe-like elements in the same pass)
   const iframeElements: NonDeletedExcalidrawElement[] = [];
-  for (const element of visibleElements) {
-    if (isIframeLikeElement(element)) {
-      iframeElements.push(element);
-      continue;
-    }
-    if (
-      isTextElement(element) &&
-      element.containerId &&
-      elementsMap.has(element.containerId)
-    ) {
-      // will be rendered with the container
-      continue;
-    }
-    renderPaintableElement(context, element, inFrameGroupsMap);
-  }
+  renderBatchedElements(
+    context,
+    visibleElements,
+    0,
+    visibleElements.length,
+    inFrameGroupsMap,
+    iframeElements,
+  );
 
   // render embeddables on top
   renderIframeElements(context, iframeElements, inFrameGroupsMap);
