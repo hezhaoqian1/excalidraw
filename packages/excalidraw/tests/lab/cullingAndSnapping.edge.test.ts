@@ -5,6 +5,7 @@ import { vi } from "vitest";
 import {
   DEFAULT_FONT_FAMILY,
   FRAME_STYLE,
+  ROUNDNESS,
   THEME,
   arrayToMap,
   toBrandedType,
@@ -15,8 +16,10 @@ import {
   bindBindingElement,
   distributeElements,
   elementOverlapsWithFrame,
+  getCommonBounds,
   getLockedLinearCursorAlignSize,
   getPerfectElementSize,
+  getSelectedElements,
   hasBoundingBox,
   hitElementBoundText,
   hitElementBoundingBox,
@@ -39,7 +42,7 @@ import {
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
-import { pointFrom, rangeInclusive } from "@excalidraw/math";
+import { pointFrom, rangeInclusive, rangesOverlap } from "@excalidraw/math";
 
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
@@ -89,7 +92,9 @@ import {
   getElementsCorners,
   getReferenceSnapPoints,
   getReferenceSnapPointsAndVisibleGaps,
+  getSnapDistance,
   getVisibleGaps,
+  isSnappingEnabled,
   snapDraggedElements,
 } from "../../snapping";
 import { API } from "../helpers/api";
@@ -107,7 +112,14 @@ import type {
   RenderableElementsMap,
   StaticCanvasRenderConfig,
 } from "../../scene/types";
-import type { Gap, SnapLine } from "../../snapping";
+import type {
+  Gap,
+  GapSnap,
+  GapSnapLine,
+  PointSnapLine,
+  SnapLine,
+  Snaps,
+} from "../../snapping";
 import type { Action } from "../../actions/types";
 import type {
   AppClassProperties,
@@ -8388,6 +8400,2199 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       );
       expect(counts.hCount).toBeGreaterThan(65536);
       expect(counts.hCount).toBeLessThanOrEqual(99999);
+    });
+  });
+
+  describe("20. Perf Shot 1 — Block-32 Compact SoA GapIndex, Ungrouped cacheSnapData & Pass-2 Parity", () => {
+    const oracleRound = (x: number): number => {
+      const rounded = Math.round(x * 1e6) / 1e6;
+      return rounded === 0 ? 0 : rounded;
+    };
+
+    const buildOraclePointSnapLines = (
+      nearestSnapsX: Snaps,
+      nearestSnapsY: Snaps,
+    ): PointSnapLine[] => {
+      const snapsX: { [key: string]: number[] } = {};
+      const snapsY: { [key: string]: number[] } = {};
+
+      for (const snap of nearestSnapsX) {
+        if (snap.type === "point") {
+          const key = oracleRound(snap.points[0][0]);
+          if (!snapsX[key]) {
+            snapsX[key] = [];
+          }
+          for (const pt of snap.points) {
+            snapsX[key].push(oracleRound(pt[1]));
+          }
+        }
+      }
+
+      for (const snap of nearestSnapsY) {
+        if (snap.type === "point") {
+          const key = oracleRound(snap.points[0][1]);
+          if (!snapsY[key]) {
+            snapsY[key] = [];
+          }
+          for (const pt of snap.points) {
+            snapsY[key].push(oracleRound(pt[0]));
+          }
+        }
+      }
+
+      const dedupeAxis = (
+        fixed: number,
+        coords: number[],
+        fixedIsX: boolean,
+      ): GlobalPoint[] => {
+        coords.sort((a, b) => a - b);
+        const seen = new Set<number>();
+        const out: GlobalPoint[] = [];
+        for (const c of coords) {
+          if (!seen.has(c)) {
+            seen.add(c);
+            out.push(
+              fixedIsX
+                ? pointFrom<GlobalPoint>(fixed, c)
+                : pointFrom<GlobalPoint>(c, fixed),
+            );
+          }
+        }
+        return out;
+      };
+
+      const lines: PointSnapLine[] = [];
+      for (const [key, ys] of Object.entries(snapsX)) {
+        lines.push({
+          type: "points",
+          points: dedupeAxis(Number(key), ys, true),
+        });
+      }
+      for (const [key, xs] of Object.entries(snapsY)) {
+        lines.push({
+          type: "points",
+          points: dedupeAxis(Number(key), xs, false),
+        });
+      }
+      return lines;
+    };
+
+    const buildOracleGapSnapLines = (
+      dragOffset: { x: number; y: number },
+      gapSnaps: readonly GapSnap[],
+      baseBounds: readonly [number, number, number, number],
+    ): GapSnapLine[] => {
+      if (gapSnaps.length === 0) {
+        return [];
+      }
+      const minX = baseBounds[0] + dragOffset.x;
+      const minY = baseBounds[1] + dragOffset.y;
+      const maxX = baseBounds[2] + dragOffset.x;
+      const maxY = baseBounds[3] + dragOffset.y;
+      const rMinX = oracleRound(minX);
+      const rMinY = oracleRound(minY);
+      const rMaxX = oracleRound(maxX);
+      const rMaxY = oracleRound(maxY);
+
+      const seen = new Set<string>();
+      const out: GapSnapLine[] = [];
+      const pushUnique = (
+        direction: "horizontal" | "vertical",
+        rx0: number,
+        ry0: number,
+        rx1: number,
+        ry1: number,
+      ) => {
+        const key = `${rx0},${ry0},${rx1},${ry1}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            type: "gap",
+            direction,
+            points: [
+              pointFrom<GlobalPoint>(rx0, ry0),
+              pointFrom<GlobalPoint>(rx1, ry1),
+            ],
+          });
+        }
+      };
+
+      for (const gapSnap of gapSnaps) {
+        const { gap, direction } = gapSnap;
+        const { overlap, startBounds, endBounds } = gap;
+        switch (direction) {
+          case "center_horizontal": {
+            const rangeStart = Math.max(minY, overlap[0]);
+            const rangeEnd = Math.min(maxY, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rY = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "horizontal",
+                oracleRound(gap.startSide[0][0]),
+                rY,
+                rMinX,
+                rY,
+              );
+              pushUnique(
+                "horizontal",
+                rMaxX,
+                rY,
+                oracleRound(gap.endSide[0][0]),
+                rY,
+              );
+            }
+            break;
+          }
+          case "center_vertical": {
+            const rangeStart = Math.max(minX, overlap[0]);
+            const rangeEnd = Math.min(maxX, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rX = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "vertical",
+                rX,
+                oracleRound(gap.startSide[0][1]),
+                rX,
+                rMinY,
+              );
+              pushUnique(
+                "vertical",
+                rX,
+                rMaxY,
+                rX,
+                oracleRound(gap.endSide[0][1]),
+              );
+            }
+            break;
+          }
+          case "side_right": {
+            const rangeStart = Math.max(minY, overlap[0]);
+            const rangeEnd = Math.min(maxY, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rY = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "horizontal",
+                oracleRound(startBounds[2]),
+                rY,
+                oracleRound(endBounds[0]),
+                rY,
+              );
+              pushUnique(
+                "horizontal",
+                oracleRound(endBounds[2]),
+                rY,
+                rMinX,
+                rY,
+              );
+            }
+            break;
+          }
+          case "side_left": {
+            const rangeStart = Math.max(minY, overlap[0]);
+            const rangeEnd = Math.min(maxY, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rY = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "horizontal",
+                rMaxX,
+                rY,
+                oracleRound(startBounds[0]),
+                rY,
+              );
+              pushUnique(
+                "horizontal",
+                oracleRound(startBounds[2]),
+                rY,
+                oracleRound(endBounds[0]),
+                rY,
+              );
+            }
+            break;
+          }
+          case "side_top": {
+            const rangeStart = Math.max(minX, overlap[0]);
+            const rangeEnd = Math.min(maxX, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rX = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "vertical",
+                rX,
+                rMaxY,
+                rX,
+                oracleRound(startBounds[1]),
+              );
+              pushUnique(
+                "vertical",
+                rX,
+                oracleRound(startBounds[3]),
+                rX,
+                oracleRound(endBounds[1]),
+              );
+            }
+            break;
+          }
+          case "side_bottom": {
+            const rangeStart = Math.max(minX, overlap[0]);
+            const rangeEnd = Math.min(maxX, overlap[1]);
+            if (rangeStart <= rangeEnd) {
+              const rX = oracleRound((rangeStart + rangeEnd) / 2);
+              pushUnique(
+                "vertical",
+                rX,
+                oracleRound(startBounds[3]),
+                rX,
+                oracleRound(endBounds[1]),
+              );
+              pushUnique("vertical", rX, oracleRound(endBounds[3]), rX, rMinY);
+            }
+            break;
+          }
+        }
+      }
+      return out;
+    };
+
+    const linearSnapDraggedElementsOracle = (
+      elements: readonly ExcalidrawElement[],
+      rawDragOffset: { x: number; y: number },
+      app: AppClassProperties,
+      event: KeyboardModifiersObject,
+      elementsMap: ElementsMap,
+      referenceSnapPoints: readonly GlobalPoint[],
+      visibleGaps: {
+        horizontalGaps: readonly Gap[];
+        verticalGaps: readonly Gap[];
+      },
+    ): {
+      snapOffset: { x: number; y: number };
+      snapLines: SnapLine[];
+    } => {
+      const selectedElements = getSelectedElements(elements, app.state);
+      if (
+        !isSnappingEnabled({ app, event, selectedElements }) ||
+        selectedElements.length === 0
+      ) {
+        return { snapOffset: { x: 0, y: 0 }, snapLines: [] };
+      }
+
+      const dragOffset = {
+        x: oracleRound(rawDragOffset.x),
+        y: oracleRound(rawDragOffset.y),
+      };
+      const baseBounds = getCommonBounds(selectedElements, elementsMap);
+
+      const collectLinearPoints = (
+        selectionSnapPoints: readonly GlobalPoint[],
+        nearestSnapsX: Snaps,
+        nearestSnapsY: Snaps,
+        minOffset: { x: number; y: number },
+      ) => {
+        for (const thisPt of selectionSnapPoints) {
+          for (const refPt of referenceSnapPoints) {
+            const offsetX = oracleRound(refPt[0] - thisPt[0]);
+            const offsetY = oracleRound(refPt[1] - thisPt[1]);
+
+            if (Math.abs(offsetX) <= minOffset.x) {
+              if (Math.abs(offsetX) < minOffset.x) {
+                nearestSnapsX.length = 0;
+              }
+              nearestSnapsX.push({
+                type: "point",
+                points: [thisPt, refPt],
+                offset: offsetX,
+              });
+              minOffset.x = Math.abs(offsetX);
+            }
+
+            if (Math.abs(offsetY) <= minOffset.y) {
+              if (Math.abs(offsetY) < minOffset.y) {
+                nearestSnapsY.length = 0;
+              }
+              nearestSnapsY.push({
+                type: "point",
+                points: [thisPt, refPt],
+                offset: offsetY,
+              });
+              minOffset.y = Math.abs(offsetY);
+            }
+          }
+        }
+      };
+
+      const collectLinearGaps = (
+        offset: { x: number; y: number },
+        nearestSnapsX: Snaps,
+        nearestSnapsY: Snaps,
+        minOffset: { x: number; y: number },
+      ) => {
+        const minX = oracleRound(baseBounds[0] + offset.x);
+        const minY = oracleRound(baseBounds[1] + offset.y);
+        const maxX = oracleRound(baseBounds[2] + offset.x);
+        const maxY = oracleRound(baseBounds[3] + offset.y);
+        const centerX = (minX + maxX) / 2;
+        const centerY = (minY + maxY) / 2;
+
+        for (const gap of visibleGaps.horizontalGaps) {
+          if (
+            !Number.isFinite(gap.overlap[0]) ||
+            !Number.isFinite(gap.overlap[1]) ||
+            !rangesOverlap(rangeInclusive(minY, maxY), gap.overlap)
+          ) {
+            continue;
+          }
+
+          const gapMidX = gap.startSide[0][0] + gap.length / 2;
+          const centerOffset = oracleRound(gapMidX - centerX);
+          const gapIsLargerThanSelection = gap.length > maxX - minX;
+          if (
+            gapIsLargerThanSelection &&
+            Math.abs(centerOffset) <= minOffset.x
+          ) {
+            if (Math.abs(centerOffset) < minOffset.x) {
+              nearestSnapsX.length = 0;
+            }
+            minOffset.x = Math.abs(centerOffset);
+            nearestSnapsX.push({
+              type: "gap",
+              direction: "center_horizontal",
+              gap,
+              offset: centerOffset,
+            });
+            continue;
+          }
+
+          const sideOffsetRight = oracleRound(
+            gap.length - (minX - gap.endBounds[2]),
+          );
+          if (Math.abs(sideOffsetRight) <= minOffset.x) {
+            if (Math.abs(sideOffsetRight) < minOffset.x) {
+              nearestSnapsX.length = 0;
+            }
+            minOffset.x = Math.abs(sideOffsetRight);
+            nearestSnapsX.push({
+              type: "gap",
+              direction: "side_right",
+              gap,
+              offset: sideOffsetRight,
+            });
+            continue;
+          }
+
+          const sideOffsetLeft = oracleRound(
+            gap.startBounds[0] - maxX - gap.length,
+          );
+          if (Math.abs(sideOffsetLeft) <= minOffset.x) {
+            if (Math.abs(sideOffsetLeft) < minOffset.x) {
+              nearestSnapsX.length = 0;
+            }
+            minOffset.x = Math.abs(sideOffsetLeft);
+            nearestSnapsX.push({
+              type: "gap",
+              direction: "side_left",
+              gap,
+              offset: sideOffsetLeft,
+            });
+          }
+        }
+
+        for (const gap of visibleGaps.verticalGaps) {
+          if (
+            !Number.isFinite(gap.overlap[0]) ||
+            !Number.isFinite(gap.overlap[1]) ||
+            !rangesOverlap(rangeInclusive(minX, maxX), gap.overlap)
+          ) {
+            continue;
+          }
+
+          const gapMidY = gap.startSide[0][1] + gap.length / 2;
+          const centerOffset = oracleRound(gapMidY - centerY);
+          const gapIsLargerThanSelection = gap.length > maxY - minY;
+          if (
+            gapIsLargerThanSelection &&
+            Math.abs(centerOffset) <= minOffset.y
+          ) {
+            if (Math.abs(centerOffset) < minOffset.y) {
+              nearestSnapsY.length = 0;
+            }
+            minOffset.y = Math.abs(centerOffset);
+            nearestSnapsY.push({
+              type: "gap",
+              direction: "center_vertical",
+              gap,
+              offset: centerOffset,
+            });
+            continue;
+          }
+
+          const sideOffsetTop = oracleRound(
+            gap.startBounds[1] - maxY - gap.length,
+          );
+          if (Math.abs(sideOffsetTop) <= minOffset.y) {
+            if (Math.abs(sideOffsetTop) < minOffset.y) {
+              nearestSnapsY.length = 0;
+            }
+            minOffset.y = Math.abs(sideOffsetTop);
+            nearestSnapsY.push({
+              type: "gap",
+              direction: "side_top",
+              gap,
+              offset: sideOffsetTop,
+            });
+            continue;
+          }
+
+          const sideOffsetBottom = oracleRound(
+            gap.length - (minY - gap.endBounds[3]),
+          );
+          if (Math.abs(sideOffsetBottom) <= minOffset.y) {
+            if (Math.abs(sideOffsetBottom) < minOffset.y) {
+              nearestSnapsY.length = 0;
+            }
+            minOffset.y = Math.abs(sideOffsetBottom);
+            nearestSnapsY.push({
+              type: "gap",
+              direction: "side_bottom",
+              gap,
+              offset: sideOffsetBottom,
+            });
+          }
+        }
+      };
+
+      const nearestSnapsX: Snaps = [];
+      const nearestSnapsY: Snaps = [];
+      const snapDistance = getSnapDistance(app.state.zoom.value);
+      const minOffset = { x: snapDistance, y: snapDistance };
+
+      collectLinearPoints(
+        getElementsCorners(selectedElements, elementsMap, {
+          dragOffset,
+          baseBounds,
+        }),
+        nearestSnapsX,
+        nearestSnapsY,
+        minOffset,
+      );
+      collectLinearGaps(dragOffset, nearestSnapsX, nearestSnapsY, minOffset);
+
+      if (nearestSnapsX.length === 0 && nearestSnapsY.length === 0) {
+        return { snapOffset: { x: 0, y: 0 }, snapLines: [] };
+      }
+
+      const snapOffset = {
+        x: nearestSnapsX[0]?.offset ?? 0,
+        y: nearestSnapsY[0]?.offset ?? 0,
+      };
+
+      minOffset.x = 0;
+      minOffset.y = 0;
+      nearestSnapsX.length = 0;
+      nearestSnapsY.length = 0;
+      const newDragOffset = {
+        x: oracleRound(dragOffset.x + snapOffset.x),
+        y: oracleRound(dragOffset.y + snapOffset.y),
+      };
+
+      collectLinearPoints(
+        getElementsCorners(selectedElements, elementsMap, {
+          dragOffset: newDragOffset,
+          baseBounds,
+        }),
+        nearestSnapsX,
+        nearestSnapsY,
+        minOffset,
+      );
+      collectLinearGaps(newDragOffset, nearestSnapsX, nearestSnapsY, minOffset);
+
+      const pointSnapLines = buildOraclePointSnapLines(
+        nearestSnapsX,
+        nearestSnapsY,
+      );
+      const gapSnaps: GapSnap[] = [];
+      for (const snap of nearestSnapsX) {
+        if (snap.type === "gap") {
+          gapSnaps.push(snap);
+        }
+      }
+      for (const snap of nearestSnapsY) {
+        if (snap.type === "gap") {
+          gapSnaps.push(snap);
+        }
+      }
+      const gapSnapLines = buildOracleGapSnapLines(
+        newDragOffset,
+        gapSnaps,
+        baseBounds,
+      );
+
+      return {
+        snapOffset,
+        snapLines: [...pointSnapLines, ...gapSnapLines],
+      };
+    };
+
+    it("(a) matches linear oracle bit-for-bit across Block-32 gap boundaries (0, 1, 31, 32, 33, 63, 64, 65) with empty rank buckets, -0/+0 coords, and duplicate overlapStart ties", () => {
+      const boundaryCounts = [0, 1, 31, 32, 33, 63, 64, 65] as const;
+
+      const buildExactGapScene = (
+        targetCount: number,
+        axis: "horizontal" | "vertical",
+      ) => {
+        const makeRect = (
+          id: string,
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+          seed: number,
+        ): NonDeleted<ExcalidrawRectangleElement> => {
+          const rect = newElement({
+            type: "rectangle",
+            x: axis === "horizontal" ? x : y,
+            y: axis === "horizontal" ? y : x,
+            width: axis === "horizontal" ? width : height,
+            height: axis === "horizontal" ? height : width,
+            seed,
+            version: 1,
+            versionNonce: seed,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          rect.id = id;
+          return rect;
+        };
+
+        const dragged = makeRect(
+          `b32-${axis}-${targetCount}-drag`,
+          0,
+          0,
+          60,
+          20,
+          20_000,
+        );
+
+        if (targetCount === 0) {
+          const c0 = makeRect(`b32-${axis}-0-c0`, -190, -50, 360, 20, 20_001);
+          const c1 = makeRect(`b32-${axis}-0-c1`, -185, 25, 360, 10, 20_002);
+          return { elements: [dragged, c0, c1], dragged };
+        }
+
+        const anchor = makeRect(
+          `b32-${axis}-${targetCount}-anchor`,
+          -200,
+          -0,
+          20,
+          2000,
+          20_010,
+        );
+        // Overlapping in primary axis with both anchor and all B_r -> 0 gaps,
+        // forcing empty rank buckets at minCross = -50 and minCross = 25.
+        const emptyBefore = makeRect(
+          `b32-${axis}-${targetCount}-empty-before`,
+          -190,
+          -50,
+          360,
+          20,
+          20_011,
+        );
+        const emptyMid = makeRect(
+          `b32-${axis}-${targetCount}-empty-mid`,
+          -190,
+          25,
+          360,
+          10,
+          20_012,
+        );
+
+        const elements: NonDeletedExcalidrawElement[] = [
+          dragged,
+          anchor,
+          emptyBefore,
+          emptyMid,
+        ];
+
+        for (let r = 0; r < targetCount; r++) {
+          const primary = 100 + (r % 3) * 5;
+          const cross =
+            r === 0 ? -0 : r === 1 ? 0 : (Math.floor((r - 2) / 3) + 1) * 40;
+          const crossLen = 18 + ((r * 7) % 19);
+          elements.push(
+            makeRect(
+              `b32-${axis}-${targetCount}-b-${r}`,
+              primary,
+              cross,
+              40,
+              crossLen,
+              20_100 + r,
+            ),
+          );
+        }
+
+        return { elements, dragged };
+      };
+
+      const baseProbeOffsets: readonly { x: number; y: number }[] = [
+        { x: -68, y: 0 }, // k = 0..1 (-0 / +0 tie)
+        { x: 422, y: 40 }, // k = 2..4 (duplicate overlapStart tie)
+        { x: -542, y: 26 }, // empty rank bucket cross-range
+        { x: -68, y: 405 }, // k = 31 (last slot of Block 0)
+        { x: 422, y: 445 }, // k = 32 (first slot of Block 1)
+        { x: -68, y: 425 }, // straddling Block 0 | Block 1 boundary (k = 31..32)
+        { x: 422, y: 842 }, // k = 63..64 (duplicate overlapStart split across Block 1 | Block 2)
+        { x: -542, y: 1200 }, // beyond max overlapStart
+      ];
+
+      const assertGapIndexLazyGettersBitExact = (
+        directIdx: ReturnType<typeof SnapCache.getHorizontalGapIndex>,
+        oracleIdx: ReturnType<typeof SnapCache.getHorizontalGapIndex>,
+      ) => {
+        expect(directIdx).not.toBeNull();
+        expect(oracleIdx).not.toBeNull();
+        const direct = directIdx!;
+        const oracle = oracleIdx!;
+        expect(direct.count).toBe(oracle.count);
+        expect(direct.origIndices).toEqual(oracle.origIndices);
+
+        // Cold materialization + cached identity checks on all 5 lazy getters
+        const dOv = direct.overlapStarts;
+        const dStartMins = direct.startMins;
+        const dStartSide = direct.startSideCoords;
+        const dEndMaxs = direct.endMaxs;
+        const dLengths = direct.lengths;
+
+        expect(direct.overlapStarts).toBe(dOv);
+        expect(direct.startMins).toBe(dStartMins);
+        expect(direct.startSideCoords).toBe(dStartSide);
+        expect(direct.endMaxs).toBe(dEndMaxs);
+        expect(direct.lengths).toBe(dLengths);
+
+        expect(dOv.length).toBe(oracle.count);
+        expect(dStartMins.length).toBe(oracle.count);
+        expect(dStartSide.length).toBe(oracle.count);
+        expect(dEndMaxs.length).toBe(oracle.count);
+        expect(dLengths.length).toBe(oracle.count);
+
+        for (let k = 0; k < oracle.count; k++) {
+          expect(Object.is(dOv[k], -0)).toBe(false);
+          expect(Object.is(dOv[k], oracle.overlapStarts[k])).toBe(true);
+          expect(Object.is(dStartMins[k], oracle.startMins[k])).toBe(true);
+          expect(Object.is(dStartSide[k], oracle.startSideCoords[k])).toBe(
+            true,
+          );
+          expect(Object.is(dEndMaxs[k], oracle.endMaxs[k])).toBe(true);
+          expect(Object.is(dLengths[k], oracle.lengths[k])).toBe(true);
+        }
+      };
+
+      for (const axis of ["horizontal", "vertical"] as const) {
+        for (const targetCount of boundaryCounts) {
+          const { elements, dragged } = buildExactGapScene(targetCount, axis);
+          const map = arrayToMap(elements);
+          const appState = createAppState({
+            width: 3200,
+            height: 4000,
+            scrollX: 1200,
+            scrollY: 1200,
+            zoom: { value: 1 as NormalizedZoomValue },
+            objectsSnapModeEnabled: true,
+            gridModeEnabled: false,
+            selectedElementIds: { [dragged.id]: true },
+            selectedElementsAreBeingDragged: true,
+          });
+          const app = createMockApp(appState);
+
+          const oracle = getReferenceSnapPointsAndVisibleGaps(
+            elements,
+            [dragged],
+            appState,
+            map,
+          );
+
+          // Build oracle indices via setVisibleGaps for direct lazy-getter parity
+          SnapCache.destroy();
+          SnapCache.setVisibleGaps(oracle.visibleGaps);
+          const oracleHIdx = SnapCache.getHorizontalGapIndex();
+          const oracleVIdx = SnapCache.getVerticalGapIndex();
+
+          SnapCache.destroy();
+          SnapCache.cacheSnapData(elements, [dragged], appState, map);
+
+          const directHIdx = SnapCache.getHorizontalGapIndex();
+          const directVIdx = SnapCache.getVerticalGapIndex();
+          const targetIdx = axis === "horizontal" ? directHIdx : directVIdx;
+          expect(targetIdx).not.toBeNull();
+          expect(targetIdx!.count).toBe(targetCount);
+
+          assertGapIndexLazyGettersBitExact(directHIdx, oracleHIdx);
+          assertGapIndexLazyGettersBitExact(directVIdx, oracleVIdx);
+
+          const materializedGaps = SnapCache.getVisibleGaps();
+          expect(materializedGaps).toEqual(oracle.visibleGaps);
+          expect(SnapCache.getReferenceSnapPoints()).toEqual(
+            oracle.referenceSnapPoints,
+          );
+
+          // Confirm -0 is normalized to +0 in materialized gap overlap starts
+          for (const g of materializedGaps!.horizontalGaps) {
+            expect(Object.is(g.overlap[0], -0)).toBe(false);
+          }
+          for (const g of materializedGaps!.verticalGaps) {
+            expect(Object.is(g.overlap[0], -0)).toBe(false);
+          }
+
+          for (const baseOff of baseProbeOffsets) {
+            const off =
+              axis === "horizontal"
+                ? { x: baseOff.x, y: baseOff.y }
+                : { x: baseOff.y, y: baseOff.x };
+            const actualSnap = snapDraggedElements(
+              elements,
+              { ...off },
+              app,
+              NO_MODIFIERS,
+              map,
+            );
+            const expectedSnap = linearSnapDraggedElementsOracle(
+              elements,
+              { ...off },
+              app,
+              NO_MODIFIERS,
+              map,
+              oracle.referenceSnapPoints,
+              oracle.visibleGaps,
+            );
+            expect(actualSnap).toEqual(expectedSnap);
+          }
+        }
+      }
+      SnapCache.destroy();
+    });
+
+    it("(b) never skips Pass-2 gap collection on snapOffset={0,0} (early-return center/side_right trap) or single-axis snapOffset={0,nonzero} Y-shift into a new horizontal gap", () => {
+      // Trap 1: Pass 1 (minOffset.x = 8) evaluates Gap #1 (absCenter = 5, absRight = 0)
+      // and early-returns on center_horizontal, then Gap #2 (absLeft = 0) wins with
+      // snapOffset = { x: 0, y: 0 }. Pass 2 (minOffset.x = 0) skips absCenter = 5 and
+      // MUST emit Gap #1's side_right snap lines alongside Gap #2's side_left lines!
+      const makeRect = (
+        id: string,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        seed: number,
+      ): NonDeleted<ExcalidrawRectangleElement> => {
+        const rect = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width,
+          height,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = id;
+        return rect;
+      };
+
+      const dragged1 = makeRect("p2-trap1-drag", 105.5, 100, 1, 60, 21_001);
+      // Gap #1: L = 2 (> W = 1), gapMidX = 101, centerOffset = -5 (absCenter = 5),
+      // sideOffsetRight = 2 - (105.5 - 103.5) = 0 (absRight = 0), overlap = [100, 120]
+      const e1 = makeRect("p2-trap1-e1", 90, 100, 10, 20, 21_002);
+      const e2 = makeRect("p2-trap1-e2", 102, 100, 1.5, 20, 21_003);
+      // Gap #2 on disjoint Y band [140, 160]: L = 13.5,
+      // sideOffsetLeft = 120 - 106.5 - 13.5 = 0 (absLeft = 0), overlap = [140, 160]
+      const e3 = makeRect("p2-trap1-e3", 120, 140, 5, 20, 21_004);
+      const e4 = makeRect("p2-trap1-e4", 138.5, 140, 6.5, 20, 21_005);
+
+      const elements1: NonDeletedExcalidrawElement[] = [
+        dragged1,
+        e1,
+        e2,
+        e3,
+        e4,
+      ];
+      const map1 = arrayToMap(elements1);
+      const appState1 = createAppState({
+        width: 800,
+        height: 600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        gridModeEnabled: false,
+        selectedElementIds: { [dragged1.id]: true },
+        selectedElementsAreBeingDragged: true,
+      });
+      const app1 = createMockApp(appState1);
+
+      const oracleGaps1 = getVisibleGaps(
+        elements1,
+        [dragged1],
+        appState1,
+        map1,
+      );
+      expect(oracleGaps1.horizontalGaps).toHaveLength(2);
+      expect(oracleGaps1.verticalGaps).toHaveLength(0);
+
+      SnapCache.destroy();
+      SnapCache.setReferenceSnapPoints([]);
+      SnapCache.cacheSnapData(elements1, [dragged1], appState1, map1, {
+        points: false,
+        gaps: true,
+      });
+
+      const actual1 = snapDraggedElements(
+        elements1,
+        { x: 0, y: 0 },
+        app1,
+        NO_MODIFIERS,
+        map1,
+      );
+      const oracle1 = linearSnapDraggedElementsOracle(
+        elements1,
+        { x: 0, y: 0 },
+        app1,
+        NO_MODIFIERS,
+        map1,
+        [],
+        oracleGaps1,
+      );
+
+      expect(actual1.snapOffset).toEqual({ x: 0, y: 0 });
+      expect(actual1.snapLines).toHaveLength(4);
+      // Verify Gap #1's side_right snap line at y = 110 is explicitly emitted in Pass 2
+      expect(actual1.snapLines).toContainEqual({
+        type: "gap",
+        direction: "horizontal",
+        points: [
+          pointFrom<GlobalPoint>(103.5, 110),
+          pointFrom<GlobalPoint>(105.5, 110),
+        ],
+      });
+      // Verify Gap #2's side_left snap line at y = 150 is also emitted
+      expect(actual1.snapLines).toContainEqual({
+        type: "gap",
+        direction: "horizontal",
+        points: [
+          pointFrom<GlobalPoint>(106.5, 150),
+          pointFrom<GlobalPoint>(120, 150),
+        ],
+      });
+      expect(actual1).toEqual(oracle1);
+
+      // Trap 2: snapOffset.x === 0, snapOffset.y === +5 shifts [minY, maxY] from
+      // [98, 118] (disjoint from Gap H's [120, 160]) into [103, 123] (strictly
+      // overlapping [120, 160] at y = 121.5) where Gap H has X offset === 0!
+      const gapStart = newElement({
+        type: "ellipse",
+        x: 100,
+        y: 120,
+        width: 40,
+        height: 40,
+        angle: (Math.PI / 4) as Radians,
+        seed: 21_101,
+        version: 1,
+        versionNonce: 21_101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+      gapStart.id = "p2-trap2-gap-start";
+
+      const gapEnd = newElement({
+        type: "ellipse",
+        x: 200,
+        y: 120,
+        width: 40,
+        height: 40,
+        angle: (Math.PI / 4) as Radians,
+        seed: 21_102,
+        version: 1,
+        versionNonce: 21_102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+      gapEnd.id = "p2-trap2-gap-end";
+
+      const anchorX = makeRect("p2-trap2-anchor-x", 300, 300, 40, 20, 21_103);
+      const anchorY = makeRect("p2-trap2-anchor-y", 550, 103, 40, 20, 21_104);
+      const dragged2 = makeRect("p2-trap2-drag", 300, 98, 40, 20, 21_105);
+
+      const elements2: NonDeletedExcalidrawElement[] = [
+        dragged2,
+        gapStart,
+        gapEnd,
+        anchorX,
+        anchorY,
+      ];
+      const map2 = arrayToMap(elements2);
+      const appState2 = createAppState({
+        width: 900,
+        height: 600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        gridModeEnabled: false,
+        selectedElementIds: { [dragged2.id]: true },
+        selectedElementsAreBeingDragged: true,
+      });
+      const app2 = createMockApp(appState2);
+
+      const oracleData2 = getReferenceSnapPointsAndVisibleGaps(
+        elements2,
+        [dragged2],
+        appState2,
+        map2,
+      );
+
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(elements2, [dragged2], appState2, map2);
+
+      const actual2 = snapDraggedElements(
+        elements2,
+        { x: 0, y: 0 },
+        app2,
+        NO_MODIFIERS,
+        map2,
+      );
+      const oracle2 = linearSnapDraggedElementsOracle(
+        elements2,
+        { x: 0, y: 0 },
+        app2,
+        NO_MODIFIERS,
+        map2,
+        oracleData2.referenceSnapPoints,
+        oracleData2.visibleGaps,
+      );
+
+      expect(actual2.snapOffset).toEqual({ x: 0, y: 5 });
+      const horizontalGapLines2 = actual2.snapLines.filter(
+        (line): line is GapSnapLine =>
+          line.type === "gap" && line.direction === "horizontal",
+      );
+      expect(horizontalGapLines2).toEqual([
+        {
+          type: "gap",
+          direction: "horizontal",
+          points: [
+            pointFrom<GlobalPoint>(140, 121.5),
+            pointFrom<GlobalPoint>(200, 121.5),
+          ],
+        },
+        {
+          type: "gap",
+          direction: "horizontal",
+          points: [
+            pointFrom<GlobalPoint>(240, 121.5),
+            pointFrom<GlobalPoint>(300, 121.5),
+          ],
+        },
+      ]);
+      expect(actual2).toEqual(oracle2);
+      SnapCache.destroy();
+    });
+
+    it("(c) matches getReferenceSnapPointsAndVisibleGaps bit-for-bit across pure ungrouped, mixed grouped, bound-text, negative-size, rotated/unrotated lines/arrows/freedraws, and non-finite fallback", () => {
+      const buildAllElementTypes = (withGroups: boolean) => {
+        const dragged = newElement({
+          type: "rectangle",
+          x: 30,
+          y: 30,
+          width: 48,
+          height: 36,
+          seed: 22_001,
+          version: 1,
+          versionNonce: 22_001,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        dragged.id = "p2c-drag";
+
+        const rectPos = newElement({
+          type: "rectangle",
+          x: 110,
+          y: 60,
+          width: 72,
+          height: 44,
+          angle: 0 as Radians,
+          seed: 22_002,
+          version: 1,
+          versionNonce: 22_002,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectPos.id = "p2c-rect-pos";
+
+        const rectRot = newElement({
+          type: "rectangle",
+          x: 240,
+          y: 70,
+          width: 68,
+          height: 42,
+          angle: 0.45 as Radians,
+          seed: 22_003,
+          version: 1,
+          versionNonce: 22_003,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rectRot.id = "p2c-rect-rot";
+
+        const diamondPos = newElement({
+          type: "diamond",
+          x: 360,
+          y: 65,
+          width: 66,
+          height: 50,
+          angle: 0 as Radians,
+          seed: 22_004,
+          version: 1,
+          versionNonce: 22_004,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        diamondPos.id = "p2c-diamond-pos";
+
+        const diamondRot = newElement({
+          type: "diamond",
+          x: 470,
+          y: 75,
+          width: 60,
+          height: 48,
+          angle: 0.8 as Radians,
+          seed: 22_005,
+          version: 1,
+          versionNonce: 22_005,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        diamondRot.id = "p2c-diamond-rot";
+
+        const ellipsePos = newElement({
+          type: "ellipse",
+          x: 590,
+          y: 60,
+          width: 74,
+          height: 46,
+          angle: 0 as Radians,
+          seed: 22_006,
+          version: 1,
+          versionNonce: 22_006,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ellipsePos.id = "p2c-ellipse-pos";
+
+        const ellipseRot = newElement({
+          type: "ellipse",
+          x: 710,
+          y: 70,
+          width: 64,
+          height: 44,
+          angle: 1.1 as Radians,
+          seed: 22_007,
+          version: 1,
+          versionNonce: 22_007,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ellipseRot.id = "p2c-ellipse-rot";
+
+        // Negative width & height shapes (unrotated & rotated)
+        const negRect = newElement({
+          type: "rectangle",
+          x: 200,
+          y: 190,
+          width: -70,
+          height: 48,
+          angle: 0 as Radians,
+          seed: 22_008,
+          version: 1,
+          versionNonce: 22_008,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        negRect.id = "p2c-neg-rect";
+
+        const negDiamond = newElement({
+          type: "diamond",
+          x: 280,
+          y: 250,
+          width: 64,
+          height: -42,
+          angle: 0 as Radians,
+          seed: 22_009,
+          version: 1,
+          versionNonce: 22_009,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        negDiamond.id = "p2c-neg-diamond";
+
+        const negEllipseRot = newElement({
+          type: "ellipse",
+          x: 450,
+          y: 250,
+          width: -56,
+          height: -38,
+          angle: 0.55 as Radians,
+          seed: 22_010,
+          version: 1,
+          versionNonce: 22_010,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        negEllipseRot.id = "p2c-neg-ellipse-rot";
+
+        // 2-point straight line & multi-point rotated curved line
+        const line2 = newLinearElement({
+          type: "line",
+          x: 100,
+          y: 320,
+          width: 90,
+          height: 24,
+          angle: 0 as Radians,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(90, 24)],
+          roundness: null,
+          seed: 22_011,
+          version: 1,
+          versionNonce: 22_011,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        line2.id = "p2c-line-2pt";
+
+        const lineMultiRot = newLinearElement({
+          type: "line",
+          x: 240,
+          y: 320,
+          width: 110,
+          height: 56,
+          angle: 0.35 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(55, -24),
+            pointFrom<LocalPoint>(110, 32),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          seed: 22_012,
+          version: 1,
+          versionNonce: 22_012,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        lineMultiRot.id = "p2c-line-multi-rot";
+
+        // 2-point unrotated arrow without bound text & multi-point rotated arrow WITH bound text
+        const arrowPlain = newArrowElement({
+          type: "arrow",
+          x: 400,
+          y: 330,
+          width: 88,
+          height: 30,
+          angle: 0 as Radians,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(88, 30)],
+          roundness: null,
+          endArrowhead: "arrow",
+          elbowed: false,
+          seed: 22_013,
+          version: 1,
+          versionNonce: 22_013,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrowPlain.id = "p2c-arrow-plain";
+
+        const arrowLabelId = "p2c-arrow-label";
+        const arrowWithLabel = newArrowElement({
+          type: "arrow",
+          x: 540,
+          y: 325,
+          width: 120,
+          height: 44,
+          angle: 0.4 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(60, 44),
+            pointFrom<LocalPoint>(120, 12),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          boundElements: [{ id: arrowLabelId, type: "text" }],
+          endArrowhead: "arrow",
+          elbowed: false,
+          seed: 22_014,
+          version: 1,
+          versionNonce: 22_014,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrowWithLabel.id = "p2c-arrow-labeled";
+
+        const arrowLabel = newTextElement({
+          x: 580,
+          y: 335,
+          text: "Arrow Label",
+          originalText: "Arrow Label",
+          containerId: arrowWithLabel.id,
+          seed: 22_015,
+          version: 1,
+          versionNonce: 22_015,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        arrowLabel.id = arrowLabelId;
+        arrowLabel.width = 78;
+        arrowLabel.height = 24;
+
+        // Ungrouped rectangle with protruding bound text (verifies [boundText, rect] 2-el group parity!)
+        const boxLabelId = "p2c-box-label";
+        const boxWithLabel = newElement({
+          type: "rectangle",
+          x: 700,
+          y: 330,
+          width: 44,
+          height: 30,
+          boundElements: [{ id: boxLabelId, type: "text" }],
+          seed: 22_016,
+          version: 1,
+          versionNonce: 22_016,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        boxWithLabel.id = "p2c-box-labeled";
+
+        const boxLabel = newTextElement({
+          x: 686,
+          y: 334,
+          text: "Wide Label",
+          originalText: "Wide Label",
+          containerId: boxWithLabel.id,
+          seed: 22_017,
+          version: 1,
+          versionNonce: 22_017,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        boxLabel.id = boxLabelId;
+        boxLabel.width = 72;
+        boxLabel.height = 22;
+
+        // Standalone rotated unbound text
+        const freeText = newTextElement({
+          x: 110,
+          y: 440,
+          text: "Standalone",
+          originalText: "Standalone",
+          angle: 0.25 as Radians,
+          seed: 22_018,
+          version: 1,
+          versionNonce: 22_018,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        freeText.id = "p2c-free-text";
+        freeText.width = 84;
+        freeText.height = 24;
+
+        // Freedraws: unrotated, rotated, and empty 0-point freedraw
+        const freeDrawPlain = newFreeDrawElement({
+          type: "freedraw",
+          x: 250,
+          y: 430,
+          width: 80,
+          height: 46,
+          angle: 0 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 10),
+            pointFrom<LocalPoint>(40, 0),
+            pointFrom<LocalPoint>(80, 46),
+          ],
+          simulatePressure: true,
+          seed: 22_019,
+          version: 1,
+          versionNonce: 22_019,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        freeDrawPlain.id = "p2c-fd-plain";
+
+        const freeDrawRot = newFreeDrawElement({
+          type: "freedraw",
+          x: 380,
+          y: 430,
+          width: 70,
+          height: 44,
+          angle: 0.65 as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(35, 44),
+            pointFrom<LocalPoint>(70, 18),
+          ],
+          simulatePressure: true,
+          seed: 22_020,
+          version: 1,
+          versionNonce: 22_020,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        freeDrawRot.id = "p2c-fd-rot";
+
+        const freeDrawEmpty = newFreeDrawElement({
+          type: "freedraw",
+          x: 500,
+          y: 450,
+          width: 0,
+          height: 0,
+          angle: 0 as Radians,
+          points: [],
+          simulatePressure: true,
+          seed: 22_021,
+          version: 1,
+          versionNonce: 22_021,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        freeDrawEmpty.id = "p2c-fd-empty";
+
+        const frame = newFrameElement({
+          x: 560,
+          y: 430,
+          width: 140,
+          height: 90,
+          name: "Ref Frame",
+          seed: 22_022,
+          version: 1,
+          versionNonce: 22_022,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        frame.id = "p2c-frame";
+
+        const offscreen = newElement({
+          type: "rectangle",
+          x: 4000,
+          y: 4000,
+          width: 80,
+          height: 60,
+          seed: 22_023,
+          version: 1,
+          versionNonce: 22_023,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        offscreen.id = "p2c-offscreen";
+
+        const all: NonDeletedExcalidrawElement[] = [
+          dragged,
+          rectPos,
+          rectRot,
+          diamondPos,
+          diamondRot,
+          ellipsePos,
+          ellipseRot,
+          negRect,
+          negDiamond,
+          negEllipseRot,
+          line2,
+          lineMultiRot,
+          arrowPlain,
+          arrowWithLabel,
+          arrowLabel,
+          boxWithLabel,
+          boxLabel,
+          freeText,
+          freeDrawPlain,
+          freeDrawRot,
+          freeDrawEmpty,
+          frame,
+          offscreen,
+        ];
+
+        if (withGroups) {
+          const grpA1 = newElement({
+            type: "rectangle",
+            x: 110,
+            y: 560,
+            width: 50,
+            height: 36,
+            groupIds: ["p2c-grp-a"],
+            seed: 22_030,
+            version: 1,
+            versionNonce: 22_030,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          grpA1.id = "p2c-grp-a1";
+
+          const grpA2 = newElement({
+            type: "ellipse",
+            x: 180,
+            y: 575,
+            width: 54,
+            height: 38,
+            angle: 0.3 as Radians,
+            groupIds: ["p2c-grp-a"],
+            seed: 22_031,
+            version: 1,
+            versionNonce: 22_031,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+          grpA2.id = "p2c-grp-a2";
+
+          // Nested group with a grouped container + bound text
+          const grpLblId = "p2c-grp-nested-lbl";
+          const grpNested1 = newElement({
+            type: "rectangle",
+            x: 320,
+            y: 560,
+            width: 56,
+            height: 34,
+            groupIds: ["p2c-inner", "p2c-outer"],
+            boundElements: [{ id: grpLblId, type: "text" }],
+            seed: 22_032,
+            version: 1,
+            versionNonce: 22_032,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          grpNested1.id = "p2c-grp-n1";
+
+          const grpNestedLbl = newTextElement({
+            x: 324,
+            y: 566,
+            text: "Nested",
+            originalText: "Nested",
+            containerId: grpNested1.id,
+            groupIds: ["p2c-inner", "p2c-outer"],
+            seed: 22_033,
+            version: 1,
+            versionNonce: 22_033,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          grpNestedLbl.id = grpLblId;
+          grpNestedLbl.width = 48;
+          grpNestedLbl.height = 18;
+
+          const grpNested2 = newElement({
+            type: "diamond",
+            x: 410,
+            y: 570,
+            width: 52,
+            height: 40,
+            groupIds: ["p2c-outer"],
+            seed: 22_034,
+            version: 1,
+            versionNonce: 22_034,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          grpNested2.id = "p2c-grp-n2";
+
+          all.push(grpA1, grpA2, grpNested1, grpNestedLbl, grpNested2);
+        }
+
+        return { elements: all, dragged };
+      };
+
+      const dragProbeOffsets: readonly { x: number; y: number }[] = [
+        { x: 82, y: 31 },
+        { x: 210, y: 155 },
+        { x: 325, y: 292 },
+        { x: 485, y: 405 },
+        { x: 640, y: 300 },
+        { x: 290, y: 530 },
+      ];
+
+      // 1. Pure ungrouped (exercises fast ungrouped cacheSnapData path) & 2. Mixed grouped
+      for (const withGroups of [false, true]) {
+        const { elements, dragged } = buildAllElementTypes(withGroups);
+        const map = arrayToMap(elements);
+        const appState = createAppState({
+          width: 1200,
+          height: 900,
+          scrollX: 100,
+          scrollY: 100,
+          zoom: { value: 1 as NormalizedZoomValue },
+          objectsSnapModeEnabled: true,
+          gridModeEnabled: false,
+          selectedElementIds: { [dragged.id]: true },
+          selectedElementsAreBeingDragged: true,
+        });
+        const app = createMockApp(appState);
+
+        const oracle = getReferenceSnapPointsAndVisibleGaps(
+          elements,
+          [dragged],
+          appState,
+          map,
+        );
+
+        SnapCache.destroy();
+        SnapCache.cacheSnapData(elements, [dragged], appState, map);
+
+        expect(SnapCache.getReferenceSnapPoints()).toEqual(
+          oracle.referenceSnapPoints,
+        );
+        expect(SnapCache.getVisibleGaps()).toEqual(oracle.visibleGaps);
+
+        for (const off of dragProbeOffsets) {
+          const actualSnap = snapDraggedElements(
+            elements,
+            { ...off },
+            app,
+            NO_MODIFIERS,
+            map,
+          );
+          const expectedSnap = linearSnapDraggedElementsOracle(
+            elements,
+            { ...off },
+            app,
+            NO_MODIFIERS,
+            map,
+            oracle.referenceSnapPoints,
+            oracle.visibleGaps,
+          );
+          expect(actualSnap).toEqual(expectedSnap);
+        }
+      }
+
+      // 3. Non-finite (NaN / ±Infinity) fallback parity
+      const nfDragged = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 200,
+        width: 30,
+        height: 40,
+        seed: 22_101,
+        version: 1,
+        versionNonce: 22_101,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfDragged.id = "p2c-nf-drag";
+
+      const nfNormal1 = newElement({
+        type: "rectangle",
+        x: 40,
+        y: 200,
+        width: 40,
+        height: 50,
+        seed: 22_102,
+        version: 1,
+        versionNonce: 22_102,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfNormal1.id = "p2c-nf-r1";
+
+      const nfNormal2 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 200,
+        width: 40,
+        height: 50,
+        seed: 22_103,
+        version: 1,
+        versionNonce: 22_103,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfNormal2.id = "p2c-nf-r2";
+
+      // Mutate post-construction to avoid newElement's >1e6 console.error warning
+      const nfNan = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 40,
+        height: 40,
+        seed: 22_104,
+        version: 1,
+        versionNonce: 22_104,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfNan.id = "p2c-nf-nan";
+      nfNan.x = Number.NaN;
+
+      const nfNegInf = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 200,
+        width: 50,
+        height: 50,
+        seed: 22_105,
+        version: 1,
+        versionNonce: 22_105,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfNegInf.id = "p2c-nf-neginf";
+      nfNegInf.x = -1e305;
+      nfNegInf.width = 1e305;
+
+      const nfPosInf = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 50,
+        seed: 22_106,
+        version: 1,
+        versionNonce: 22_106,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      nfPosInf.id = "p2c-nf-posinf";
+      nfPosInf.width = 1e305;
+
+      const nfFreeDrawInf = newFreeDrawElement({
+        type: "freedraw",
+        x: 200,
+        y: 320,
+        width: 50,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, Number.POSITIVE_INFINITY),
+        ],
+        simulatePressure: true,
+        seed: 22_107,
+        version: 1,
+        versionNonce: 22_107,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      nfFreeDrawInf.id = "p2c-nf-fdinf";
+
+      const nfElements: NonDeletedExcalidrawElement[] = [
+        nfDragged,
+        nfNormal1,
+        nfNormal2,
+        nfNan,
+        nfNegInf,
+        nfPosInf,
+        nfFreeDrawInf,
+      ];
+      const nfMap = arrayToMap(nfElements);
+      const nfAppState = createAppState({
+        width: 1000,
+        height: 800,
+        scrollX: 100,
+        scrollY: 100,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        gridModeEnabled: false,
+        selectedElementIds: { [nfDragged.id]: true },
+        selectedElementsAreBeingDragged: true,
+      });
+      const nfApp = createMockApp(nfAppState);
+
+      const nfOracle = getReferenceSnapPointsAndVisibleGaps(
+        nfElements,
+        [nfDragged],
+        nfAppState,
+        nfMap,
+      );
+
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(nfElements, [nfDragged], nfAppState, nfMap);
+
+      expect(SnapCache.getReferenceSnapPoints()).toEqual(
+        nfOracle.referenceSnapPoints,
+      );
+      expect(SnapCache.getVisibleGaps()).toEqual(nfOracle.visibleGaps);
+
+      const nfActualSnap = snapDraggedElements(
+        nfElements,
+        { x: 18, y: 2 },
+        nfApp,
+        NO_MODIFIERS,
+        nfMap,
+      );
+      const nfExpectedSnap = linearSnapDraggedElementsOracle(
+        nfElements,
+        { x: 18, y: 2 },
+        nfApp,
+        NO_MODIFIERS,
+        nfMap,
+        nfOracle.referenceSnapPoints,
+        nfOracle.visibleGaps,
+      );
+      expect(Number.isFinite(nfActualSnap.snapOffset.x)).toBe(true);
+      expect(Number.isFinite(nfActualSnap.snapOffset.y)).toBe(true);
+      expect(nfActualSnap).toEqual(nfExpectedSnap);
+      SnapCache.destroy();
+    });
+
+    it("(d) honors custom subset elements array instead of silently reading app.scene.getSelectedElements() when app.scene is populated", () => {
+      const refRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 60,
+        height: 40,
+        seed: 23_001,
+        version: 1,
+        versionNonce: 23_001,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      refRect.id = "p2d-ref";
+
+      const selectedA = newElement({
+        type: "rectangle",
+        x: 103,
+        y: 260,
+        width: 60,
+        height: 40,
+        seed: 23_002,
+        version: 1,
+        versionNonce: 23_002,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      selectedA.id = "p2d-sel-a";
+
+      const selectedB = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 260,
+        width: 60,
+        height: 40,
+        seed: 23_003,
+        version: 1,
+        versionNonce: 23_003,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      selectedB.id = "p2d-sel-b";
+
+      const scene = new Scene([refRect, selectedA, selectedB], {
+        skipValidation: true,
+      });
+      const sceneElements = scene.getNonDeletedElements();
+      const elementsMap = scene.getNonDeletedElementsMap();
+      const liveRef = elementsMap.get(refRect.id)!;
+      const liveA = elementsMap.get(selectedA.id)!;
+      const liveB = elementsMap.get(selectedB.id)!;
+
+      const appState = createAppState({
+        width: 800,
+        height: 600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        gridModeEnabled: false,
+        selectedElementIds: {
+          [liveA.id]: true,
+          [liveB.id]: true,
+        },
+        selectedElementsAreBeingDragged: true,
+      });
+      const app = createMockApp(appState, scene);
+
+      // Prime scene.getSelectedElements cache so it holds [liveA, liveB]
+      const sceneSelected = scene.getSelectedElements({
+        selectedElementIds: appState.selectedElementIds,
+      });
+      expect(sceneSelected.map((el) => el.id)).toEqual([liveA.id, liveB.id]);
+
+      const oracleData = getReferenceSnapPointsAndVisibleGaps(
+        sceneElements,
+        [liveA, liveB],
+        appState,
+        elementsMap,
+      );
+      SnapCache.destroy();
+      SnapCache.cacheSnapData(
+        sceneElements,
+        [liveA, liveB],
+        appState,
+        elementsMap,
+      );
+
+      // 1. Passing sceneElements (identical reference to app.scene.getNonDeletedElements())
+      // snaps [liveA, liveB] (minX = 103 -> refRect.minX = 100 => offset -3)
+      const fullRes = snapDraggedElements(
+        sceneElements,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        elementsMap,
+      );
+      const fullOracle = linearSnapDraggedElementsOracle(
+        sceneElements,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        elementsMap,
+        oracleData.referenceSnapPoints,
+        oracleData.visibleGaps,
+      );
+      expect(fullRes.snapOffset).toEqual({ x: -3, y: 0 });
+      expect(fullRes.snapLines.length).toBeGreaterThan(0);
+      expect(fullRes).toEqual(fullOracle);
+
+      // 2. Passing custom subset [liveRef, liveB] (omitting liveA): liveB at x=300
+      // is far from liveRef at x=100..160 -> MUST NOT snap!
+      const subsetWithoutA: readonly NonDeletedExcalidrawElement[] = [
+        liveRef,
+        liveB,
+      ];
+      const subsetRes = snapDraggedElements(
+        subsetWithoutA,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        elementsMap,
+      );
+      const subsetOracle = linearSnapDraggedElementsOracle(
+        subsetWithoutA,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        elementsMap,
+        oracleData.referenceSnapPoints,
+        oracleData.visibleGaps,
+      );
+      expect(subsetRes).toEqual({ snapOffset: { x: 0, y: 0 }, snapLines: [] });
+      expect(subsetRes).toEqual(subsetOracle);
+
+      // 3. Passing custom subset [liveRef] with ZERO selected elements -> MUST return empty!
+      const emptySelRes = snapDraggedElements(
+        [liveRef],
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        elementsMap,
+      );
+      expect(emptySelRes).toEqual({
+        snapOffset: { x: 0, y: 0 },
+        snapLines: [],
+      });
+
+      // 4. Passing custom array with shifted selectedB (x = 104) -> MUST snap by -4,
+      // NOT by -3 from app.scene's cached liveA!
+      const shiftedB: NonDeletedExcalidrawElement = {
+        ...liveB,
+        x: 104,
+      };
+      const customElements: readonly NonDeletedExcalidrawElement[] = [
+        liveRef,
+        shiftedB,
+      ];
+      const customMap = arrayToMap(customElements);
+      const shiftedRes = snapDraggedElements(
+        customElements,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        customMap,
+      );
+      const shiftedOracle = linearSnapDraggedElementsOracle(
+        customElements,
+        { x: 0, y: 0 },
+        app,
+        NO_MODIFIERS,
+        customMap,
+        oracleData.referenceSnapPoints,
+        oracleData.visibleGaps,
+      );
+      expect(shiftedRes.snapOffset).toEqual({ x: -4, y: 0 });
+      expect(shiftedRes).toEqual(shiftedOracle);
+
+      SnapCache.destroy();
+    });
+
+    it("(e) preserves bit-exact parity for duplicate ungrouped IDs ([elA, elB], [elA, elA], [bt, bt]) across pure-ungrouped, mixed-grouped, and !allBoundsFinite scenes and bidirectional ungrouped.id === groupId collisions", () => {
+      const makeShape = (
+        type: "rectangle" | "diamond",
+        id: string,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        seed: number,
+        groupIds: readonly string[] = [],
+      ): Mutable<NonDeletedExcalidrawElement> => {
+        const el = newElement({
+          type,
+          x,
+          y,
+          width,
+          height,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = id;
+        return el;
+      };
+
+      const assertSceneParity = (
+        elements: readonly NonDeletedExcalidrawElement[],
+        dragged: NonDeletedExcalidrawElement,
+        probeOffsets: readonly { x: number; y: number }[],
+      ) => {
+        const map = arrayToMap(elements);
+        const appState = createAppState({
+          width: 1200,
+          height: 900,
+          scrollX: 100,
+          scrollY: 100,
+          zoom: { value: 1 as NormalizedZoomValue },
+          objectsSnapModeEnabled: true,
+          gridModeEnabled: false,
+          selectedElementIds: { [dragged.id]: true },
+          selectedElementsAreBeingDragged: true,
+        });
+        const app = createMockApp(appState);
+
+        const oracle = getReferenceSnapPointsAndVisibleGaps(
+          elements,
+          [dragged],
+          appState,
+          map,
+        );
+
+        SnapCache.destroy();
+        SnapCache.cacheSnapData(elements, [dragged], appState, map);
+
+        const actualPoints = SnapCache.getReferenceSnapPoints();
+        const actualGaps = SnapCache.getVisibleGaps();
+        expect(actualPoints).toEqual(oracle.referenceSnapPoints);
+        expect(actualGaps).toEqual(oracle.visibleGaps);
+
+        for (const off of probeOffsets) {
+          const actualSnap = snapDraggedElements(
+            elements,
+            { ...off },
+            app,
+            NO_MODIFIERS,
+            map,
+          );
+          const expectedSnap = linearSnapDraggedElementsOracle(
+            elements,
+            { ...off },
+            app,
+            NO_MODIFIERS,
+            map,
+            oracle.referenceSnapPoints,
+            oracle.visibleGaps,
+          );
+          expect(actualSnap).toEqual(expectedSnap);
+        }
+
+        SnapCache.destroy();
+        return { actualPoints: actualPoints!, actualGaps: actualGaps! };
+      };
+
+      // 1a. Minimal distinct objects [elA, elB] sharing id: "dup-id" ->
+      // MUST merge into 1 common-bounds group (5 snap points, 0 gaps between them).
+      const minDragged = makeShape(
+        "rectangle",
+        "dup-min-drag",
+        20,
+        80,
+        40,
+        30,
+        24_001,
+      );
+      const dupA = makeShape("diamond", "dup-id", 100, 80, 60, 40, 24_002);
+      const dupB = makeShape("rectangle", "dup-id", 260, 90, 50, 44, 24_003);
+      const minPairRes = assertSceneParity(
+        [minDragged, dupA, dupB],
+        minDragged,
+        [
+          { x: 78, y: 2 },
+          { x: 185, y: 12 },
+          { x: 292, y: 4 },
+        ],
+      );
+      expect(minPairRes.actualPoints).toHaveLength(5);
+      expect(minPairRes.actualGaps.horizontalGaps).toHaveLength(0);
+      expect(minPairRes.actualGaps.verticalGaps).toHaveLength(0);
+
+      // 1b. Repeated reference [elRep, elRep] (diamond -> 2-element group uses bbox
+      // corners rather than diamond edge midpoints) + duplicate standalone bound text
+      // [bt, bt] (length 2 in getReferenceGroups, MUST NOT be dropped!).
+      const buildDuplicateSuite = (
+        mode: "pure-ungrouped" | "mixed-grouped" | "non-finite",
+      ) => {
+        const dragged = makeShape(
+          "rectangle",
+          `dup-${mode}-drag`,
+          20,
+          40,
+          44,
+          32,
+          24_100,
+        );
+        const elA = makeShape("diamond", "dup-id", 100, 80, 60, 40, 24_101);
+        const elB = makeShape("rectangle", "dup-id", 260, 90, 50, 44, 24_102);
+        const elRep = makeShape("diamond", "dup-rep", 400, 80, 60, 40, 24_103);
+
+        const bt = newTextElement({
+          x: 120,
+          y: 220,
+          text: "DupBT",
+          originalText: "DupBT",
+          containerId: "dup-bt-missing-host",
+          seed: 24_104,
+          version: 1,
+          versionNonce: 24_104,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        bt.id = "dup-bt";
+        bt.x = 120;
+        bt.y = 220;
+        bt.width = 56;
+        bt.height = 24;
+
+        const anchor = makeShape(
+          "rectangle",
+          `dup-${mode}-anchor`,
+          520,
+          80,
+          60,
+          40,
+          24_105,
+        );
+
+        const elements: NonDeletedExcalidrawElement[] = [
+          dragged,
+          elA,
+          elB,
+          elRep,
+          elRep,
+          bt,
+          bt,
+          anchor,
+        ];
+
+        if (mode === "mixed-grouped") {
+          const g1 = makeShape(
+            "rectangle",
+            "dup-mix-g1",
+            260,
+            220,
+            50,
+            34,
+            24_110,
+            ["dup-mix-grp"],
+          );
+          const g2 = makeShape(
+            "diamond",
+            "dup-mix-g2",
+            340,
+            230,
+            48,
+            36,
+            24_111,
+            ["dup-mix-grp"],
+          );
+          elements.push(g1, g2);
+        } else if (mode === "non-finite") {
+          // Post-construction NaN coord element + post-construction 1e305 width
+          // (rounds to +Infinity -> triggers !allBoundsFinite fallback cleanly).
+          const elNan = makeShape(
+            "rectangle",
+            "dup-nf-nan",
+            100,
+            300,
+            40,
+            30,
+            24_120,
+          );
+          elNan.x = Number.NaN;
+
+          const elInf = makeShape(
+            "rectangle",
+            "dup-nf-inf",
+            100,
+            360,
+            50,
+            40,
+            24_121,
+          );
+          elInf.width = 1e305;
+
+          elements.push(elNan, elInf);
+        }
+
+        return { elements, dragged };
+      };
+
+      const dupProbeOffsets: readonly { x: number; y: number }[] = [
+        { x: 82, y: 42 },
+        { x: 382, y: 41 },
+        { x: 102, y: 182 }, // snaps directly onto retained duplicate [bt, bt] at (120, 220)
+        { x: 455, y: 40 },
+        { x: 242, y: 184 },
+      ];
+
+      for (const mode of [
+        "pure-ungrouped",
+        "mixed-grouped",
+        "non-finite",
+      ] as const) {
+        const { elements, dragged } = buildDuplicateSuite(mode);
+        const { actualPoints } = assertSceneParity(
+          elements,
+          dragged,
+          dupProbeOffsets,
+        );
+        // Confirm duplicate standalone bound text [bt, bt] (x=120, y=220) was NOT dropped
+        expect(actualPoints.some((pt) => pt[0] === 120 && pt[1] === 220)).toBe(
+          true,
+        );
+      }
+
+      // 2. Bidirectional ungrouped.id === groupId collisions in BOTH encounter orders
+      // (tested with both 2-member and 1-member groups).
+      const collisionProbeOffsets: readonly { x: number; y: number }[] = [
+        { x: 62, y: 2 },
+        { x: 352, y: 4 },
+        { x: 420, y: 2 }, // center_horizontal inside merged-group -> extraRef gap
+        { x: 562, y: 3 },
+      ];
+
+      for (const memberCount of [2, 1] as const) {
+        for (const order of ["ungrouped-first", "grouped-first"] as const) {
+          const dragged = makeShape(
+            "rectangle",
+            `col-${memberCount}-${order}-drag`,
+            40,
+            120,
+            44,
+            34,
+            24_200,
+          );
+          const ungroupedCollider = makeShape(
+            "diamond",
+            "gid-collide",
+            100,
+            120,
+            60,
+            40,
+            24_201,
+          );
+          const grouped1 = makeShape(
+            "rectangle",
+            `col-${memberCount}-${order}-g1`,
+            260,
+            120,
+            50,
+            40,
+            24_202,
+            ["gid-collide"],
+          );
+          const grouped2 = makeShape(
+            "rectangle",
+            `col-${memberCount}-${order}-g2`,
+            340,
+            130,
+            50,
+            40,
+            24_203,
+            ["gid-collide"],
+          );
+          const extraRef = makeShape(
+            "rectangle",
+            `col-${memberCount}-${order}-ref`,
+            500,
+            120,
+            60,
+            40,
+            24_204,
+          );
+
+          const groupedMembers =
+            memberCount === 2 ? [grouped1, grouped2] : [grouped1];
+          const elements: NonDeletedExcalidrawElement[] =
+            order === "ungrouped-first"
+              ? [dragged, ungroupedCollider, ...groupedMembers, extraRef]
+              : memberCount === 2
+              ? [dragged, grouped1, extraRef, grouped2, ungroupedCollider]
+              : [dragged, grouped1, extraRef, ungroupedCollider];
+
+          const { actualPoints, actualGaps } = assertSceneParity(
+            elements,
+            dragged,
+            collisionProbeOffsets,
+          );
+          // Merged "gid-collide" group (5 pts) + extraRef (5 pts) = 10 pts, 1 horizontal gap
+          expect(actualPoints).toHaveLength(10);
+          expect(actualGaps.horizontalGaps).toHaveLength(1);
+        }
+      }
     });
   });
 });

@@ -214,10 +214,14 @@ const createFullAppState = (overrides: Partial<AppState> = {}): AppState => ({
   ...overrides,
 });
 
-const createSnappingApp = (state: AppState): AppClassProperties => {
-  const partial: Pick<AppClassProperties, "props" | "state"> = {
+const createSnappingApp = (
+  state: AppState,
+  scene?: Scene,
+): AppClassProperties => {
+  const partial: Pick<AppClassProperties, "props" | "state" | "scene"> = {
     props: { gridModeEnabled: false } as AppClassProperties["props"],
     state,
+    scene: scene ?? new Scene(),
   };
   return partial as AppClassProperties;
 };
@@ -3615,6 +3619,485 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] High-Cardinality SnapCache (700 els): hGaps=${lastHGaps}, vGaps=${lastVGaps}, snapLines(10 drags)=${lastSnapLinesCount}, ovChecksum=${lastOverlapChecksum.toFixed(
         2,
       )}`,
+    );
+  });
+
+  it("9. Ultra-Large Canvas Snapping (5,000 els, ~1,500 visible): cold SnapCache build vs 30 drag ticks (tall frame + shape)", () => {
+    const rand = createMulberry32(9909);
+
+    const tallFrame = newFrameElement({
+      x: 640,
+      y: 280,
+      width: 180,
+      height: 400,
+      name: "Perf9 Tall Frame",
+      seed: 99_001,
+      version: 1,
+      versionNonce: 99_001,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    tallFrame.id = "perf9-tall-frame";
+
+    const smallShape = newElement({
+      type: "rectangle",
+      x: 1120,
+      y: 520,
+      width: 72,
+      height: 48,
+      seed: 99_002,
+      version: 1,
+      versionNonce: 99_002,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    smallShape.id = "perf9-small-shape";
+
+    const gridElements: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const boundTexts: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const gridCount = 4_948;
+    const targetBoundTexts = 50;
+
+    for (let idx = 0; idx < gridCount; idx++) {
+      const col = idx % 100;
+      const row = Math.floor(idx / 100);
+      const seed = 99_100 + idx;
+      const groupIds =
+        row === 4 && col >= 10 && col < 40
+          ? [`perf9-grp-${Math.floor((col - 10) / 2)}`]
+          : [];
+
+      if (idx === 0) {
+        const anchor = newElement({
+          type: "rectangle",
+          x: 200,
+          y: 200,
+          width: 80,
+          height: 60,
+          angle: 0 as Radians,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        anchor.id = "perf9-el-0";
+        gridElements.push(anchor);
+        continue;
+      }
+
+      const x = 200 + col * 80 + (col === 0 ? rand() * 8 : (rand() - 0.5) * 16);
+      const y = 200 + row * 60 + (row === 0 ? rand() * 8 : (rand() - 0.5) * 16);
+      const allowRotate = col >= 8 && row >= 8;
+      const kind = idx % 6;
+
+      if (kind === 0) {
+        const isTallPanel = idx % 12 === 0;
+        const w = isTallPanel ? 50 + rand() * 40 : 620 + rand() * 680;
+        const h = isTallPanel ? 420 + rand() * 480 : 42 + rand() * 45;
+        const rectId = `perf9-el-${idx}`;
+        const addBoundText =
+          col >= 1 &&
+          col <= 25 &&
+          row >= 1 &&
+          row <= 15 &&
+          boundTexts.length < targetBoundTexts;
+        const labelId = `perf9-btext-${boundTexts.length}`;
+
+        const rect = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: 0 as Radians,
+          groupIds,
+          boundElements: addBoundText ? [{ id: labelId, type: "text" }] : null,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = rectId;
+        gridElements.push(rect);
+
+        if (addBoundText) {
+          const label = newTextElement({
+            x: x + 8,
+            y: y + 8,
+            text: `Item ${boundTexts.length}`,
+            originalText: `Item ${boundTexts.length}`,
+            containerId: rectId,
+            groupIds,
+            seed: seed + 50_000,
+            version: 1,
+            versionNonce: seed + 50_000,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          label.id = labelId;
+          label.width = 48;
+          label.height = 18;
+          boundTexts.push(label);
+        }
+      } else if (kind === 1) {
+        const diamond = newElement({
+          type: "diamond",
+          x,
+          y,
+          width: 110 + rand() * 220,
+          height: 90 + rand() * 180,
+          angle: (allowRotate && idx % 4 === 1
+            ? (rand() - 0.5) * 1.1
+            : 0) as Radians,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+        diamond.id = `perf9-el-${idx}`;
+        gridElements.push(diamond);
+      } else if (kind === 2) {
+        const ellipse = newElement({
+          type: "ellipse",
+          x,
+          y,
+          width: 110 + rand() * 220,
+          height: 90 + rand() * 180,
+          angle: (allowRotate && idx % 4 === 2
+            ? (rand() - 0.5) * 1.1
+            : 0) as Radians,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        ellipse.id = `perf9-el-${idx}`;
+        gridElements.push(ellipse);
+      } else if (kind === 3) {
+        const isTallLine = idx % 12 === 3;
+        const w = isTallLine ? 32 + rand() * 20 : 550 + rand() * 550;
+        const h = isTallLine ? 380 + rand() * 400 : 28 + rand() * 20;
+        const points: LocalPoint[] = isTallLine
+          ? [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w * 0.5, h * 0.5),
+              pointFrom<LocalPoint>(w, h),
+            ]
+          : [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)];
+        const line = newLinearElement({
+          type: "line",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: 0 as Radians,
+          points,
+          roundness: null,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+        line.id = `perf9-el-${idx}`;
+        gridElements.push(line);
+      } else if (kind === 4) {
+        const isTallArrow = idx % 12 === 4;
+        const w = isTallArrow ? 36 + rand() * 24 : 520 + rand() * 520;
+        const h = isTallArrow ? 360 + rand() * 360 : 30 + rand() * 20;
+        const points: LocalPoint[] = isTallArrow
+          ? [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(w, h)]
+          : [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w * 0.5, h * 0.3),
+              pointFrom<LocalPoint>(w, h),
+            ];
+        const arrow = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: 0 as Radians,
+          points,
+          roundness: null,
+          endArrowhead: "arrow",
+          elbowed: false,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        arrow.id = `perf9-el-${idx}`;
+        gridElements.push(arrow);
+      } else {
+        const w = 180 + rand() * 240;
+        const h = 140 + rand() * 200;
+        const freedraw = newFreeDrawElement({
+          type: "freedraw",
+          x,
+          y,
+          width: w,
+          height: h,
+          angle: (allowRotate && idx % 24 === 5
+            ? (rand() - 0.5) * 0.6
+            : 0) as Radians,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(w * 0.35, h * 0.7),
+            pointFrom<LocalPoint>(w * 0.7, h * 0.25),
+            pointFrom<LocalPoint>(w, h),
+          ],
+          pressures: [],
+          simulatePressure: true,
+          groupIds,
+          seed,
+          version: 1,
+          versionNonce: seed,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        freedraw.id = `perf9-el-${idx}`;
+        gridElements.push(freedraw);
+      }
+    }
+
+    expect(boundTexts).toHaveLength(targetBoundTexts);
+
+    const rawElements: NonDeletedExcalidrawElement[] = [
+      tallFrame,
+      smallShape,
+      ...gridElements,
+      ...boundTexts,
+    ];
+    const scene = new Scene(rawElements, { skipValidation: true });
+    const sceneElements = scene.getNonDeletedElements();
+    const elementsMap = scene.getNonDeletedElementsMap();
+    expect(sceneElements).toHaveLength(5_000);
+
+    const liveTallFrame = elementsMap.get(tallFrame.id)!;
+    const liveSmallShape = elementsMap.get(smallShape.id)!;
+
+    const baseViewportState = {
+      width: 1760,
+      height: 1030,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 0.5 as NormalizedZoomValue },
+      objectsSnapModeEnabled: true,
+      gridModeEnabled: false,
+      selectedElementsAreBeingDragged: true,
+    };
+    const tallAppState = createFullAppState({
+      ...baseViewportState,
+      selectedElementIds: { [liveTallFrame.id]: true },
+    });
+    const smallAppState = createFullAppState({
+      ...baseViewportState,
+      selectedElementIds: { [liveSmallShape.id]: true },
+    });
+    const tallApp = createSnappingApp(tallAppState, scene);
+    const smallApp = createSnappingApp(smallAppState, scene);
+
+    const snapEvent: KeyboardModifiersObject = {
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+    };
+    const dragSelections: readonly NonDeletedExcalidrawElement[] = [
+      liveTallFrame,
+      liveSmallShape,
+    ];
+
+    let lastHGaps = 0;
+    let lastVGaps = 0;
+    let lastVisibleRefGroups = 0;
+
+    const benchBuild = measureBenchmark(
+      "9a. Ultra-Large SnapCache Cold Build (5k scene, ~1.4k visible els)",
+      1,
+      5,
+      () => {
+        SnapCache.destroy();
+        SnapCache.cacheSnapData(
+          sceneElements,
+          dragSelections,
+          tallAppState,
+          elementsMap,
+        );
+        lastHGaps = SnapCache.getHorizontalGapIndex()?.count ?? 0;
+        lastVGaps = SnapCache.getVerticalGapIndex()?.count ?? 0;
+        lastVisibleRefGroups = Math.floor(
+          (SnapCache.getSortedPointsByX()?.coords.length ?? 0) / 5,
+        );
+      },
+    );
+
+    // Build SnapCache ONCE outside the 9b drag-query timed loop
+    SnapCache.destroy();
+    SnapCache.cacheSnapData(
+      sceneElements,
+      dragSelections,
+      tallAppState,
+      elementsMap,
+    );
+    lastHGaps = SnapCache.getHorizontalGapIndex()?.count ?? 0;
+    lastVGaps = SnapCache.getVerticalGapIndex()?.count ?? 0;
+
+    const tallOffsets: readonly { x: number; y: number }[] = [
+      // Exact (0, 0) hit aligned to anchorRect (200, 200)
+      { x: 200 - liveTallFrame.x, y: 200 - liveTallFrame.y },
+      // Complete miss far outside reference bounds
+      { x: -5000 - liveTallFrame.x, y: -5000 - liveTallFrame.y },
+      // 13 interior ticks sweeping 400px-tall frame across dense multi-row overlap
+      ...Array.from({ length: 13 }, (_, k) => ({
+        x: 240 + k * 173.25 - liveTallFrame.x,
+        y: 220 + ((k * 5) % 9) * 117.5 - liveTallFrame.y,
+      })),
+    ];
+
+    const smallOffsets: readonly { x: number; y: number }[] = [
+      // Exact (0, 0) hit aligned to anchorRect (200, 200)
+      { x: 200 - liveSmallShape.x, y: 200 - liveSmallShape.y },
+      // Guaranteed snapOffset.x === 0, snapOffset.y !== 0 (maxY = 194.7341 < 200)
+      { x: 200 - liveSmallShape.x, y: 146.7341 - liveSmallShape.y },
+      // Guaranteed snapOffset.x !== 0, snapOffset.y === 0 (maxX = 194.7341 < 200)
+      { x: 122.7341 - liveSmallShape.x, y: 200 - liveSmallShape.y },
+      // Guaranteed both non-zero snaps (maxX = 194.7341 < 200, maxY = 194.7341 < 200)
+      { x: 122.7341 - liveSmallShape.x, y: 146.7341 - liveSmallShape.y },
+      // Complete miss far outside reference bounds
+      { x: -5000 - liveSmallShape.x, y: -5000 - liveSmallShape.y },
+      // 10 interior ticks sweeping small shape across dense viewport
+      ...Array.from({ length: 10 }, (_, k) => ({
+        x: 320 + k * 211.75 - liveSmallShape.x,
+        y: 260 + ((k * 3) % 8) * 163.5 - liveSmallShape.y,
+      })),
+    ];
+
+    let lastOffsetSumX = 0;
+    let lastOffsetSumY = 0;
+    let lastAbsOffsetSum = 0;
+    let lastTotalSnapLines = 0;
+    let lastCoordChecksum = 0;
+    let lastMissCount = 0;
+    let lastBothZeroHitCount = 0;
+    let lastZeroXNonZeroYCount = 0;
+    let lastNonZeroXZeroYCount = 0;
+    let lastBothNonZeroHitCount = 0;
+
+    const benchDrag = measureBenchmark(
+      "9b. Ultra-Large Snapping Drag Queries (30 ticks, tall selection + small selection)",
+      1,
+      5,
+      () => {
+        let offsetSumX = 0;
+        let offsetSumY = 0;
+        let absOffsetSum = 0;
+        let totalSnapLines = 0;
+        let coordChecksum = 0;
+        let missCount = 0;
+        let bothZeroHitCount = 0;
+        let zeroXNonZeroYCount = 0;
+        let nonZeroXZeroYCount = 0;
+        let bothNonZeroHitCount = 0;
+
+        const recordTick = (res: {
+          snapOffset: { x: number; y: number };
+          snapLines: readonly SnapLine[];
+        }) => {
+          const sx = res.snapOffset.x;
+          const sy = res.snapOffset.y;
+          offsetSumX += sx;
+          offsetSumY += sy;
+          absOffsetSum += Math.abs(sx) + Math.abs(sy);
+
+          const lines = res.snapLines;
+          totalSnapLines += lines.length;
+          if (lines.length === 0 && sx === 0 && sy === 0) {
+            missCount++;
+          } else if (sx === 0 && sy === 0) {
+            bothZeroHitCount++;
+          } else if (sx === 0 && sy !== 0) {
+            zeroXNonZeroYCount++;
+          } else if (sx !== 0 && sy === 0) {
+            nonZeroXZeroYCount++;
+          } else {
+            bothNonZeroHitCount++;
+          }
+
+          for (let li = 0; li < lines.length; li++) {
+            const pts = lines[li].points;
+            for (let pi = 0; pi < pts.length; pi++) {
+              coordChecksum += pts[pi][0] + pts[pi][1];
+            }
+          }
+        };
+
+        for (let i = 0; i < tallOffsets.length; i++) {
+          recordTick(
+            snapDraggedElements(
+              sceneElements,
+              { x: tallOffsets[i].x, y: tallOffsets[i].y },
+              tallApp,
+              snapEvent,
+              elementsMap,
+            ),
+          );
+        }
+        for (let i = 0; i < smallOffsets.length; i++) {
+          recordTick(
+            snapDraggedElements(
+              sceneElements,
+              { x: smallOffsets[i].x, y: smallOffsets[i].y },
+              smallApp,
+              snapEvent,
+              elementsMap,
+            ),
+          );
+        }
+
+        lastOffsetSumX = offsetSumX;
+        lastOffsetSumY = offsetSumY;
+        lastAbsOffsetSum = absOffsetSum;
+        lastTotalSnapLines = totalSnapLines;
+        lastCoordChecksum = coordChecksum;
+        lastMissCount = missCount;
+        lastBothZeroHitCount = bothZeroHitCount;
+        lastZeroXNonZeroYCount = zeroXNonZeroYCount;
+        lastNonZeroXZeroYCount = nonZeroXZeroYCount;
+        lastBothNonZeroHitCount = bothNonZeroHitCount;
+      },
+    );
+
+    expect(benchBuild.medianMs).toBeGreaterThanOrEqual(0);
+    expect(benchDrag.medianMs).toBeGreaterThanOrEqual(0);
+    expect(lastVisibleRefGroups).toBeGreaterThan(1_100);
+    expect(lastVisibleRefGroups).toBeLessThan(1_700);
+    expect(lastHGaps).toBeGreaterThan(10_000);
+    expect(lastVGaps).toBeGreaterThan(10_000);
+    expect(Number.isFinite(lastOffsetSumX)).toBe(true);
+    expect(Number.isFinite(lastOffsetSumY)).toBe(true);
+    expect(lastAbsOffsetSum).toBeGreaterThan(0);
+    expect(lastTotalSnapLines).toBeGreaterThan(0);
+    expect(Number.isFinite(lastCoordChecksum)).toBe(true);
+    expect(lastCoordChecksum).not.toBe(0);
+    expect(lastMissCount).toBeGreaterThanOrEqual(2);
+    expect(lastBothZeroHitCount).toBeGreaterThanOrEqual(2);
+    expect(lastZeroXNonZeroYCount).toBeGreaterThanOrEqual(1);
+    expect(lastNonZeroXZeroYCount).toBeGreaterThanOrEqual(1);
+    expect(lastBothNonZeroHitCount).toBeGreaterThanOrEqual(1);
+
+    SnapCache.destroy();
+    console.info(
+      `[BENCH-DETAIL] Ultra-Large Snapping (5k els, ~${lastVisibleRefGroups} visible ref groups): hGaps=${lastHGaps}, vGaps=${lastVGaps}, offsetSum=(${lastOffsetSumX.toFixed(
+        4,
+      )}, ${lastOffsetSumY.toFixed(
+        4,
+      )}), absOffsetSum=${lastAbsOffsetSum.toFixed(
+        4,
+      )}, snapLines(30 ticks)=${lastTotalSnapLines}, coordChecksum=${lastCoordChecksum.toFixed(
+        2,
+      )}, breakdown={miss:${lastMissCount}, zeroXY:${lastBothZeroHitCount}, zeroX:${lastZeroXNonZeroYCount}, zeroY:${lastNonZeroXZeroYCount}, nonZeroXY:${lastBothNonZeroHitCount}}`,
     );
   });
 });
