@@ -2925,9 +2925,11 @@ class App extends React.Component<AppProps, AppState> {
                               />
                             )}
                           {this.isDefaultUIEnabled() &&
+                            !this.state.viewModeEnabled &&
                             this.props.aiEnabled !== false &&
                             selectedElements.length === 1 &&
-                            isMagicFrameElement(firstSelectedElement) && (
+                            isMagicFrameElement(firstSelectedElement) &&
+                            !firstSelectedElement.locked && (
                               <ElementCanvasButtons
                                 element={firstSelectedElement}
                                 elementsMap={renderableElementsMap}
@@ -3264,6 +3266,10 @@ class App extends React.Component<AppProps, AppState> {
     magicFrame: Readonly<NonDeleted<ExcalidrawMagicFrameElement>>,
     source: "button" | "upstream",
   ) {
+    if (this.state.viewModeEnabled || magicFrame.locked) {
+      return;
+    }
+
     const generateDiagramToCode = this.plugins.diagramToCode?.generate;
 
     if (!generateDiagramToCode) {
@@ -3391,6 +3397,10 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   public onMagicframeToolSelect = () => {
+    if (this.state.viewModeEnabled) {
+      return;
+    }
+
     const selectedElements = this.scene.getSelectedElements({
       selectedElementIds: this.state.selectedElementIds,
     });
@@ -3404,14 +3414,41 @@ class App extends React.Component<AppProps, AppState> {
         | false =
         selectedElements.length === 1 &&
         isMagicFrameElement(selectedElements[0]) &&
+        !selectedElements[0].locked &&
         selectedElements[0];
 
+      const elementsMap = this.scene.getNonDeletedElementsMap();
+      const selectedIds = new Set(selectedElements.map((el) => el.id));
+
       // case: user selected elements containing frame-like(s) or are frame
-      // members, we don't want to wrap into another magicframe
-      // (unless the only selected element is a magic frame which we reuse)
+      // members, or locked elements (including locked bound text), we don't
+      // want to wrap into another magicframe
+      // (unless the only selected element is an unlocked magic frame which we reuse)
       if (
         !selectedMagicFrame &&
-        selectedElements.some((el) => isFrameLikeElement(el) || el.frameId)
+        selectedElements.some((el) => {
+          if (
+            isFrameLikeElement(el) ||
+            el.frameId ||
+            isElementOrBoundTextLocked(el, elementsMap)
+          ) {
+            return true;
+          }
+          if (isBoundToContainer(el)) {
+            const container = elementsMap.get(el.containerId);
+            if (
+              container &&
+              !container.isDeleted &&
+              (container.frameId || !selectedIds.has(container.id))
+            ) {
+              return true;
+            }
+          }
+          const boundText = getBoundTextElement(el, elementsMap);
+          return Boolean(
+            boundText && !boundText.isDeleted && boundText.frameId,
+          );
+        })
       ) {
         this.setActiveTool({ type: TOOL_TYPE.magicframe });
         return;
@@ -3426,7 +3463,10 @@ class App extends React.Component<AppProps, AppState> {
       } else {
         // selected elements aren't wrapped in magic frame yet -> wrap now
 
-        const [minX, minY, maxX, maxY] = getCommonBounds(selectedElements);
+        const [minX, minY, maxX, maxY] = getCommonBounds(
+          selectedElements,
+          elementsMap,
+        );
         const padding = 50;
 
         frame = newMagicFrameElement({
@@ -3441,7 +3481,15 @@ class App extends React.Component<AppProps, AppState> {
 
         this.insertNewElement(frame);
 
+        const childrenToAdd = new Set<ExcalidrawElement>();
         for (const child of selectedElements) {
+          childrenToAdd.add(child);
+          const boundText = getBoundTextElement(child, elementsMap);
+          if (boundText && !boundText.isDeleted) {
+            childrenToAdd.add(boundText);
+          }
+        }
+        for (const child of childrenToAdd) {
           this.scene.mutateElement(child, { frameId: frame.id });
         }
 

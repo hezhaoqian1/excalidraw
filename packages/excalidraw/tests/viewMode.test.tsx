@@ -5,6 +5,7 @@ import { CURSOR_TYPE, FONT_FAMILY, FONT_SIZES, KEYS } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
   LinearElementEditor,
+  isFrameLikeElement,
   isLinearElement,
   isTextElement,
 } from "@excalidraw/element";
@@ -30,6 +31,12 @@ import {
   distributeVertically,
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
+import {
+  actionRemoveAllElementsFromFrame,
+  actionSelectAllElementsInFrame,
+  actionWrapSelectionInFrame,
+  unwrapFrame,
+} from "../actions/actionFrame";
 import { actionIncreaseFontSize } from "../actions/actionProperties";
 import { actionTextAutoResize } from "../actions/actionTextAutoResize";
 import { actionToggleShapeSwitch } from "../actions/actionToggleShapeSwitch";
@@ -663,5 +670,175 @@ describe("view mode", () => {
         editorJotaiStore.set(libraryItemsAtom, prevLibraryState);
       });
     }
+  });
+
+  it("blocks frame actions and MagicFrame tool/generation when viewModeEnabled is true (#94)", () => {
+    const generate = vi.fn().mockResolvedValue({ html: "<html></html>" });
+    h.app.setPlugins({ diagramToCode: { generate } });
+
+    const frame = API.createElement({
+      type: "frame",
+      id: "vm94-frame",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 160,
+    });
+    const childA = API.createElement({
+      type: "rectangle",
+      id: "vm94-child-a",
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: frame.id,
+    });
+    const childB = API.createElement({
+      type: "rectangle",
+      id: "vm94-child-b",
+      x: 110,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: frame.id,
+    });
+    const freeRect = API.createElement({
+      type: "rectangle",
+      id: "vm94-free-rect",
+      x: 300,
+      y: 20,
+      width: 80,
+      height: 60,
+    });
+    const magicFrame = API.createElement({
+      type: "magicframe",
+      id: "vm94-mf",
+      x: 0,
+      y: 220,
+      width: 240,
+      height: 160,
+    });
+    const mfChild = API.createElement({
+      type: "rectangle",
+      id: "vm94-mf-child",
+      x: 40,
+      y: 260,
+      width: 60,
+      height: 40,
+      frameId: magicFrame.id,
+    });
+
+    API.updateScene({
+      elements: [childA, childB, frame, freeRect, mfChild, magicFrame],
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    // Positive control: edit mode renders the Convert to code button on an unlocked MagicFrame
+    API.setSelectedElements([h.scene.getNonDeletedElement(magicFrame.id)!]);
+    expect(
+      h.app.ownerDocument.querySelector(
+        `button[title="${t("labels.convertToCode")}"]`,
+      ),
+    ).not.toBeNull();
+
+    // Enable viewMode FIRST so terminateActiveInteraction does not clear test selection
+    API.setAppState({ viewModeEnabled: true });
+
+    const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+    const undoLenBefore = API.getUndoStack().length;
+    const initialTool = h.state.activeTool.type;
+
+    // 1. Frame selected: selectAllElementsInFrame, removeAllElementsFromFrame, wrapSelectionInFrame, direct unwrapFrame
+    const liveFrame = h.scene.getNonDeletedElement(frame.id);
+    if (!liveFrame || !isFrameLikeElement(liveFrame)) {
+      throw new Error("Expected frame element");
+    }
+    const childAVerBefore = h.scene.getNonDeletedElement(childA.id)!.version;
+    const childBVerBefore = h.scene.getNonDeletedElement(childB.id)!.version;
+
+    API.setSelectedElements([liveFrame]);
+    expect(API.getSelectedElements().map((el) => el.id)).toEqual([frame.id]);
+    expect(
+      h.app.actionManager.isActionEnabled(actionSelectAllElementsInFrame),
+    ).toBe(false);
+    expect(
+      h.app.actionManager.isActionEnabled(actionRemoveAllElementsFromFrame),
+    ).toBe(false);
+    expect(
+      h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+    ).toBe(false);
+
+    act(() => {
+      h.app.actionManager.executeAction(actionSelectAllElementsInFrame, "api");
+      h.app.actionManager.executeAction(
+        actionRemoveAllElementsFromFrame,
+        "api",
+      );
+      h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+    });
+
+    expect(API.getSelectedElements().map((el) => el.id)).toEqual([frame.id]);
+    expect(h.scene.getNonDeletedElement(frame.id)).not.toBeNull();
+    expect(h.scene.getNonDeletedElement(childA.id)!.frameId).toBe(frame.id);
+    expect(h.scene.getNonDeletedElement(childA.id)!.version).toBe(
+      childAVerBefore,
+    );
+    expect(h.scene.getNonDeletedElement(childB.id)!.frameId).toBe(frame.id);
+    expect(h.scene.getNonDeletedElement(childB.id)!.version).toBe(
+      childBVerBefore,
+    );
+    expect(unwrapFrame(h.elements, h.state, liveFrame, h.app)).toBe(false);
+    expect(h.scene.getNonDeletedElement(frame.id)).not.toBeNull();
+
+    // 2. All children selected & free rect selected: actionWrapSelectionInFrame blocked
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(childA.id)!,
+      h.scene.getNonDeletedElement(childB.id)!,
+    ]);
+    expect(
+      h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+    ).toBe(false);
+    act(() => {
+      h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+    });
+    expect(h.scene.getNonDeletedElement(frame.id)).not.toBeNull();
+    expect(h.scene.getNonDeletedElement(childA.id)!.frameId).toBe(frame.id);
+
+    // 3. onMagicframeToolSelect blocked in view mode for empty selection, free rect, and selected MagicFrame
+    API.setSelectedElements([]);
+    act(() => {
+      h.app.onMagicframeToolSelect();
+    });
+    expect(h.state.activeTool.type).toBe(initialTool);
+    expect(generate).not.toHaveBeenCalled();
+
+    const freeRectVerBefore = h.scene.getNonDeletedElement(
+      freeRect.id,
+    )!.version;
+    API.setSelectedElements([h.scene.getNonDeletedElement(freeRect.id)!]);
+    act(() => {
+      h.app.onMagicframeToolSelect();
+    });
+    expect(h.state.activeTool.type).toBe(initialTool);
+    expect(h.scene.getNonDeletedElement(freeRect.id)!.frameId).toBeNull();
+    expect(h.scene.getNonDeletedElement(freeRect.id)!.version).toBe(
+      freeRectVerBefore,
+    );
+    expect(generate).not.toHaveBeenCalled();
+
+    API.setSelectedElements([h.scene.getNonDeletedElement(magicFrame.id)!]);
+    expect(
+      h.app.ownerDocument.querySelector(
+        `button[title="${t("labels.convertToCode")}"]`,
+      ),
+    ).toBeNull();
+    act(() => {
+      h.app.onMagicframeToolSelect();
+    });
+    expect(h.state.activeTool.type).toBe(initialTool);
+    expect(generate).not.toHaveBeenCalled();
+
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(countBefore);
+    expect(API.getUndoStack().length).toBe(undoLenBefore);
   });
 });

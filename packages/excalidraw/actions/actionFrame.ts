@@ -41,6 +41,7 @@ import type {
 import { getSelectionStateForElements } from "../components/App.selection";
 import { getSelectedElements } from "../scene";
 
+import { isElementOrBoundTextLocked } from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { ActionResult } from "./types";
@@ -57,41 +58,55 @@ const isSingleFrameSelected = (
   );
 };
 
+const hasLockedFrameChild = (
+  frameId: ExcalidrawFrameLikeElement["id"],
+  elementsMap: ElementsMap,
+): boolean =>
+  getFrameChildren(elementsMap, frameId).some(
+    (child) =>
+      !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+  );
+
 export const actionSelectAllElementsInFrame = register({
   name: "selectAllElementsInFrame",
   label: "labels.selectAllElementsInFrame",
   trackEvent: { category: "canvas" },
   perform: (elements, appState, _, app) => {
-    const selectedElement =
-      app.scene.getSelectedElements(appState).at(0) || null;
-
-    if (isFrameLikeElement(selectedElement)) {
-      const nonDeletedElements = getNonDeletedElements(elements);
-      const elementsInFrame = getNonDeletedElements(
-        getFrameChildren(nonDeletedElements, selectedElement.id),
-      ).filter((element) => !(element.type === "text" && element.containerId));
-
-      return {
-        elements,
-        appState: {
-          ...appState,
-          ...getSelectionStateForElements(elementsInFrame, nonDeletedElements, {
-            ...appState,
-            editingGroupId: null,
-          }),
-        },
-        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-      };
+    if (appState.viewModeEnabled) {
+      return false;
     }
+    const selectedElements = app.scene.getSelectedElements(appState);
+    const selectedElement =
+      selectedElements.length === 1 ? selectedElements[0] : null;
+
+    if (!isFrameLikeElement(selectedElement) || selectedElement.locked) {
+      return false;
+    }
+
+    const nonDeletedElements = getNonDeletedElements(elements);
+    const elementsInFrame = getNonDeletedElements(
+      getFrameChildren(nonDeletedElements, selectedElement.id),
+    ).filter((element) => !isBoundToContainer(element) && !element.locked);
 
     return {
       elements,
-      appState,
-      captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      appState: {
+        ...appState,
+        ...getSelectionStateForElements(elementsInFrame, nonDeletedElements, {
+          ...appState,
+          editingGroupId: null,
+        }),
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  predicate: (elements, appState, _, app) =>
-    isSingleFrameSelected(appState, app),
+  predicate: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled || !isSingleFrameSelected(appState, app)) {
+      return false;
+    }
+    const selectedElement = app.scene.getSelectedElements(appState)[0];
+    return isFrameLikeElement(selectedElement) && !selectedElement.locked;
+  },
 });
 
 export const actionRemoveAllElementsFromFrame = register({
@@ -102,26 +117,28 @@ export const actionRemoveAllElementsFromFrame = register({
     if (appState.viewModeEnabled) {
       return false;
     }
+    const selectedElements = app.scene.getSelectedElements(appState);
     const selectedElement =
-      app.scene.getSelectedElements(appState).at(0) || null;
+      selectedElements.length === 1 ? selectedElements[0] : null;
+    const elementsMap = app.scene.getNonDeletedElementsMap();
 
-    if (isFrameLikeElement(selectedElement) && !selectedElement.locked) {
-      return {
-        elements: removeAllElementsFromFrame(elements, selectedElement),
-        appState: {
-          ...appState,
-          selectedElementIds: {
-            [selectedElement.id]: true,
-          },
-        },
-        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-      };
+    if (
+      !isFrameLikeElement(selectedElement) ||
+      selectedElement.locked ||
+      hasLockedFrameChild(selectedElement.id, elementsMap)
+    ) {
+      return false;
     }
 
     return {
-      elements,
-      appState,
-      captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      elements: removeAllElementsFromFrame(elements, selectedElement),
+      appState: {
+        ...appState,
+        selectedElementIds: {
+          [selectedElement.id]: true,
+        },
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
   predicate: (elements, appState, _, app) => {
@@ -129,7 +146,13 @@ export const actionRemoveAllElementsFromFrame = register({
       return false;
     }
     const selectedElement = app.scene.getSelectedElements(appState)[0];
-    return !selectedElement?.locked;
+    if (!isFrameLikeElement(selectedElement) || selectedElement.locked) {
+      return false;
+    }
+    return !hasLockedFrameChild(
+      selectedElement.id,
+      app.scene.getNonDeletedElementsMap(),
+    );
   },
 });
 
@@ -175,7 +198,13 @@ export const getFrameToUnwrap = (
 
   const frameId = frames[0]?.id ?? elements[0]?.frameId;
   const frame = frameId ? elementsMap.get(frameId) : null;
-  if (!frame || frame.isDeleted || frame.locked || !isFrameLikeElement(frame)) {
+  if (
+    !frame ||
+    frame.isDeleted ||
+    frame.locked ||
+    !isFrameLikeElement(frame) ||
+    hasLockedFrameChild(frame.id, elementsMap)
+  ) {
     return null;
   }
 
@@ -203,6 +232,16 @@ export const unwrapFrame = (
   frame: ExcalidrawFrameLikeElement,
   app: AppClassProperties,
 ): ActionResult => {
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  if (
+    appState.viewModeEnabled ||
+    frame.isDeleted ||
+    frame.locked ||
+    hasLockedFrameChild(frame.id, elementsMap)
+  ) {
+    return false;
+  }
+
   const children = getNonDeletedElements(getFrameChildren(elements, frame.id));
 
   removeAllElementsFromFrame(elements, frame);
@@ -253,11 +292,15 @@ const getElementsFramedWithSelection = (
     if (selected.has(element)) {
       return [];
     }
+    if (!element.groupIds.length) {
+      return !isElementOrBoundTextLocked(element, elementsMap) &&
+        overlapsSelection(element)
+        ? [element]
+        : [];
+    }
     // groups go in whole, along with their locked elements (as when dragged
     // into a frame)
-    const group = element.groupIds.length
-      ? getElementsInGroup(elementsMap, element.groupIds.at(-1)!)
-      : [element];
+    const group = getElementsInGroup(elementsMap, element.groupIds.at(-1)!);
     return group.some(overlapsSelection) ? group : [];
   });
 };
@@ -273,6 +316,12 @@ export const wrapInFrame = (
   app: AppClassProperties,
 ): ActionResult => {
   const elementsMap = app.scene.getNonDeletedElementsMap();
+  if (
+    appState.viewModeEnabled ||
+    !canWrapElementsInFrame(selectedElements, elementsMap)
+  ) {
+    return false;
+  }
 
   const selectionBounds = getCommonBounds(selectedElements, elementsMap);
   const children = new Set<ExcalidrawElement>([
@@ -435,8 +484,7 @@ export const canWrapElementsInFrame = (
   !selectedElements.some(
     (element) =>
       isFrameLikeElement(element) ||
-      element.locked ||
-      Boolean(element.frameId && elementsMap.get(element.frameId)?.locked),
+      isElementOrBoundTextLocked(element, elementsMap),
   );
 
 export const actionWrapSelectionInFrame = register({

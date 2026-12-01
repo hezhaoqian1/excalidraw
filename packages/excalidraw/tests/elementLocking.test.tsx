@@ -14,7 +14,9 @@ import {
   alignElements,
   distributeElements,
   isArrowElement,
+  isFrameLikeElement,
   isLinearElement,
+  isMagicFrameElement,
   isTextElement,
   relayoutStickyNotes,
   showSelectedShapeActions,
@@ -55,6 +57,14 @@ import {
   distributeVertically,
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
+import {
+  actionRemoveAllElementsFromFrame,
+  actionSelectAllElementsInFrame,
+  actionWrapSelectionInFrame,
+  canWrapElementsInFrame,
+  getFrameToUnwrap,
+  unwrapFrame,
+} from "../actions/actionFrame";
 import {
   actionChangeArrowType,
   actionChangeArrowhead,
@@ -3788,6 +3798,841 @@ describe("element locking", () => {
       expect(afterArrow.version).toBe(arrowVersionBefore);
       expect(afterLabel.version).toBe(labelVersionBefore);
       expect(API.getUndoStack().length).toBe(undoLenBefore);
+    });
+  });
+
+  describe("frame actions & MagicFrame locking (#94)", () => {
+    it("actionRemoveAllElementsFromFrame blocks unlocked frames with locked children or locked bound text, while ignoring deleted locked tombstones", () => {
+      // Part A: unlocked frame with an unlocked child and a locked child
+      const frameWithLockedChild = API.createElement({
+        type: "frame",
+        id: "rm94-frame-locked-child",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: false,
+      });
+      const unlockedChild = API.createElement({
+        type: "rectangle",
+        id: "rm94-unlocked-child",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: frameWithLockedChild.id,
+        locked: false,
+      });
+      const lockedChild = API.createElement({
+        type: "rectangle",
+        id: "rm94-locked-child",
+        x: 120,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: frameWithLockedChild.id,
+        locked: true,
+      });
+
+      // Part B: unlocked frame with an unlocked container whose bound text is locked
+      const frameWithLockedLabel = API.createElement({
+        type: "frame",
+        id: "rm94-frame-locked-label",
+        x: 300,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: false,
+      });
+      const unlockedContainer = API.createElement({
+        type: "rectangle",
+        id: "rm94-unlocked-container",
+        x: 330,
+        y: 30,
+        width: 120,
+        height: 80,
+        frameId: frameWithLockedLabel.id,
+        locked: false,
+        boundElements: [{ id: "rm94-locked-label", type: "text" }],
+      });
+      const lockedLabel = API.createElement({
+        type: "text",
+        id: "rm94-locked-label",
+        x: 350,
+        y: 55,
+        text: "locked",
+        containerId: unlockedContainer.id,
+        frameId: frameWithLockedLabel.id,
+        locked: true,
+      });
+
+      // Part C: positive control — unlocked frame with unlocked child + deleted locked tombstone
+      const frameWithDeletedLocked = API.createElement({
+        type: "frame",
+        id: "rm94-frame-deleted-locked",
+        x: 600,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: false,
+      });
+      const liveChild = API.createElement({
+        type: "rectangle",
+        id: "rm94-live-child",
+        x: 620,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: frameWithDeletedLocked.id,
+        locked: false,
+      });
+      const deletedLockedChild = API.createElement({
+        type: "rectangle",
+        id: "rm94-deleted-locked-child",
+        x: 700,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: frameWithDeletedLocked.id,
+        locked: true,
+        isDeleted: true,
+      });
+
+      API.updateScene({
+        elements: [
+          unlockedChild,
+          lockedChild,
+          frameWithLockedChild,
+          unlockedContainer,
+          lockedLabel,
+          frameWithLockedLabel,
+          liveChild,
+          deletedLockedChild,
+          frameWithDeletedLocked,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const undoLenBefore = API.getUndoStack().length;
+
+      // Part A assertions
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(frameWithLockedChild.id)!,
+      ]);
+      const unlockedVerBefore = h.scene.getNonDeletedElement(
+        unlockedChild.id,
+      )!.version;
+      const lockedVerBefore = h.scene.getNonDeletedElement(
+        lockedChild.id,
+      )!.version;
+      expect(
+        h.app.actionManager.isActionEnabled(actionRemoveAllElementsFromFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionRemoveAllElementsFromFrame,
+          "api",
+        );
+      });
+      expect(h.scene.getNonDeletedElement(unlockedChild.id)!.frameId).toBe(
+        frameWithLockedChild.id,
+      );
+      expect(h.scene.getNonDeletedElement(unlockedChild.id)!.version).toBe(
+        unlockedVerBefore,
+      );
+      expect(h.scene.getNonDeletedElement(lockedChild.id)!.frameId).toBe(
+        frameWithLockedChild.id,
+      );
+      expect(h.scene.getNonDeletedElement(lockedChild.id)!.version).toBe(
+        lockedVerBefore,
+      );
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // Part B assertions
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(frameWithLockedLabel.id)!,
+      ]);
+      const containerVerBefore = h.scene.getNonDeletedElement(
+        unlockedContainer.id,
+      )!.version;
+      const labelVerBefore = h.scene.getNonDeletedElement(
+        lockedLabel.id,
+      )!.version;
+      expect(
+        h.app.actionManager.isActionEnabled(actionRemoveAllElementsFromFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionRemoveAllElementsFromFrame,
+          "api",
+        );
+      });
+      expect(h.scene.getNonDeletedElement(unlockedContainer.id)!.frameId).toBe(
+        frameWithLockedLabel.id,
+      );
+      expect(h.scene.getNonDeletedElement(unlockedContainer.id)!.version).toBe(
+        containerVerBefore,
+      );
+      expect(h.scene.getNonDeletedElement(lockedLabel.id)!.frameId).toBe(
+        frameWithLockedLabel.id,
+      );
+      expect(h.scene.getNonDeletedElement(lockedLabel.id)!.version).toBe(
+        labelVerBefore,
+      );
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // Part C assertions: deleted locked tombstone does NOT block removing live unlocked children
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(frameWithDeletedLocked.id)!,
+      ]);
+      const deletedVerBefore = h.app.scene.getElement(
+        deletedLockedChild.id,
+      )!.version;
+      expect(
+        h.app.actionManager.isActionEnabled(actionRemoveAllElementsFromFrame),
+      ).toBe(true);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionRemoveAllElementsFromFrame,
+          "api",
+        );
+      });
+      expect(h.scene.getNonDeletedElement(liveChild.id)!.frameId).toBeNull();
+      expect(h.app.scene.getElement(deletedLockedChild.id)!.frameId).toBe(
+        frameWithDeletedLocked.id,
+      );
+      expect(h.app.scene.getElement(deletedLockedChild.id)!.version).toBe(
+        deletedVerBefore,
+      );
+    });
+
+    it("getFrameToUnwrap, unwrapFrame, canWrapElementsInFrame, and actionWrapSelectionInFrame block locked children and locked bound text", () => {
+      // 1. Unlocked frame containing an unlocked child + locked child
+      const unlockedFrame = API.createElement({
+        type: "frame",
+        id: "wrap94-frame",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: false,
+      });
+      const unlockedChild = API.createElement({
+        type: "rectangle",
+        id: "wrap94-unlocked-child",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: false,
+      });
+      const lockedChild = API.createElement({
+        type: "rectangle",
+        id: "wrap94-locked-child",
+        x: 110,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: true,
+      });
+
+      // 2. Unlocked frame whose sole child is an unlocked container with locked bound text
+      const frameWithLockedBoundText = API.createElement({
+        type: "frame",
+        id: "wrap94-frame-lbt",
+        x: 300,
+        y: 0,
+        width: 240,
+        height: 160,
+        locked: false,
+      });
+      const framedContainer = API.createElement({
+        type: "rectangle",
+        id: "wrap94-framed-container",
+        x: 330,
+        y: 30,
+        width: 120,
+        height: 80,
+        frameId: frameWithLockedBoundText.id,
+        locked: false,
+        boundElements: [{ id: "wrap94-framed-lbt", type: "text" }],
+      });
+      const framedLockedText = API.createElement({
+        type: "text",
+        id: "wrap94-framed-lbt",
+        x: 350,
+        y: 55,
+        text: "locked",
+        containerId: framedContainer.id,
+        frameId: frameWithLockedBoundText.id,
+        locked: true,
+      });
+
+      // 3. Free unlocked container and arrow with locked bound text
+      const freeContainer = API.createElement({
+        type: "rectangle",
+        id: "wrap94-free-container",
+        x: 0,
+        y: 260,
+        width: 120,
+        height: 80,
+        locked: false,
+        boundElements: [{ id: "wrap94-free-lbt", type: "text" }],
+      });
+      const freeLockedText = API.createElement({
+        type: "text",
+        id: "wrap94-free-lbt",
+        x: 20,
+        y: 285,
+        text: "locked",
+        containerId: freeContainer.id,
+        locked: true,
+      });
+      const freeArrow = API.createElement({
+        type: "arrow",
+        id: "wrap94-free-arrow",
+        x: 200,
+        y: 280,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        locked: false,
+        boundElements: [{ id: "wrap94-free-arrow-lbt", type: "text" }],
+      });
+      const freeArrowLockedText = API.createElement({
+        type: "text",
+        id: "wrap94-free-arrow-lbt",
+        x: 240,
+        y: 270,
+        text: "locked arrow",
+        containerId: freeArrow.id,
+        locked: true,
+      });
+
+      // 4. Selected unlocked outer rect enclosing a deselected standalone unlocked container with locked bound text
+      const outerRect = API.createElement({
+        type: "rectangle",
+        id: "wrap94-outer",
+        x: 500,
+        y: 220,
+        width: 300,
+        height: 200,
+        locked: false,
+      });
+      const innerStandaloneContainer = API.createElement({
+        type: "rectangle",
+        id: "wrap94-inner-container",
+        x: 560,
+        y: 260,
+        width: 100,
+        height: 60,
+        locked: false,
+        boundElements: [{ id: "wrap94-inner-lbt", type: "text" }],
+      });
+      const innerLockedText = API.createElement({
+        type: "text",
+        id: "wrap94-inner-lbt",
+        x: 580,
+        y: 280,
+        text: "stay out",
+        containerId: innerStandaloneContainer.id,
+        locked: true,
+      });
+
+      API.updateScene({
+        elements: [
+          unlockedChild,
+          lockedChild,
+          unlockedFrame,
+          framedContainer,
+          framedLockedText,
+          frameWithLockedBoundText,
+          freeContainer,
+          freeLockedText,
+          freeArrow,
+          freeArrowLockedText,
+          outerRect,
+          innerStandaloneContainer,
+          innerLockedText,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const elementsMap = h.scene.getNonDeletedElementsMap();
+      const liveFrame = h.scene.getNonDeletedElement(unlockedFrame.id);
+      const liveFrameLbt = h.scene.getNonDeletedElement(
+        frameWithLockedBoundText.id,
+      );
+      if (
+        !liveFrame ||
+        !isFrameLikeElement(liveFrame) ||
+        !liveFrameLbt ||
+        !isFrameLikeElement(liveFrameLbt)
+      ) {
+        throw new Error("Expected frame elements");
+      }
+
+      const undoLenBefore = API.getUndoStack().length;
+      const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+
+      // 1a. getFrameToUnwrap rejects unlocked frame with locked child (whether frame or all children selected)
+      expect(getFrameToUnwrap([liveFrame], elementsMap)).toBeNull();
+      expect(
+        getFrameToUnwrap(
+          [
+            h.scene.getNonDeletedElement(unlockedChild.id)!,
+            h.scene.getNonDeletedElement(lockedChild.id)!,
+          ],
+          elementsMap,
+        ),
+      ).toBeNull();
+
+      // actionWrapSelectionInFrame label does NOT claim removeFrame, predicate is false, perform is no-op
+      API.setSelectedElements([liveFrame]);
+      const labelForFrame =
+        typeof actionWrapSelectionInFrame.label === "function"
+          ? actionWrapSelectionInFrame.label(h.elements, h.state, h.app)
+          : actionWrapSelectionInFrame.label;
+      expect(labelForFrame).not.toBe("labels.removeFrame");
+      expect(
+        h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+      });
+      expect(h.scene.getNonDeletedElement(unlockedFrame.id)).not.toBeNull();
+      expect(h.scene.getNonDeletedElement(lockedChild.id)!.frameId).toBe(
+        unlockedFrame.id,
+      );
+
+      // Direct unwrapFrame call also rejects
+      expect(unwrapFrame(h.elements, h.state, liveFrame, h.app)).toBe(false);
+      expect(h.scene.getNonDeletedElement(unlockedFrame.id)).not.toBeNull();
+      expect(h.scene.getNonDeletedElement(lockedChild.id)!.frameId).toBe(
+        unlockedFrame.id,
+      );
+
+      // 2. Frame whose child has locked bound text is rejected by getFrameToUnwrap, unwrapFrame, and actionWrapSelectionInFrame
+      expect(getFrameToUnwrap([liveFrameLbt], elementsMap)).toBeNull();
+      expect(
+        getFrameToUnwrap(
+          [h.scene.getNonDeletedElement(framedContainer.id)!],
+          elementsMap,
+        ),
+      ).toBeNull();
+      expect(unwrapFrame(h.elements, h.state, liveFrameLbt, h.app)).toBe(false);
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(framedContainer.id)!,
+      ]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+      });
+      expect(
+        h.scene.getNonDeletedElement(frameWithLockedBoundText.id),
+      ).not.toBeNull();
+      expect(h.scene.getNonDeletedElement(framedLockedText.id)!.frameId).toBe(
+        frameWithLockedBoundText.id,
+      );
+
+      // 3. Free unlocked container / arrow with locked bound text cannot be wrapped into a frame
+      const liveFreeContainer = h.scene.getNonDeletedElement(freeContainer.id)!;
+      const liveFreeArrow = h.scene.getNonDeletedElement(freeArrow.id)!;
+      expect(canWrapElementsInFrame([liveFreeContainer], elementsMap)).toBe(
+        false,
+      );
+      expect(canWrapElementsInFrame([liveFreeArrow], elementsMap)).toBe(false);
+
+      const freeContainerVerBefore = liveFreeContainer.version;
+      const freeTextVerBefore = h.scene.getNonDeletedElement(
+        freeLockedText.id,
+      )!.version;
+      API.setSelectedElements([liveFreeContainer]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+      });
+      expect(
+        h.scene.getNonDeletedElement(freeContainer.id)!.frameId,
+      ).toBeNull();
+      expect(h.scene.getNonDeletedElement(freeContainer.id)!.version).toBe(
+        freeContainerVerBefore,
+      );
+      expect(
+        h.scene.getNonDeletedElement(freeLockedText.id)!.frameId,
+      ).toBeNull();
+      expect(h.scene.getNonDeletedElement(freeLockedText.id)!.version).toBe(
+        freeTextVerBefore,
+      );
+
+      const freeArrowVerBefore = liveFreeArrow.version;
+      const freeArrowTextVerBefore = h.scene.getNonDeletedElement(
+        freeArrowLockedText.id,
+      )!.version;
+      API.setSelectedElements([liveFreeArrow]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionWrapSelectionInFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+      });
+      expect(h.scene.getNonDeletedElement(freeArrow.id)!.frameId).toBeNull();
+      expect(h.scene.getNonDeletedElement(freeArrow.id)!.version).toBe(
+        freeArrowVerBefore,
+      );
+      expect(
+        h.scene.getNonDeletedElement(freeArrowLockedText.id)!.frameId,
+      ).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(freeArrowLockedText.id)!.version,
+      ).toBe(freeArrowTextVerBefore);
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 4. Wrapping outerRect does NOT pull in deselected standalone unlocked container with locked bound text
+      const innerContainerVerBefore = h.scene.getNonDeletedElement(
+        innerStandaloneContainer.id,
+      )!.version;
+      const innerTextVerBefore = h.scene.getNonDeletedElement(
+        innerLockedText.id,
+      )!.version;
+      API.setSelectedElements([h.scene.getNonDeletedElement(outerRect.id)!]);
+      act(() => {
+        h.app.actionManager.executeAction(actionWrapSelectionInFrame, "api");
+      });
+      const outerFrameId = h.scene.getNonDeletedElement(outerRect.id)!.frameId;
+      expect(outerFrameId).toBeTruthy();
+      expect(
+        h.scene.getNonDeletedElement(innerStandaloneContainer.id)!.frameId,
+      ).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(innerStandaloneContainer.id)!.version,
+      ).toBe(innerContainerVerBefore);
+      expect(
+        h.scene.getNonDeletedElement(innerLockedText.id)!.frameId,
+      ).toBeNull();
+      expect(h.scene.getNonDeletedElement(innerLockedText.id)!.version).toBe(
+        innerTextVerBefore,
+      );
+    });
+
+    it("actionSelectAllElementsInFrame excludes locked children and rejects locked frames", () => {
+      const unlockedFrame = API.createElement({
+        type: "frame",
+        id: "sel94-unlocked-frame",
+        x: 0,
+        y: 0,
+        width: 260,
+        height: 180,
+        locked: false,
+      });
+      const unlockedRect = API.createElement({
+        type: "rectangle",
+        id: "sel94-unlocked-rect",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: false,
+      });
+      const unlockedContainer = API.createElement({
+        type: "rectangle",
+        id: "sel94-unlocked-container",
+        x: 20,
+        y: 90,
+        width: 80,
+        height: 50,
+        frameId: unlockedFrame.id,
+        locked: false,
+        boundElements: [{ id: "sel94-bound-text", type: "text" }],
+      });
+      const boundText = API.createElement({
+        type: "text",
+        id: "sel94-bound-text",
+        x: 35,
+        y: 105,
+        text: "hi",
+        containerId: unlockedContainer.id,
+        frameId: unlockedFrame.id,
+        locked: false,
+      });
+      const lockedChild = API.createElement({
+        type: "rectangle",
+        id: "sel94-locked-child",
+        x: 150,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: true,
+      });
+
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "sel94-locked-frame",
+        x: 340,
+        y: 0,
+        width: 240,
+        height: 180,
+        locked: true,
+      });
+      const lockedFrameChild = API.createElement({
+        type: "rectangle",
+        id: "sel94-lf-locked-child",
+        x: 360,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: lockedFrame.id,
+        locked: true,
+      });
+      const asymUnlockedChild = API.createElement({
+        type: "rectangle",
+        id: "sel94-lf-asym-child",
+        x: 450,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [
+          unlockedRect,
+          unlockedContainer,
+          boundText,
+          lockedChild,
+          unlockedFrame,
+          lockedFrameChild,
+          asymUnlockedChild,
+          lockedFrame,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      // 1. Unlocked frame selects only unlocked non-bound children
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(unlockedFrame.id)!,
+      ]);
+      expect(
+        h.app.actionManager.isActionEnabled(actionSelectAllElementsInFrame),
+      ).toBe(true);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionSelectAllElementsInFrame,
+          "api",
+        );
+      });
+      expect(
+        API.getSelectedElements()
+          .map((el) => el.id)
+          .sort(),
+      ).toEqual([unlockedContainer.id, unlockedRect.id].sort());
+
+      // 2. Locked frame rejects selectAllElementsInFrame in predicate and perform
+      API.setSelectedElements([h.scene.getNonDeletedElement(lockedFrame.id)!]);
+      const undoLenBefore = API.getUndoStack().length;
+      expect(
+        h.app.actionManager.isActionEnabled(actionSelectAllElementsInFrame),
+      ).toBe(false);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionSelectAllElementsInFrame,
+          "api",
+        );
+      });
+      expect(API.getSelectedElements().map((el) => el.id)).toEqual([
+        lockedFrame.id,
+      ]);
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+    });
+
+    it("onMagicframeToolSelect blocks locked elements, locked bound text, and locked MagicFrames while syncing unlocked bound text", async () => {
+      const generate = vi.fn().mockResolvedValue({ html: "<html></html>" });
+      h.app.setPlugins({ diagramToCode: { generate } });
+
+      const lockedRect = API.createElement({
+        type: "rectangle",
+        id: "mf94-locked-rect",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        locked: true,
+      });
+      const containerWithLockedText = API.createElement({
+        type: "rectangle",
+        id: "mf94-container-lbt",
+        x: 160,
+        y: 0,
+        width: 120,
+        height: 80,
+        locked: false,
+        boundElements: [{ id: "mf94-lbt", type: "text" }],
+      });
+      const lockedText = API.createElement({
+        type: "text",
+        id: "mf94-lbt",
+        x: 180,
+        y: 25,
+        text: "locked",
+        containerId: containerWithLockedText.id,
+        locked: true,
+      });
+      const lockedMagicFrame = API.createElement({
+        type: "magicframe",
+        id: "mf94-locked-mf",
+        x: 0,
+        y: 160,
+        width: 240,
+        height: 160,
+        locked: true,
+      });
+      const childInLockedMf = API.createElement({
+        type: "rectangle",
+        id: "mf94-locked-mf-child",
+        x: 40,
+        y: 200,
+        width: 60,
+        height: 40,
+        frameId: lockedMagicFrame.id,
+        locked: true,
+      });
+      const unlockedContainer = API.createElement({
+        type: "rectangle",
+        id: "mf94-unlocked-container",
+        x: 340,
+        y: 160,
+        width: 120,
+        height: 80,
+        locked: false,
+        boundElements: [{ id: "mf94-unlocked-text", type: "text" }],
+      });
+      const unlockedText = API.createElement({
+        type: "text",
+        id: "mf94-unlocked-text",
+        x: 360,
+        y: 185,
+        text: "ok",
+        containerId: unlockedContainer.id,
+        locked: false,
+      });
+
+      API.updateScene({
+        elements: [
+          lockedRect,
+          containerWithLockedText,
+          lockedText,
+          childInLockedMf,
+          lockedMagicFrame,
+          unlockedContainer,
+          unlockedText,
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+
+      // 1. Locked rectangle selected -> activates magicframe tool without creating frame or mutating lockedRect
+      const lockedRectVerBefore = h.scene.getNonDeletedElement(
+        lockedRect.id,
+      )!.version;
+      API.setSelectedElements([h.scene.getNonDeletedElement(lockedRect.id)!]);
+      act(() => {
+        h.app.onMagicframeToolSelect();
+      });
+      expect(h.state.activeTool.type).toBe("magicframe");
+      expect(h.scene.getNonDeletedElement(lockedRect.id)!.frameId).toBeNull();
+      expect(h.scene.getNonDeletedElement(lockedRect.id)!.version).toBe(
+        lockedRectVerBefore,
+      );
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      expect(generate).not.toHaveBeenCalled();
+
+      // 2. Unlocked container with locked bound text -> activates magicframe tool without creating frame or mutating either element
+      act(() => {
+        h.app.setActiveTool({ type: "selection" });
+      });
+      const cVerBefore = h.scene.getNonDeletedElement(
+        containerWithLockedText.id,
+      )!.version;
+      const tVerBefore = h.scene.getNonDeletedElement(lockedText.id)!.version;
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(containerWithLockedText.id)!,
+      ]);
+      act(() => {
+        h.app.onMagicframeToolSelect();
+      });
+      expect(h.state.activeTool.type).toBe("magicframe");
+      expect(
+        h.scene.getNonDeletedElement(containerWithLockedText.id)!.frameId,
+      ).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(containerWithLockedText.id)!.version,
+      ).toBe(cVerBefore);
+      expect(h.scene.getNonDeletedElement(lockedText.id)!.frameId).toBeNull();
+      expect(h.scene.getNonDeletedElement(lockedText.id)!.version).toBe(
+        tVerBefore,
+      );
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      expect(generate).not.toHaveBeenCalled();
+
+      // 3. Locked MagicFrame selected -> canvas button hidden & tool select does not generate or insert iframe
+      act(() => {
+        h.app.setActiveTool({ type: "selection" });
+      });
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(lockedMagicFrame.id)!,
+      ]);
+      expect(
+        h.app.ownerDocument.querySelector(
+          `button[title="${t("labels.convertToCode")}"]`,
+        ),
+      ).toBeNull();
+      act(() => {
+        h.app.onMagicframeToolSelect();
+      });
+      expect(h.state.activeTool.type).toBe("magicframe");
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      expect(generate).not.toHaveBeenCalled();
+
+      // 4. Positive control: unlocked container with unlocked bound text wraps both into MagicFrame and generates
+      act(() => {
+        h.app.setActiveTool({ type: "selection" });
+      });
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(unlockedContainer.id)!,
+      ]);
+      await act(async () => {
+        h.app.onMagicframeToolSelect();
+        await Promise.resolve();
+      });
+      const newMfId = h.scene.getNonDeletedElement(
+        unlockedContainer.id,
+      )!.frameId;
+      expect(newMfId).toBeTruthy();
+      const createdMf = h.scene.getNonDeletedElement(newMfId!);
+      expect(createdMf && isMagicFrameElement(createdMf)).toBe(true);
+      expect(h.scene.getNonDeletedElement(unlockedText.id)!.frameId).toBe(
+        newMfId,
+      );
+      expect(generate).toHaveBeenCalledTimes(1);
     });
   });
 });
