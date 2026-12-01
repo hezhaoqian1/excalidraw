@@ -3,10 +3,13 @@ import { vi } from "vitest";
 
 import { pointFrom, pointRotateRads } from "@excalidraw/math";
 import {
+  bindBindingElement,
   getLineHeightInPx,
   getOriginalContainerHeightFromCache,
   isTextElement,
+  LinearElementEditor,
   newElementWith,
+  updateBoundArrow,
 } from "@excalidraw/element";
 
 import {
@@ -24,11 +27,15 @@ import {
   TEXT_MAX_WRAP_WIDTH_ZOOMED_OUT,
 } from "@excalidraw/common";
 
-import type { GlobalPoint, Radians } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
 
 import type {
+  ExcalidrawArrowElement,
+  ExcalidrawBindableElement,
+  ExcalidrawTextContainer,
   ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
+  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -1793,10 +1800,10 @@ describe("textWysiwyg", () => {
 
       expect(diamond.height).toBe(50020);
 
-      // Clearing text to simulate height decrease
+      // Clearing text to simulate height decrease (clamped to original height 75)
       expect(() => updateTextEditor(editor, "")).not.toThrow();
 
-      expect(diamond.height).toBe(70);
+      expect(diamond.height).toBe(75);
     });
 
     it("should bind text to container when double clicked inside of the transparent container", async () => {
@@ -3961,6 +3968,235 @@ describe("textWysiwyg", () => {
       Keyboard.undo();
 
       expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(0);
+    });
+  });
+
+  describe("text authoring & editing invariants (#87)", () => {
+    beforeEach(async () => {
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
+      API.setElements([]);
+    });
+
+    it("clamps container autoshrink to originalContainerData.height and repositions wysiwyg (#87)", async () => {
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "s87-tall-rect",
+        x: 50,
+        y: 50,
+        width: 200,
+        height: 200,
+      });
+      API.setElements([rect]);
+      API.setSelectedElements([rect]);
+
+      Keyboard.keyPress(KEYS.ENTER);
+      const editor = await getTextEditor();
+
+      // Grow container beyond 200px with 14 lines of text
+      const manyLines = Array.from({ length: 14 }, (_, i) => `Line ${i}`).join(
+        "\n",
+      );
+      updateTextEditor(editor, manyLines);
+      const grownHeight = h.scene.getNonDeletedElement(rect.id)!.height;
+      expect(grownHeight).toBeGreaterThan(200);
+
+      // Clear down to 1 short line -> must shrink back to 200px, NOT collapse to ~35px!
+      updateTextEditor(editor, "Hi");
+      const shrunkRect = h.scene.getNonDeletedElement(rect.id)!;
+      expect(shrunkRect.height).toBeCloseTo(200, 1);
+
+      Keyboard.exitTextEditor(editor);
+      expect(h.scene.getNonDeletedElement(rect.id)!.height).toBeCloseTo(200, 1);
+    });
+
+    it("never binds text to locked empty containers on double-click or direct startTextEditing (#87)", async () => {
+      const lockedRect = API.createElement({
+        type: "rectangle",
+        id: "s87-locked-empty",
+        x: 100,
+        y: 100,
+        width: 140,
+        height: 100,
+        locked: true,
+      });
+      API.setElements([lockedRect]);
+      const lockedVersionBefore = h.scene.getNonDeletedElement(
+        lockedRect.id,
+      )!.version;
+
+      // 1. Double-clicking deselected locked rect creates freestanding text (containerId: null)
+      //    and does NOT mutate lockedRect
+      mouse.doubleClickAt(170, 150);
+      const editor = await getTextEditor();
+      updateTextEditor(editor, "Floating");
+      Keyboard.exitTextEditor(editor);
+
+      const lockedAfter = h.scene.getNonDeletedElement(lockedRect.id)!;
+      expect(lockedAfter.boundElements).toBeNull();
+      expect(lockedAfter.version).toBe(lockedVersionBefore);
+      const createdText = h.elements.find(
+        (el) => isTextElement(el) && !el.isDeleted,
+      ) as ExcalidrawTextElement;
+      expect(createdText).toBeDefined();
+      expect(createdText.containerId).toBeNull();
+
+      // 2. Direct startTextEditing targeting lockedRect refuses to mutate it
+      act(() => {
+        h.app.text.startTextEditing({
+          sceneX: 170,
+          sceneY: 150,
+          container: lockedAfter as ExcalidrawTextContainer,
+        });
+      });
+      expect(h.state.editingTextElement).toBeNull();
+      expect(
+        h.scene.getNonDeletedElement(lockedRect.id)!.boundElements,
+      ).toBeNull();
+    });
+
+    it("updates bound arrows when tiny container expands for new bound text, and inherits container.frameId (#87)", async () => {
+      // 1. Tiny 10x10 container with bound arrow expands on text editing -> arrow updates
+      const tiny = API.createElement({
+        type: "rectangle",
+        id: "s87-tiny",
+        x: 50,
+        y: 50,
+        width: 10,
+        height: 10,
+      });
+      const target = API.createElement({
+        type: "rectangle",
+        id: "s87-tgt",
+        x: 260,
+        y: 50,
+        width: 80,
+        height: 60,
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "s87-arr",
+        x: 65,
+        y: 55,
+        width: 190,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(190, 0)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      API.setElements([tiny, target, arrow]);
+      act(() => {
+        const liveArr = h.scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        bindBindingElement(
+          liveArr,
+          h.scene.getNonDeletedElement(
+            tiny.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "start",
+          h.scene,
+          h.state.zoom,
+        );
+        bindBindingElement(
+          liveArr,
+          h.scene.getNonDeletedElement(
+            target.id,
+          ) as NonDeleted<ExcalidrawBindableElement>,
+          "orbit",
+          "end",
+          h.scene,
+          h.state.zoom,
+        );
+        updateBoundArrow(liveArr, h.scene, h.scene.getNonDeletedElementsMap());
+      });
+
+      const arrVerBefore = h.scene.getNonDeletedElement(arrow.id)!.version;
+      API.setSelectedElements([h.scene.getNonDeletedElement(tiny.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const editor1 = await getTextEditor();
+      const mapAfterExpand = h.scene.getNonDeletedElementsMap();
+      const expandedTiny = mapAfterExpand.get(tiny.id)!;
+      const expandedArrow = mapAfterExpand.get(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      expect(expandedTiny.width).toBeGreaterThan(10);
+      expect(expandedArrow.version).toBeGreaterThan(arrVerBefore);
+      const startPt = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        expandedArrow,
+        0,
+        mapAfterExpand,
+      );
+      expect(startPt[0]).toBeGreaterThanOrEqual(
+        expandedTiny.x + expandedTiny.width - 5,
+      );
+      Keyboard.exitTextEditor(editor1);
+
+      // 2. Framed container whose center lies outside its frame still gives bound text container.frameId
+      const frame = API.createElement({
+        type: "frame",
+        id: "s87-frame",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 120,
+      });
+      const framedRect = API.createElement({
+        type: "rectangle",
+        id: "s87-framed-rect",
+        x: 80,
+        y: 20,
+        width: 160,
+        height: 80,
+        frameId: frame.id,
+      });
+      const framedArrow = API.createElement({
+        type: "arrow",
+        id: "s87-framed-arrow",
+        x: 20,
+        y: 60,
+        width: 80,
+        height: 0,
+        frameId: frame.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+
+      API.setElements([framedRect, framedArrow, frame]);
+      API.setSelectedElements([framedRect]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const editor2 = await getTextEditor();
+      updateTextEditor(editor2, "InFrame");
+      Keyboard.exitTextEditor(editor2);
+
+      const rectBoundText = h.elements.find(
+        (el) => isTextElement(el) && el.containerId === framedRect.id,
+      );
+      expect(rectBoundText).toBeDefined();
+      expect(rectBoundText!.frameId).toBe(frame.id);
+
+      // Framed arrow labels inherit container.frameId so frame drags & z-order
+      // keep them in sync (isFrameClippable already exempts them from clipping)
+      API.setSelectedElements([h.scene.getNonDeletedElement(framedArrow.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const editor3 = await getTextEditor();
+      updateTextEditor(editor3, "ArrowLabel");
+      Keyboard.exitTextEditor(editor3);
+      const arrowBoundText = h.elements.find(
+        (el) => isTextElement(el) && el.containerId === framedArrow.id,
+      );
+      expect(arrowBoundText).toBeDefined();
+      expect(arrowBoundText!.frameId).toBe(frame.id);
+
+      // Dragging the frame moves the framed arrow's label rigidly with it
+      const labelXBefore = arrowBoundText!.x;
+      const liveFrame = h.scene.getNonDeletedElement(frame.id)!;
+      h.app.selection.select(liveFrame);
+      mouse.downAt(liveFrame.x + 2, liveFrame.y + 2);
+      mouse.moveTo(liveFrame.x + 102, liveFrame.y + 2);
+      mouse.up();
+      const arrowBoundTextAfter = h.scene.getNonDeletedElement(
+        arrowBoundText!.id,
+      )!;
+      expect(arrowBoundTextAfter.x).toBeCloseTo(labelXBefore + 100, 1);
     });
   });
 });

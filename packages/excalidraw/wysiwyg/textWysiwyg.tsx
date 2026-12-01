@@ -466,7 +466,11 @@ export const textWysiwyg = ({
           }
 
           // autogrow container height if text exceeds
-          if (!isArrowElement(container) && height > maxHeight) {
+          if (
+            !isArrowElement(container) &&
+            !container.locked &&
+            height > maxHeight
+          ) {
             const targetContainerHeight = computeContainerDimensionForBoundText(
               height,
               container.type,
@@ -483,19 +487,29 @@ export const textWysiwyg = ({
             // autoshrink container height until original container height
             // is reached when text is removed
             !isArrowElement(container) &&
+            !container.locked &&
             container.height > originalContainerData.height &&
             height < maxHeight
           ) {
-            const targetContainerHeight = computeContainerDimensionForBoundText(
-              height,
-              container.type,
+            const targetContainerHeight = Math.max(
+              originalContainerData.height,
+              computeContainerDimensionForBoundText(height, container.type),
             );
-            app.scene.mutateElement(container, {
-              height: targetContainerHeight,
-            });
-            updateBoundElements(container, app.scene, {
-              renderEnvironment: app.renderEnvironment,
-            });
+            if (targetContainerHeight < container.height) {
+              app.scene.mutateElement(container, {
+                height: targetContainerHeight,
+              });
+              updateBoundElements(container, app.scene, {
+                renderEnvironment: app.renderEnvironment,
+              });
+            }
+            const { x, y } = computeBoundTextPosition(
+              container,
+              updatedTextElement as ExcalidrawTextElementWithContainer,
+              elementsMap,
+            );
+            coordX = x;
+            coordY = y;
           } else {
             const { x, y } = computeBoundTextPosition(
               container,

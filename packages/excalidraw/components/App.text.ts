@@ -516,7 +516,20 @@ export class AppText {
     const element = this.app.getElementAtPosition(x, y, {
       includeBoundTextElement: true,
     });
-    if (element && isTextElement(element) && !element.isDeleted) {
+    if (
+      element &&
+      isTextElement(element) &&
+      !element.isDeleted &&
+      !element.locked
+    ) {
+      if (element.containerId) {
+        const container = this.app.scene
+          .getNonDeletedElementsMap()
+          .get(element.containerId);
+        if (container?.locked) {
+          return null;
+        }
+      }
       return element;
     }
     return null;
@@ -926,6 +939,15 @@ export class AppText {
      */
     textElement?: NonDeleted<ExcalidrawTextElement> | null;
   }) => {
+    if (
+      this.app.state.viewModeEnabled ||
+      container?.locked ||
+      textElement?.locked ||
+      arrowEndpoint?.arrow.locked
+    ) {
+      return;
+    }
+
     let shouldBindToContainer = false;
 
     // Resolved here rather than by the caller so that the stroke width the
@@ -949,6 +971,14 @@ export class AppText {
       sceneY = arrowEndpointBinding.anchor[1];
     }
 
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const boundTextElementToContainer = container
+      ? getBoundTextElement(container, elementsMap)
+      : null;
+    if (boundTextElementToContainer?.locked) {
+      return;
+    }
+
     let parentCenterPosition =
       insertAtParentCenter &&
       this.getTextWysiwygSnappedToCenterPosition(
@@ -957,14 +987,8 @@ export class AppText {
         this.app.state,
         container,
       );
-    if (container && parentCenterPosition) {
-      const boundTextElementToContainer = getBoundTextElement(
-        container,
-        this.app.scene.getNonDeletedElementsMap(),
-      );
-      if (!boundTextElementToContainer) {
-        shouldBindToContainer = true;
-      }
+    if (container && parentCenterPosition && !boundTextElementToContainer) {
+      shouldBindToContainer = true;
     }
     const existingTextElement = arrowEndpointBinding
       ? null
@@ -972,12 +996,16 @@ export class AppText {
       ? textElement
       : this.getSelectedTextElement(container) ||
         (container && isArrowElement(container)
-          ? getBoundTextElement(
-              container,
-              this.app.scene.getNonDeletedElementsMap(),
-            )
+          ? boundTextElementToContainer
           : null) ||
         this.getTextElementAtPosition(sceneX, sceneY);
+
+    const existingTextContainer = existingTextElement?.containerId
+      ? elementsMap.get(existingTextElement.containerId)
+      : null;
+    if (existingTextElement?.locked || existingTextContainer?.locked) {
+      return;
+    }
 
     const fontFamily =
       existingTextElement?.fontFamily || this.app.state.currentItemFontFamily;
@@ -1005,10 +1033,20 @@ export class AppText {
       const minHeight = getApproxMinLineHeight(fontSize, lineHeight);
       const newHeight = Math.max(container.height, minHeight);
       const newWidth = Math.max(container.width, minWidth);
-      this.app.scene.mutateElement(container, {
-        height: newHeight,
-        width: newWidth,
-      });
+      if (newHeight !== container.height || newWidth !== container.width) {
+        this.app.scene.mutateElement(container, {
+          height: newHeight,
+          width: newWidth,
+        });
+        const latestContainer = this.app.scene
+          .getNonDeletedElementsMap()
+          .get(container.id);
+        if (latestContainer) {
+          updateBoundElements(latestContainer, this.app.scene, {
+            renderEnvironment: this.app.renderEnvironment,
+          });
+        }
+      }
       sceneX = container.x + newWidth / 2;
       sceneY = container.y + newHeight / 2;
       if (parentCenterPosition) {
@@ -1051,14 +1089,13 @@ export class AppText {
       y: newTextElementPosition.y,
     });
 
-    // container has higher priority. Only add to frame if container is in the same frame.
+    // Bound text always inherits its container's frameId (arrow labels are
+    // already excluded from frame clipping by `isFrameClippable`, and sharing
+    // `container.frameId` keeps them contiguous and moving with the frame).
     const frameId =
-      topLayerFrame &&
-      (!shouldBindToContainer ||
-        !container ||
-        container.frameId === topLayerFrame.id)
-        ? topLayerFrame.id
-        : null;
+      shouldBindToContainer && container
+        ? container.frameId
+        : topLayerFrame?.id ?? null;
 
     const element =
       existingTextElement ||
