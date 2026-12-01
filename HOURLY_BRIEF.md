@@ -1,10 +1,10 @@
 # Excalidraw Pro Evolution Lab — Hourly Brief (`HOURLY_BRIEF.md`)
 
-> Updated: `2026-12-01 14:38 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#86` + `#85c` LANDED, `#87` `[P1]` Text Authoring final Wave 7 commit starting)**
+> Updated: `2026-12-01 15:07 +08:00` | Branch: `ai-lab/excalidraw-pro` (base `master` `dabd83c`) | Working Tree: **Clean (0 uncommitted code files · 0 `.snap` diffs · Wave 7 `#82`–`#87` 100% LANDED — Post-Wave-7 full regression, audit & live `:16573` + Frame-drag CPU profile starting)**
 
 ---
 
-## 1. Latest Landed Commits (`#20` -> `#86` + `#85c`)
+## 1. Latest Landed Commits (`#20` -> `#87`)
 
 | Commit | Summary | Verification |
 | --- | --- | --- |
@@ -148,8 +148,10 @@
 | `abea064` (`#86` **`[P1]` `actionUngroup` Immutable Frame Re-Evaluation, Frame Tombstone Hygiene & Locked Frame Guards — `frame.ts`, `actionFrame.ts`, `actionGroup.tsx`, `App.wrap.ts`**) | Hardened `frame.ts` `removeElementsFromFrame`/`removeAllElementsFromFrame` to skip deleted tombstones and `frameId: null` arrow labels (using `getBoundTextElementId` without `[NONDELETED][INVARIANT]` stderr) and `replaceAllElementsInFrame` to remove ONLY leaving live children (eliminating triple version bumps on retained children and checking arrows bound to leaving targets); replaced `actionGroup.tsx:actionUngroup`'s hijacking `replaceAllElementsInFrame(..., getElementsInResizingFrame(..., staleMap))` with pure immutable frame re-evaluation scoped strictly to ungrouped live framed elements (handling nested outer subgroups, ungrouped arrows, arrows bound to newly unframed elements, framed bound text, single `newElementWith` per changed element, zero hijack of unframed overlays, zero untouched sibling/tombstone mutation, clean Undo/Redo), added `canUngroup` (`viewModeEnabled` & locked group guard), and routed post-ungroup selection via `getSelectionStateForElements`; guarded `actionRemoveAllElementsFromFrame`, `getFrameToUnwrap`, `actionWrapSelectionInFrame`, and `AppWrap.toggle` (`canWrapElementsInFrame`, closing `c1bb5ec7` Round 1 Blocker #1 so locked frames/children cannot fall through into `wrapInFrame`); added 4 TDD red-then-green suites in `frame.test.tsx` (`54/54` active) | Local (all RED -> GREEN confirmed incl. Blocker #1 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 6 suites **`247/247` PASS** incl. `frame.test.tsx` `54/54`, `wrap.test.tsx` `30/30`, `groups.test.ts` `3/3`, `elementLocking.test.tsx` `15/15`, `selection.test.tsx` `75/75`, `history.test.tsx` `70/70`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 | `87c9aff` | Recorded `#86` (`abea064`) `actionUngroup` & frame membership hardening in `HOURLY_BRIEF.md` | Local |
 | `fef895c` (`#85c` **`[P1]` `actionToggleCropEditor` Snapshot Metadata Compatibility — `actionCropEditor.tsx`, `cropElement.test.tsx`**) | Restored `viewMode: true` metadata on `actionToggleCropEditor` (keeping `predicate`, `perform`, `PanelComponent`, `CommandPalette`, `isActionEnabled`, `startImageCropping`, `handleCanvasDoubleClick`, and `App.selectionTool` blocking `viewModeEnabled`) so upstream `contextmenu.test.tsx.snap` stays 100% byte-exact (`0` `.snap` diffs) | Local (Prettier/`eslint --max-warnings=0`/`tsc` 0, `contextmenu.test.tsx` `17/17` PASS + `cropElement.test.tsx` `19/19` PASS = **`36/36` PASS**, 0 `.snap` diffs; `c1bb5ec7` **`VERDICT: APPROVE`**) |
+| `820887a` | Recorded `#85c` (`fef895c`) snapshot metadata compatibility fix in `HOURLY_BRIEF.md` | Local |
+| `d099735` (`#87` **`[P1]` Text Authoring & Editing Invariants — Autoshrink Clamp, Locked Guards, Tiny-Container Bound Arrows & Bound Text `frameId` — `textWysiwyg.tsx`, `App.text.ts`**) | Clamped bound-text container autoshrink in `textWysiwyg.tsx` to `Math.max(originalContainerData.height, computeContainerDimensionForBoundText(height, container.type))` with `targetContainerHeight < container.height` and `!container.locked` guards plus `computeBoundTextPosition` repositioning (eliminating `200px -> 35px` collapse & diamond `75 -> 70` overshoot); skipped locked text & locked-container text in `App.text.ts:getTextElementAtPosition` and guarded `startTextEditing` against `viewModeEnabled`, locked `container`/`textElement`/`boundTextElementToContainer`/`arrowEndpoint.arrow`, and locked `existingTextContainer`; gated tiny-container expansion mutations and called `updateBoundElements` so bound arrows re-route immediately; inherited `container.frameId` unconditionally for all bound text (closing `c1bb5ec7` Round 1 Blocker #1 so framed arrow labels stay contiguous & move rigidly with Frame drags while `isFrameClippable` still exempts them from clipping); updated diamond autoshrink height assertion (`70 -> 75`) & added 3 TDD red-then-green suites in `textWysiwyg.test.tsx` (`165/165` active) | Local (all RED -> GREEN confirmed incl. Blocker #1 -> Prettier/`eslint --max-warnings=0`/`tsc` 0, 5 suites **`341/341` PASS** incl. `textWysiwyg.test.tsx` `165/165`, `history.test.tsx` `70/70`, `frame.test.tsx` `54/54`, `stickyNotes.test.tsx` `37/37`, `elementLocking.test.tsx` `15/15`, 0 `.snap` diffs; `c1bb5ec7` Round 2 **`VERDICT: APPROVE`**) |
 
-> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (145 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
+> **Push Status**: Commits up through `025ad5b` are pushed to `github/ai-lab/excalidraw-pro`. Local commits `ef8f96d..HEAD` (147 commits incl. this brief update) are waiting on expired local GitHub credentials (`gh auth refresh -h github.com`).
 
 ---
 
@@ -217,10 +219,10 @@
 
 ---
 
-## 3. Next Single-Shot Priorities (Wave 7 Adversarial Hunt post-`#81` by `d1c64878` + Live Playtest Feel Finding, Zero Render-Pipeline Touches)
+## 3. Next Single-Shot Priorities (Post-Wave-7 Verification, Frame-Drag Profiling & Wave 8)
 
-*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, Wave 5 `#72`–`#76`, AND Wave 6 `#77`–`#81`: **ALL CLOSED & AUDITED CLEAN — 21/21 consecutive commits across Waves 3–6 CLEAN**.)*
+*(Wave 1 `#39`–`#56`, Wave 2 `#57`–`#62`, Retrospective Audit `#64b`–`#64d`, Wave 3 `#63`–`#67`, Wave 4 `#68`–`#71`, Wave 5 `#72`–`#76`, Wave 6 `#77`–`#81`, AND Wave 7 `#82`–`#87`: **ALL LANDED — 0 render-pipeline touches across Waves 3–7**.)*
 
-1. **`#87` (`W7-5`, `[P1]`) Text Authoring & Editing (`textWysiwyg.tsx`, `App.text.ts`, `App.tsx`)**: Fix `200px -> 35px` autoshrink collapse (live-confirmed), framed bound-text `frameId: null`, tiny-container bound-arrow detachment, and locked-container text/double-click bypass (live-confirmed).
-2. **Post-Wave-7 Full Verification**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`), read-only Wave 7 retrospective audit + Wave 8 hunt (`d1c64878`), live `:16573` 2,000-element SHA-256 benchmark (`after_87_t1`) + interactive real-click feel check of Wave 7 fixes.
+1. **Post-Wave-7 Full Regression & Audit (In Progress)**: Full monorepo Vitest (`--minWorkers=1 --maxWorkers=2`), read-only Wave 7 retrospective audit (`#82`–`#87`) + Wave 8 adversarial hunt (`d1c64878`), and read-only large-canvas Frame-drag bottleneck analysis (`c2071c07`).
+2. **Live `:16573` Verification & Fresh V8 CPU Profile (After Vitest)**: Run `verify_16573_large_canvas_drag.mjs` (`after_87_t1`, byte-exact `.excalidraw` SHA-256 `6c1d7f13...`), live interactive click-through of Wave 7 feel fixes (`#82`–`#87`), and fresh `profile_16573_frame_drag.mjs` on `HEAD` to isolate the #1 real Frame-drag bottleneck.
 3. **Push to `github/ai-lab/excalidraw-pro`** once local GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
