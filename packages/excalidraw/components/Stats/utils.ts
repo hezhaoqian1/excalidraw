@@ -31,6 +31,11 @@ import type {
 
 import type { RenderEnvironment, Scene } from "@excalidraw/element";
 
+import {
+  isElementEffectivelyLocked,
+  isElementOrBoundTextLocked,
+} from "../../actions/actionDeleteSelected";
+
 import type { AppState } from "../../types";
 
 export type StatsInputProperty =
@@ -45,11 +50,36 @@ export type StatsInputProperty =
 export const SMALLEST_DELTA = 0.01;
 export const STEP_SIZE = 10;
 
+export const isStatsElementLocked = (
+  element: ExcalidrawElement,
+  elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (!elementsMap) {
+    return element.locked;
+  }
+  if (isElementOrBoundTextLocked(element, elementsMap)) {
+    return true;
+  }
+  if (isFrameLikeElement(element)) {
+    for (const child of elementsMap.values()) {
+      if (
+        !child.isDeleted &&
+        child.frameId === element.id &&
+        isElementOrBoundTextLocked(child, elementsMap)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
 export const isPropertyEditable = (
   element: ExcalidrawElement,
   property: keyof ExcalidrawElement,
+  elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
 ) => {
-  if (element.locked) {
+  if (isStatsElementLocked(element, elementsMap)) {
     return false;
   }
   if (property === "angle" && isFrameLikeElement(element)) {
@@ -154,7 +184,7 @@ export const moveElementsWithBindings = (
   for (const target of targets) {
     const orig = target.originalElement;
     const latestElement = elementsMap.get(orig.id);
-    if (!latestElement || latestElement.locked) {
+    if (!latestElement || isStatsElementLocked(latestElement, elementsMap)) {
       continue;
     }
     const cx = orig.x + orig.width / 2;
@@ -201,7 +231,12 @@ export const moveElementsWithBindings = (
         getFrameChildren(originalElementsMap, item.originalElement.id),
       );
       for (const child of originalChildren) {
-        if (!deltaById.has(child.id) && elementsMap.has(child.id)) {
+        const latestChild = elementsMap.get(child.id);
+        if (
+          !deltaById.has(child.id) &&
+          latestChild &&
+          !isElementOrBoundTextLocked(latestChild, elementsMap)
+        ) {
           deltaById.set(child.id, { dx: item.changeInX, dy: item.changeInY });
         }
       }
@@ -254,16 +289,16 @@ export const moveElementsWithBindings = (
     }
     const frameArrowIds = new Set<ExcalidrawElement["id"]>();
     for (const arrowId of getFrameArrowIdsToReattach(coMovedWithFrame)) {
+      const latestArrow = elementsMap.get(arrowId);
       if (
-        originalElementsMap.get(arrowId)?.frameId === item.originalElement.id
+        originalElementsMap.get(arrowId)?.frameId === item.originalElement.id &&
+        latestArrow &&
+        !isElementOrBoundTextLocked(latestArrow, elementsMap)
       ) {
         frameArrowIds.add(arrowId);
         if (!allFrameArrowIds.has(arrowId)) {
           allFrameArrowIds.add(arrowId);
-          const latestArrow = elementsMap.get(arrowId);
-          if (latestArrow) {
-            allFrameArrowLatestElements.push(latestArrow);
-          }
+          allFrameArrowLatestElements.push(latestArrow);
         }
       }
     }
@@ -375,7 +410,10 @@ export const moveElementsWithBindings = (
     );
     if (boundTextElement && !rootMovedIds.has(boundTextElement.id)) {
       const latestBoundTextElement = elementsMap.get(boundTextElement.id);
-      if (latestBoundTextElement) {
+      if (
+        latestBoundTextElement &&
+        !isElementEffectivelyLocked(latestBoundTextElement, elementsMap)
+      ) {
         scene.mutateElement(
           latestBoundTextElement,
           {
@@ -396,6 +434,7 @@ export const moveElementsWithBindings = (
         // moved with their frame once the rest has (below)
         if (
           !latestChildElement ||
+          isElementOrBoundTextLocked(latestChildElement, elementsMap) ||
           allFrameArrowIds.has(child.id) ||
           rootMovedIds.has(child.id)
         ) {
@@ -433,7 +472,10 @@ export const moveElementsWithBindings = (
           !rootMovedIds.has(childBoundText.id)
         ) {
           const latestChildBoundText = elementsMap.get(childBoundText.id);
-          if (latestChildBoundText) {
+          if (
+            latestChildBoundText &&
+            !isElementEffectivelyLocked(latestChildBoundText, elementsMap)
+          ) {
             scene.mutateElement(
               latestChildBoundText,
               {

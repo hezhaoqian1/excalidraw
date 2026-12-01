@@ -40,7 +40,10 @@ const handleDegreeChange: DragInputCallbackType<AngleProps["property"]> = ({
   const origElement = originalElements[0];
   if (origElement && !isElbowArrow(origElement)) {
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement || !isPropertyEditable(latestElement, "angle")) {
+    if (
+      !latestElement ||
+      !isPropertyEditable(latestElement, "angle", elementsMap)
+    ) {
       return;
     }
 
@@ -96,7 +99,11 @@ const Angle = ({ element, scene, appState, property }: AngleProps) => {
       value={Math.round((radiansToDegrees(element.angle) % 360) * 100) / 100}
       elements={[element]}
       dragInputCallback={handleDegreeChange}
-      editable={isPropertyEditable(element, "angle")}
+      editable={isPropertyEditable(
+        element,
+        "angle",
+        scene.getNonDeletedElementsMap(),
+      )}
       scene={scene}
       appState={appState}
       property={property}

@@ -15,6 +15,7 @@ import type {
 
 import type { Scene } from "@excalidraw/element";
 
+import { isElementOrBoundTextLocked } from "../../actions/actionDeleteSelected";
 import { fontSizeIcon } from "../icons";
 
 import StatsDragInput from "./DragInput";
@@ -52,14 +53,14 @@ const handleFontSizeChange: DragInputCallbackType<
     if (
       !latestElement ||
       !isTextElement(latestElement) ||
-      latestElement.locked
+      isElementOrBoundTextLocked(latestElement, elementsMap)
     ) {
       return;
     }
     const container = latestElement.containerId
       ? elementsMap.get(latestElement.containerId) ?? null
       : null;
-    if (container?.locked) {
+    if (container && isElementOrBoundTextLocked(container, elementsMap)) {
       return;
     }
 
@@ -106,10 +107,11 @@ const handleFontSizeChange: DragInputCallbackType<
 };
 
 const FontSize = ({ element, scene, appState, property }: FontSizeProps) => {
+  const elementsMap = scene.getNonDeletedElementsMap();
   const _element = isTextElement(element)
     ? element
     : hasBoundTextElement(element)
-    ? getBoundTextElement(element, scene.getNonDeletedElementsMap())
+    ? getBoundTextElement(element, elementsMap)
     : null;
 
   if (!_element) {
@@ -119,14 +121,13 @@ const FontSize = ({ element, scene, appState, property }: FontSizeProps) => {
   return (
     <StatsDragInput
       label="F"
-      value={
-        Math.round(
-          getBaseFontSize(_element, scene.getNonDeletedElementsMap()) * 10,
-        ) / 10
-      }
+      value={Math.round(getBaseFontSize(_element, elementsMap) * 10) / 10}
       elements={[_element]}
       dragInputCallback={handleFontSizeChange}
-      editable={!element.locked && !_element.locked}
+      editable={
+        !isElementOrBoundTextLocked(element, elementsMap) &&
+        !isElementOrBoundTextLocked(_element, elementsMap)
+      }
       icon={fontSizeIcon}
       appState={appState}
       scene={scene}

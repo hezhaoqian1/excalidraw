@@ -73,7 +73,7 @@ export const handleDimensionChange: DragInputCallbackType<
   if (
     origElement &&
     latestElement &&
-    isPropertyEditable(latestElement, property)
+    isPropertyEditable(latestElement, property, elementsMap)
   ) {
     const keepAspectRatio =
       shouldKeepAspectRatio || _shouldKeepAspectRatio(origElement);
@@ -411,25 +411,23 @@ const handleDragFinished: DragFinishedCallbackType = ({
   const latestElement = origElement && elementsMap.get(origElement.id);
 
   // Handle frame membership update for resized frames
-  if (
-    latestElement &&
-    !latestElement.locked &&
-    isFrameLikeElement(latestElement)
-  ) {
-    const nextElementsInFrame = getElementsInResizingFrame(
-      app.scene.getElementsIncludingDeleted(),
-      latestElement,
-      originalAppState,
-      app.scene.getNonDeletedElementsMap(),
-    );
+  if (latestElement && isFrameLikeElement(latestElement)) {
+    if (isPropertyEditable(latestElement, "width", elementsMap)) {
+      const nextElementsInFrame = getElementsInResizingFrame(
+        app.scene.getElementsIncludingDeleted(),
+        latestElement,
+        originalAppState,
+        elementsMap,
+      );
 
-    const updatedElements = replaceAllElementsInFrame(
-      app.scene.getElementsIncludingDeleted(),
-      nextElementsInFrame,
-      latestElement,
-    );
+      const updatedElements = replaceAllElementsInFrame(
+        app.scene.getElementsIncludingDeleted(),
+        nextElementsInFrame,
+        latestElement,
+      );
 
-    app.scene.replaceAllElements(updatedElements);
+      app.scene.replaceAllElements(updatedElements);
+    }
 
     setAppState({
       elementsToHighlight: null,
@@ -486,7 +484,11 @@ const DimensionDragInput = ({
       elements={[element]}
       dragInputCallback={handleDimensionChange}
       value={value}
-      editable={isPropertyEditable(element, property)}
+      editable={isPropertyEditable(
+        element,
+        property,
+        scene.getNonDeletedElementsMap(),
+      )}
       scene={scene}
       appState={appState}
       property={property}

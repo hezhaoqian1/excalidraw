@@ -19,6 +19,7 @@ import {
   getElementsInAtomicUnit,
   getStepSizedValue,
   isPropertyEditable,
+  isStatsElementLocked,
   moveElementsWithBindings,
   STEP_SIZE,
 } from "./utils";
@@ -60,7 +61,7 @@ const collectGroupTargets = (
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement || latestElement.locked) {
+    if (!latestElement || isStatsElementLocked(latestElement, elementsMap)) {
       continue;
     }
 
@@ -107,7 +108,9 @@ const handlePositionChange: DragInputCallbackType<
 
       if (elementsInUnit.length > 1) {
         if (
-          elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+          elementsInUnit.some(
+            (el) => !isPropertyEditable(el.latest, property, elementsMap),
+          )
         ) {
           continue;
         }
@@ -130,7 +133,7 @@ const handlePositionChange: DragInputCallbackType<
         if (
           origElement &&
           latestElement &&
-          isPropertyEditable(latestElement, property)
+          isPropertyEditable(latestElement, property, elementsMap)
         ) {
           const [topLeftX, topLeftY] = getElementTopLeft(origElement);
           const newTopLeftX = property === "x" ? nextValue : topLeftX;
@@ -172,7 +175,9 @@ const handlePositionChange: DragInputCallbackType<
     );
     if (
       elementsInUnit.length === 0 ||
-      elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+      elementsInUnit.some(
+        (el) => !isPropertyEditable(el.latest, property, elementsMap),
+      )
     ) {
       continue;
     }
@@ -245,19 +250,19 @@ const MultiPosition = ({
   );
 
   const value = new Set(positions).size === 1 ? positions[0] : "Mixed";
-  const editable = useMemo(
-    () =>
-      atomicUnits.some((atomicUnit) => {
-        const elementsInUnit = Object.keys(atomicUnit)
-          .map((id) => elementsMap.get(id))
-          .filter((el) => el !== undefined) as ExcalidrawElement[];
-        return (
-          elementsInUnit.length > 0 &&
-          elementsInUnit.every((el) => isPropertyEditable(el, property))
-        );
-      }),
-    [atomicUnits, elementsMap, property],
-  );
+  // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
+  // in place without replacing the Map reference (e.g. toggling a frame's lock).
+  const editable = atomicUnits.some((atomicUnit) => {
+    const elementsInUnit = Object.keys(atomicUnit)
+      .map((id) => elementsMap.get(id))
+      .filter((el) => el !== undefined) as ExcalidrawElement[];
+    return (
+      elementsInUnit.length > 0 &&
+      elementsInUnit.every((el) =>
+        isPropertyEditable(el, property, elementsMap),
+      )
+    );
+  });
 
   return (
     <StatsDragInput

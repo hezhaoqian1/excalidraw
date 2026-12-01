@@ -19,6 +19,7 @@ import type {
 
 import type { Scene } from "@excalidraw/element";
 
+import { isElementOrBoundTextLocked } from "../../actions/actionDeleteSelected";
 import { fontSizeIcon } from "../icons";
 
 import StatsDragInput from "./DragInput";
@@ -45,14 +46,21 @@ const getApplicableTextElements = (
 ) => {
   const seenIds = new Set<ExcalidrawElement["id"]>();
   return elements.reduce((acc: ExcalidrawTextElement[], el) => {
-    if (!el || el.locked || isSelectedViaGroup(appState, el)) {
+    if (
+      !el ||
+      isElementOrBoundTextLocked(el, elementsMap) ||
+      isSelectedViaGroup(appState, el)
+    ) {
       return acc;
     }
     if (isTextElement(el)) {
       const container = el.containerId
         ? elementsMap.get(el.containerId)
         : undefined;
-      if (!container?.locked && !seenIds.has(el.id)) {
+      if (
+        (!container || !isElementOrBoundTextLocked(container, elementsMap)) &&
+        !seenIds.has(el.id)
+      ) {
         seenIds.add(el.id);
         acc.push(el);
       }
@@ -62,7 +70,7 @@ const getApplicableTextElements = (
       const boundTextElement = getBoundTextElement(el, elementsMap);
       if (
         boundTextElement &&
-        !boundTextElement.locked &&
+        !isElementOrBoundTextLocked(boundTextElement, elementsMap) &&
         !seenIds.has(boundTextElement.id)
       ) {
         seenIds.add(boundTextElement.id);
@@ -95,13 +103,17 @@ const handleFontSizeChange: DragInputCallbackType<
 
   for (const original of originalElements) {
     const latest = elementsMap.get(original.id);
-    if (!latest || !isTextElement(latest) || latest.locked) {
+    if (
+      !latest ||
+      !isTextElement(latest) ||
+      isElementOrBoundTextLocked(latest, elementsMap)
+    ) {
       continue;
     }
     const container = latest.containerId
       ? elementsMap.get(latest.containerId) ?? null
       : null;
-    if (container?.locked) {
+    if (container && isElementOrBoundTextLocked(container, elementsMap)) {
       continue;
     }
     editablePairs.push({ original, latest, container });

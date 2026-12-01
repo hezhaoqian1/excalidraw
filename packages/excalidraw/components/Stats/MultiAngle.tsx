@@ -40,6 +40,7 @@ const handleDegreeChange: DragInputCallbackType<
 > = ({
   accumulatedChange,
   originalElements,
+  originalElementsMap,
   originalAppState,
   shouldChangeByStepSize,
   nextValue,
@@ -57,7 +58,7 @@ const handleDegreeChange: DragInputCallbackType<
     if (
       isSelectedViaGroup(originalAppState, original) ||
       isElbowArrow(original) ||
-      !isPropertyEditable(original, property)
+      !isPropertyEditable(original, property, originalElementsMap)
     ) {
       continue;
     }
@@ -66,7 +67,7 @@ const handleDegreeChange: DragInputCallbackType<
       latest &&
       !isSelectedViaGroup(originalAppState, latest) &&
       !isElbowArrow(latest) &&
-      isPropertyEditable(latest, property)
+      isPropertyEditable(latest, property, elementsMap)
     ) {
       editablePairs.push({ original, latest });
     }
@@ -146,11 +147,12 @@ const MultiAngle = ({
   appState,
   property,
 }: MultiAngleProps) => {
+  const elementsMap = scene.getNonDeletedElementsMap();
   const editableLatestIndividualElements = elements.filter(
     (el) =>
       !isSelectedViaGroup(appState, el) &&
       !isElbowArrow(el) &&
-      isPropertyEditable(el, "angle"),
+      isPropertyEditable(el, "angle", elementsMap),
   );
   const angles = editableLatestIndividualElements.map(
     (el) => Math.round((radiansToDegrees(el.angle) % 360) * 100) / 100,
@@ -158,7 +160,7 @@ const MultiAngle = ({
   const value = new Set(angles).size === 1 ? angles[0] : "Mixed";
 
   const editable = editableLatestIndividualElements.some((el) =>
-    isPropertyEditable(el, "angle"),
+    isPropertyEditable(el, "angle", elementsMap),
   );
 
   return (

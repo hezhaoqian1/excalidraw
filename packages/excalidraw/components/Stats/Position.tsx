@@ -61,7 +61,10 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
     return;
   }
   const latestElement = elementsMap.get(origElement.id);
-  if (!latestElement || !isPropertyEditable(latestElement, property)) {
+  if (
+    !latestElement ||
+    !isPropertyEditable(latestElement, property, elementsMap)
+  ) {
     return;
   }
   const [cx, cy] = [
@@ -244,7 +247,13 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   );
 };
 
-const Position = ({ property, element, scene, appState }: PositionProps) => {
+const Position = ({
+  property,
+  element,
+  elementsMap,
+  scene,
+  appState,
+}: PositionProps) => {
   const [topLeftX, topLeftY] = pointRotateRads(
     pointFrom(element.x, element.y),
     pointFrom(element.x + element.width / 2, element.y + element.height / 2),
@@ -276,7 +285,7 @@ const Position = ({ property, element, scene, appState }: PositionProps) => {
       dragInputCallback={handlePositionChange}
       scene={scene}
       value={value}
-      editable={isPropertyEditable(element, property)}
+      editable={isPropertyEditable(element, property, elementsMap)}
       property={property}
       appState={appState}
     />

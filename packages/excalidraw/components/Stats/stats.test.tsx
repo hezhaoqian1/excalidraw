@@ -49,7 +49,7 @@ import {
 import { useApp, useExcalidrawAppState } from "../App";
 
 import { handleDimensionChange } from "./Dimension";
-import { getStepSizedValue } from "./utils";
+import { getStepSizedValue, moveElement } from "./utils";
 
 import { StatsInner } from "./index";
 
@@ -3639,5 +3639,1106 @@ describe("Stats panel viewModeEnabled & unmount-commit hardening (#103a)", () =>
       );
     });
     expect(h.state.gridStep).toBe(10);
+  });
+});
+
+describe("Stats panel effective-lock hardening (#103b)", () => {
+  beforeAll(() => {
+    mockBoundingClientRect();
+  });
+
+  afterAll(() => {
+    restoreOriginalGetBoundingClientRect();
+  });
+
+  beforeEach(async () => {
+    localStorage.clear();
+    renderStaticScene.mockClear();
+    reseed(7);
+    setDateTimeForTests("201933152653");
+
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+    API.setElements([]);
+    API.setAppState({
+      stats: { ...h.state.stats, open: true },
+    });
+  });
+
+  it("hides X/Y/W/H/A/F for unlocked elements inside a locked frame (incl. bound text & cropped image) and blocks mid-scrub frame lock", () => {
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "el103b-locked-frame",
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 300,
+      locked: true,
+    });
+    const childBoundText = API.createElement({
+      type: "text",
+      id: "el103b-child-bound-text",
+      x: 30,
+      y: 30,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "inside",
+      containerId: "el103b-child-rect",
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    const childRect = API.createElement({
+      type: "rectangle",
+      id: "el103b-child-rect",
+      x: 20,
+      y: 20,
+      width: 100,
+      height: 80,
+      frameId: lockedFrame.id,
+      boundElements: [{ id: childBoundText.id, type: "text" }],
+      locked: false,
+    });
+    const childText = API.createElement({
+      type: "text",
+      id: "el103b-child-text",
+      x: 150,
+      y: 30,
+      width: 80,
+      height: 25,
+      fontSize: 20,
+      text: "standalone",
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    const childCroppedImg: NonDeleted<ExcalidrawImageElement> = {
+      ...API.createElement({
+        type: "image",
+        id: "el103b-child-crop-img",
+        x: 20,
+        y: 130,
+        width: 100,
+        height: 80,
+        fileId: "el103b-file" as FileId,
+        status: "saved",
+        frameId: lockedFrame.id,
+        locked: false,
+      }),
+      crop: {
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 80,
+        naturalWidth: 200,
+        naturalHeight: 160,
+      },
+    };
+
+    API.setElements([
+      lockedFrame,
+      childRect,
+      childBoundText,
+      childText,
+      childCroppedImg,
+    ]);
+
+    // 1. Unlocked labeled rectangle inside locked frame
+    API.setSelectedElements([childRect]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // 2. Unlocked standalone text inside locked frame
+    API.setSelectedElements([childText]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // 3. Unlocked cropped image inside locked frame (crop mode active)
+    API.setSelectedElements([childCroppedImg]);
+    API.setAppState({ croppingElementId: childCroppedImg.id });
+    for (const label of ["X", "Y", "W", "H", "A"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+    API.setAppState({ croppingElementId: null });
+
+    // 4. Mid-scrub frame lock via in-place scene.mutateElement blocks further
+    //    mutations AND immediately hides X/Y/W/H/A/F
+    const lateFrame = API.createElement({
+      type: "frame",
+      id: "el103b-late-frame",
+      x: 500,
+      y: 0,
+      width: 300,
+      height: 200,
+      locked: false,
+    });
+    const lateBoundText = API.createElement({
+      type: "text",
+      id: "el103b-late-bound-text",
+      x: 530,
+      y: 40,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "late",
+      containerId: "el103b-late-child",
+      frameId: lateFrame.id,
+      locked: false,
+    });
+    const lateChild = API.createElement({
+      type: "rectangle",
+      id: "el103b-late-child",
+      x: 520,
+      y: 20,
+      width: 100,
+      height: 80,
+      frameId: lateFrame.id,
+      boundElements: [{ id: lateBoundText.id, type: "text" }],
+      locked: false,
+    });
+    API.setElements([lateFrame, lateChild, lateBoundText]);
+    API.setSelectedElements([lateChild]);
+
+    const ownerWindow = h.app.ownerWindow;
+    const wLabel = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(wLabel).not.toBeNull();
+
+    const childVersionBefore = h.scene.getNonDeletedElement(
+      lateChild.id,
+    )!.version;
+    const textVersionBefore = h.scene.getNonDeletedElement(
+      lateBoundText.id,
+    )!.version;
+
+    act(() => {
+      fireEvent.pointerDown(wLabel, { button: 0, clientX: 100, clientY: 100 });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+        }),
+      );
+      // Lock the parent frame mid-scrub before any delta is applied
+      const liveLateFrame = h.scene.getNonDeletedElement(lateFrame.id)!;
+      h.scene.mutateElement(liveLateFrame, { locked: true });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 180,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 180,
+          clientY: 100,
+        }),
+      );
+    });
+
+    const liveLateChild = h.scene.getNonDeletedElement(lateChild.id)!;
+    const liveLateText = h.scene.getNonDeletedElement(lateBoundText.id)!;
+    expect(liveLateChild.width).toBe(100);
+    expect(liveLateChild.version).toBe(childVersionBefore);
+    expect(liveLateText.version).toBe(textVersionBefore);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+  });
+
+  it("blocks Stats X/Y/W/H/A/F for unlocked container with locked bound text and unlocked bound text in locked container or locked-frame container", () => {
+    const lockedBoundText = API.createElement({
+      type: "text",
+      id: "el103b-locked-bt",
+      x: 30,
+      y: 30,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "locked-label",
+      containerId: "el103b-unlocked-cont",
+      locked: true,
+    });
+    const unlockedContainer = API.createElement({
+      type: "rectangle",
+      id: "el103b-unlocked-cont",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 80,
+      boundElements: [{ id: lockedBoundText.id, type: "text" }],
+      locked: false,
+    });
+
+    const unlockedBoundTextInLocked = API.createElement({
+      type: "text",
+      id: "el103b-unlocked-bt-in-locked",
+      x: 230,
+      y: 30,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "in-locked-cont",
+      containerId: "el103b-locked-cont",
+      locked: false,
+    });
+    const lockedContainer = API.createElement({
+      type: "rectangle",
+      id: "el103b-locked-cont",
+      x: 220,
+      y: 20,
+      width: 120,
+      height: 80,
+      boundElements: [{ id: unlockedBoundTextInLocked.id, type: "text" }],
+      locked: true,
+    });
+
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "el103b-bt-locked-frame",
+      x: 400,
+      y: 0,
+      width: 240,
+      height: 200,
+      locked: true,
+    });
+    // Bound text has frameId: null, but its container lives in lockedFrame
+    const unlockedBtInLockedFrameCont = API.createElement({
+      type: "text",
+      id: "el103b-bt-in-lf-cont",
+      x: 430,
+      y: 40,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "in-lf-cont",
+      containerId: "el103b-cont-in-lf",
+      frameId: null,
+      locked: false,
+    });
+    const containerInLockedFrame = API.createElement({
+      type: "rectangle",
+      id: "el103b-cont-in-lf",
+      x: 420,
+      y: 20,
+      width: 120,
+      height: 80,
+      frameId: lockedFrame.id,
+      boundElements: [{ id: unlockedBtInLockedFrameCont.id, type: "text" }],
+      locked: false,
+    });
+
+    API.setElements([
+      unlockedContainer,
+      lockedBoundText,
+      lockedContainer,
+      unlockedBoundTextInLocked,
+      lockedFrame,
+      containerInLockedFrame,
+      unlockedBtInLockedFrameCont,
+    ]);
+
+    // 1. Unlocked container with locked bound text
+    API.setSelectedElements([unlockedContainer]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // Direct helper invocation (moveElement / handleDimensionChange) must also no-op
+    const contBefore = h.scene.getNonDeletedElement(unlockedContainer.id)!;
+    const btBefore = h.scene.getNonDeletedElement(lockedBoundText.id)!;
+    const contVersionBefore = contBefore.version;
+    const btVersionBefore = btBefore.version;
+
+    act(() => {
+      moveElement(
+        300,
+        300,
+        contBefore,
+        h.scene,
+        h.state,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      handleDimensionChange({
+        accumulatedChange: 0,
+        instantChange: 0,
+        originalElements: [contBefore],
+        originalElementsMap: h.scene.getNonDeletedElementsMap(),
+        shouldKeepAspectRatio: false,
+        shouldChangeByStepSize: false,
+        scene: h.scene,
+        nextValue: 260,
+        property: "width",
+        originalAppState: h.state,
+        setInputValue: () => {},
+        app: h.app,
+        setAppState: h.app.setAppState,
+      });
+    });
+    expect(h.scene.getNonDeletedElement(unlockedContainer.id)!.x).toBe(20);
+    expect(h.scene.getNonDeletedElement(unlockedContainer.id)!.width).toBe(120);
+    expect(h.scene.getNonDeletedElement(unlockedContainer.id)!.version).toBe(
+      contVersionBefore,
+    );
+    expect(h.scene.getNonDeletedElement(lockedBoundText.id)!.x).toBe(30);
+    expect(h.scene.getNonDeletedElement(lockedBoundText.id)!.version).toBe(
+      btVersionBefore,
+    );
+
+    // 2. Unlocked bound text inside locked container
+    API.setSelectedElements([unlockedBoundTextInLocked]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // 3. Unlocked bound text (frameId: null) inside unlocked container inside locked frame
+    API.setSelectedElements([unlockedBtInLockedFrameCont]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+  });
+
+  it("blocks Stats X/Y/W/H for unlocked frames with locked children and stops mid-scrub handleDragFinished from detaching lockedChild.frameId", () => {
+    const ufWithLockedChild = API.createElement({
+      type: "frame",
+      id: "el103b-uf-locked-child",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 200,
+      locked: false,
+    });
+    const lockedChild = API.createElement({
+      type: "rectangle",
+      id: "el103b-locked-child",
+      x: 20,
+      y: 20,
+      width: 80,
+      height: 60,
+      frameId: ufWithLockedChild.id,
+      locked: true,
+    });
+
+    const ufWithLockedLabelChild = API.createElement({
+      type: "frame",
+      id: "el103b-uf-locked-bt-child",
+      x: 300,
+      y: 0,
+      width: 240,
+      height: 200,
+      locked: false,
+    });
+    const lockedLabelInChild = API.createElement({
+      type: "text",
+      id: "el103b-locked-label-in-child",
+      x: 330,
+      y: 30,
+      width: 50,
+      height: 20,
+      fontSize: 20,
+      text: "lock",
+      containerId: "el103b-child-with-locked-label",
+      frameId: ufWithLockedLabelChild.id,
+      locked: true,
+    });
+    const childWithLockedLabel = API.createElement({
+      type: "rectangle",
+      id: "el103b-child-with-locked-label",
+      x: 320,
+      y: 20,
+      width: 100,
+      height: 60,
+      frameId: ufWithLockedLabelChild.id,
+      boundElements: [{ id: lockedLabelInChild.id, type: "text" }],
+      locked: false,
+    });
+
+    API.setElements([
+      ufWithLockedChild,
+      lockedChild,
+      ufWithLockedLabelChild,
+      childWithLockedLabel,
+      lockedLabelInChild,
+    ]);
+
+    // 1. Unlocked frame containing directly locked child
+    API.setSelectedElements([ufWithLockedChild]);
+    for (const label of ["X", "Y", "W", "H", "A"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // Direct moveElement / handleDimensionChange must not move or detach lockedChild
+    const ufBefore = h.scene.getNonDeletedElement(ufWithLockedChild.id)!;
+    const lcBefore = h.scene.getNonDeletedElement(lockedChild.id)!;
+    const ufVer = ufBefore.version;
+    const lcVer = lcBefore.version;
+    act(() => {
+      moveElement(
+        100,
+        100,
+        ufBefore,
+        h.scene,
+        h.state,
+        h.scene.getNonDeletedElementsMap(),
+      );
+      handleDimensionChange({
+        accumulatedChange: 0,
+        instantChange: 0,
+        originalElements: [ufBefore],
+        originalElementsMap: h.scene.getNonDeletedElementsMap(),
+        shouldKeepAspectRatio: false,
+        shouldChangeByStepSize: false,
+        scene: h.scene,
+        nextValue: 40,
+        property: "width",
+        originalAppState: h.state,
+        setInputValue: () => {},
+        app: h.app,
+        setAppState: h.app.setAppState,
+      });
+    });
+    expect(h.scene.getNonDeletedElement(ufWithLockedChild.id)!.x).toBe(0);
+    expect(h.scene.getNonDeletedElement(ufWithLockedChild.id)!.width).toBe(240);
+    expect(h.scene.getNonDeletedElement(ufWithLockedChild.id)!.version).toBe(
+      ufVer,
+    );
+    expect(h.scene.getNonDeletedElement(lockedChild.id)!.x).toBe(20);
+    expect(h.scene.getNonDeletedElement(lockedChild.id)!.frameId).toBe(
+      ufWithLockedChild.id,
+    );
+    expect(h.scene.getNonDeletedElement(lockedChild.id)!.version).toBe(lcVer);
+
+    // 2. Unlocked frame containing unlocked child whose bound text is locked
+    API.setSelectedElements([ufWithLockedLabelChild]);
+    for (const label of ["X", "Y", "W", "H", "A"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // 3. Mid-scrub child lock on single unlocked frame: handleDragFinished MUST NOT
+    //    run replaceAllElementsInFrame (preserving child.frameId) and MUST clear elementsToHighlight
+    const ufMid = API.createElement({
+      type: "frame",
+      id: "el103b-uf-mid",
+      x: 0,
+      y: 0,
+      width: 220,
+      height: 200,
+      locked: false,
+    });
+    const childMid = API.createElement({
+      type: "rectangle",
+      id: "el103b-child-mid",
+      x: 130,
+      y: 20,
+      width: 60,
+      height: 60,
+      frameId: ufMid.id,
+      locked: false,
+    });
+    API.setElements([ufMid, childMid]);
+    API.setSelectedElements([ufMid]);
+
+    const ownerWindow = h.app.ownerWindow;
+    const wLabelSingle = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(wLabelSingle).not.toBeNull();
+
+    act(() => {
+      fireEvent.pointerDown(wLabelSingle, {
+        button: 0,
+        clientX: 200,
+        clientY: 100,
+      });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 200,
+          clientY: 100,
+        }),
+      );
+      // Shrink frame width from 220 -> 100 so childMid (x: 130..190) falls completely outside
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 80,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.scene.getNonDeletedElement(ufMid.id)!.width).toBe(100);
+
+    // Lock childMid mid-scrub before pointerup!
+    act(() => {
+      const liveChildMid = h.scene.getNonDeletedElement(childMid.id)!;
+      h.scene.mutateElement(liveChildMid, { locked: true });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 60,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 60,
+          clientY: 100,
+        }),
+      );
+    });
+    // Width did not shrink past 100, childMid stayed attached to ufMid, and highlight cleared
+    expect(h.scene.getNonDeletedElement(ufMid.id)!.width).toBe(100);
+    expect(h.scene.getNonDeletedElement(childMid.id)!.frameId).toBe(ufMid.id);
+    expect(h.state.elementsToHighlight).toBeNull();
+
+    // 4. Same mid-scrub child lock in MultiDimension ([ufMid2, freeRect])
+    const ufMid2 = API.createElement({
+      type: "frame",
+      id: "el103b-uf-mid2",
+      x: 0,
+      y: 300,
+      width: 220,
+      height: 200,
+      locked: false,
+    });
+    const childMid2 = API.createElement({
+      type: "rectangle",
+      id: "el103b-child-mid2",
+      x: 130,
+      y: 320,
+      width: 60,
+      height: 60,
+      frameId: ufMid2.id,
+      locked: false,
+    });
+    const companionRect = API.createElement({
+      type: "rectangle",
+      id: "el103b-companion-rect",
+      x: 350,
+      y: 300,
+      width: 100,
+      height: 80,
+      locked: false,
+    });
+    API.setElements([ufMid2, childMid2, companionRect]);
+    API.setSelectedElements([ufMid2, companionRect]);
+
+    const wLabelMulti = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(wLabelMulti).not.toBeNull();
+
+    act(() => {
+      fireEvent.pointerDown(wLabelMulti, {
+        button: 0,
+        clientX: 200,
+        clientY: 100,
+      });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 200,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 80,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.scene.getNonDeletedElement(ufMid2.id)!.width).toBe(100);
+
+    act(() => {
+      const liveChildMid2 = h.scene.getNonDeletedElement(childMid2.id)!;
+      h.scene.mutateElement(liveChildMid2, { locked: true });
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointermove", {
+          bubbles: true,
+          clientX: 70,
+          clientY: 100,
+        }),
+      );
+      ownerWindow.dispatchEvent(
+        new ownerWindow.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 70,
+          clientY: 100,
+        }),
+      );
+    });
+    expect(h.scene.getNonDeletedElement(ufMid2.id)!.width).toBe(100);
+    expect(h.scene.getNonDeletedElement(childMid2.id)!.frameId).toBe(ufMid2.id);
+    expect(h.state.elementsToHighlight).toBeNull();
+  });
+
+  it("enforces effective-lock parity across multi-selection, mixed groups, in-place lock refresh, and MultiFontSize", () => {
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "el103b-m-lf",
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 300,
+      locked: true,
+    });
+    const lfChildA = API.createElement({
+      type: "rectangle",
+      id: "el103b-m-lfa",
+      x: 20,
+      y: 20,
+      width: 80,
+      height: 60,
+      frameId: lockedFrame.id,
+      boundElements: [{ id: "el103b-m-lfa-text", type: "text" }],
+      locked: false,
+    });
+    const lfChildAText = API.createElement({
+      type: "text",
+      id: "el103b-m-lfa-text",
+      x: 30,
+      y: 35,
+      width: 50,
+      height: 20,
+      fontSize: 36,
+      text: "in-lf",
+      containerId: lfChildA.id,
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    const lfChildB = API.createElement({
+      type: "rectangle",
+      id: "el103b-m-lfb",
+      x: 140,
+      y: 20,
+      width: 80,
+      height: 60,
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+
+    const lockedLabel = API.createElement({
+      type: "text",
+      id: "el103b-m-locked-label",
+      x: 510,
+      y: 35,
+      width: 60,
+      height: 20,
+      fontSize: 44,
+      text: "locked-bt",
+      containerId: "el103b-m-cont-locked-bt",
+      locked: true,
+    });
+    const contWithLockedLabel = API.createElement({
+      type: "rectangle",
+      id: "el103b-m-cont-locked-bt",
+      x: 500,
+      y: 20,
+      width: 100,
+      height: 70,
+      boundElements: [{ id: lockedLabel.id, type: "text" }],
+      locked: false,
+    });
+
+    const ufWithLockedChild = API.createElement({
+      type: "frame",
+      id: "el103b-m-uf",
+      x: 700,
+      y: 0,
+      width: 200,
+      height: 150,
+      locked: false,
+    });
+    const ufLockedChild = API.createElement({
+      type: "rectangle",
+      id: "el103b-m-uf-lc",
+      x: 720,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: ufWithLockedChild.id,
+      locked: true,
+    });
+
+    const freeRect = API.createElement({
+      type: "rectangle",
+      id: "el103b-m-free-rect",
+      x: 100,
+      y: 400,
+      width: 100,
+      height: 80,
+      angle: 0 as Radians,
+      locked: false,
+    });
+    const freeText = API.createElement({
+      type: "text",
+      id: "el103b-m-free-text",
+      x: 260,
+      y: 400,
+      width: 90,
+      height: 25,
+      fontSize: 20,
+      text: "free",
+      locked: false,
+    });
+
+    API.setElements([
+      lockedFrame,
+      lfChildA,
+      lfChildAText,
+      lfChildB,
+      contWithLockedLabel,
+      lockedLabel,
+      ufWithLockedChild,
+      ufLockedChild,
+      freeRect,
+      freeText,
+    ]);
+
+    // 1. All effectively locked multi-selection -> X/Y/W/H/A/F all hidden
+    API.setSelectedElements([lfChildA, lfChildB]);
+    for (const label of ["X", "Y", "W", "H", "A", "F"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+
+    // 2. Mixed selection: unlocked standalone + effectively locked items ->
+    //    edits mutate ONLY freeRect, leaving all effectively locked items untouched
+    API.setSelectedElements([
+      freeRect,
+      lfChildA,
+      contWithLockedLabel,
+      ufWithLockedChild,
+    ]);
+    const lfChildAVer = h.scene.getNonDeletedElement(lfChildA.id)!.version;
+    const lfChildATextVer = h.scene.getNonDeletedElement(
+      lfChildAText.id,
+    )!.version;
+    const contVer = h.scene.getNonDeletedElement(
+      contWithLockedLabel.id,
+    )!.version;
+    const lockedLabelVer = h.scene.getNonDeletedElement(
+      lockedLabel.id,
+    )!.version;
+    const ufVer = h.scene.getNonDeletedElement(ufWithLockedChild.id)!.version;
+    const ufLcVer = h.scene.getNonDeletedElement(ufLockedChild.id)!.version;
+
+    UI.updateInput(
+      UI.queryStatsProperty("X")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "250",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("Y")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "460",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "160",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("H")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "120",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("A")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "45",
+    );
+
+    const mapAfterMixed = h.scene.getNonDeletedElementsMap();
+    expect(mapAfterMixed.get(freeRect.id)!.x).toBeCloseTo(250, 1);
+    expect(mapAfterMixed.get(freeRect.id)!.y).toBeCloseTo(460, 1);
+    expect(mapAfterMixed.get(freeRect.id)!.width).toBeCloseTo(160, 1);
+    expect(mapAfterMixed.get(freeRect.id)!.height).toBeCloseTo(120, 1);
+    expect(mapAfterMixed.get(freeRect.id)!.angle).toBeCloseTo(
+      degreesToRadians(45 as Degrees),
+      4,
+    );
+
+    expect(mapAfterMixed.get(lfChildA.id)!.x).toBe(20);
+    expect(mapAfterMixed.get(lfChildA.id)!.width).toBe(80);
+    expect(mapAfterMixed.get(lfChildA.id)!.angle).toBe(0);
+    expect(mapAfterMixed.get(lfChildA.id)!.version).toBe(lfChildAVer);
+    expect(mapAfterMixed.get(lfChildAText.id)!.version).toBe(lfChildATextVer);
+    expect(mapAfterMixed.get(contWithLockedLabel.id)!.x).toBe(500);
+    expect(mapAfterMixed.get(contWithLockedLabel.id)!.width).toBe(100);
+    expect(mapAfterMixed.get(contWithLockedLabel.id)!.version).toBe(contVer);
+    expect(mapAfterMixed.get(lockedLabel.id)!.version).toBe(lockedLabelVer);
+    expect(mapAfterMixed.get(ufWithLockedChild.id)!.x).toBe(700);
+    expect(mapAfterMixed.get(ufWithLockedChild.id)!.width).toBe(200);
+    expect(mapAfterMixed.get(ufWithLockedChild.id)!.version).toBe(ufVer);
+    expect(mapAfterMixed.get(ufLockedChild.id)!.frameId).toBe(
+      ufWithLockedChild.id,
+    );
+    expect(mapAfterMixed.get(ufLockedChild.id)!.version).toBe(ufLcVer);
+
+    // 3. Mixed MultiFontSize: [freeText (20), lfChildA (boundText 36), contWithLockedLabel (lockedLabel 44)]
+    API.setSelectedElements([freeText, lfChildA, contWithLockedLabel]);
+    const fInput = UI.queryStatsProperty("F")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(fInput).not.toBeNull();
+    // Only freeText is editable, so value is 20 (not "Mixed")
+    expect(fInput.value).toBe("20");
+    UI.updateInput(fInput, "30");
+
+    const mapAfterFont = h.scene.getNonDeletedElementsMap();
+    expect(
+      (mapAfterFont.get(freeText.id) as ExcalidrawTextElement).fontSize,
+    ).toBe(30);
+    expect(
+      (mapAfterFont.get(lfChildAText.id) as ExcalidrawTextElement).fontSize,
+    ).toBe(36);
+    expect(
+      (mapAfterFont.get(lockedLabel.id) as ExcalidrawTextElement).fontSize,
+    ).toBe(44);
+
+    // 4. Groups: unlocked group G1 + group G2 containing a child in lockedFrame ->
+    //    edits mutate ONLY G1, skipping all members of G2 (even G2's unlocked outside sibling)
+    const g1a = API.createElement({
+      type: "rectangle",
+      id: "el103b-g1a",
+      x: 0,
+      y: 600,
+      width: 60,
+      height: 60,
+      groupIds: ["el103b-g1"],
+      locked: false,
+    });
+    const g1b = API.createElement({
+      type: "rectangle",
+      id: "el103b-g1b",
+      x: 80,
+      y: 600,
+      width: 60,
+      height: 60,
+      groupIds: ["el103b-g1"],
+      locked: false,
+    });
+    const g2a = API.createElement({
+      type: "rectangle",
+      id: "el103b-g2a",
+      x: 500,
+      y: 600,
+      width: 60,
+      height: 60,
+      groupIds: ["el103b-g2"],
+      locked: false,
+    });
+    const g2bInLockedFrame = API.createElement({
+      type: "rectangle",
+      id: "el103b-g2b",
+      x: 20,
+      y: 120,
+      width: 60,
+      height: 60,
+      groupIds: ["el103b-g2"],
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    API.setElements([lockedFrame, g1a, g1b, g2a, g2bInLockedFrame]);
+    API.setSelectedElements([g1a, g1b, g2a, g2bInLockedFrame]);
+    API.setAppState({
+      selectedGroupIds: { "el103b-g1": true, "el103b-g2": true },
+    });
+
+    const g2aVer = h.scene.getNonDeletedElement(g2a.id)!.version;
+    const g2bVer = h.scene.getNonDeletedElement(g2bInLockedFrame.id)!.version;
+
+    UI.updateInput(
+      UI.queryStatsProperty("X")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "100",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "280",
+    );
+
+    const mapAfterGroups = h.scene.getNonDeletedElementsMap();
+    expect(mapAfterGroups.get(g1a.id)!.x).toBeCloseTo(100, 1);
+    expect(mapAfterGroups.get(g1a.id)!.width).toBeCloseTo(120, 1);
+    expect(mapAfterGroups.get(g1b.id)!.width).toBeCloseTo(120, 1);
+    expect(mapAfterGroups.get(g2a.id)!.x).toBe(500);
+    expect(mapAfterGroups.get(g2a.id)!.width).toBe(60);
+    expect(mapAfterGroups.get(g2a.id)!.version).toBe(g2aVer);
+    expect(mapAfterGroups.get(g2bInLockedFrame.id)!.x).toBe(20);
+    expect(mapAfterGroups.get(g2bInLockedFrame.id)!.width).toBe(60);
+    expect(mapAfterGroups.get(g2bInLockedFrame.id)!.version).toBe(g2bVer);
+
+    // 5. In-place scene.mutateElement lock refresh on multi-selection:
+    //    locking the parent frame of selected children must immediately hide MultiPosition/MultiDimension inputs
+    const dynFrame = API.createElement({
+      type: "frame",
+      id: "el103b-dyn-frame",
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 200,
+      locked: false,
+    });
+    const dynA = API.createElement({
+      type: "rectangle",
+      id: "el103b-dyn-a",
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: dynFrame.id,
+      locked: false,
+    });
+    const dynB = API.createElement({
+      type: "rectangle",
+      id: "el103b-dyn-b",
+      x: 120,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: dynFrame.id,
+      locked: false,
+    });
+    API.setElements([dynFrame, dynA, dynB]);
+    API.setSelectedElements([dynA, dynB]);
+    expect(UI.queryStatsProperty("X")).not.toBeNull();
+    expect(UI.queryStatsProperty("W")).not.toBeNull();
+
+    act(() => {
+      const liveDynFrame = h.scene.getNonDeletedElement(dynFrame.id)!;
+      h.scene.mutateElement(liveDynFrame, { locked: true });
+    });
+    for (const label of ["X", "Y", "W", "H", "A"]) {
+      expect(UI.queryStatsProperty(label)).toBeNull();
+    }
+  });
+
+  it("preserves full Edit Mode Stats editing for unlocked elements, unlocked frame children, unlocked frames with unlocked children, and unlocked labeled containers", () => {
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "el103b-pos-uf",
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 240,
+      locked: false,
+    });
+    const unlockedChildBt = API.createElement({
+      type: "text",
+      id: "el103b-pos-child-bt",
+      x: 30,
+      y: 40,
+      width: 60,
+      height: 20,
+      fontSize: 20,
+      text: "ok",
+      containerId: "el103b-pos-child",
+      frameId: unlockedFrame.id,
+      locked: false,
+    });
+    const unlockedChild = API.createElement({
+      type: "rectangle",
+      id: "el103b-pos-child",
+      x: 20,
+      y: 20,
+      width: 100,
+      height: 80,
+      angle: 0 as Radians,
+      frameId: unlockedFrame.id,
+      boundElements: [{ id: unlockedChildBt.id, type: "text" }],
+      locked: false,
+    });
+
+    API.setElements([unlockedFrame, unlockedChild, unlockedChildBt]);
+
+    // 1. Unlocked labeled child inside unlocked frame: X, Y, W, H, A, F all editable
+    API.setSelectedElements([unlockedChild]);
+    UI.updateInput(
+      UI.queryStatsProperty("X")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "40",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("Y")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "50",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "130",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("H")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "90",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("A")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "30",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("F")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "28",
+    );
+
+    const mapAfterChild = h.scene.getNonDeletedElementsMap();
+    const liveChild = mapAfterChild.get(unlockedChild.id)!;
+    const liveChildBt = mapAfterChild.get(
+      unlockedChildBt.id,
+    ) as ExcalidrawTextElement;
+    expect(liveChild.width).toBeCloseTo(130, 1);
+    expect(liveChild.height).toBeCloseTo(90, 1);
+    expect(liveChild.angle).toBeCloseTo(degreesToRadians(30 as Degrees), 4);
+    expect(liveChildBt.angle).toBeCloseTo(degreesToRadians(30 as Degrees), 4);
+    expect(liveChildBt.fontSize).toBe(28);
+
+    // 2. Unlocked frame with all-unlocked children: X, Y move frame+child; W, H resize frame
+    const childXBeforeFrameMove = liveChild.x;
+    API.setSelectedElements([unlockedFrame]);
+    UI.updateInput(
+      UI.queryStatsProperty("X")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "50",
+    );
+    UI.updateInput(
+      UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      "360",
+    );
+
+    const mapAfterFrame = h.scene.getNonDeletedElementsMap();
+    expect(mapAfterFrame.get(unlockedFrame.id)!.x).toBe(50);
+    expect(mapAfterFrame.get(unlockedFrame.id)!.width).toBe(360);
+    expect(mapAfterFrame.get(unlockedChild.id)!.x).toBeCloseTo(
+      childXBeforeFrameMove + 50,
+      0,
+    );
   });
 });

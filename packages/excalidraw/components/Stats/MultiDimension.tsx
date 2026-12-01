@@ -311,7 +311,9 @@ const handleDimensionChange: DragInputCallbackType<
 
       if (elementsInUnit.length > 1) {
         if (
-          elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+          elementsInUnit.some(
+            (el) => !isPropertyEditable(el.latest, property, elementsMap),
+          )
         ) {
           continue;
         }
@@ -350,7 +352,7 @@ const handleDimensionChange: DragInputCallbackType<
         if (
           latestElement &&
           origElement &&
-          isPropertyEditable(latestElement, property)
+          isPropertyEditable(latestElement, property, elementsMap)
         ) {
           let nextWidth =
             property === "width"
@@ -443,7 +445,9 @@ const handleDimensionChange: DragInputCallbackType<
 
     if (elementsInUnit.length > 1) {
       if (
-        elementsInUnit.some((el) => !isPropertyEditable(el.latest, property))
+        elementsInUnit.some(
+          (el) => !isPropertyEditable(el.latest, property, elementsMap),
+        )
       ) {
         continue;
       }
@@ -495,7 +499,7 @@ const handleDimensionChange: DragInputCallbackType<
       if (
         latestElement &&
         origElement &&
-        isPropertyEditable(latestElement, property)
+        isPropertyEditable(latestElement, property, elementsMap)
       ) {
         const origWidth = Number.isFinite(origElement.width)
           ? origElement.width
@@ -574,41 +578,39 @@ const handleDragFinished: DragFinishedCallbackType = ({
   if (!originalElements?.length) {
     return;
   }
-  const elementsMap = app.scene.getNonDeletedElementsMap();
-  let updatedAnyFrame = false;
+  let hadStandaloneFrame = false;
 
   // Handle frame membership update only for standalone unlocked frame units
   // (matching handleDimensionChange, which skips locked/grouped frames).
   for (const atomicUnit of getAtomicUnits(originalElements, originalAppState)) {
+    const elementsMap = app.scene.getNonDeletedElementsMap();
     const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
     if (elementsInUnit.length !== 1) {
       continue;
     }
     const latestElement = elementsInUnit[0]?.latest;
-    if (
-      latestElement &&
-      isFrameLikeElement(latestElement) &&
-      isPropertyEditable(latestElement, "width")
-    ) {
-      const nextElementsInFrame = getElementsInResizingFrame(
-        app.scene.getElementsIncludingDeleted(),
-        latestElement,
-        originalAppState,
-        app.scene.getNonDeletedElementsMap(),
-      );
+    if (latestElement && isFrameLikeElement(latestElement)) {
+      hadStandaloneFrame = true;
+      if (isPropertyEditable(latestElement, "width", elementsMap)) {
+        const nextElementsInFrame = getElementsInResizingFrame(
+          app.scene.getElementsIncludingDeleted(),
+          latestElement,
+          originalAppState,
+          elementsMap,
+        );
 
-      const updatedElements = replaceAllElementsInFrame(
-        app.scene.getElementsIncludingDeleted(),
-        nextElementsInFrame,
-        latestElement,
-      );
+        const updatedElements = replaceAllElementsInFrame(
+          app.scene.getElementsIncludingDeleted(),
+          nextElementsInFrame,
+          latestElement,
+        );
 
-      app.scene.replaceAllElements(updatedElements);
-      updatedAnyFrame = true;
+        app.scene.replaceAllElements(updatedElements);
+      }
     }
   }
 
-  if (updatedAnyFrame) {
+  if (hadStandaloneFrame) {
     setAppState({
       elementsToHighlight: null,
     });
@@ -660,17 +662,17 @@ const MultiDimension = ({
   const value =
     new Set(sizes).size === 1 ? Math.round(sizes[0] * 100) / 100 : "Mixed";
 
-  const editable = useMemo(
-    () =>
-      atomicUnits.some((atomicUnit) => {
-        const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
-        return (
-          elementsInUnit.length > 0 &&
-          elementsInUnit.every((el) => isPropertyEditable(el.latest, property))
-        );
-      }),
-    [atomicUnits, elementsMap, property],
-  );
+  // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
+  // in place without replacing the Map reference (e.g. toggling a frame's lock).
+  const editable = atomicUnits.some((atomicUnit) => {
+    const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
+    return (
+      elementsInUnit.length > 0 &&
+      elementsInUnit.every((el) =>
+        isPropertyEditable(el.latest, property, elementsMap),
+      )
+    );
+  });
 
   return (
     <DragInput
