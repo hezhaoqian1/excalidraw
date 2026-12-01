@@ -178,3 +178,13 @@ _(Note: Account hit a 2h0m `RESOURCE_EXHAUSTED (429)` window from `13:57` to `15
 1. **15-Minute Silent Heartbeat**: Replaced the 5-minute cron with a 15-minute cron (`*/15 * * * *`). When nothing is actionable, immediately end the turn with zero tool calls and zero recap text. Update `HOURLY_BRIEF.md` only on new commits, milestones, or new decisions.
 2. **Fresh Ephemeral Subagents**: Retired the 3 old persistent subagent sessions (full handoff state archived in `MEMORY.md`). Spawn fresh ephemeral subagents (`Model: "inherit"`) per independent task — `DeepCoder` for code edits and `DeepInvestigator` (read-only) for investigations and mandatory pre-commit diff reviews (`VERDICT: APPROVE` before every commit + `git push github ai-lab/excalidraw-pro`), parallelizing independent tasks freely while keeping Host RAM Governance (1 heavy `tsc`/Vitest/Chromium process at a time).
 3. **Immediate Focus**: Complete Commit `#22` (Chrome CPU Profile bottlenecks `#2` Snapping, `#3` React drag `setState`, `#4` selection scan + `Renderer`/`sizeHelpers`/`distribute`, bundling `cullingAndSnapping.edge.test.ts`) and verify live on `:16573`: **p95 ≤ 16 ms, max ≤ 33 ms, byte-exact `.excalidraw` export SHA-256 (`6c1d7f13...`)**.
+
+## 2026-12-01 18:51 — Execution Order Lock & Before/After Perf Baseline Discipline (Human Director)
+
+1. **Confirmed Execution Order**:
+   - Finish Wave 8 correctness queue first: `#91b-1` -> `#91b-2` -> `#92` (`export.ts` unclipped framed arrows/`frames.clip: false` bbox + PNG `embedScene` tombstone filter) -> `#93` (`redrawTextBoundingBox` post-growth bound-arrow sync).
+   - Then execute the two non-render Frame-drag performance small shots in order: **Perf-1** (`packages/element/src/bounds.ts` translation-invariant `localBounds` cache) -> **Perf-2** (`packages/excalidraw/snapping.ts` 1-pass dense-rank counting sort).
+2. **Mandatory Before/After Perf Baselines**:
+   - Before modifying any code for Perf-1 (`bounds.ts`) or Perf-2 (`snapping.ts`), lock clean before-baselines (micro-benchmark + live `:16573` 3-trial uninstrumented Frame drag + V8 CPU Profile + byte-exact `.excalidraw` SHA-256 `6c1d7f13...`), then re-measure after each shot on the exact same scenarios and record before/after deltas in `HOURLY_BRIEF.md`.
+3. **Unchanged Guardrails**: Zero render-pipeline modifications without explicit user sign-off; zero `.snap` diffs; local commits only until GitHub CLI auth is refreshed (`gh auth refresh -h github.com`).
+4. **Broadcast**: Synchronized to `canvas-core-agent` and `reviewer-agent`.
