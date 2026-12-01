@@ -72,6 +72,7 @@ import {
   actionTogglePolygon,
 } from "../actions/actionLinearEditor";
 import { actionLink } from "../actions/actionLink";
+import { createPasteEvent } from "../clipboard";
 import {
   actionChangeArrowType,
   actionChangeArrowhead,
@@ -4993,6 +4994,117 @@ describe("element locking", () => {
         h.app.actionManager.executeAction(actionLink, "api");
       });
       expect(h.state.showHyperlinkPopup).toBe("editor");
+    });
+  });
+
+  describe("clipboard paste-split & replace-lines locking (#95b)", () => {
+    it("App.clipboard splitTextIntoLines and replaceTextLines refuse to mutate locked or locked-frame texts", async () => {
+      const origElementFromPoint = h.app.ownerDocument.elementFromPoint;
+      Object.assign(h.app.ownerDocument, {
+        elementFromPoint: () => GlobalTestState.canvas,
+      });
+
+      try {
+        h.app.focusContainer();
+        API.setAppState({ splitOnPaste: false });
+
+        // Part A: paste multiline text -> lock it -> click split toast button -> must NOT split
+        await act(async () => {
+          await h.app.clipboard.pasteFromClipboard(
+            createPasteEvent({ types: { "text/plain": "line one\nline two" } }),
+          );
+        });
+        const splitButton = await waitFor(() => {
+          const btn =
+            h.app.ownerDocument.querySelector<HTMLButtonElement>(
+              ".Toast__action",
+            );
+          expect(btn).not.toBeNull();
+          return btn!;
+        });
+        const pastedSingle = API.getSelectedElement();
+        expect(pastedSingle.type).toBe("text");
+
+        API.updateElement(pastedSingle, { locked: true });
+        const pastedVerBefore = h.scene.getNonDeletedElement(
+          pastedSingle.id,
+        )!.version;
+        const countBeforeSplit = h.elements.filter(
+          (el) => !el.isDeleted,
+        ).length;
+        const undoBeforeSplit = API.getUndoStack().length;
+
+        fireEvent.click(splitButton);
+
+        const afterSingle = h.scene.getNonDeletedElement(pastedSingle.id);
+        expect(afterSingle).not.toBeNull();
+        expect(afterSingle!.isDeleted).toBe(false);
+        expect(afterSingle!.version).toBe(pastedVerBefore);
+        expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+          countBeforeSplit,
+        );
+        expect(API.getUndoStack().length).toBe(undoBeforeSplit);
+        expect(h.state.splitOnPaste).toBe(false);
+
+        // Part B: paste split lines -> lock one line -> click join toast button -> must NOT replace
+        API.setAppState({ splitOnPaste: true });
+        h.app.focusContainer();
+        await act(async () => {
+          await h.app.clipboard.pasteFromClipboard(
+            createPasteEvent({ types: { "text/plain": "alpha\nbeta" } }),
+          );
+        });
+        const joinButton = await waitFor(() => {
+          const btn =
+            h.app.ownerDocument.querySelector<HTMLButtonElement>(
+              ".Toast__action",
+            );
+          expect(btn).not.toBeNull();
+          return btn!;
+        });
+        const pastedLines = API.getSelectedElements();
+        expect(pastedLines).toHaveLength(2);
+
+        // Lock the second line via a locked frame (tests effective locking too)
+        const lockedFrame = API.createElement({
+          type: "frame",
+          id: "clip95-locked-frame",
+          x: pastedLines[1].x - 10,
+          y: pastedLines[1].y - 10,
+          width: 200,
+          height: 100,
+          locked: true,
+        });
+        API.setElements([...h.elements, lockedFrame]);
+        API.updateElement(pastedLines[1], { frameId: lockedFrame.id });
+
+        const line0VerBefore = h.scene.getNonDeletedElement(
+          pastedLines[0].id,
+        )!.version;
+        const line1VerBefore = h.scene.getNonDeletedElement(
+          pastedLines[1].id,
+        )!.version;
+        const countBeforeJoin = h.elements.filter((el) => !el.isDeleted).length;
+        const undoBeforeJoin = API.getUndoStack().length;
+
+        fireEvent.click(joinButton);
+
+        expect(h.scene.getNonDeletedElement(pastedLines[0].id)?.version).toBe(
+          line0VerBefore,
+        );
+        expect(h.scene.getNonDeletedElement(pastedLines[1].id)?.version).toBe(
+          line1VerBefore,
+        );
+        expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+          countBeforeJoin,
+        );
+        expect(API.getUndoStack().length).toBe(undoBeforeJoin);
+        expect(h.state.splitOnPaste).toBe(true);
+      } finally {
+        Object.assign(h.app.ownerDocument, {
+          elementFromPoint: origElementFromPoint,
+        });
+      }
     });
   });
 });

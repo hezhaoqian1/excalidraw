@@ -37,6 +37,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionCopy, actionCut } from "../actions";
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { tryParseSpreadsheet } from "../charts";
 import { parseClipboard, parseDataTransferEvent } from "../clipboard";
 import { ImageURLToFile, SVGStringToFile } from "../data/blob";
@@ -88,7 +89,7 @@ export class AppClipboard {
   // Copy/paste
 
   public onCut = withBatchedUpdates((event: ClipboardEvent) => {
-    if (!this.app.isInteractionEnabled()) {
+    if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
       return;
     }
     const isExcalidrawActive = this.dependencies
@@ -229,6 +230,13 @@ export class AppClipboard {
           renderEnvironment: this.app.renderEnvironment,
         });
 
+        if (
+          this.app.state.viewModeEnabled ||
+          !this.app.isInteractionEnabled()
+        ) {
+          return;
+        }
+
         this.app.addElementsFromPasteOrLibrary({
           elements,
           files,
@@ -243,6 +251,10 @@ export class AppClipboard {
         console.warn(
           `parsing pasted text as mermaid definition failed: ${err.message}`,
         );
+      }
+
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
       }
     }
 
@@ -325,7 +337,7 @@ export class AppClipboard {
 
   public pasteFromClipboard = withBatchedUpdates(
     async (event: ClipboardEvent) => {
-      if (!this.app.isInteractionEnabled()) {
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
         return;
       }
 
@@ -363,6 +375,10 @@ export class AppClipboard {
 
       const data = await parseClipboard(dataTransferList, isPlainPaste);
 
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
+      }
+
       // the offer for the text pasted before is for the last paste only
       if (this.pasteToast && this.app.state.toast === this.pasteToast) {
         this.app.setToast(null);
@@ -379,7 +395,15 @@ export class AppClipboard {
         }
       }
 
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
+      }
+
       await this.insertClipboardContent(data, filesList, isPlainPaste);
+
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
+      }
 
       this.app.setActiveTool(
         { type: this.app.state.preferredSelectionTool.type },
@@ -426,7 +450,13 @@ export class AppClipboard {
       const imageFiles = responses
         .filter((response): response is { file: File } => !!response.file)
         .map((response) => response.file);
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
+      }
       await this.app.insertImages(imageFiles, sceneX, sceneY);
+      if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+        return;
+      }
       const error = responses.find((response) => !!response.errorMessage);
       if (error && error.errorMessage) {
         this.app.setState({ errorMessage: error.errorMessage });
@@ -443,6 +473,9 @@ export class AppClipboard {
   }
 
   private addTextFromPaste(text: string, isPlainPaste = false) {
+    if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+      return;
+    }
     const { x, y } = viewportCoordsToSceneCoords(
       {
         clientX: this.app.viewport.lastPosition.x,
@@ -648,8 +681,9 @@ export class AppClipboard {
         t("toast.pastedAsTextElements"),
         t("toast.pasteAsSingleText"),
         () => {
-          this.app.setState({ splitOnPaste: false });
-          this.replaceTextLines(lineIds, single);
+          if (this.replaceTextLines(lineIds, single)) {
+            this.app.setState({ splitOnPaste: false });
+          }
         },
       );
     } else if (getTextLines(textElements[0]).length > 1) {
@@ -658,8 +692,9 @@ export class AppClipboard {
         t("toast.pastedAsSingleText"),
         t("toast.splitIntoTextElements"),
         () => {
-          this.app.setState({ splitOnPaste: true });
-          this.splitTextIntoLines(id);
+          if (this.splitTextIntoLines(id)) {
+            this.app.setState({ splitOnPaste: true });
+          }
         },
       );
     }
@@ -683,20 +718,27 @@ export class AppClipboard {
   }
 
   /** splits a text into an element per line, in its place (one step to undo) */
-  private splitTextIntoLines(elementId: ExcalidrawTextElement["id"]) {
+  private splitTextIntoLines(elementId: ExcalidrawTextElement["id"]): boolean {
+    if (this.app.state.viewModeEnabled || !this.app.isInteractionEnabled()) {
+      return false;
+    }
     const element = this.app.scene.getElement(elementId);
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     if (
       !element ||
       element.isDeleted ||
       !isTextElement(element) ||
-      element.containerId
+      element.containerId ||
+      isElementEffectivelyLocked(element, elementsMap)
     ) {
-      return;
+      return false;
     }
     const lines = this.layoutTextLines(element);
     if (lines) {
       this.replaceTextElements([element], lines);
+      return true;
     }
+    return false;
   }
 
   /**
@@ -752,7 +794,8 @@ export class AppClipboard {
         roundness: element.roundness,
         opacity: element.opacity,
         groupIds: element.groupIds,
-        frameId: topLayerFrame ? topLayerFrame.id : null,
+        frameId:
+          topLayerFrame && !topLayerFrame.locked ? topLayerFrame.id : null,
         locked: element.locked,
         renderEnvironment: this.app.renderEnvironment,
       });
@@ -770,12 +813,26 @@ export class AppClipboard {
     lineIds: readonly ExcalidrawTextElement["id"][],
     /** the text as one element, as laid out when pasted */
     single: ExcalidrawTextElement,
-  ) {
+  ): boolean {
+    if (
+      this.app.state.viewModeEnabled ||
+      !this.app.isInteractionEnabled() ||
+      lineIds.length === 0
+    ) {
+      return false;
+    }
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const lines: ExcalidrawTextElement[] = [];
     for (const id of lineIds) {
       const line = this.app.scene.getElement(id);
-      if (!line || line.isDeleted || !isTextElement(line) || line.containerId) {
-        return;
+      if (
+        !line ||
+        line.isDeleted ||
+        !isTextElement(line) ||
+        line.containerId ||
+        isElementEffectivelyLocked(line, elementsMap)
+      ) {
+        return false;
       }
       lines.push(line);
     }
@@ -791,9 +848,11 @@ export class AppClipboard {
       newElementWith(single, {
         x,
         y: first.y,
-        frameId: topLayerFrame ? topLayerFrame.id : null,
+        frameId:
+          topLayerFrame && !topLayerFrame.locked ? topLayerFrame.id : null,
       }),
     ]);
+    return true;
   }
 
   /**

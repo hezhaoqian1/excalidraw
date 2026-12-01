@@ -55,6 +55,9 @@ export const actionChangeViewBackgroundColor = register<Partial<AppState>>({
     );
   },
   perform: (_, appState, value) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     return {
       appState: { ...appState, ...value },
       captureUpdate: !!value?.viewBackgroundColor
@@ -63,6 +66,9 @@ export const actionChangeViewBackgroundColor = register<Partial<AppState>>({
     };
   },
   PanelComponent: ({ elements, appState, updateData, appProps, data }) => {
+    if (appState.viewModeEnabled) {
+      return null;
+    }
     // FIXME move me to src/components/mainMenu/DefaultItems.tsx
     return (
       <ColorPicker
@@ -94,6 +100,9 @@ export const actionClearCanvas = register({
     );
   },
   perform: (elements, appState, _, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
     app.imageCache.clear();
     return {
       elements: elements.map((element) =>

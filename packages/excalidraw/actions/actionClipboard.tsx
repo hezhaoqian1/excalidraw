@@ -60,10 +60,17 @@ export const actionPaste = register({
   label: "labels.paste",
   trackEvent: { category: "element" },
   perform: async (elements, appState, data, app) => {
+    if (appState.viewModeEnabled || !app.isInteractionEnabled()) {
+      return false;
+    }
     let types;
     try {
       types = await readSystemClipboard();
     } catch (error: any) {
+      if (app.state.viewModeEnabled || !app.isInteractionEnabled()) {
+        return false;
+      }
+
       if (error.name === "AbortError" || error.name === "NotAllowedError") {
         // user probably aborted the action. Though not 100% sure, it's best
         // to not annoy them with an error message.
@@ -91,9 +98,16 @@ export const actionPaste = register({
       };
     }
 
+    if (app.state.viewModeEnabled || !app.isInteractionEnabled()) {
+      return false;
+    }
+
     try {
       app.clipboard.pasteFromClipboard(createPasteEvent({ types }));
     } catch (error: any) {
+      if (app.state.viewModeEnabled || !app.isInteractionEnabled()) {
+        return false;
+      }
       console.error(error);
       return {
         captureUpdate: CaptureUpdateAction.EVENTUALLY,

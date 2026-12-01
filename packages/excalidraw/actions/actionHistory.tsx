@@ -28,6 +28,10 @@ const executeHistoryAction = (
   appState: Readonly<AppState>,
   updater: () => [SceneElementsMap, AppState] | void,
 ): ActionResult => {
+  if (appState.viewModeEnabled) {
+    return false;
+  }
+
   if (
     !appState.multiElement &&
     !appState.resizingElement &&
@@ -108,7 +112,7 @@ export const createUndoAction: ActionCreator = (history) => ({
         aria-label={t("buttons.undo")}
         onClick={updateData}
         size={data?.size || "medium"}
-        disabled={isUndoStackEmpty}
+        disabled={isUndoStackEmpty || appState.viewModeEnabled}
         data-testid="button-undo"
         style={{
           ...(isMobile ? MOBILE_ACTION_BUTTON_BG : {}),
@@ -152,7 +156,7 @@ export const createRedoAction: ActionCreator = (history) => ({
         aria-label={t("buttons.redo")}
         onClick={updateData}
         size={data?.size || "medium"}
-        disabled={isRedoStackEmpty}
+        disabled={isRedoStackEmpty || appState.viewModeEnabled}
         data-testid="button-redo"
         style={{
           ...(isMobile ? MOBILE_ACTION_BUTTON_BG : {}),

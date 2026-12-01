@@ -1,4 +1,5 @@
 import React from "react";
+import { render as rtlRender } from "@testing-library/react";
 import { vi } from "vitest";
 
 import { CURSOR_TYPE, FONT_FAMILY, FONT_SIZES, KEYS } from "@excalidraw/common";
@@ -21,6 +22,8 @@ import {
   actionChangeFontFamily,
   actionChangeFontSize,
   actionChangeStrokeColor,
+  actionChangeViewBackgroundColor,
+  actionClearCanvas,
   actionCopyStyles,
   actionDuplicateSelection,
   actionGroup,
@@ -33,6 +36,7 @@ import {
   distributeVertically,
 } from "../actions";
 import { actionWrapTextInContainer } from "../actions/actionBoundText";
+import { actionPaste } from "../actions/actionClipboard";
 import { actionToggleCropEditor } from "../actions/actionCropEditor";
 import { actionUnlockAllElements } from "../actions/actionElementLock";
 import {
@@ -41,6 +45,7 @@ import {
   actionWrapSelectionInFrame,
   unwrapFrame,
 } from "../actions/actionFrame";
+import { createRedoAction, createUndoAction } from "../actions/actionHistory";
 import {
   actionToggleLinearEditor,
   actionTogglePolygon,
@@ -49,6 +54,7 @@ import { actionLink } from "../actions/actionLink";
 import { actionIncreaseFontSize } from "../actions/actionProperties";
 import { actionTextAutoResize } from "../actions/actionTextAutoResize";
 import { actionToggleShapeSwitch } from "../actions/actionToggleShapeSwitch";
+import { createPasteEvent } from "../clipboard";
 import {
   convertElementTypePopupAtom,
   convertElementTypes,
@@ -60,6 +66,7 @@ import { t } from "../i18n";
 import { CommandPalette, Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
+import { mockMermaidToExcalidraw } from "./helpers/mocks";
 import { Keyboard, Pointer, UI } from "./helpers/ui";
 import { getTextEditor, updateTextEditor } from "./queries/dom";
 import {
@@ -997,5 +1004,346 @@ describe("view mode", () => {
       h.app.actionManager.executeAction(actionUnlockAllElements, "api");
     });
     expect(h.scene.getNonDeletedElement(lockedRect.id)!.locked).toBe(true);
+  });
+
+  it("blocks canvas bg/clear, clipboard paste/split, and undo/redo when viewModeEnabled is true (#95b)", async () => {
+    const origElementFromPoint = h.app.ownerDocument.elementFromPoint;
+    Object.assign(h.app.ownerDocument, {
+      elementFromPoint: () => GlobalTestState.canvas,
+    });
+
+    try {
+      const unlockedRect = API.createElement({
+        type: "rectangle",
+        id: "vm95-unlocked-rect",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        locked: false,
+      });
+      const lockedRect = API.createElement({
+        type: "rectangle",
+        id: "vm95-locked-rect",
+        x: 150,
+        y: 0,
+        width: 100,
+        height: 80,
+        locked: true,
+      });
+      const extraRect = API.createElement({
+        type: "rectangle",
+        id: "vm95-extra-rect",
+        x: 300,
+        y: 0,
+        width: 60,
+        height: 60,
+        locked: false,
+      });
+
+      // Build both undo and redo stack entries before entering view mode
+      API.updateScene({
+        elements: [unlockedRect, lockedRect],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.updateScene({
+        elements: [unlockedRect, lockedRect, extraRect],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const undoAction = createUndoAction(h.history);
+      const redoAction = createRedoAction(h.history);
+      act(() => {
+        h.app.actionManager.executeAction(undoAction, "api");
+      });
+      expect(API.getUndoStack().length).toBeGreaterThanOrEqual(1);
+      expect(API.getRedoStack().length).toBeGreaterThanOrEqual(1);
+
+      // Paste multiline text in edit mode so the split toast is live before entering view mode
+      h.app.focusContainer();
+      API.setAppState({ splitOnPaste: false });
+      await act(async () => {
+        await h.app.clipboard.pasteFromClipboard(
+          createPasteEvent({ types: { "text/plain": "first\nsecond" } }),
+        );
+      });
+      const splitButton = await waitFor(() => {
+        const btn =
+          h.app.ownerDocument.querySelector<HTMLButtonElement>(
+            ".Toast__action",
+          );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      const pastedText = API.getSelectedElement();
+      expect(pastedText.type).toBe("text");
+
+      // Re-create a redo entry after paste by adding and undoing a temporary step
+      const tempRect = API.createElement({
+        type: "rectangle",
+        id: "vm95-temp-rect",
+        x: 420,
+        y: 0,
+        width: 40,
+        height: 40,
+      });
+      API.updateScene({
+        elements: [...h.elements, tempRect],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      act(() => {
+        h.app.actionManager.executeAction(undoAction, "api");
+      });
+      expect(API.getUndoStack().length).toBeGreaterThanOrEqual(1);
+      expect(API.getRedoStack().length).toBeGreaterThanOrEqual(1);
+
+      // Enable viewMode FIRST
+      API.setAppState({ viewModeEnabled: true });
+
+      const bgBefore = h.state.viewBackgroundColor;
+      const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+      const undoLenBefore = API.getUndoStack().length;
+      const redoLenBefore = API.getRedoStack().length;
+
+      // 1. actionChangeViewBackgroundColor blocked (predicate, perform, PanelComponent)
+      expect(
+        h.app.actionManager.isActionEnabled(actionChangeViewBackgroundColor),
+      ).toBe(false);
+      expect(
+        actionChangeViewBackgroundColor.PanelComponent!({
+          elements: h.elements,
+          appState: h.state,
+          updateData: vi.fn(),
+          appProps: h.app.props,
+          app: h.app,
+          renderAction: h.app.actionManager.renderAction,
+        }),
+      ).toBeNull();
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeViewBackgroundColor,
+          "api",
+          { viewBackgroundColor: "#ff0000" },
+        );
+      });
+      expect(h.state.viewBackgroundColor).toBe(bgBefore);
+
+      // 2. actionClearCanvas blocked before imageCache.clear() and element deletion
+      const clearCacheSpy = vi.spyOn(h.app.imageCache, "clear");
+      expect(h.app.actionManager.isActionEnabled(actionClearCanvas)).toBe(
+        false,
+      );
+      act(() => {
+        h.app.actionManager.executeAction(actionClearCanvas, "api");
+      });
+      expect(clearCacheSpy).not.toHaveBeenCalled();
+      expect(h.state.viewModeEnabled).toBe(true);
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      clearCacheSpy.mockRestore();
+
+      // 3. actionPaste and App.clipboard.pasteFromClipboard blocked in viewMode
+      const pasteResult = await actionPaste.perform(
+        h.app.scene.getElementsIncludingDeleted(),
+        h.state,
+        null,
+        h.app,
+      );
+      expect(pasteResult).toBe(false);
+
+      h.app.focusContainer();
+      await act(async () => {
+        await h.app.clipboard.pasteFromClipboard(
+          createPasteEvent({ types: { "text/plain": "should not paste" } }),
+        );
+      });
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+
+      // Clicking the split toast button while in viewMode must not split pastedText
+      expect(splitButton.isConnected).toBe(true);
+      fireEvent.click(splitButton);
+      expect(h.scene.getNonDeletedElement(pastedText.id)).not.toBeNull();
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+      expect(h.state.splitOnPaste).toBe(false);
+
+      // 4. Undo and Redo actions blocked in viewMode, and their PanelComponents render disabled
+      act(() => {
+        h.app.actionManager.executeAction(undoAction, "api");
+        h.app.actionManager.executeAction(redoAction, "api");
+      });
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+      expect(API.getRedoStack().length).toBe(redoLenBefore);
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBefore,
+      );
+
+      const UndoPanel = undoAction.PanelComponent!;
+      const RedoPanel = redoAction.PanelComponent!;
+      const undoPanelRes = rtlRender(
+        <UndoPanel
+          elements={h.elements}
+          appState={h.state}
+          updateData={vi.fn()}
+          appProps={h.app.props}
+          app={h.app}
+          renderAction={h.app.actionManager.renderAction}
+        />,
+      );
+      const redoPanelRes = rtlRender(
+        <RedoPanel
+          elements={h.elements}
+          appState={h.state}
+          updateData={vi.fn()}
+          appProps={h.app.props}
+          app={h.app}
+          renderAction={h.app.actionManager.renderAction}
+        />,
+      );
+      try {
+        expect(undoPanelRes.getByTestId("button-undo")).toBeDisabled();
+        expect(redoPanelRes.getByTestId("button-redo")).toBeDisabled();
+      } finally {
+        undoPanelRes.unmount();
+        redoPanelRes.unmount();
+      }
+
+      // 5. Mid-paste viewMode toggle (during async onPaste) aborts insertion
+      const onPaste = vi.fn(async () => {
+        API.setAppState({ viewModeEnabled: true });
+        return true;
+      });
+      GlobalTestState.renderResult.rerender(
+        <Excalidraw handleKeyboardGlobally={true} onPaste={onPaste} />,
+      );
+      API.setAppState({ viewModeEnabled: false });
+      h.app.focusContainer();
+      const countBeforeMidPaste = h.elements.filter(
+        (el) => !el.isDeleted,
+      ).length;
+      await act(async () => {
+        await h.app.clipboard.pasteFromClipboard(
+          createPasteEvent({ types: { "text/plain": "mid-paste blocked" } }),
+        );
+      });
+      expect(onPaste).toHaveBeenCalledTimes(1);
+      expect(h.state.viewModeEnabled).toBe(true);
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBeforeMidPaste,
+      );
+
+      // 6. Mid-paste viewMode toggle when Mermaid parsing rejects must NOT fall through to text paste or show toast
+      GlobalTestState.renderResult.rerender(
+        <Excalidraw handleKeyboardGlobally={true} />,
+      );
+      API.setAppState({ viewModeEnabled: false, toast: null });
+      let rejectMermaid: ((err: Error) => void) | undefined;
+      mockMermaidToExcalidraw({
+        parseMermaidToExcalidraw: () =>
+          new Promise((_resolve, reject) => {
+            rejectMermaid = reject;
+          }),
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const countBeforeMermaid = h.elements.filter(
+        (el) => !el.isDeleted,
+      ).length;
+      try {
+        h.app.focusContainer();
+        const mermaidPastePromise = h.app.clipboard.pasteFromClipboard(
+          createPasteEvent({
+            types: { "text/plain": "flowchart TD\nA --> B" },
+          }),
+        );
+        await waitFor(() => {
+          expect(rejectMermaid).toBeDefined();
+        });
+        API.setAppState({ viewModeEnabled: true });
+        expect(h.state.viewModeEnabled).toBe(true);
+        await act(async () => {
+          rejectMermaid!(new Error("mermaid parse failed"));
+          await mermaidPastePromise;
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(h.state.viewModeEnabled).toBe(true);
+      expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+        countBeforeMermaid,
+      );
+      expect(h.state.toast).toBeNull();
+
+      // 7. Mid-read viewMode toggle when readSystemClipboard rejects must NOT overwrite viewModeEnabled or show errorMessage
+      API.setAppState({ viewModeEnabled: false, errorMessage: null });
+      const origClipboardDesc = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      let rejectClipboardRead: ((err: Error) => void) | undefined;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          read: vi.fn(
+            () =>
+              new Promise((_resolve, reject) => {
+                rejectClipboardRead = reject;
+              }),
+          ),
+        },
+      });
+      try {
+        const preAwaitState = h.state;
+        const pastePromise = actionPaste.perform(
+          h.app.scene.getElementsIncludingDeleted(),
+          preAwaitState,
+          null,
+          h.app,
+        );
+        await waitFor(() => {
+          expect(rejectClipboardRead).toBeDefined();
+        });
+        API.setAppState({ viewModeEnabled: true });
+        expect(h.state.viewModeEnabled).toBe(true);
+        rejectClipboardRead!(new Error("clipboard read failed"));
+        const rejectedPasteResult = await pastePromise;
+        expect(rejectedPasteResult).toBe(false);
+        expect(h.state.viewModeEnabled).toBe(true);
+        expect(h.state.errorMessage).toBeNull();
+
+        // Also verify via actionManager.executeAction (end-to-end syncActionResult path)
+        rejectClipboardRead = undefined;
+        API.setAppState({ viewModeEnabled: false, errorMessage: null });
+        const execPromise = h.app.actionManager.executeAction(
+          actionPaste,
+          "api",
+        );
+        await waitFor(() => {
+          expect(rejectClipboardRead).toBeDefined();
+        });
+        API.setAppState({ viewModeEnabled: true });
+        expect(h.state.viewModeEnabled).toBe(true);
+        await act(async () => {
+          rejectClipboardRead!(new Error("clipboard read failed"));
+          await execPromise;
+        });
+        expect(h.state.viewModeEnabled).toBe(true);
+        expect(h.state.errorMessage).toBeNull();
+      } finally {
+        errorSpy.mockRestore();
+        if (origClipboardDesc) {
+          Object.defineProperty(navigator, "clipboard", origClipboardDesc);
+        } else {
+          Reflect.deleteProperty(navigator, "clipboard");
+        }
+      }
+    } finally {
+      Object.assign(h.app.ownerDocument, {
+        elementFromPoint: origElementFromPoint,
+      });
+    }
   });
 });
