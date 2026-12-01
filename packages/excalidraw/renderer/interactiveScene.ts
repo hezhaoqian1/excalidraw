@@ -11,7 +11,6 @@ import {
 } from "@excalidraw/math";
 
 import {
-  arrayToMap,
   BIND_MODE_TIMEOUT,
   DEFAULT_TRANSFORM_HANDLE_SPACING,
   FRAME_STYLE,
@@ -35,6 +34,7 @@ import {
   hitElementItself,
   isArrowElement,
   isBindableElement,
+  isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
   isImageElement,
@@ -107,6 +107,7 @@ import type {
   AppState,
   AppClassProperties,
   InteractiveCanvasAppState,
+  SocketId,
 } from "../types";
 import type {
   InteractiveCanvasRenderConfig,
@@ -1611,6 +1612,76 @@ const renderResetAutoResizeHandle = (
   context.restore();
 };
 
+const appendElementSelectionBorder = (
+  element: NonDeletedExcalidrawElement,
+  isLocallySelected: boolean,
+  remoteClients: readonly SocketId[] | undefined,
+  isSingleLinearElementSelected: boolean,
+  appState: InteractiveCanvasAppState,
+  elementsMap: RenderableElementsMap,
+  selectionColor: string,
+  lockedSelectionColor: string,
+  selections: ElementSelectionBorder[],
+) => {
+  if (
+    // Elbow arrow elements cannot be selected when bound on either end
+    isSingleLinearElementSelected &&
+    isElbowArrow(element) &&
+    (element.startBinding || element.endBinding)
+  ) {
+    return;
+  }
+
+  const includeLocal =
+    isLocallySelected && !isSelectedViaGroup(appState, element);
+  const remoteCount = remoteClients ? remoteClients.length : 0;
+  if (!includeLocal && remoteCount === 0) {
+    return;
+  }
+
+  let selectionColors: string[];
+  if (element.locked) {
+    selectionColors = [lockedSelectionColor];
+  } else {
+    selectionColors = [];
+    if (includeLocal) {
+      selectionColors.push(selectionColor);
+    }
+    if (remoteClients && remoteCount > 0) {
+      for (let i = 0; i < remoteCount; i++) {
+        const socketId = remoteClients[i];
+        selectionColors.push(
+          getClientColor(socketId, appState.collaborators.get(socketId)),
+        );
+      }
+    }
+  }
+
+  const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
+    element,
+    elementsMap,
+    true,
+  );
+  selections.push({
+    angle: element.angle,
+    x1,
+    y1,
+    x2,
+    y2,
+    selectionColors,
+    dashed: !!remoteClients || element.locked,
+    cx,
+    cy,
+    activeEmbeddable:
+      appState.activeEmbeddable?.element === element &&
+      appState.activeEmbeddable.state === "active",
+    padding:
+      element.id === appState.croppingElementId || isImageElement(element)
+        ? 0
+        : undefined,
+  });
+};
+
 const _renderInteractiveScene = ({
   app,
   canvas,
@@ -1656,19 +1727,19 @@ const _renderInteractiveScene = ({
   let editingLinearElement: NonDeleted<ExcalidrawLinearElement> | undefined =
     undefined;
 
-  visibleElements.forEach((element) => {
-    // Getting the element using LinearElementEditor during collab mismatches version - being one head of visible elements due to
-    // ShapeCache returns empty hence making sure that we get the
-    // correct element from visible elements
-    if (
-      appState.selectedLinearElement?.isEditing &&
-      appState.selectedLinearElement.elementId === element.id
-    ) {
-      if (element) {
+  if (appState.selectedLinearElement?.isEditing) {
+    const editingLinearId = appState.selectedLinearElement.elementId;
+    for (let i = 0; i < visibleElements.length; i++) {
+      // Getting the element using LinearElementEditor during collab mismatches version - being one head of visible elements due to
+      // ShapeCache returns empty hence making sure that we get the
+      // correct element from visible elements
+      const element = visibleElements[i];
+      if (element && element.id === editingLinearId) {
         editingLinearElement = element as NonDeleted<ExcalidrawLinearElement>;
+        break;
       }
     }
-  });
+  }
 
   if (editingLinearElement) {
     renderLinearPointHandles(
@@ -1875,108 +1946,180 @@ const _renderInteractiveScene = ({
     const groupSelectionColor = getThemedColor("#000", appState.theme);
 
     if (showBoundingBox) {
-      // Optimisation for finding quickly relevant element ids
-      const locallySelectedIds = arrayToMap(selectedElements);
-
       const selections: ElementSelectionBorder[] = [];
+      const selectedGroupIds = getSelectedGroupIds(appState);
+      const editingGroupId = appState.editingGroupId;
+      const needGroupScan =
+        selectedGroupIds.length > 0 || Boolean(editingGroupId);
+      const localCount = selectedElements.length;
+      const remoteSelectedElementIds = renderConfig.remoteSelectedElementIds;
+      const remoteSize = remoteSelectedElementIds.size;
 
-      for (const element of elementsMap.values()) {
-        const selectionColors = [];
-        const remoteClients = renderConfig.remoteSelectedElementIds.get(
-          element.id,
-        );
-        if (
-          !(
-            // Elbow arrow elements cannot be selected when bound on either end
-            (
-              isSingleLinearElementSelected &&
-              isElbowArrow(element) &&
-              (element.startBinding || element.endBinding)
-            )
-          )
-        ) {
-          // local user
-          if (
-            locallySelectedIds.has(element.id) &&
-            !isSelectedViaGroup(appState, element)
-          ) {
-            selectionColors.push(selectionColor);
-          }
-          // remote users
-          if (remoteClients) {
-            selectionColors.push(
-              ...remoteClients.map((socketId) => {
-                const background = getClientColor(
-                  socketId,
-                  appState.collaborators.get(socketId),
-                );
-                return background;
-              }),
+      if (
+        !needGroupScan &&
+        ((localCount <= 1 && remoteSize === 0) ||
+          (localCount === 0 && remoteSize === 1))
+      ) {
+        if (localCount === 1) {
+          const element = elementsMap.get(selectedElements[0].id);
+          if (element) {
+            appendElementSelectionBorder(
+              element,
+              true,
+              undefined,
+              isSingleLinearElementSelected,
+              appState,
+              elementsMap,
+              selectionColor,
+              lockedSelectionColor,
+              selections,
             );
           }
+        } else if (remoteSize === 1) {
+          const firstRemote = remoteSelectedElementIds.entries().next();
+          if (!firstRemote.done) {
+            const [elementId, remoteClients] = firstRemote.value;
+            const element = elementsMap.get(elementId);
+            if (element) {
+              appendElementSelectionBorder(
+                element,
+                false,
+                remoteClients,
+                isSingleLinearElementSelected,
+                appState,
+                elementsMap,
+                selectionColor,
+                lockedSelectionColor,
+                selections,
+              );
+            }
+          }
+        }
+      } else {
+        const singleLocalId = localCount === 1 ? selectedElements[0].id : null;
+        let locallySelectedIds: Set<ExcalidrawElement["id"]> | null = null;
+        if (localCount > 1) {
+          locallySelectedIds = new Set<ExcalidrawElement["id"]>();
+          for (let i = 0; i < localCount; i++) {
+            locallySelectedIds.add(selectedElements[i].id);
+          }
         }
 
-        if (selectionColors.length) {
-          const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
-            element,
-            elementsMap,
-            true,
-          );
-          selections.push({
-            angle: element.angle,
-            x1,
-            y1,
-            x2,
-            y2,
-            selectionColors: element.locked
-              ? [lockedSelectionColor]
-              : selectionColors,
-            dashed: !!remoteClients || element.locked,
-            cx,
-            cy,
-            activeEmbeddable:
-              appState.activeEmbeddable?.element === element &&
-              appState.activeEmbeddable.state === "active",
-            padding:
-              element.id === appState.croppingElementId ||
-              isImageElement(element)
-                ? 0
-                : undefined,
-          });
+        let groupBuckets: Map<GroupId, NonDeletedExcalidrawElement[]> | null =
+          null;
+        if (needGroupScan) {
+          groupBuckets = new Map<GroupId, NonDeletedExcalidrawElement[]>();
+          for (let i = 0; i < selectedGroupIds.length; i++) {
+            const gid = selectedGroupIds[i];
+            if (!groupBuckets.has(gid)) {
+              groupBuckets.set(gid, []);
+            }
+          }
+          if (editingGroupId && !groupBuckets.has(editingGroupId)) {
+            groupBuckets.set(editingGroupId, []);
+          }
+        }
+
+        for (const element of elementsMap.values()) {
+          const isLocallySelected =
+            singleLocalId !== null
+              ? element.id === singleLocalId
+              : locallySelectedIds !== null &&
+                locallySelectedIds.has(element.id);
+          const remoteClients =
+            remoteSize > 0
+              ? remoteSelectedElementIds.get(element.id)
+              : undefined;
+
+          if (isLocallySelected || remoteClients !== undefined) {
+            appendElementSelectionBorder(
+              element,
+              isLocallySelected,
+              remoteClients,
+              isSingleLinearElementSelected,
+              appState,
+              elementsMap,
+              selectionColor,
+              lockedSelectionColor,
+              selections,
+            );
+          }
+
+          if (groupBuckets !== null) {
+            const gids = element.groupIds;
+            const gLen = gids.length;
+            if (gLen === 1) {
+              const bucket = groupBuckets.get(gids[0]);
+              if (bucket !== undefined) {
+                bucket.push(element);
+              }
+            } else if (gLen > 1) {
+              for (let i = 0; i < gLen; i++) {
+                const bucket = groupBuckets.get(gids[i]);
+                if (
+                  bucket !== undefined &&
+                  bucket[bucket.length - 1] !== element
+                ) {
+                  bucket.push(element);
+                }
+              }
+            }
+          }
+        }
+
+        if (groupBuckets !== null) {
+          const addSelectionForGroupId = (groupId: GroupId) => {
+            const groupElements = groupBuckets!.get(groupId)!;
+            let needsLocalMap = false;
+            let hasLocked = false;
+            for (let i = 0; i < groupElements.length; i++) {
+              const el = groupElements[i];
+              if (el.locked) {
+                hasLocked = true;
+              }
+              if (
+                !needsLocalMap &&
+                ((isLinearElement(el) &&
+                  el.boundElements &&
+                  el.boundElements.length > 0) ||
+                  isBoundToContainer(el))
+              ) {
+                needsLocalMap = true;
+              }
+            }
+            const [x1, y1, x2, y2] = needsLocalMap
+              ? getCommonBounds(groupElements)
+              : getCommonBounds(groupElements, elementsMap);
+            selections.push({
+              angle: 0,
+              x1,
+              x2,
+              y1,
+              y2,
+              selectionColors: hasLocked
+                ? [lockedSelectionColor]
+                : [groupSelectionColor],
+              dashed: true,
+              cx: x1 + (x2 - x1) / 2,
+              cy: y1 + (y2 - y1) / 2,
+              activeEmbeddable: false,
+            });
+          };
+
+          for (let i = 0; i < selectedGroupIds.length; i++) {
+            // TODO: support multiplayer selected group IDs
+            addSelectionForGroupId(selectedGroupIds[i]);
+          }
+
+          if (editingGroupId) {
+            addSelectionForGroupId(editingGroupId);
+          }
         }
       }
 
-      const addSelectionForGroupId = (groupId: GroupId) => {
-        const groupElements = getElementsInGroup(elementsMap, groupId);
-        const [x1, y1, x2, y2] = getCommonBounds(groupElements);
-        selections.push({
-          angle: 0,
-          x1,
-          x2,
-          y1,
-          y2,
-          selectionColors: groupElements.some((el) => el.locked)
-            ? [lockedSelectionColor]
-            : [groupSelectionColor],
-          dashed: true,
-          cx: x1 + (x2 - x1) / 2,
-          cy: y1 + (y2 - y1) / 2,
-          activeEmbeddable: false,
-        });
-      };
-
-      for (const groupId of getSelectedGroupIds(appState)) {
-        // TODO: support multiplayer selected group IDs
-        addSelectionForGroupId(groupId);
+      for (let i = 0; i < selections.length; i++) {
+        renderSelectionBorder(context, appState, selections[i]);
       }
-
-      if (appState.editingGroupId) {
-        addSelectionForGroupId(appState.editingGroupId);
-      }
-
-      selections.forEach((selection) =>
-        renderSelectionBorder(context, appState, selection),
-      );
     }
     // Paint resize transformHandles
     context.save();
@@ -2126,6 +2269,7 @@ const _renderInteractiveScene = ({
       normalizedWidth,
       normalizedHeight,
       appState,
+      canvas.ownerDocument,
     );
 
     context.save();

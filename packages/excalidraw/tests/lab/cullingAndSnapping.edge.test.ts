@@ -4,10 +4,12 @@ import { vi } from "vitest";
 
 import {
   DEFAULT_FONT_FAMILY,
+  DEFAULT_TRANSFORM_HANDLE_SPACING,
   FRAME_STYLE,
   ROUNDNESS,
   THEME,
   arrayToMap,
+  getGlobalCSSVariable,
   toBrandedType,
 } from "@excalidraw/common";
 import {
@@ -17,9 +19,13 @@ import {
   distributeElements,
   elementOverlapsWithFrame,
   getCommonBounds,
+  getElementAbsoluteCoords,
+  getElementsInGroup,
   getLockedLinearCursorAlignSize,
   getPerfectElementSize,
   getSelectedElements,
+  getSelectedGroupForElement,
+  getSelectedGroupIds,
   hasBoundingBox,
   hitElementBoundText,
   hitElementBoundingBox,
@@ -29,6 +35,7 @@ import {
   isElementIntersectingFrame,
   isFrameLikeElement,
   isIframeLikeElement,
+  isSelectedViaGroup,
   isTextElement,
   newArrowElement,
   newElement,
@@ -36,6 +43,7 @@ import {
   newFrameElement,
   newFreeDrawElement,
   newIframeElement,
+  newImageElement,
   newLinearElement,
   newTextElement,
   renderElement,
@@ -44,6 +52,7 @@ import {
 } from "@excalidraw/element";
 import { pointFrom, rangeInclusive, rangesOverlap } from "@excalidraw/math";
 
+import type { EditorInterface } from "@excalidraw/common";
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
 import type { Mutable } from "@excalidraw/common/utility-types";
@@ -51,14 +60,20 @@ import type { Mutable } from "@excalidraw/common/utility-types";
 import type {
   ElementsMap,
   ExcalidrawArrowElement,
+  ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawEllipseElement,
+  ExcalidrawEmbeddableElement,
   ExcalidrawFrameElement,
   ExcalidrawFreeDrawElement,
+  ExcalidrawImageElement,
   ExcalidrawLineElement,
   ExcalidrawRectangleElement,
+  ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
+  FixedPointBinding,
   FontFamilyValues,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -82,11 +97,18 @@ import {
   distributeVertically,
 } from "../../actions/actionDistribute";
 import { getDefaultAppState } from "../../appState";
+import { getClientColor } from "../../clients";
+import { getLanguage } from "../../i18n";
 import * as ReactUtils from "../../reactUtils";
 import * as RendererHelpers from "../../renderer/helpers";
 import * as InteractiveScene from "../../renderer/interactiveScene";
 import * as StaticScene from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
+import {
+  SCROLLBAR_MARGIN,
+  SCROLLBAR_WIDTH,
+  getScrollBars,
+} from "../../scene/scrollbars";
 import {
   SnapCache,
   getElementsCorners,
@@ -109,7 +131,9 @@ import {
 } from "../test-utils";
 
 import type {
+  InteractiveCanvasRenderConfig,
   RenderableElementsMap,
+  ScrollBars,
   StaticCanvasRenderConfig,
 } from "../../scene/types";
 import type {
@@ -124,10 +148,13 @@ import type { Action } from "../../actions/types";
 import type {
   AppClassProperties,
   AppState,
+  Collaborator,
   ElementRenderOffsets,
   ExcalidrawProps,
+  InteractiveCanvasAppState,
   KeyboardModifiersObject,
   NormalizedZoomValue,
+  SocketId,
 } from "../../types";
 
 const createAppState = (overrides: Partial<AppState> = {}): AppState => ({
@@ -10591,6 +10618,2494 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           // Merged "gid-collide" group (5 pts) + extraRef (5 pts) = 10 pts, 1 horizontal gap
           expect(actualPoints).toHaveLength(10);
           expect(actualGaps.horizontalGaps).toHaveLength(1);
+        }
+      }
+    });
+  });
+
+  describe("21. Perf Shot 2 — Interactive Scene O(S) Selection, Multi-Group Borders & Incremental ScrollBars Parity", () => {
+    const DESKTOP_INTERFACE: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: {
+        isMobileDevice: false,
+        platform: "other",
+      },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+
+    type CapturedBorderCall = {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      cx: number;
+      cy: number;
+      angle: number;
+      fill: boolean;
+      radius: number;
+      strokeStyle: string;
+      lineWidth: number;
+      lineDash: number[];
+      lineDashOffset: number;
+    };
+
+    const normalizeCanvasColor = (
+      ctx: CanvasRenderingContext2D,
+      color: string,
+    ): string => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      const serialized = String(ctx.strokeStyle);
+      ctx.restore();
+      return serialized;
+    };
+
+    const makeRect = (
+      id: string,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      seed: number,
+      extra: Partial<{
+        angle: Radians;
+        locked: boolean;
+        groupIds: readonly GroupId[];
+        boundElements: ExcalidrawElement["boundElements"];
+      }> = {},
+    ): Mutable<NonDeleted<ExcalidrawRectangleElement>> => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width,
+        height,
+        angle: extra.angle ?? (0 as Radians),
+        locked: extra.locked ?? false,
+        groupIds: extra.groupIds ?? [],
+        boundElements: extra.boundElements ?? null,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      return rect;
+    };
+
+    const captureInteractiveBorders = ({
+      scene,
+      elementsMap,
+      selectedElements,
+      appState,
+      remoteSelectedElementIds = new Map(),
+      selectionColor = "#6965db",
+      visibleElements,
+    }: {
+      scene: Scene;
+      elementsMap: RenderableElementsMap;
+      selectedElements: readonly NonDeletedExcalidrawElement[];
+      appState: AppState;
+      remoteSelectedElementIds?: Map<ExcalidrawElement["id"], SocketId[]>;
+      selectionColor?: string;
+      visibleElements?: readonly NonDeletedExcalidrawElement[];
+    }) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = appState.width;
+      canvas.height = appState.height;
+      const ctx = canvas.getContext("2d")!;
+
+      const renderConfig: InteractiveCanvasRenderConfig = {
+        remoteSelectedElementIds,
+        remotePointerViewportCoords: new Map(),
+        remotePointerUserStates: new Map(),
+        remotePointerUsernames: new Map(),
+        remotePointerButton: new Map(),
+        selectionColor,
+        lastViewportPosition: { x: 0, y: 0 },
+        renderScrollbars: false,
+      };
+
+      const allCalls: CapturedBorderCall[] = [];
+      const roundRectHandleCalls: CapturedBorderCall[] = [];
+      let insideStrokeRect = false;
+      const origStrokeRect = RendererHelpers.strokeRectWithRotation_simple;
+      const strokeSpy = vi
+        .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+        .mockImplementation(
+          (
+            context,
+            x,
+            y,
+            width,
+            height,
+            cx,
+            cy,
+            angle,
+            fill = false,
+            radius = 0,
+          ) => {
+            allCalls.push({
+              x,
+              y,
+              width,
+              height,
+              cx,
+              cy,
+              angle,
+              fill,
+              radius,
+              strokeStyle: String(context.strokeStyle),
+              lineWidth: context.lineWidth,
+              lineDash: [...context.getLineDash()],
+              lineDashOffset: context.lineDashOffset,
+            });
+            insideStrokeRect = true;
+            try {
+              origStrokeRect(
+                context,
+                x,
+                y,
+                width,
+                height,
+                cx,
+                cy,
+                angle,
+                fill,
+                radius,
+              );
+            } finally {
+              insideStrokeRect = false;
+            }
+          },
+        );
+
+      const hasOwnRoundRect = Object.prototype.hasOwnProperty.call(
+        ctx,
+        "roundRect",
+      );
+      const origRoundRect =
+        typeof ctx.roundRect === "function" ? ctx.roundRect : null;
+      if (origRoundRect) {
+        ctx.roundRect = (
+          ...args: Parameters<
+            NonNullable<CanvasRenderingContext2D["roundRect"]>
+          >
+        ) => {
+          const [x, y, width, height, radii] = args;
+          if (!insideStrokeRect) {
+            const radius = typeof radii === "number" ? radii : 0;
+            roundRectHandleCalls.push({
+              x,
+              y,
+              width,
+              height,
+              cx: x + width / 2,
+              cy: y + height / 2,
+              angle: 0,
+              fill: true,
+              radius,
+              strokeStyle: String(ctx.strokeStyle),
+              lineWidth: ctx.lineWidth,
+              lineDash: [...ctx.getLineDash()],
+              lineDashOffset: ctx.lineDashOffset,
+            });
+          }
+          origRoundRect.apply(ctx, args);
+        };
+      }
+
+      try {
+        InteractiveScene.renderInteractiveScene({
+          app: createMockApp(appState, scene),
+          canvas,
+          elementsMap,
+          visibleElements: visibleElements ?? scene.getNonDeletedElements(),
+          selectedElements,
+          allElementsMap: scene.getNonDeletedElementsMap(),
+          scale: 1,
+          appState,
+          renderConfig,
+          editorInterface: DESKTOP_INTERFACE,
+          callback: () => {},
+          deltaTime: 16,
+        });
+      } finally {
+        strokeSpy.mockRestore();
+        if (origRoundRect) {
+          if (hasOwnRoundRect) {
+            ctx.roundRect = origRoundRect;
+          } else {
+            Reflect.deleteProperty(ctx, "roundRect");
+          }
+        }
+      }
+
+      return {
+        borderCalls: allCalls.filter((call) => !call.fill),
+        handleCalls: [
+          ...allCalls.filter((call) => call.fill),
+          ...roundRectHandleCalls,
+        ],
+        normalize: (color: string) => normalizeCanvasColor(ctx, color),
+      };
+    };
+
+    const referenceGetScrollBars = (
+      elements: RenderableElementsMap,
+      viewportWidth: number,
+      viewportHeight: number,
+      appState: InteractiveCanvasAppState,
+      safeAreaOverride?: {
+        top: number;
+        bottom: number;
+        left: number;
+        right: number;
+      },
+    ): ScrollBars => {
+      if (!elements.size) {
+        return {
+          horizontal: null,
+          vertical: null,
+        };
+      }
+      const [elementsMinX, elementsMinY, elementsMaxX, elementsMaxY] =
+        getCommonBounds(elements);
+      const viewportWidthWithZoom = viewportWidth / appState.zoom.value;
+      const viewportHeightWithZoom = viewportHeight / appState.zoom.value;
+      const safeArea = safeAreaOverride ?? {
+        top: parseInt(getGlobalCSSVariable("sat")) || 0,
+        bottom: parseInt(getGlobalCSSVariable("sab")) || 0,
+        left: parseInt(getGlobalCSSVariable("sal")) || 0,
+        right: parseInt(getGlobalCSSVariable("sar")) || 0,
+      };
+      const isRTL = getLanguage().rtl;
+      const viewportMinX = -appState.scrollX + safeArea.left;
+      const viewportMinY = -appState.scrollY + safeArea.top;
+      const viewportMaxX =
+        viewportMinX + viewportWidthWithZoom - safeArea.right;
+      const viewportMaxY =
+        viewportMinY + viewportHeightWithZoom - safeArea.bottom;
+      const sceneMinX = Math.min(elementsMinX, viewportMinX);
+      const sceneMinY = Math.min(elementsMinY, viewportMinY);
+      const sceneMaxX = Math.max(elementsMaxX, viewportMaxX);
+      const sceneMaxY = Math.max(elementsMaxY, viewportMaxY);
+      const sceneWidth = elementsMaxX - elementsMinX;
+      const sceneHeight = elementsMaxY - elementsMinY;
+      const extendedSceneWidth = sceneMaxX - sceneMinX;
+      const extendedSceneHeight = sceneMaxY - sceneMinY;
+      const scrollWidthOffset =
+        Math.max(SCROLLBAR_MARGIN * 2, safeArea.left + safeArea.right) +
+        SCROLLBAR_WIDTH * 2;
+      const scrollbarWidth =
+        viewportWidth * (viewportWidthWithZoom / extendedSceneWidth) -
+        scrollWidthOffset;
+      const scrollbarHeightOffset =
+        Math.max(SCROLLBAR_MARGIN * 2, safeArea.top + safeArea.bottom) +
+        SCROLLBAR_WIDTH * 2;
+      const scrollbarHeight =
+        viewportHeight * (viewportHeightWithZoom / extendedSceneHeight) -
+        scrollbarHeightOffset;
+      const horizontalDeltaMultiplier =
+        extendedSceneWidth > sceneWidth
+          ? (extendedSceneWidth * appState.zoom.value) /
+            (scrollbarWidth + scrollWidthOffset)
+          : viewportWidth / (scrollbarWidth + scrollWidthOffset);
+      const verticalDeltaMultiplier =
+        extendedSceneHeight > sceneHeight
+          ? (extendedSceneHeight * appState.zoom.value) /
+            (scrollbarHeight + scrollbarHeightOffset)
+          : viewportHeight / (scrollbarHeight + scrollbarHeightOffset);
+      return {
+        horizontal:
+          viewportMinX === sceneMinX && viewportMaxX === sceneMaxX
+            ? null
+            : {
+                x:
+                  Math.max(safeArea.left, SCROLLBAR_MARGIN) +
+                  SCROLLBAR_WIDTH +
+                  ((viewportMinX - sceneMinX) / extendedSceneWidth) *
+                    viewportWidth,
+                y:
+                  viewportHeight -
+                  SCROLLBAR_WIDTH -
+                  Math.max(SCROLLBAR_MARGIN, safeArea.bottom),
+                width: scrollbarWidth,
+                height: SCROLLBAR_WIDTH,
+                deltaMultiplier: horizontalDeltaMultiplier,
+              },
+        vertical:
+          viewportMinY === sceneMinY && viewportMaxY === sceneMaxY
+            ? null
+            : {
+                x: isRTL
+                  ? Math.max(safeArea.left, SCROLLBAR_MARGIN)
+                  : viewportWidth -
+                    SCROLLBAR_WIDTH -
+                    Math.max(safeArea.right, SCROLLBAR_MARGIN),
+                y:
+                  Math.max(safeArea.top, SCROLLBAR_MARGIN) +
+                  SCROLLBAR_WIDTH +
+                  ((viewportMinY - sceneMinY) / extendedSceneHeight) *
+                    viewportHeight,
+                width: SCROLLBAR_WIDTH,
+                height: scrollbarHeight,
+                deltaMultiplier: verticalDeltaMultiplier,
+              },
+      };
+    };
+
+    it("(a) renderInteractiveScene preserves solo/multi selection, absent editingTextElement/newElement, bound elbow arrow exclusion, locked dashed border, cropping/image padding 0, and activeEmbeddable", () => {
+      const zoomValue = 2 as NormalizedZoomValue;
+      const pad = (DEFAULT_TRANSFORM_HANDLE_SPACING * 2) / zoomValue;
+      const dashW = 8 / zoomValue;
+      const dashS = 4 / zoomValue;
+      const selectionColor = "#6965db";
+      const lockedColor = "#ced4da";
+
+      const rectA = makeRect("s21a-rect-a", 100, 120, 80, 60, 21_001, {
+        angle: 0.25 as Radians,
+      });
+      const rectB = makeRect("s21a-rect-b", 240, 150, 70, 50, 21_002);
+
+      const textEl = newTextElement({
+        x: 40,
+        y: 40,
+        text: "Editing",
+        originalText: "Editing",
+        autoResize: true,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 21_003,
+        version: 1,
+        versionNonce: 21_003,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      textEl.id = "s21a-text-edit";
+      textEl.width = 64;
+      textEl.height = 20;
+
+      const draftRect = makeRect("s21a-draft", 300, 80, 90, 50, 21_004);
+
+      const startBinding: FixedPointBinding = {
+        elementId: rectA.id,
+        fixedPoint: [0.5, 0.5],
+        mode: "orbit",
+      };
+      const boundElbow = newArrowElement({
+        type: "arrow",
+        x: 180,
+        y: 150,
+        width: 40,
+        height: 60,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(40, 0),
+          pointFrom<LocalPoint>(40, 60),
+        ],
+        elbowed: true,
+        endArrowhead: "arrow",
+        seed: 21_005,
+        version: 1,
+        versionNonce: 21_005,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      boundElbow.id = "s21a-bound-elbow";
+      boundElbow.startBinding = startBinding;
+
+      const unboundElbow = newArrowElement({
+        type: "arrow",
+        x: 260,
+        y: 260,
+        width: 50,
+        height: 50,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 0),
+          pointFrom<LocalPoint>(50, 50),
+        ],
+        elbowed: true,
+        endArrowhead: "arrow",
+        seed: 21_006,
+        version: 1,
+        versionNonce: 21_006,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawElbowArrowElement>>;
+      unboundElbow.id = "s21a-unbound-elbow";
+
+      const threePointLine = newLinearElement({
+        type: "line",
+        x: 340,
+        y: 120,
+        width: 90,
+        height: 30,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(40, 30),
+          pointFrom<LocalPoint>(90, 0),
+        ],
+        seed: 21_007,
+        version: 1,
+        versionNonce: 21_007,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      threePointLine.id = "s21a-three-pt-line";
+
+      const lockedRect = makeRect("s21a-locked", 60, 220, 90, 55, 21_008, {
+        locked: true,
+      });
+
+      const imgEl = newImageElement({
+        type: "image",
+        x: 50,
+        y: 60,
+        width: 120,
+        height: 80,
+        seed: 21_009,
+        version: 1,
+        versionNonce: 21_009,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+      imgEl.id = "s21a-img";
+
+      const embedEl = newEmbeddableElement({
+        type: "embeddable",
+        x: 40,
+        y: 50,
+        width: 200,
+        height: 150,
+        seed: 21_010,
+        version: 1,
+        versionNonce: 21_010,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawEmbeddableElement>>;
+      embedEl.id = "s21a-embed";
+
+      const allOrdered = syncInvalidIndices([
+        rectA,
+        rectB,
+        textEl,
+        draftRect,
+        boundElbow,
+        unboundElbow,
+        threePointLine,
+        lockedRect,
+        imgEl,
+        embedEl,
+      ]);
+      const scene = new Scene(allOrdered, { skipValidation: true });
+      const allMap = scene.getNonDeletedElementsMap();
+      const fullElementsMap = toBrandedType<RenderableElementsMap>(allMap);
+
+      const liveRectA = allMap.get(rectA.id)!;
+      const liveRectB = allMap.get(rectB.id)!;
+      const liveText = allMap.get(
+        textEl.id,
+      )! as NonDeleted<ExcalidrawTextElement>;
+      const liveDraft = allMap.get(
+        draftRect.id,
+      )! as NonDeleted<ExcalidrawRectangleElement>;
+      const liveBoundElbow = allMap.get(boundElbow.id)!;
+      const liveUnboundElbow = allMap.get(unboundElbow.id)!;
+      const liveThreePtLine = allMap.get(threePointLine.id)!;
+      const liveLocked = allMap.get(lockedRect.id)!;
+      const liveImg = allMap.get(imgEl.id)!;
+      const liveEmbed = allMap.get(
+        embedEl.id,
+      )! as NonDeleted<ExcalidrawEmbeddableElement>;
+
+      const socketA = toBrandedType<SocketId>("s21a-sock-a");
+      const socketB = toBrandedType<SocketId>("s21a-sock-b");
+      const collaborators = new Map<SocketId, Collaborator>([
+        [socketA, { id: "s21a-user-a" }],
+        [socketB, { id: "s21a-user-b" }],
+      ]);
+
+      // 1. Solo 1-el selection
+      {
+        const appState = createAppState({
+          zoom: { value: zoomValue },
+          selectedElementIds: { [liveRectA.id]: true },
+        });
+        const { borderCalls, handleCalls, normalize } =
+          captureInteractiveBorders({
+            scene,
+            elementsMap: fullElementsMap,
+            selectedElements: [liveRectA],
+            appState,
+            selectionColor,
+          });
+        expect(borderCalls).toHaveLength(1);
+        expect(borderCalls[0]).toEqual({
+          x: 100 - pad,
+          y: 120 - pad,
+          width: 80 + pad * 2,
+          height: 60 + pad * 2,
+          cx: 140,
+          cy: 150,
+          angle: 0.25,
+          fill: false,
+          radius: 0,
+          strokeStyle: normalize(selectionColor),
+          lineWidth: 1 / zoomValue,
+          lineDash: [],
+          lineDashOffset: 0,
+        });
+        expect(handleCalls.length).toBeGreaterThan(0);
+      }
+
+      // 2. Multi-el selection (passed in reverse order -> drawn in elementsMap z-order + common dashed bbox)
+      {
+        const appState = createAppState({
+          zoom: { value: zoomValue },
+          selectedElementIds: { [liveRectA.id]: true, [liveRectB.id]: true },
+        });
+        const { borderCalls, handleCalls, normalize } =
+          captureInteractiveBorders({
+            scene,
+            elementsMap: fullElementsMap,
+            selectedElements: [liveRectB, liveRectA],
+            appState,
+            selectionColor,
+          });
+        expect(borderCalls).toHaveLength(3);
+        expect(borderCalls[0].cx).toBe(140);
+        expect(borderCalls[0].angle).toBe(0.25);
+        expect(borderCalls[0].lineDash).toEqual([]);
+        expect(borderCalls[1].cx).toBe(275);
+        expect(borderCalls[1].angle).toBe(0);
+        expect(borderCalls[1].lineDash).toEqual([]);
+
+        const [cx1, cy1, cx2, cy2] = getCommonBounds(
+          [liveRectB, liveRectA],
+          fullElementsMap,
+        );
+        expect(borderCalls[2]).toEqual({
+          x: cx1 - pad,
+          y: cy1 - pad,
+          width: cx2 - cx1 + pad * 2,
+          height: cy2 - cy1 + pad * 2,
+          cx: (cx1 + cx2) / 2,
+          cy: (cy1 + cy2) / 2,
+          angle: 0,
+          fill: false,
+          radius: 0,
+          strokeStyle: normalize(selectionColor),
+          lineWidth: 1 / zoomValue,
+          lineDash: [2 / zoomValue, 2 / zoomValue],
+          lineDashOffset: 0,
+        });
+        expect(handleCalls.length).toBeGreaterThan(0);
+      }
+
+      // 3. editingTextElement / newElement absent from elementsMap
+      {
+        const filteredMap = toBrandedType<RenderableElementsMap>(
+          new Map(
+            Array.from(allMap.entries()).filter(
+              ([id]) => id !== liveText.id && id !== liveDraft.id,
+            ),
+          ),
+        );
+
+        // 3a. Solo editingTextElement absent from elementsMap -> 0 borders, 0 handles
+        const editSolo = captureInteractiveBorders({
+          scene,
+          elementsMap: filteredMap,
+          selectedElements: [liveText],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            editingTextElement: liveText,
+            selectedElementIds: { [liveText.id]: true },
+          }),
+          selectionColor,
+        });
+        expect(editSolo.borderCalls).toHaveLength(0);
+        expect(editSolo.handleCalls).toHaveLength(0);
+
+        // 3b. [editingTextElement (absent), rectA (present)] -> only rectA individual border + common bbox
+        const editPlusRect = captureInteractiveBorders({
+          scene,
+          elementsMap: filteredMap,
+          selectedElements: [liveText, liveRectA],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            editingTextElement: liveText,
+            selectedElementIds: { [liveText.id]: true, [liveRectA.id]: true },
+          }),
+          selectionColor,
+        });
+        expect(editPlusRect.borderCalls).toHaveLength(2);
+        expect(editPlusRect.borderCalls[0].cx).toBe(140);
+        expect(editPlusRect.borderCalls[1].lineDash).toEqual([
+          2 / zoomValue,
+          2 / zoomValue,
+        ]);
+
+        // 3c. Active appState.newElement suppresses entire selection border block
+        const withNewEl = captureInteractiveBorders({
+          scene,
+          elementsMap: filteredMap,
+          selectedElements: [liveRectA],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            newElement: liveDraft,
+            selectedElementIds: { [liveRectA.id]: true },
+          }),
+          selectionColor,
+        });
+        expect(withNewEl.borderCalls).toHaveLength(0);
+        expect(withNewEl.handleCalls).toHaveLength(0);
+
+        // 3d. Absent draft element in both selectedElements and remoteSelectedElementIds -> 0 borders
+        const absentLocalAndRemote = captureInteractiveBorders({
+          scene,
+          elementsMap: filteredMap,
+          selectedElements: [liveDraft],
+          remoteSelectedElementIds: new Map([[liveDraft.id, [socketA]]]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveDraft.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(absentLocalAndRemote.borderCalls).toHaveLength(0);
+      }
+
+      // 4. Bound single elbow arrow excluded
+      {
+        // 4a. Solo selected bound elbow arrow -> hasBoundingBox is false -> 0 borders
+        const soloBoundElbow = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveBoundElbow],
+          remoteSelectedElementIds: new Map([[liveRectA.id, [socketA]]]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveBoundElbow.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(soloBoundElbow.borderCalls).toHaveLength(0);
+
+        // 4b. Solo 3-point non-elbow line (showBoundingBox=true & isSingleLinearElementSelected=true):
+        // remote-selected boundElbow MUST be excluded while remote-selected unboundElbow IS included
+        const lineSelectedWithRemoteElbows = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveThreePtLine],
+          remoteSelectedElementIds: new Map([
+            [liveBoundElbow.id, [socketA]],
+            [liveUnboundElbow.id, [socketA]],
+          ]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveThreePtLine.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(lineSelectedWithRemoteElbows.borderCalls).toHaveLength(2);
+        const [ux1, uy1, ux2, uy2] = getElementAbsoluteCoords(
+          liveUnboundElbow,
+          fullElementsMap,
+          true,
+        );
+        const [lx1, ly1, lx2, ly2] = getElementAbsoluteCoords(
+          liveThreePtLine,
+          fullElementsMap,
+          true,
+        );
+        const remoteColorA = lineSelectedWithRemoteElbows.normalize(
+          getClientColor(socketA, collaborators.get(socketA)),
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[0].x).toBe(ux1 - pad);
+        expect(lineSelectedWithRemoteElbows.borderCalls[0].y).toBe(uy1 - pad);
+        expect(lineSelectedWithRemoteElbows.borderCalls[0].width).toBe(
+          ux2 - ux1 + pad * 2,
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[0].height).toBe(
+          uy2 - uy1 + pad * 2,
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[0].strokeStyle).toBe(
+          remoteColorA,
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[1].x).toBe(lx1 - pad);
+        expect(lineSelectedWithRemoteElbows.borderCalls[1].y).toBe(ly1 - pad);
+        expect(lineSelectedWithRemoteElbows.borderCalls[1].width).toBe(
+          lx2 - lx1 + pad * 2,
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[1].height).toBe(
+          ly2 - ly1 + pad * 2,
+        );
+        expect(lineSelectedWithRemoteElbows.borderCalls[1].strokeStyle).toBe(
+          lineSelectedWithRemoteElbows.normalize(selectionColor),
+        );
+
+        // 4c. Same remoteSelectedElementIds when rectA is selected (isSingleLinearElementSelected=false) -> boundElbow IS included
+        const rectSelectedWithRemoteElbows = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveRectA],
+          remoteSelectedElementIds: new Map([
+            [liveBoundElbow.id, [socketA]],
+            [liveUnboundElbow.id, [socketA]],
+          ]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveRectA.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(rectSelectedWithRemoteElbows.borderCalls).toHaveLength(3);
+
+        // 4d. Multi-selection [boundElbow, rectA] -> boundElbow IS included
+        const multiWithBoundElbow = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveBoundElbow, liveRectA],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: {
+              [liveBoundElbow.id]: true,
+              [liveRectA.id]: true,
+            },
+          }),
+          selectionColor,
+        });
+        expect(multiWithBoundElbow.borderCalls).toHaveLength(3);
+      }
+
+      // 5. Locked dashed border (solo, locked+remote collapses to 1 locked color, multi with 1 locked omits common bbox/handles)
+      {
+        const soloLocked = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveLocked],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveLocked.id]: true },
+          }),
+          selectionColor,
+        });
+        expect(soloLocked.borderCalls).toHaveLength(1);
+        expect(soloLocked.borderCalls[0].strokeStyle).toBe(
+          soloLocked.normalize(lockedColor),
+        );
+        expect(soloLocked.borderCalls[0].lineDash).toEqual([dashW, dashS]);
+        expect(soloLocked.borderCalls[0].lineDashOffset).toBe(0);
+        expect(soloLocked.handleCalls).toHaveLength(0);
+
+        const lockedWithRemote = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveLocked],
+          remoteSelectedElementIds: new Map([
+            [liveLocked.id, [socketA, socketB]],
+          ]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveLocked.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(lockedWithRemote.borderCalls).toHaveLength(1);
+        expect(lockedWithRemote.borderCalls[0].strokeStyle).toBe(
+          lockedWithRemote.normalize(lockedColor),
+        );
+        expect(lockedWithRemote.borderCalls[0].lineDash).toEqual([
+          dashW,
+          dashS,
+        ]);
+
+        const multiWithLocked = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveLocked, liveRectA],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveLocked.id]: true, [liveRectA.id]: true },
+          }),
+          selectionColor,
+        });
+        expect(multiWithLocked.borderCalls).toHaveLength(2);
+        expect(multiWithLocked.borderCalls[0].strokeStyle).toBe(
+          multiWithLocked.normalize(selectionColor),
+        );
+        expect(multiWithLocked.borderCalls[0].lineDash).toEqual([]);
+        expect(multiWithLocked.borderCalls[1].strokeStyle).toBe(
+          multiWithLocked.normalize(lockedColor),
+        );
+        expect(multiWithLocked.borderCalls[1].lineDash).toEqual([dashW, dashS]);
+        expect(multiWithLocked.handleCalls).toHaveLength(0);
+      }
+
+      // 6. croppingElementId & image padding === 0
+      {
+        const imgNormal = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveImg],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveImg.id]: true },
+            croppingElementId: null,
+          }),
+          selectionColor,
+        });
+        expect(imgNormal.borderCalls).toHaveLength(1);
+        expect(imgNormal.borderCalls[0].x).toBe(50);
+        expect(imgNormal.borderCalls[0].y).toBe(60);
+        expect(imgNormal.borderCalls[0].width).toBe(120);
+        expect(imgNormal.borderCalls[0].height).toBe(80);
+        expect(imgNormal.handleCalls.length).toBeGreaterThan(0);
+
+        const imgCropping = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveImg],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveImg.id]: true },
+            croppingElementId: liveImg.id,
+            isCropping: false,
+          }),
+          selectionColor,
+        });
+        expect(imgCropping.borderCalls).toHaveLength(1);
+        expect(imgCropping.borderCalls[0].x).toBe(50);
+        expect(imgCropping.borderCalls[0].y).toBe(60);
+        expect(imgCropping.borderCalls[0].width).toBe(120);
+        expect(imgCropping.borderCalls[0].height).toBe(80);
+        expect(imgCropping.handleCalls).toHaveLength(0);
+
+        const nonImgCropping = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveRectA],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveRectA.id]: true },
+            croppingElementId: liveRectA.id,
+            isCropping: false,
+          }),
+          selectionColor,
+        });
+        expect(nonImgCropping.borderCalls).toHaveLength(1);
+        expect(nonImgCropping.borderCalls[0].x).toBe(100);
+        expect(nonImgCropping.borderCalls[0].y).toBe(120);
+        expect(nonImgCropping.borderCalls[0].width).toBe(80);
+        expect(nonImgCropping.borderCalls[0].height).toBe(60);
+        expect(nonImgCropping.handleCalls).toHaveLength(0);
+      }
+
+      // 7. activeEmbeddable (strict object identity + state === "active" -> lineWidth 4/zoom, else 1/zoom)
+      {
+        const activeEmbed = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveEmbed],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveEmbed.id]: true },
+            activeEmbeddable: { element: liveEmbed, state: "active" },
+          }),
+          selectionColor,
+        });
+        expect(activeEmbed.borderCalls).toHaveLength(1);
+        expect(activeEmbed.borderCalls[0].lineWidth).toBe(4 / zoomValue);
+
+        const hoverEmbed = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveEmbed],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveEmbed.id]: true },
+            activeEmbeddable: { element: liveEmbed, state: "hover" },
+          }),
+          selectionColor,
+        });
+        expect(hoverEmbed.borderCalls).toHaveLength(1);
+        expect(hoverEmbed.borderCalls[0].lineWidth).toBe(1 / zoomValue);
+
+        const clonedEmbedRef = captureInteractiveBorders({
+          scene,
+          elementsMap: fullElementsMap,
+          selectedElements: [liveEmbed],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveEmbed.id]: true },
+            activeEmbeddable: { element: { ...liveEmbed }, state: "active" },
+          }),
+          selectionColor,
+        });
+        expect(clonedEmbedRef.borderCalls).toHaveLength(1);
+        expect(clonedEmbedRef.borderCalls[0].lineWidth).toBe(1 / zoomValue);
+      }
+    });
+
+    it("(a2) renderInteractiveScene preserves remote-only (1 & multi-remote) and overlapping local+remote exact scene z-order", () => {
+      const zoomValue = 2 as NormalizedZoomValue;
+      const pad = (DEFAULT_TRANSFORM_HANDLE_SPACING * 2) / zoomValue;
+      const dashW = 8 / zoomValue;
+      const dashS = 4 / zoomValue;
+      const selectionColor = "#6965db";
+
+      const el0 = makeRect("s21r-el-0", 40, 50, 80, 60, 21_100);
+      const el1 = makeRect("s21r-el-1", 160, 70, 90, 50, 21_101);
+      const el2 = makeRect("s21r-el-2", 290, 90, 70, 65, 21_102);
+      const el3 = makeRect("s21r-el-3", 410, 110, 85, 55, 21_103);
+
+      const scene = new Scene(syncInvalidIndices([el0, el1, el2, el3]), {
+        skipValidation: true,
+      });
+      const allMap = scene.getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allMap);
+
+      const live0 = allMap.get(el0.id)!;
+      const live1 = allMap.get(el1.id)!;
+      const live2 = allMap.get(el2.id)!;
+      const live3 = allMap.get(el3.id)!;
+
+      const socketA = toBrandedType<SocketId>("s21r-sock-alpha");
+      const socketB = toBrandedType<SocketId>("s21r-sock-beta");
+      const socketC = toBrandedType<SocketId>("s21r-sock-gamma");
+      const collaborators = new Map<SocketId, Collaborator>([
+        [socketA, { id: "user-alpha" }],
+        [socketB, { id: "user-beta" }],
+        [socketC, { id: "user-gamma" }],
+      ]);
+
+      // 1. Remote-only single client
+      {
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap,
+          selectedElements: [],
+          remoteSelectedElementIds: new Map([[live0.id, [socketA]]]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        expect(borderCalls).toHaveLength(1);
+        expect(borderCalls[0]).toEqual({
+          x: 40 - pad,
+          y: 50 - pad,
+          width: 80 + pad * 2,
+          height: 60 + pad * 2,
+          cx: 80,
+          cy: 80,
+          angle: 0,
+          fill: false,
+          radius: 0,
+          strokeStyle: normalize(
+            getClientColor(socketA, collaborators.get(socketA)),
+          ),
+          lineWidth: 1 / zoomValue,
+          lineDash: [dashW, dashS],
+          lineDashOffset: 0,
+        });
+      }
+
+      // 2. Remote-only multi-client (3 clients on el1 -> 3 interleaved dashed strokes)
+      {
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap,
+          selectedElements: [],
+          remoteSelectedElementIds: new Map([
+            [live1.id, [socketA, socketB, socketC]],
+          ]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        const expectedSpace = dashS + (dashW + dashS) * 2;
+        const expectedColors = [socketA, socketB, socketC].map((sid) =>
+          normalize(getClientColor(sid, collaborators.get(sid))),
+        );
+        expect(borderCalls).toHaveLength(3);
+        borderCalls.forEach((call, idx) => {
+          expect(call.x).toBe(160 - pad);
+          expect(call.y).toBe(70 - pad);
+          expect(call.strokeStyle).toBe(expectedColors[idx]);
+          expect(call.lineDash).toEqual([dashW, expectedSpace]);
+          expect(call.lineDashOffset).toBe((dashW + dashS) * idx);
+        });
+      }
+
+      // 3. Overlapping local + remote with scrambled input orders -> MUST follow exact elementsMap z-order [el0, el1(3 strokes), el2, el3, common bbox]
+      {
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap,
+          selectedElements: [live2, live1],
+          remoteSelectedElementIds: new Map([
+            [live3.id, [socketB]],
+            [live0.id, [socketA]],
+            [live1.id, [socketA, socketB]],
+          ]),
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [live1.id]: true, [live2.id]: true },
+            collaborators,
+          }),
+          selectionColor,
+        });
+        const colorLocal = normalize(selectionColor);
+        const colorA = normalize(
+          getClientColor(socketA, collaborators.get(socketA)),
+        );
+        const colorB = normalize(
+          getClientColor(socketB, collaborators.get(socketB)),
+        );
+        const space3 = dashS + (dashW + dashS) * 2;
+
+        expect(borderCalls).toHaveLength(7);
+        // [0]: el0 (remote A)
+        expect(borderCalls[0].x).toBe(40 - pad);
+        expect(borderCalls[0].strokeStyle).toBe(colorA);
+        expect(borderCalls[0].lineDash).toEqual([dashW, dashS]);
+        expect(borderCalls[0].lineDashOffset).toBe(0);
+        // [1..3]: el1 (local + remote A + remote B -> 3 dashed strokes)
+        expect(borderCalls[1].x).toBe(160 - pad);
+        expect(borderCalls[1].strokeStyle).toBe(colorLocal);
+        expect(borderCalls[1].lineDash).toEqual([dashW, space3]);
+        expect(borderCalls[1].lineDashOffset).toBe(0);
+        expect(borderCalls[2].x).toBe(160 - pad);
+        expect(borderCalls[2].strokeStyle).toBe(colorA);
+        expect(borderCalls[2].lineDash).toEqual([dashW, space3]);
+        expect(borderCalls[2].lineDashOffset).toBe(dashW + dashS);
+        expect(borderCalls[3].x).toBe(160 - pad);
+        expect(borderCalls[3].strokeStyle).toBe(colorB);
+        expect(borderCalls[3].lineDash).toEqual([dashW, space3]);
+        expect(borderCalls[3].lineDashOffset).toBe((dashW + dashS) * 2);
+        // [4]: el2 (local only -> solid)
+        expect(borderCalls[4].x).toBe(290 - pad);
+        expect(borderCalls[4].strokeStyle).toBe(colorLocal);
+        expect(borderCalls[4].lineDash).toEqual([]);
+        expect(borderCalls[4].lineDashOffset).toBe(0);
+        // [5]: el3 (remote B)
+        expect(borderCalls[5].x).toBe(410 - pad);
+        expect(borderCalls[5].strokeStyle).toBe(colorB);
+        expect(borderCalls[5].lineDash).toEqual([dashW, dashS]);
+        expect(borderCalls[5].lineDashOffset).toBe(0);
+        // [6]: multi-select common dashed bbox around [el2, el1]
+        const [bx1, by1, bx2, by2] = getCommonBounds(
+          [live2, live1],
+          elementsMap,
+        );
+        expect(borderCalls[6].x).toBe(bx1 - pad);
+        expect(borderCalls[6].y).toBe(by1 - pad);
+        expect(borderCalls[6].width).toBe(bx2 - bx1 + pad * 2);
+        expect(borderCalls[6].height).toBe(by2 - by1 + pad * 2);
+        expect(borderCalls[6].strokeStyle).toBe(colorLocal);
+        expect(borderCalls[6].lineDash).toEqual([2 / zoomValue, 2 / zoomValue]);
+      }
+    });
+
+    it("(b) multi-group selection (selectedGroupIds + editingGroupId) and groups.ts helpers parity including locked member & bound text", () => {
+      // 1. groups.ts helper edge cases
+      expect(getSelectedGroupIds({ selectedGroupIds: {} })).toEqual([]);
+      expect(
+        getSelectedGroupIds({
+          selectedGroupIds: { g1: false, g2: false },
+        }),
+      ).toEqual([]);
+      expect(
+        getSelectedGroupIds({
+          selectedGroupIds: {
+            g1: true,
+            g2: false,
+            g3: true,
+            g4: false,
+            g5: true,
+          },
+        }),
+      ).toEqual(["g1", "g3", "g5"]);
+
+      const ungroupedEl = makeRect("s21b-ungrouped", 0, 0, 40, 40, 21_200);
+      const nestedEl = makeRect("s21b-nested", 0, 0, 40, 40, 21_201, {
+        groupIds: ["inner", "mid", "outer"] as GroupId[],
+      });
+
+      expect(
+        getSelectedGroupForElement(
+          { selectedGroupIds: { inner: true }, editingGroupId: null },
+          ungroupedEl,
+        ),
+      ).toBeUndefined();
+      expect(
+        isSelectedViaGroup(
+          { selectedGroupIds: { inner: true }, editingGroupId: null },
+          ungroupedEl,
+        ),
+      ).toBe(false);
+
+      // Returns FIRST matching groupId in element.groupIds order (even if outer appears first in selectedGroupIds)
+      expect(
+        getSelectedGroupForElement(
+          {
+            selectedGroupIds: { outer: true, inner: true },
+            editingGroupId: null,
+          },
+          nestedEl,
+        ),
+      ).toBe("inner");
+      expect(
+        isSelectedViaGroup(
+          {
+            selectedGroupIds: { outer: true, inner: true },
+            editingGroupId: null,
+          },
+          nestedEl,
+        ),
+      ).toBe(true);
+
+      // Skips false entries in selectedGroupIds
+      expect(
+        getSelectedGroupForElement(
+          {
+            selectedGroupIds: { inner: false, mid: true, outer: true },
+            editingGroupId: null,
+          },
+          nestedEl,
+        ),
+      ).toBe("mid");
+
+      // Skips editingGroupId and falls through to next selected ancestor group
+      expect(
+        getSelectedGroupForElement(
+          {
+            selectedGroupIds: { inner: true, outer: true },
+            editingGroupId: "inner",
+          },
+          nestedEl,
+        ),
+      ).toBe("outer");
+
+      // Returns undefined when only editingGroupId is selected
+      expect(
+        getSelectedGroupForElement(
+          {
+            selectedGroupIds: { inner: true },
+            editingGroupId: "inner",
+          },
+          nestedEl,
+        ),
+      ).toBeUndefined();
+      expect(
+        isSelectedViaGroup(
+          {
+            selectedGroupIds: { inner: true },
+            editingGroupId: "inner",
+          },
+          nestedEl,
+        ),
+      ).toBe(false);
+
+      // Prototype-key guard: groupIds containing "toString" against plain {} and Object.create(null)
+      const protoKeyEl = makeRect("s21b-proto-key", 60, 70, 80, 50, 21_202, {
+        groupIds: ["toString" as GroupId],
+      });
+      const nullProtoSelectedGroups = Object.create(null) as Record<
+        GroupId,
+        boolean
+      >;
+      for (const emptySelectedGroupIds of [
+        {} as Record<GroupId, boolean>,
+        nullProtoSelectedGroups,
+      ]) {
+        expect(
+          getSelectedGroupIds({ selectedGroupIds: emptySelectedGroupIds }),
+        ).toEqual([]);
+        expect(
+          getSelectedGroupForElement(
+            {
+              selectedGroupIds: emptySelectedGroupIds,
+              editingGroupId: null,
+            },
+            protoKeyEl,
+          ),
+        ).toBeUndefined();
+        expect(
+          isSelectedViaGroup(
+            {
+              selectedGroupIds: emptySelectedGroupIds,
+              editingGroupId: null,
+            },
+            protoKeyEl,
+          ),
+        ).toBe(false);
+      }
+
+      // 2. renderInteractiveScene multi-group border rendering
+      const zoomValue = 1 as NormalizedZoomValue;
+      const pad = (DEFAULT_TRANSFORM_HANDLE_SPACING * 2) / zoomValue;
+      const selectionColor = "#6965db";
+      const lockedColor = "#ced4da";
+      const groupColor = "#000";
+
+      const g1a = makeRect("s21b-g1-a", 20, 30, 80, 50, 21_210, {
+        angle: 0.5 as Radians,
+        groupIds: ["G1" as GroupId],
+      });
+      const g1b = makeRect("s21b-g1-b", 140, 60, 60, 40, 21_211, {
+        groupIds: ["G1" as GroupId],
+      });
+
+      const g2Locked = makeRect("s21b-g2-locked", 260, 40, 70, 50, 21_212, {
+        locked: true,
+        groupIds: ["G2" as GroupId],
+      });
+      const g2Unlocked = makeRect("s21b-g2-unlocked", 350, 90, 60, 40, 21_213, {
+        groupIds: ["G2" as GroupId],
+      });
+
+      const g3Rect = makeRect("s21b-g3-rect", 40, 220, 120, 60, 21_214, {
+        groupIds: ["G3" as GroupId],
+        boundElements: [{ id: "s21b-g3-rect-txt", type: "text" }],
+      });
+      const g3RectTxt = newTextElement({
+        x: 50,
+        y: 235,
+        text: "Box",
+        originalText: "Box",
+        containerId: g3Rect.id,
+        groupIds: ["G3" as GroupId],
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 21_215,
+        version: 1,
+        versionNonce: 21_215,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      g3RectTxt.id = "s21b-g3-rect-txt";
+      g3RectTxt.width = 90;
+      g3RectTxt.height = 24;
+
+      const g3Arrow = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 250,
+        width: 160,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(160, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        groupIds: ["G3" as GroupId],
+        boundElements: [{ id: "s21b-g3-arrow-txt", type: "text" }],
+        seed: 21_216,
+        version: 1,
+        versionNonce: 21_216,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      g3Arrow.id = "s21b-g3-arrow";
+
+      const g3ArrowTxt = newTextElement({
+        x: 230,
+        y: 190,
+        text: "Tall Arrow Label",
+        originalText: "Tall Arrow Label",
+        containerId: g3Arrow.id,
+        groupIds: ["G3" as GroupId],
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 21_217,
+        version: 1,
+        versionNonce: 21_217,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      g3ArrowTxt.id = "s21b-g3-arrow-txt";
+      g3ArrowTxt.width = 100;
+      g3ArrowTxt.height = 120;
+
+      const gFalse1 = makeRect("s21b-gf-1", 460, 220, 50, 40, 21_218, {
+        groupIds: ["G_FALSE" as GroupId],
+      });
+      const gFalse2 = makeRect("s21b-gf-2", 520, 220, 50, 40, 21_219, {
+        groupIds: ["G_FALSE" as GroupId],
+      });
+
+      const ge1 = makeRect("s21b-ge-1", 40, 380, 75, 50, 21_220, {
+        groupIds: ["G_EDIT" as GroupId],
+      });
+      const ge2 = makeRect("s21b-ge-2", 150, 410, 80, 45, 21_221, {
+        groupIds: ["G_EDIT" as GroupId],
+      });
+
+      const n1 = makeRect("s21b-n1", 320, 380, 60, 40, 21_222, {
+        groupIds: ["G_INNER" as GroupId, "G_OUTER" as GroupId],
+      });
+      const n2 = makeRect("s21b-n2", 400, 400, 60, 40, 21_223, {
+        groupIds: ["G_INNER" as GroupId, "G_OUTER" as GroupId],
+      });
+      const n3 = makeRect("s21b-n3", 500, 420, 70, 50, 21_224, {
+        groupIds: ["G_OUTER" as GroupId],
+      });
+
+      const scene = new Scene(
+        syncInvalidIndices([
+          g1a,
+          g1b,
+          g2Locked,
+          g2Unlocked,
+          g3Rect,
+          g3RectTxt,
+          g3Arrow,
+          g3ArrowTxt,
+          gFalse1,
+          gFalse2,
+          ge1,
+          ge2,
+          n1,
+          n2,
+          n3,
+        ]),
+        { skipValidation: true },
+      );
+      const allMap = scene.getNonDeletedElementsMap();
+      const elementsMap = toBrandedType<RenderableElementsMap>(allMap);
+
+      // Scenario 2a: Multiple selected groups (unlocked, locked, bound-text, false-skipped) + editingGroupId with 1 individually selected member
+      {
+        const selected = [
+          allMap.get(g1a.id)!,
+          allMap.get(g1b.id)!,
+          allMap.get(g2Locked.id)!,
+          allMap.get(g2Unlocked.id)!,
+          allMap.get(g3Rect.id)!,
+          allMap.get(g3Arrow.id)!,
+          allMap.get(ge1.id)!,
+        ];
+        const selectedElementIds: Record<string, true> = {};
+        selected.forEach((el) => {
+          selectedElementIds[el.id] = true;
+        });
+
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap,
+          selectedElements: selected,
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds,
+            selectedGroupIds: {
+              G1: true,
+              G_FALSE: false,
+              G2: true,
+              G3: true,
+            },
+            editingGroupId: "G_EDIT",
+          }),
+          selectionColor,
+        });
+
+        // 1 individual border (ge1) + 3 selected groups (G1, G2, G3) + 1 editingGroupId (G_EDIT) = 5
+        expect(borderCalls).toHaveLength(5);
+
+        // [0]: ge1 individual solid border
+        expect(borderCalls[0]).toEqual({
+          x: 40 - pad,
+          y: 380 - pad,
+          width: 75 + pad * 2,
+          height: 50 + pad * 2,
+          cx: 77.5,
+          cy: 405,
+          angle: 0,
+          fill: false,
+          radius: 0,
+          strokeStyle: normalize(selectionColor),
+          lineWidth: 1,
+          lineDash: [],
+          lineDashOffset: 0,
+        });
+
+        // [1..4]: G1, G2 (locked), G3 (includes tall bound text), G_EDIT
+        const expectedGroups: readonly { id: GroupId; color: string }[] = [
+          { id: "G1" as GroupId, color: normalize(groupColor) },
+          { id: "G2" as GroupId, color: normalize(lockedColor) },
+          { id: "G3" as GroupId, color: normalize(groupColor) },
+          { id: "G_EDIT" as GroupId, color: normalize(groupColor) },
+        ];
+        expectedGroups.forEach(({ id, color }, idx) => {
+          const [gx1, gy1, gx2, gy2] = getCommonBounds(
+            getElementsInGroup(elementsMap, id),
+          );
+          expect(borderCalls[idx + 1]).toEqual({
+            x: gx1 - pad,
+            y: gy1 - pad,
+            width: gx2 - gx1 + pad * 2,
+            height: gy2 - gy1 + pad * 2,
+            cx: gx1 + (gx2 - gx1) / 2,
+            cy: gy1 + (gy2 - gy1) / 2,
+            angle: 0,
+            fill: false,
+            radius: 0,
+            strokeStyle: color,
+            lineWidth: 1,
+            lineDash: [8, 4],
+            lineDashOffset: 0,
+          });
+        });
+      }
+
+      // Scenario 2b: Nested groups (editingGroupId = "G_OUTER", selectedGroupIds = { G_INNER: true })
+      {
+        const liveN1 = allMap.get(n1.id)!;
+        const liveN2 = allMap.get(n2.id)!;
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap,
+          selectedElements: [liveN1, liveN2],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            selectedElementIds: { [liveN1.id]: true, [liveN2.id]: true },
+            selectedGroupIds: { G_INNER: true },
+            editingGroupId: "G_OUTER",
+          }),
+          selectionColor,
+        });
+        expect(borderCalls).toHaveLength(3);
+
+        const [ix1, iy1, ix2, iy2] = getCommonBounds(
+          getElementsInGroup(elementsMap, "G_INNER"),
+        );
+        const [ox1, oy1, ox2, oy2] = getCommonBounds(
+          getElementsInGroup(elementsMap, "G_OUTER"),
+        );
+        expect(borderCalls[0].x).toBe(ix1 - pad);
+        expect(borderCalls[0].y).toBe(iy1 - pad);
+        expect(borderCalls[0].width).toBe(ix2 - ix1 + pad * 2);
+        expect(borderCalls[0].height).toBe(iy2 - iy1 + pad * 2);
+        expect(borderCalls[0].strokeStyle).toBe(normalize(groupColor));
+        expect(borderCalls[0].lineDash).toEqual([8, 4]);
+
+        expect(borderCalls[1].x).toBe(ox1 - pad);
+        expect(borderCalls[1].y).toBe(oy1 - pad);
+        expect(borderCalls[1].width).toBe(ox2 - ox1 + pad * 2);
+        expect(borderCalls[1].height).toBe(oy2 - oy1 + pad * 2);
+        expect(borderCalls[1].strokeStyle).toBe(normalize(groupColor));
+        expect(borderCalls[1].lineDash).toEqual([8, 4]);
+
+        expect(borderCalls[2].strokeStyle).toBe(normalize(selectionColor));
+        expect(borderCalls[2].lineDash).toEqual([2, 2]);
+      }
+
+      // Scenario 2c: Bound text excluded from elementsMap while editingTextElement -> G3 border reflects elementsMap bounds
+      {
+        const liveG3ArrowTxt = allMap.get(
+          g3ArrowTxt.id,
+        )! as NonDeleted<ExcalidrawTextElement>;
+        const mapWithoutArrowTxt = toBrandedType<RenderableElementsMap>(
+          new Map(
+            Array.from(allMap.entries()).filter(([id]) => id !== g3ArrowTxt.id),
+          ),
+        );
+        const withTxtBounds = getCommonBounds(
+          getElementsInGroup(elementsMap, "G3"),
+        );
+        const withoutTxtBounds = getCommonBounds(
+          getElementsInGroup(mapWithoutArrowTxt, "G3"),
+        );
+        expect(withoutTxtBounds[3] - withoutTxtBounds[1]).toBeLessThan(
+          withTxtBounds[3] - withTxtBounds[1],
+        );
+
+        const { borderCalls, normalize } = captureInteractiveBorders({
+          scene,
+          elementsMap: mapWithoutArrowTxt,
+          selectedElements: [allMap.get(g3Rect.id)!, allMap.get(g3Arrow.id)!],
+          appState: createAppState({
+            zoom: { value: zoomValue },
+            editingTextElement: liveG3ArrowTxt,
+            selectedElementIds: { [g3Rect.id]: true, [g3Arrow.id]: true },
+            selectedGroupIds: { G3: true },
+            editingGroupId: null,
+          }),
+          selectionColor,
+        });
+        expect(borderCalls).toHaveLength(2);
+        expect(borderCalls[0].x).toBe(withoutTxtBounds[0] - pad);
+        expect(borderCalls[0].y).toBe(withoutTxtBounds[1] - pad);
+        expect(borderCalls[0].width).toBe(
+          withoutTxtBounds[2] - withoutTxtBounds[0] + pad * 2,
+        );
+        expect(borderCalls[0].height).toBe(
+          withoutTxtBounds[3] - withoutTxtBounds[1] + pad * 2,
+        );
+        expect(borderCalls[0].strokeStyle).toBe(normalize(groupColor));
+      }
+
+      // Scenario 2d: Prototype-key groupId ("toString") against {} and Object.create(null) renders individual selection border cleanly
+      {
+        const protoScene = new Scene(syncInvalidIndices([protoKeyEl]), {
+          skipValidation: true,
+        });
+        const protoAllMap = protoScene.getNonDeletedElementsMap();
+        const protoElementsMap =
+          toBrandedType<RenderableElementsMap>(protoAllMap);
+        const liveProtoEl = protoAllMap.get(protoKeyEl.id)!;
+
+        for (const emptySelectedGroupIds of [
+          {} as Record<GroupId, boolean>,
+          Object.create(null) as Record<GroupId, boolean>,
+        ]) {
+          const { borderCalls, normalize } = captureInteractiveBorders({
+            scene: protoScene,
+            elementsMap: protoElementsMap,
+            selectedElements: [liveProtoEl],
+            appState: createAppState({
+              zoom: { value: zoomValue },
+              selectedElementIds: { [liveProtoEl.id]: true },
+              selectedGroupIds: emptySelectedGroupIds,
+              editingGroupId: null,
+            }),
+            selectionColor,
+          });
+          expect(borderCalls).toHaveLength(1);
+          expect(borderCalls[0]).toEqual({
+            x: 60 - pad,
+            y: 70 - pad,
+            width: 80 + pad * 2,
+            height: 50 + pad * 2,
+            cx: 100,
+            cy: 95,
+            angle: 0,
+            fill: false,
+            radius: 0,
+            strokeStyle: normalize(selectionColor),
+            lineWidth: 1,
+            lineDash: [],
+            lineDashOffset: 0,
+          });
+        }
+      }
+    });
+
+    it("(c) getScrollBars matches pure getCommonBounds oracle across pan/zoom, outward expand, inward shrink/delete, version===0, arrow+boundText external deps, multi-instance, non-finite fallback, and safe-area CSS vars", () => {
+      const VP_W = 800;
+      const VP_H = 600;
+      let nonce = 900_000;
+
+      const assertScrollBarsParity = (
+        map: RenderableElementsMap,
+        state: AppState,
+        w = VP_W,
+        h = VP_H,
+      ): ScrollBars => {
+        const actual = getScrollBars(map, w, h, state);
+        const expected = referenceGetScrollBars(map, w, h, state);
+        expect(actual).toEqual(expected);
+        return actual;
+      };
+
+      // 1. Empty map
+      const emptyMap = toBrandedType<RenderableElementsMap>(new Map());
+      const emptyRes = assertScrollBarsParity(emptyMap, createAppState());
+      expect(emptyRes).toEqual({ horizontal: null, vertical: null });
+
+      // 2. Pan/zoom + outward expand + inward shrink/move on all 4 extremal boundaries
+      const leftEl = makeRect("sb-left", 100, 300, 80, 60, 21_301);
+      const topEl = makeRect("sb-top", 400, 100, 80, 60, 21_302);
+      const midEl = makeRect("sb-mid", 800, 620, 120, 100, 21_303);
+      const rightEl = makeRect("sb-right", 1_100, 320, 100, 60, 21_304);
+      const bottomEl = makeRect("sb-bottom", 500, 800, 90, 100, 21_305);
+
+      const mainMap = toBrandedType<RenderableElementsMap>(
+        new Map<string, NonDeletedExcalidrawElement>([
+          [leftEl.id, leftEl],
+          [topEl.id, topEl],
+          [midEl.id, midEl],
+          [rightEl.id, rightEl],
+          [bottomEl.id, bottomEl],
+        ]),
+      );
+
+      // 2a. Pan & zoom sweep covering null/single-axis/both-axis visibility
+      const panZoomConfigs: readonly Partial<AppState>[] = [
+        // Fits entirely inside viewport (0..3200 x 0..2400 at zoom 0.25) -> both null
+        {
+          scrollX: 0,
+          scrollY: 0,
+          zoom: { value: 0.25 as NormalizedZoomValue },
+        },
+        // Exceeds both axes at zoom 1 -> both non-null
+        { scrollX: 0, scrollY: 0, zoom: { value: 1 as NormalizedZoomValue } },
+        {
+          scrollX: -200,
+          scrollY: -120,
+          zoom: { value: 0.75 as NormalizedZoomValue },
+        },
+        {
+          scrollX: -450,
+          scrollY: -300,
+          zoom: { value: 2 as NormalizedZoomValue },
+        },
+        {
+          scrollX: 300,
+          scrollY: 200,
+          zoom: { value: 4 as NormalizedZoomValue },
+        },
+      ];
+      const fitBothNull = assertScrollBarsParity(
+        mainMap,
+        createAppState(panZoomConfigs[0]),
+      );
+      expect(fitBothNull).toEqual({ horizontal: null, vertical: null });
+      for (let i = 1; i < panZoomConfigs.length; i++) {
+        assertScrollBarsParity(mainMap, createAppState(panZoomConfigs[i]));
+      }
+
+      const fixedState = createAppState({
+        scrollX: -50,
+        scrollY: -40,
+        zoom: { value: 1 as NormalizedZoomValue },
+      });
+
+      // 2b. Outward expansion on all 4 extremal boundaries + interior move
+      const beforeExpand = assertScrollBarsParity(mainMap, fixedState);
+      expect(beforeExpand.horizontal).not.toBeNull();
+      expect(beforeExpand.vertical).not.toBeNull();
+
+      leftEl.x = -600;
+      leftEl.version += 1;
+      leftEl.versionNonce = ++nonce;
+      const afterLeftExpand = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterLeftExpand.horizontal!.width).toBeLessThan(
+        beforeExpand.horizontal!.width,
+      );
+
+      topEl.y = -500;
+      topEl.version += 1;
+      topEl.versionNonce = ++nonce;
+      const afterTopExpand = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterTopExpand.vertical!.height).toBeLessThan(
+        beforeExpand.vertical!.height,
+      );
+
+      rightEl.x = 2_600;
+      rightEl.version += 1;
+      rightEl.versionNonce = ++nonce;
+      const afterRightExpand = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterRightExpand.horizontal!.width).toBeLessThan(
+        afterLeftExpand.horizontal!.width,
+      );
+
+      bottomEl.y = 2_000;
+      bottomEl.version += 1;
+      bottomEl.versionNonce = ++nonce;
+      const afterBottomExpand = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterBottomExpand.vertical!.height).toBeLessThan(
+        afterTopExpand.vertical!.height,
+      );
+
+      // Interior move -> bounds unchanged (stays exceeding viewportMaxX/Y so scrollbars stay non-null on shrink)
+      midEl.x = 820;
+      midEl.y = 630;
+      midEl.version += 1;
+      midEl.versionNonce = ++nonce;
+      const afterInterior = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterInterior).toEqual(afterBottomExpand);
+
+      // 2c. Inward partial shrink (still extremal) & inward full shrink/move (extremal owner switches on all 4 axes!)
+      rightEl.x = 1_900;
+      rightEl.version += 1;
+      rightEl.versionNonce = ++nonce;
+      const afterPartialRightShrink = assertScrollBarsParity(
+        mainMap,
+        fixedState,
+      );
+      expect(afterPartialRightShrink.horizontal!.width).toBeGreaterThan(
+        afterBottomExpand.horizontal!.width,
+      );
+
+      // Pull all 4 former extremals strictly inside midEl's neighborhood
+      leftEl.x = 500;
+      leftEl.version += 1;
+      leftEl.versionNonce = ++nonce;
+      const afterLeftInward = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterLeftInward.horizontal!.width).toBeGreaterThan(
+        afterPartialRightShrink.horizontal!.width,
+      );
+
+      rightEl.x = 540;
+      rightEl.width = 60;
+      rightEl.version += 1;
+      rightEl.versionNonce = ++nonce;
+      const afterRightInward = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterRightInward.horizontal!.width).toBeGreaterThan(
+        afterLeftInward.horizontal!.width,
+      );
+
+      topEl.y = 380;
+      topEl.version += 1;
+      topEl.versionNonce = ++nonce;
+      const afterTopInward = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterTopInward.vertical!.height).toBeGreaterThan(
+        afterBottomExpand.vertical!.height,
+      );
+
+      bottomEl.y = 430;
+      bottomEl.height = 50;
+      bottomEl.version += 1;
+      bottomEl.versionNonce = ++nonce;
+      const afterBottomInward = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterBottomInward.vertical!.height).toBeGreaterThan(
+        afterTopInward.vertical!.height,
+      );
+
+      // 3. Removing extremal element: same-Map delete, same-size delete+set, same-id object replace, and new Map
+      const farRight = makeRect("sb-far-right", 3_200, 300, 120, 80, 21_310);
+      const farLeft = makeRect("sb-far-left", -1_400, 300, 100, 80, 21_311);
+      mainMap.set(farRight.id, farRight);
+      mainMap.set(farLeft.id, farLeft);
+      const withFarExtremals = assertScrollBarsParity(mainMap, fixedState);
+
+      // 3a. Delete farRight in-place on same Map
+      mainMap.delete(farRight.id);
+      const afterDeleteRight = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterDeleteRight.horizontal!.width).toBeGreaterThan(
+        withFarExtremals.horizontal!.width,
+      );
+
+      // 3b. Same-size delete(farLeft) + set(interiorReplacement) keeps map.size identical
+      const sizeBeforeSwap = mainMap.size;
+      const interiorReplacement = makeRect(
+        "sb-interior-swap",
+        480,
+        390,
+        50,
+        40,
+        21_312,
+      );
+      mainMap.delete(farLeft.id);
+      mainMap.set(interiorReplacement.id, interiorReplacement);
+      expect(mainMap.size).toBe(sizeBeforeSwap);
+      const afterSameSizeSwap = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterSameSizeSwap.horizontal!.width).toBeGreaterThan(
+        afterDeleteRight.horizontal!.width,
+      );
+
+      // 3c. Replace existing key with brand-new object (same version=1) at wider extremal position
+      const replacedExtremal = makeRect(
+        interiorReplacement.id,
+        2_800,
+        1_600,
+        120,
+        90,
+        21_313,
+      );
+      mainMap.set(interiorReplacement.id, replacedExtremal);
+      const afterObjReplace = assertScrollBarsParity(mainMap, fixedState);
+      expect(afterObjReplace.horizontal!.width).toBeLessThan(
+        afterSameSizeSwap.horizontal!.width,
+      );
+
+      // 3d. Fresh RenderableElementsMap omitting replacedExtremal
+      const trimmedMap = toBrandedType<RenderableElementsMap>(
+        new Map(
+          Array.from(mainMap.entries()).filter(
+            ([id]) => id !== interiorReplacement.id,
+          ),
+        ),
+      );
+      assertScrollBarsParity(trimmedMap, fixedState);
+
+      // 4. version === 0 in-place mutation without bumping version or versionNonce
+      {
+        const v0El = makeRect("sb-v0", 200, 200, 100, 80, 21_320);
+        v0El.version = 0;
+        v0El.versionNonce = 0;
+        const v0Anchor = makeRect("sb-v0-anchor", 100, 100, 80, 60, 21_321);
+        const v0Map = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [v0Anchor.id, v0Anchor],
+            [v0El.id, v0El],
+          ]),
+        );
+
+        const v0Initial = assertScrollBarsParity(v0Map, fixedState);
+        // Expand outward in-place with version === 0, versionNonce === 0
+        v0El.x = 2_400;
+        v0El.y = 1_500;
+        const v0Expanded = assertScrollBarsParity(v0Map, fixedState);
+        expect(v0Expanded.horizontal).not.toBeNull();
+        expect(v0Expanded).not.toEqual(v0Initial);
+
+        // Shrink inward in-place with version === 0, versionNonce === 0
+        v0El.x = 1_200;
+        v0El.width = 40;
+        const v0Shrunk = assertScrollBarsParity(v0Map, fixedState);
+        expect(v0Shrunk.horizontal!.width).toBeGreaterThan(
+          v0Expanded.horizontal!.width,
+        );
+      }
+
+      // 5. Arrow + bound text (hasExternalDeps: mutating boundText alone or arrow alone)
+      {
+        const extAnchor = makeRect("sb-ext-anchor", 100, 100, 80, 60, 21_330);
+        const extArrow = newArrowElement({
+          type: "arrow",
+          x: 200,
+          y: 200,
+          width: 400,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(400, 0)],
+          endArrowhead: "arrow",
+          elbowed: false,
+          boundElements: [{ id: "sb-ext-arrow-txt", type: "text" }],
+          seed: 21_331,
+          version: 1,
+          versionNonce: 21_331,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        extArrow.id = "sb-ext-arrow";
+
+        const extBoundTxt = newTextElement({
+          x: 350,
+          y: 188,
+          text: "Label",
+          originalText: "Label",
+          containerId: extArrow.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 21_332,
+          version: 1,
+          versionNonce: 21_332,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        extBoundTxt.id = "sb-ext-arrow-txt";
+        extBoundTxt.width = 100;
+        extBoundTxt.height = 24;
+
+        const extMap = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [extAnchor.id, extAnchor],
+            [extArrow.id, extArrow],
+            [extBoundTxt.id, extBoundTxt],
+          ]),
+        );
+        const extState = createAppState({
+          scrollX: 0,
+          scrollY: 0,
+          zoom: { value: 1 as NormalizedZoomValue },
+        });
+
+        const extInit = assertScrollBarsParity(extMap, extState);
+        expect(extInit.vertical).toBeNull();
+        expect(extInit.horizontal).toBeNull();
+
+        // 5a. Mutate ONLY boundText.height (arrow version/nonce untouched) -> arrow bounds grow vertically!
+        extBoundTxt.height = 900;
+        extBoundTxt.version += 1;
+        extBoundTxt.versionNonce = ++nonce;
+        const extAfterTxtGrow = assertScrollBarsParity(extMap, extState);
+        expect(extAfterTxtGrow.vertical).not.toBeNull();
+
+        // 5b. Mutate ONLY arrow.x / arrow.y (boundText version/nonce untouched) -> boundText moves with arrow!
+        extArrow.x = 1_600;
+        extArrow.y = 1_100;
+        extArrow.version += 1;
+        extArrow.versionNonce = ++nonce;
+        const extAfterArrowMove = assertScrollBarsParity(extMap, extState);
+        expect(extAfterArrowMove.horizontal).not.toBeNull();
+        expect(extAfterArrowMove.vertical).not.toBeNull();
+
+        // 5c. Shrink boundText back down & restore arrow inward -> both scrollbars return to null
+        extBoundTxt.height = 24;
+        extBoundTxt.version += 1;
+        extBoundTxt.versionNonce = ++nonce;
+        extArrow.x = 200;
+        extArrow.y = 200;
+        extArrow.version += 1;
+        extArrow.versionNonce = ++nonce;
+        const extAfterRestore = assertScrollBarsParity(extMap, extState);
+        expect(extAfterRestore).toEqual({ horizontal: null, vertical: null });
+      }
+
+      // 6. Interleaved independent RenderableElementsMap instances
+      {
+        const a1 = makeRect("sb-ia-1", 0, 0, 120, 90, 21_340);
+        const a2 = makeRect("sb-ia-2", 1_050, 780, 150, 120, 21_341);
+        const mapA = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [a1.id, a1],
+            [a2.id, a2],
+          ]),
+        );
+
+        const b1 = makeRect("sb-ib-1", -2_500, -1_800, 200, 150, 21_342);
+        const b2 = makeRect("sb-ib-2", 4_300, 3_050, 200, 150, 21_343);
+        const mapB = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [b1.id, b1],
+            [b2.id, b2],
+          ]),
+        );
+
+        const resA1 = assertScrollBarsParity(mapA, fixedState);
+        const resB1 = assertScrollBarsParity(mapB, fixedState);
+        expect(resA1.horizontal!.width).toBeGreaterThan(
+          resB1.horizontal!.width,
+        );
+
+        // Interleave A -> empty -> B -> mutate A -> A -> B -> mutate B -> B -> A
+        expect(assertScrollBarsParity(mapA, fixedState)).toEqual(resA1);
+        expect(assertScrollBarsParity(emptyMap, fixedState)).toEqual({
+          horizontal: null,
+          vertical: null,
+        });
+        expect(assertScrollBarsParity(mapB, fixedState)).toEqual(resB1);
+
+        a2.x = 3_500;
+        a2.version += 1;
+        a2.versionNonce = ++nonce;
+        const resA2 = assertScrollBarsParity(mapA, fixedState);
+        expect(resA2.horizontal!.width).toBeLessThan(resA1.horizontal!.width);
+        expect(assertScrollBarsParity(mapB, fixedState)).toEqual(resB1);
+
+        b2.x = 1_200;
+        b2.version += 1;
+        b2.versionNonce = ++nonce;
+        const resB2 = assertScrollBarsParity(mapB, fixedState);
+        expect(resB2.horizontal!.width).toBeGreaterThan(
+          resB1.horizontal!.width,
+        );
+        expect(assertScrollBarsParity(mapA, fixedState)).toEqual(resA2);
+      }
+
+      // 7. Non-finite NaN / +Infinity / -Infinity fallback and finite recovery
+      {
+        const nfAnchor = makeRect("sb-nf-anchor", 100, 100, 120, 90, 21_350);
+        const nfEl = makeRect("sb-nf-target", 1_200, 900, 100, 80, 21_351);
+        const nfMap = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [nfAnchor.id, nfAnchor],
+            [nfEl.id, nfEl],
+          ]),
+        );
+
+        const nfInitial = assertScrollBarsParity(nfMap, fixedState);
+
+        // Finite -> NaN -> recover to finite
+        nfEl.x = Number.NaN;
+        nfEl.version += 1;
+        nfEl.versionNonce = ++nonce;
+        assertScrollBarsParity(nfMap, fixedState);
+
+        nfEl.x = 1_200;
+        nfEl.version += 1;
+        nfEl.versionNonce = ++nonce;
+        expect(assertScrollBarsParity(nfMap, fixedState)).toEqual(nfInitial);
+
+        // Finite -> +Infinity -> -Infinity -> recover to finite
+        nfEl.x = Number.POSITIVE_INFINITY;
+        nfEl.version += 1;
+        nfEl.versionNonce = ++nonce;
+        assertScrollBarsParity(nfMap, fixedState);
+
+        nfEl.x = Number.NEGATIVE_INFINITY;
+        nfEl.version += 1;
+        nfEl.versionNonce = ++nonce;
+        assertScrollBarsParity(nfMap, fixedState);
+
+        nfEl.x = 1_200;
+        nfEl.version += 1;
+        nfEl.versionNonce = ++nonce;
+        expect(assertScrollBarsParity(nfMap, fixedState)).toEqual(nfInitial);
+      }
+
+      // 8. Safe-area CSS variables --sat / --sab / --sal / --sar
+      {
+        const sa1 = makeRect("sb-sa-1", -200, -150, 100, 80, 21_360);
+        const sa2 = makeRect("sb-sa-2", 1_500, 1_100, 100, 100, 21_361);
+        const saMap = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [sa1.id, sa1],
+            [sa2.id, sa2],
+          ]),
+        );
+
+        const rootStyle = document.documentElement.style;
+        const baseline = assertScrollBarsParity(saMap, fixedState);
+        expect(baseline.horizontal).not.toBeNull();
+        expect(baseline.vertical).not.toBeNull();
+
+        try {
+          rootStyle.setProperty("--sat", "44px");
+          rootStyle.setProperty("--sab", "34px");
+          rootStyle.setProperty("--sal", "16px");
+          rootStyle.setProperty("--sar", "20px");
+
+          const withSafeArea = assertScrollBarsParity(saMap, fixedState);
+          expect(withSafeArea).not.toEqual(baseline);
+          expect(withSafeArea.horizontal!.y).toBe(VP_H - SCROLLBAR_WIDTH - 34);
+          expect(withSafeArea.vertical!.x).toBe(VP_W - SCROLLBAR_WIDTH - 20);
+
+          // Live update of safe-area CSS vars on unchanged map & appState
+          rootStyle.setProperty("--sat", "12px");
+          rootStyle.setProperty("--sab", "18px");
+          rootStyle.setProperty("--sal", "28px");
+          rootStyle.setProperty("--sar", "10px");
+
+          const updatedSafeArea = assertScrollBarsParity(saMap, fixedState);
+          expect(updatedSafeArea).not.toEqual(withSafeArea);
+          expect(updatedSafeArea.horizontal!.y).toBe(
+            VP_H - SCROLLBAR_WIDTH - 18,
+          );
+          expect(updatedSafeArea.vertical!.x).toBe(VP_W - SCROLLBAR_WIDTH - 10);
+        } finally {
+          rootStyle.removeProperty("--sat");
+          rootStyle.removeProperty("--sab");
+          rootStyle.removeProperty("--sal");
+          rootStyle.removeProperty("--sar");
+        }
+
+        const afterCleanup = assertScrollBarsParity(saMap, fixedState);
+        expect(afterCleanup).toEqual(baseline);
+      }
+
+      // 9. External-dependency state transitions (P1 #1)
+      {
+        const morphRectToArrow = (
+          el: Mutable<NonDeletedExcalidrawElement>,
+          updates: {
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+            points: readonly LocalPoint[];
+          },
+        ): void => {
+          const arrowPatch: Partial<Mutable<ExcalidrawArrowElement>> = {
+            type: "arrow",
+            x: updates.x,
+            y: updates.y,
+            width: updates.width,
+            height: updates.height,
+            points: updates.points,
+            startBinding: null,
+            endBinding: null,
+            startArrowhead: null,
+            endArrowhead: "arrow",
+            elbowed: false,
+          };
+          Object.assign(el, arrowPatch);
+        };
+
+        const morphArrowToRect = (
+          el: Mutable<NonDeletedExcalidrawElement>,
+          updates: {
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+          },
+        ): void => {
+          const rectPatch: Partial<Mutable<ExcalidrawRectangleElement>> = {
+            type: "rectangle",
+            x: updates.x,
+            y: updates.y,
+            width: updates.width,
+            height: updates.height,
+          };
+          Object.assign(el, rectPatch);
+          Reflect.deleteProperty(el, "points");
+          Reflect.deleteProperty(el, "startBinding");
+          Reflect.deleteProperty(el, "endBinding");
+          Reflect.deleteProperty(el, "startArrowhead");
+          Reflect.deleteProperty(el, "endArrowhead");
+          Reflect.deleteProperty(el, "elbowed");
+        };
+
+        // (i) Non-arrow container mutated into/out of arrow (both WITH version bump and WITHOUT version bump)
+        for (const bumpVersion of [true, false] as const) {
+          const container = makeRect(
+            `sb-morph-c-${bumpVersion ? "v" : "nov"}`,
+            100,
+            100,
+            120,
+            80,
+            bumpVersion ? 21_370 : 21_372,
+          );
+          const morphTxt = newTextElement({
+            x: 110,
+            y: 120,
+            text: "MorphLabel",
+            originalText: "MorphLabel",
+            containerId: container.id,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: bumpVersion ? 21_371 : 21_373,
+            version: 1,
+            versionNonce: bumpVersion ? 21_371 : 21_373,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          morphTxt.id = `sb-morph-txt-${bumpVersion ? "v" : "nov"}`;
+          morphTxt.width = 80;
+          morphTxt.height = 400;
+
+          const morphMap = toBrandedType<RenderableElementsMap>(
+            new Map<string, NonDeletedExcalidrawElement>([
+              [container.id, container],
+              [morphTxt.id, morphTxt],
+            ]),
+          );
+
+          const beforeMorph = assertScrollBarsParity(morphMap, fixedState);
+
+          // Mutate container in place to an arrow at (5000, 5000) with points [[0,0],[4000,0]];
+          // boundText's version/nonce is untouched, yet its bounds jump to y ∈ [4800, 5200]
+          morphRectToArrow(container, {
+            x: 5_000,
+            y: 5_000,
+            width: 4_000,
+            height: 0,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(4_000, 0),
+            ],
+          });
+          if (bumpVersion) {
+            container.version += 1;
+            container.versionNonce = ++nonce;
+          }
+          const asArrow = assertScrollBarsParity(morphMap, fixedState);
+          expect(asArrow.horizontal).not.toBeNull();
+          expect(asArrow.vertical).not.toBeNull();
+          expect(asArrow).not.toEqual(beforeMorph);
+
+          // Morph container back out of arrow into rectangle
+          morphArrowToRect(container, {
+            x: 100,
+            y: 100,
+            width: 120,
+            height: 80,
+          });
+          if (bumpVersion) {
+            container.version += 1;
+            container.versionNonce = ++nonce;
+          }
+          const backToRect = assertScrollBarsParity(morphMap, fixedState);
+          expect(backToRect).toEqual(beforeMorph);
+        }
+
+        // (ii) Linear element boundElements gain/swap/loss in-place WITHOUT bumping arrow version
+        {
+          const beAnchor = makeRect("sb-be-anchor", 100, 100, 80, 60, 21_380);
+          const beArrow = newArrowElement({
+            type: "arrow",
+            x: 2_000,
+            y: 1_500,
+            width: 400,
+            height: 0,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(400, 0),
+            ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            boundElements: null,
+            seed: 21_381,
+            version: 1,
+            versionNonce: 21_381,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          beArrow.id = "sb-be-arrow";
+
+          const txt1 = newTextElement({
+            x: 120,
+            y: 120,
+            text: "Txt1",
+            originalText: "Txt1",
+            containerId: null,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: 21_382,
+            version: 1,
+            versionNonce: 21_382,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+          txt1.id = "sb-be-txt-1";
+          txt1.width = 100;
+          txt1.height = 800;
+
+          const txt2 = newTextElement({
+            x: 120,
+            y: 120,
+            text: "Txt2",
+            originalText: "Txt2",
+            containerId: null,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: 21_383,
+            version: 1,
+            versionNonce: 21_383,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+          txt2.id = "sb-be-txt-2";
+          txt2.width = 100;
+          txt2.height = 1_600;
+
+          const beMap = toBrandedType<RenderableElementsMap>(
+            new Map<string, NonDeletedExcalidrawElement>([
+              [beAnchor.id, beAnchor],
+              [beArrow.id, beArrow],
+              [txt1.id, txt1],
+              [txt2.id, txt2],
+            ]),
+          );
+
+          const initial = assertScrollBarsParity(beMap, fixedState);
+
+          // Gain boundElements -> txt1 (arrow.version / versionNonce unchanged)
+          beArrow.boundElements = [{ id: txt1.id, type: "text" }];
+          const afterGain = assertScrollBarsParity(beMap, fixedState);
+          expect(afterGain.vertical!.height).toBeLessThan(
+            initial.vertical!.height,
+          );
+
+          // Swap boundElements -> txt2 (arrow.version / versionNonce unchanged)
+          beArrow.boundElements = [{ id: txt2.id, type: "text" }];
+          const afterSwap = assertScrollBarsParity(beMap, fixedState);
+          expect(afterSwap.vertical!.height).toBeLessThan(
+            afterGain.vertical!.height,
+          );
+
+          // Mutate newly swapped partner txt2.height (arrow.version unchanged)
+          txt2.height = 2_400;
+          txt2.version += 1;
+          txt2.versionNonce = ++nonce;
+          const afterTxt2Grow = assertScrollBarsParity(beMap, fixedState);
+          expect(afterTxt2Grow.vertical!.height).toBeLessThan(
+            afterSwap.vertical!.height,
+          );
+
+          // Lose boundElements -> null (arrow.version / versionNonce unchanged)
+          beArrow.boundElements = null;
+          const afterLoss = assertScrollBarsParity(beMap, fixedState);
+          expect(afterLoss.vertical!.height).toBeGreaterThan(
+            afterTxt2Grow.vertical!.height,
+          );
+        }
+
+        // (iii) Bound text containerId change & container appear/disappear
+        {
+          const arrow1 = newArrowElement({
+            type: "arrow",
+            x: 200,
+            y: 200,
+            width: 400,
+            height: 0,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(400, 0),
+            ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            boundElements: null,
+            seed: 21_390,
+            version: 1,
+            versionNonce: 21_390,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow1.id = "sb-cid-arrow-1";
+
+          const arrow2 = newArrowElement({
+            type: "arrow",
+            x: 2_000,
+            y: 1_800,
+            width: 400,
+            height: 0,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(400, 0),
+            ],
+            endArrowhead: "arrow",
+            elbowed: false,
+            boundElements: null,
+            seed: 21_391,
+            version: 1,
+            versionNonce: 21_391,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arrow2.id = "sb-cid-arrow-2";
+
+          const cidTxt = newTextElement({
+            x: 100,
+            y: 100,
+            text: "ContainerSwitch",
+            originalText: "ContainerSwitch",
+            containerId: arrow1.id,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 16,
+            seed: 21_392,
+            version: 1,
+            versionNonce: 21_392,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+          cidTxt.id = "sb-cid-txt";
+          cidTxt.width = 100;
+          cidTxt.height = 1_000;
+
+          const cidMap = toBrandedType<RenderableElementsMap>(
+            new Map<string, NonDeletedExcalidrawElement>([
+              [arrow1.id, arrow1],
+              [arrow2.id, arrow2],
+              [cidTxt.id, cidTxt],
+            ]),
+          );
+
+          const cidInit = assertScrollBarsParity(cidMap, fixedState);
+
+          // Switch containerId from arrow1 -> arrow2 in-place (without bumping cidTxt.version)
+          cidTxt.containerId = arrow2.id;
+          const afterSwitchToArrow2 = assertScrollBarsParity(
+            cidMap,
+            fixedState,
+          );
+          expect(afterSwitchToArrow2).not.toEqual(cidInit);
+
+          // Arrow container disappears from map -> bound text falls back to stored coords
+          cidMap.delete(arrow2.id);
+          const afterArrow2Removed = assertScrollBarsParity(cidMap, fixedState);
+          expect(afterArrow2Removed).not.toEqual(afterSwitchToArrow2);
+
+          // Arrow container reappears in map -> bound text snaps back to arrow2 midpoint
+          cidMap.set(arrow2.id, arrow2);
+          const afterArrow2Readded = assertScrollBarsParity(cidMap, fixedState);
+          expect(afterArrow2Readded).toEqual(afterSwitchToArrow2);
+
+          // Same-size disappear/reappear via dummy swap (keeps cidMap.size constant)
+          const dummy = makeRect("sb-cid-dummy", 150, 150, 40, 40, 21_393);
+          const cidSize = cidMap.size;
+          cidMap.delete(arrow2.id);
+          cidMap.set(dummy.id, dummy);
+          expect(cidMap.size).toBe(cidSize);
+          assertScrollBarsParity(cidMap, fixedState);
+
+          cidMap.delete(dummy.id);
+          cidMap.set(arrow2.id, arrow2);
+          expect(cidMap.size).toBe(cidSize);
+          expect(assertScrollBarsParity(cidMap, fixedState)).toEqual(
+            afterSwitchToArrow2,
+          );
+
+          // Switch containerId back to arrow1 WITH version bump
+          cidTxt.containerId = arrow1.id;
+          cidTxt.version += 1;
+          cidTxt.versionNonce = ++nonce;
+          expect(assertScrollBarsParity(cidMap, fixedState)).toEqual(cidInit);
+        }
+      }
+
+      // 10. Cross-document iframe.contentDocument, detached ownerDocument (defaultView === null), and explicit ownerDocument = null (P1 #2)
+      {
+        const cross1 = makeRect("sb-cd-1", -200, -150, 100, 80, 21_400);
+        const cross2 = makeRect("sb-cd-2", 1_500, 1_100, 100, 100, 21_401);
+        const crossMap = toBrandedType<RenderableElementsMap>(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [cross1.id, cross1],
+            [cross2.id, cross2],
+          ]),
+        );
+
+        const hostRootStyle = document.documentElement.style;
+        const iframe = document.createElement("iframe");
+        try {
+          hostRootStyle.setProperty("--sat", "40px");
+          hostRootStyle.setProperty("--sal", "30px");
+
+          const expectedZeroSafeArea = referenceGetScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            { top: 0, bottom: 0, left: 0, right: 0 },
+          );
+          const expectedHostSafeArea = referenceGetScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            { top: 40, bottom: 0, left: 30, right: 0 },
+          );
+          expect(expectedHostSafeArea).not.toEqual(expectedZeroSafeArea);
+
+          // Omitted 5th arg reads host document's 40/30 safe-area insets
+          expect(getScrollBars(crossMap, VP_W, VP_H, fixedState)).toEqual(
+            expectedHostSafeArea,
+          );
+
+          // Detached ownerDocument (defaultView === null) -> safeArea MUST be 0, NOT host's 40/30
+          const detachedDoc =
+            document.implementation.createHTMLDocument("detached");
+          expect(detachedDoc.defaultView).toBeNull();
+          const detachedResult = getScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            detachedDoc,
+          );
+          expect(detachedResult).toEqual(expectedZeroSafeArea);
+          expect(detachedResult).not.toEqual(expectedHostSafeArea);
+
+          // Explicit null ownerDocument -> safeArea MUST be 0 (never leaks host document/window)
+          const nullDocResult = getScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            null,
+          );
+          expect(nullDocResult).toEqual(expectedZeroSafeArea);
+          expect(nullDocResult).not.toEqual(expectedHostSafeArea);
+
+          // Cross-document iframe.contentDocument -> MUST read iframe's 12/18, NOT host's 40/30
+          document.body.appendChild(iframe);
+          const iframeDoc = iframe.contentDocument!;
+          expect(iframeDoc).not.toBeNull();
+          expect(iframeDoc.defaultView).not.toBeNull();
+          iframeDoc.documentElement.style.setProperty("--sat", "12px");
+          iframeDoc.documentElement.style.setProperty("--sal", "18px");
+
+          const expectedIframeSafeArea = referenceGetScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            { top: 12, bottom: 0, left: 18, right: 0 },
+          );
+          expect(expectedIframeSafeArea).not.toEqual(expectedHostSafeArea);
+          expect(expectedIframeSafeArea).not.toEqual(expectedZeroSafeArea);
+
+          const iframeResult = getScrollBars(
+            crossMap,
+            VP_W,
+            VP_H,
+            fixedState,
+            iframeDoc,
+          );
+          expect(iframeResult).toEqual(expectedIframeSafeArea);
+          expect(iframeResult).not.toEqual(expectedHostSafeArea);
+        } finally {
+          iframe.remove();
+          hostRootStyle.removeProperty("--sat");
+          hostRootStyle.removeProperty("--sal");
         }
       }
     });

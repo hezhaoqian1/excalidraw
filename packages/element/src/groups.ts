@@ -77,17 +77,38 @@ export const getSelectedGroupForElement = (
     "editingGroupId" | "selectedGroupIds"
   >,
   element: ExcalidrawElement,
-) =>
-  element.groupIds
-    .filter((groupId) => groupId !== appState.editingGroupId)
-    .find((groupId) => appState.selectedGroupIds[groupId]);
+) => {
+  const groupIds = element.groupIds;
+  const editingGroupId = appState.editingGroupId;
+  const selectedGroupIds = appState.selectedGroupIds;
+  for (let i = 0; i < groupIds.length; i++) {
+    const groupId = groupIds[i];
+    if (
+      groupId !== editingGroupId &&
+      Object.prototype.hasOwnProperty.call(selectedGroupIds, groupId) &&
+      selectedGroupIds[groupId]
+    ) {
+      return groupId;
+    }
+  }
+  return undefined;
+};
 
 export const getSelectedGroupIds = (
   appState: Pick<InteractiveCanvasAppState, "selectedGroupIds">,
-): GroupId[] =>
-  Object.entries(appState.selectedGroupIds)
-    .filter(([groupId, isSelected]) => isSelected)
-    .map(([groupId, isSelected]) => groupId);
+): GroupId[] => {
+  const selectedGroupIds = appState.selectedGroupIds;
+  const result: GroupId[] = [];
+  for (const groupId in selectedGroupIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedGroupIds, groupId) &&
+      selectedGroupIds[groupId]
+    ) {
+      result.push(groupId);
+    }
+  }
+  return result;
+};
 
 // given a list of elements, return the the actual group ids that should be selected
 // or used to update the elements
