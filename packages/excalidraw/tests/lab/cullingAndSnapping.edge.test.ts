@@ -17909,4 +17909,1521 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       }
     });
   });
+
+  describe("Suite 25: Perf Shot #6 — Batched Canvas2D state hoisting (getTransform, lazy setTransform, imageSmoothingEnabled, globalAlpha) & drag-backdrop parity", () => {
+    type S25ClipRect = {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      r: number;
+    };
+
+    type S25BlitRecord = {
+      source: CanvasImageSource;
+      dx: number;
+      dy: number;
+      dw: number;
+      dh: number;
+      matrix: readonly [number, number, number, number, number, number];
+      imageSmoothingEnabled: boolean;
+      globalAlpha: number;
+      activeClip: S25ClipRect | null;
+      clipRule: CanvasFillRule | null;
+    };
+
+    type S25SavedState = {
+      a: number;
+      b: number;
+      c: number;
+      d: number;
+      e: number;
+      f: number;
+      imageSmoothingEnabled: boolean;
+      globalAlpha: number;
+      activeClip: S25ClipRect | null;
+      clipRule: CanvasFillRule | null;
+      strokeStyle: string;
+      fillStyle: string;
+      lineWidth: number;
+      globalCompositeOperation: GlobalCompositeOperation;
+    };
+
+    const createS25StateRecorder = (
+      ownerDoc: Document,
+      pixelWidth: number,
+      pixelHeight: number,
+      opts?: {
+        scaleFactor?: number;
+        omitGetTransform?: boolean;
+        onDrawImage?: (source: CanvasImageSource) => void;
+      },
+    ) => {
+      const canvas = ownerDoc.createElement("canvas");
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+
+      const scaleFactor = opts?.scaleFactor ?? 1;
+      let a = 1;
+      let b = 0;
+      let c = 0;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      let imageSmoothingEnabled = true;
+      let globalAlpha = 1;
+      let activeClip: S25ClipRect | null = null;
+      let pendingClip: S25ClipRect | null = null;
+      let clipRule: CanvasFillRule | null = null;
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let globalCompositeOperation: GlobalCompositeOperation = "source-over";
+      const stack: S25SavedState[] = [];
+
+      let saveCount = 0;
+      let restoreCount = 0;
+      let vectorOpCount = 0;
+      const drawImages: S25BlitRecord[] = [];
+
+      const toSceneClip = (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        r: number,
+      ): S25ClipRect => ({
+        x: (a * x + e) / scaleFactor,
+        y: (d * y + f) / scaleFactor,
+        w: (a * w) / scaleFactor,
+        h: (d * h) / scaleFactor,
+        r: (a * r) / scaleFactor,
+      });
+
+      const ctxImpl: Record<string, unknown> = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        get globalCompositeOperation() {
+          return globalCompositeOperation;
+        },
+        set globalCompositeOperation(v: GlobalCompositeOperation) {
+          globalCompositeOperation = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        save() {
+          saveCount++;
+          stack.push({
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            imageSmoothingEnabled,
+            globalAlpha,
+            activeClip: activeClip ? { ...activeClip } : null,
+            clipRule,
+            strokeStyle,
+            fillStyle,
+            lineWidth,
+            globalCompositeOperation,
+          });
+        },
+        restore() {
+          restoreCount++;
+          const prev = stack.pop();
+          if (prev) {
+            a = prev.a;
+            b = prev.b;
+            c = prev.c;
+            d = prev.d;
+            e = prev.e;
+            f = prev.f;
+            imageSmoothingEnabled = prev.imageSmoothingEnabled;
+            globalAlpha = prev.globalAlpha;
+            activeClip = prev.activeClip;
+            clipRule = prev.clipRule;
+            strokeStyle = prev.strokeStyle;
+            fillStyle = prev.fillStyle;
+            lineWidth = prev.lineWidth;
+            globalCompositeOperation = prev.globalCompositeOperation;
+          }
+        },
+        setTransform(
+          na: number,
+          nb: number,
+          nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          b = 0;
+          c = 0;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx + c * ty;
+          f += b * tx + d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          b *= sx;
+          c *= sy;
+          d *= sy;
+        },
+        rotate(angle: number) {
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          const nc = c * cos - a * sin;
+          const nd = d * cos - b * sin;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        },
+        transform(
+          m11: number,
+          m12: number,
+          m21: number,
+          m22: number,
+          dx: number,
+          dy: number,
+        ) {
+          const na = a * m11 + c * m12;
+          const nb = b * m11 + d * m12;
+          const nc = a * m21 + c * m22;
+          const nd = b * m21 + d * m22;
+          const ne = a * dx + c * dy + e;
+          const nf = b * dx + d * dy + f;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        beginPath() {
+          pendingClip = null;
+        },
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect(x: number, y: number, w: number, h: number) {
+          pendingClip = toSceneClip(x, y, w, h, 0);
+        },
+        roundRect(
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          radii?: number | DOMPointInit | Iterable<number | DOMPointInit>,
+        ) {
+          const r = typeof radii === "number" ? radii : 0;
+          pendingClip = toSceneClip(x, y, w, h, r);
+        },
+        clip(fillRule?: CanvasFillRule) {
+          clipRule = fillRule ?? "nonzero";
+          if (pendingClip) {
+            activeClip = { ...pendingClip };
+          }
+        },
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {
+          vectorOpCount++;
+        },
+        fill() {
+          vectorOpCount++;
+        },
+        fillRect() {},
+        strokeRect() {
+          vectorOpCount++;
+        },
+        clearRect() {},
+        fillText() {
+          vectorOpCount++;
+        },
+        strokeText() {
+          vectorOpCount++;
+        },
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(
+          source: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw = 0,
+          dh = 0,
+        ) {
+          opts?.onDrawImage?.(source);
+          drawImages.push({
+            source,
+            dx,
+            dy,
+            dw,
+            dh,
+            matrix: [a, b, c, d, e, f],
+            imageSmoothingEnabled,
+            globalAlpha,
+            activeClip: activeClip ? { ...activeClip } : null,
+            clipRule,
+          });
+        },
+      };
+
+      if (!opts?.omitGetTransform) {
+        ctxImpl.getTransform = () => ({ a, b, c, d, e, f } as DOMMatrix);
+      }
+
+      const context = ctxImpl as unknown as CanvasRenderingContext2D;
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? context : null),
+      });
+
+      return {
+        canvas,
+        context,
+        reset(baseScale = 1) {
+          a = baseScale;
+          b = 0;
+          c = 0;
+          d = baseScale;
+          e = 0;
+          f = 0;
+          imageSmoothingEnabled = true;
+          globalAlpha = 1;
+          activeClip = null;
+          pendingClip = null;
+          clipRule = null;
+          saveCount = 0;
+          restoreCount = 0;
+          vectorOpCount = 0;
+          drawImages.length = 0;
+          stack.length = 0;
+        },
+        getState() {
+          return {
+            matrix: [a, b, c, d, e, f] as readonly [
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+            ],
+            imageSmoothingEnabled,
+            globalAlpha,
+            saveCount,
+            restoreCount,
+            stackDepth: stack.length,
+            vectorOpCount,
+            drawImages: drawImages.slice(),
+          };
+        },
+      };
+    };
+
+    const createS25DecodedEnv = (
+      ownerDoc: Document,
+      createCanvasImpl?: () => HTMLCanvasElement,
+    ): RenderEnvironment => {
+      const ownerWin = ownerDoc.defaultView ?? window;
+      return {
+        document: ownerDoc,
+        createCanvas:
+          createCanvasImpl ?? (() => ownerDoc.createElement("canvas")),
+        createImage: () => {
+          const img = new ownerWin.Image();
+          Object.defineProperties(img, {
+            complete: { value: true, configurable: true },
+            naturalWidth: { value: 16, configurable: true },
+          });
+          return img;
+        },
+      };
+    };
+
+    const makeS25Rect = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawRectangleElement>>,
+    ) => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width: w,
+        height: h,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      if (extra) {
+        Object.assign(rect, extra);
+      }
+      return rect;
+    };
+
+    const expectBlitsEqual = (
+      actual: S25BlitRecord,
+      expected: S25BlitRecord,
+    ) => {
+      expect(actual.dx).toBeCloseTo(expected.dx, 5);
+      expect(actual.dy).toBeCloseTo(expected.dy, 5);
+      expect(actual.dw).toBeCloseTo(expected.dw, 5);
+      expect(actual.dh).toBeCloseTo(expected.dh, 5);
+      for (let k = 0; k < 6; k++) {
+        expect(actual.matrix[k]).toBeCloseTo(expected.matrix[k], 5);
+      }
+      expect(actual.imageSmoothingEnabled).toBe(expected.imageSmoothingEnabled);
+      expect(actual.globalAlpha).toBeCloseTo(expected.globalAlpha, 5);
+      if (expected.activeClip === null) {
+        expect(actual.activeClip).toBeNull();
+      } else {
+        expect(actual.activeClip).not.toBeNull();
+        expect(actual.activeClip!.x).toBeCloseTo(expected.activeClip.x, 5);
+        expect(actual.activeClip!.y).toBeCloseTo(expected.activeClip.y, 5);
+        expect(actual.activeClip!.w).toBeCloseTo(expected.activeClip.w, 5);
+        expect(actual.activeClip!.h).toBeCloseTo(expected.activeClip.h, 5);
+        expect(actual.activeClip!.r).toBeCloseTo(expected.activeClip.r, 5);
+      }
+    };
+
+    it("(a) Per-blit exact Canvas2D state parity across all element transitions, overrides, links, frames & standalone renderElement", () => {
+      try {
+        clearElementCanvasCache();
+        const ownerDoc = document;
+        const ownerWin = ownerDoc.defaultView ?? window;
+        const renderEnv = createS25DecodedEnv(ownerDoc);
+
+        // Saved images for flipped scale=[-1, 1] and crop preview
+        const flippedFileId = "s25a-flip-file" as FileId;
+        const croppedFileId = "s25a-crop-file" as FileId;
+        const makeMockImg = (nw: number, nh: number) => {
+          const img = new ownerWin.Image();
+          Object.defineProperties(img, {
+            complete: { value: true, configurable: true },
+            naturalWidth: { value: nw, configurable: true },
+            naturalHeight: { value: nh, configurable: true },
+          });
+          return img;
+        };
+        const imageCache: StaticCanvasRenderConfig["imageCache"] = new Map([
+          [
+            flippedFileId,
+            { image: makeMockImg(120, 80), mimeType: IMAGE_MIME_TYPES.png },
+          ],
+          [
+            croppedFileId,
+            { image: makeMockImg(240, 160), mimeType: IMAGE_MIME_TYPES.png },
+          ],
+        ]);
+
+        // Consecutive snapped rects with opacity transitions 100 -> 50 -> 100
+        const r1 = makeS25Rect("s25a-r1", 20, 20, 60, 40, 25_001, {
+          opacity: 100,
+        });
+        const r2 = makeS25Rect("s25a-r2", 100, 20, 60, 40, 25_002, {
+          opacity: 50,
+        });
+        const r3 = makeS25Rect("s25a-r3", 180, 20, 60, 40, 25_003, {
+          opacity: 100,
+        });
+
+        // Unrotated container with bound text (opacity 50)
+        const cBox = makeS25Rect("s25a-cbox", 260, 20, 110, 56, 25_004, {
+          opacity: 50,
+          boundElements: [{ id: "s25a-ctxt", type: "text" }],
+        });
+        const cTxt = newTextElement({
+          x: 274,
+          y: 36,
+          text: "Bound50",
+          originalText: "Bound50",
+          containerId: cBox.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          opacity: 50,
+          seed: 25_005,
+          version: 1,
+          versionNonce: 25_005,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        cTxt.id = "s25a-ctxt";
+        cTxt.width = 80;
+        cTxt.height = 24;
+
+        // Rotated shape between snapped rects
+        const rotShape = makeS25Rect("s25a-rot", 400, 20, 70, 44, 25_006, {
+          angle: 0.4 as Radians,
+        });
+        const r4 = makeS25Rect("s25a-r4", 490, 20, 60, 40, 25_007);
+
+        // FreeDraw stroke immediately after snapped rect -> MUST keep imageSmoothingEnabled === true!
+        const fdStroke = newFreeDrawElement({
+          type: "freedraw",
+          x: 20,
+          y: 100,
+          width: 90,
+          height: 36,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(30, 24),
+            pointFrom<LocalPoint>(65, 8),
+            pointFrom<LocalPoint>(90, 36),
+          ],
+          pressures: [],
+          simulatePressure: true,
+          seed: 25_008,
+          version: 1,
+          versionNonce: 25_008,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdStroke.id = "s25a-fd";
+        const r5 = makeS25Rect("s25a-r5", 130, 100, 60, 40, 25_009);
+
+        // Flipped image & cropped image between snapped rects
+        const flippedImg = newImageElement({
+          type: "image",
+          x: 210,
+          y: 100,
+          width: 80,
+          height: 50,
+          fileId: flippedFileId,
+          status: "saved",
+          scale: [-1, 1],
+          seed: 25_010,
+          version: 1,
+          versionNonce: 25_010,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+        flippedImg.id = "s25a-flip-img";
+
+        const croppedImg = newImageElement({
+          type: "image",
+          x: 310,
+          y: 100,
+          width: 90,
+          height: 60,
+          fileId: croppedFileId,
+          status: "saved",
+          scale: [1, 1],
+          crop: {
+            x: 30,
+            y: 20,
+            width: 90,
+            height: 60,
+            naturalWidth: 240,
+            naturalHeight: 160,
+          },
+          seed: 25_011,
+          version: 1,
+          versionNonce: 25_011,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+        croppedImg.id = "s25a-crop-img";
+        const r6 = makeS25Rect("s25a-r6", 420, 100, 60, 40, 25_012);
+
+        // Curved arrow with bound text (even-odd hole clip!)
+        const curvedArrow = newArrowElement({
+          type: "arrow",
+          x: 20,
+          y: 190,
+          width: 220,
+          height: 60,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(110, 40),
+            pointFrom<LocalPoint>(220, 10),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          endArrowhead: "arrow",
+          elbowed: false,
+          boundElements: [{ id: "s25a-arrow-txt", type: "text" }],
+          seed: 25_013,
+          version: 1,
+          versionNonce: 25_013,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        curvedArrow.id = "s25a-arrow";
+
+        const arrowTxt = newTextElement({
+          x: 90,
+          y: 205,
+          text: "Edge",
+          originalText: "Edge",
+          containerId: curvedArrow.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 16,
+          seed: 25_014,
+          version: 1,
+          versionNonce: 25_014,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        arrowTxt.id = "s25a-arrow-txt";
+        arrowTxt.width = 48;
+        arrowTxt.height = 20;
+
+        // Frame A with normal child, linked child, non-clippable arrow, and trailing child
+        const frameA = newFrameElement({
+          x: 280,
+          y: 190,
+          width: 300,
+          height: 180,
+          name: "S25 Frame",
+          seed: 25_015,
+          version: 1,
+          versionNonce: 25_015,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        frameA.id = "s25a-frame";
+
+        const fa1 = makeS25Rect("s25a-fa1", 300, 210, 50, 36, 25_016, {
+          frameId: frameA.id,
+        });
+        const faLinked = makeS25Rect("s25a-falink", 365, 210, 50, 36, 25_017, {
+          frameId: frameA.id,
+          link: "https://example.com",
+        });
+        const faArrow = newArrowElement({
+          type: "arrow",
+          x: 430,
+          y: 220,
+          width: 80,
+          height: 20,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 20)],
+          endArrowhead: "arrow",
+          elbowed: false,
+          frameId: frameA.id,
+          seed: 25_018,
+          version: 1,
+          versionNonce: 25_018,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        faArrow.id = "s25a-fa-arr";
+        const fa2 = makeS25Rect("s25a-fa2", 300, 270, 50, 36, 25_019, {
+          frameId: frameA.id,
+        });
+
+        const ordered = syncInvalidIndices([
+          r1,
+          r2,
+          r3,
+          cBox,
+          cTxt,
+          rotShape,
+          r4,
+          fdStroke,
+          r5,
+          flippedImg,
+          croppedImg,
+          r6,
+          curvedArrow,
+          arrowTxt,
+          fa1,
+          faLinked,
+          faArrow,
+          fa2,
+          frameA,
+        ]);
+        const elementsMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(ordered),
+        );
+        const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(ordered),
+        );
+
+        const matrixConfigs: Array<{
+          scale: number;
+          shouldCacheIgnoreZoom: boolean;
+          overrides?: ElementRenderOverrides;
+        }> = [
+          { scale: 2, shouldCacheIgnoreZoom: false },
+          { scale: 2, shouldCacheIgnoreZoom: true },
+          { scale: 1, shouldCacheIgnoreZoom: false },
+          { scale: 1, shouldCacheIgnoreZoom: true },
+          {
+            scale: 2,
+            shouldCacheIgnoreZoom: false,
+            overrides: new Map([
+              [cBox.id, { offset: { x: 18, y: -12 }, opacity: 40 }],
+            ]),
+          },
+        ];
+
+        for (const cfg of matrixConfigs) {
+          const baseScale = cfg.scale;
+          const renderConfig: StaticCanvasRenderConfig = {
+            canvasBackgroundColor: "#ffffff",
+            scale: cfg.scale,
+            renderEnvironment: renderEnv,
+            imageCache,
+            renderGrid: false,
+            isExporting: false,
+            embedsValidationStatus: new Map(),
+            elementsPendingErasure: new Set(),
+            pendingFlowchartNodes: null,
+            theme: THEME.LIGHT,
+            elementRenderOverrides: cfg.overrides,
+          };
+          const appState = createAppState({
+            width: 700,
+            height: 450,
+            scrollX: 7,
+            scrollY: -5,
+            zoom: { value: 1 as NormalizedZoomValue },
+            shouldCacheIgnoreZoom: cfg.shouldCacheIgnoreZoom,
+            croppingElementId: croppedImg.id,
+            frameRendering: {
+              enabled: true,
+              clip: true,
+              outline: true,
+              name: true,
+            },
+          });
+
+          // 1. Batched renderStaticScene pass
+          const batchRec = createS25StateRecorder(
+            ownerDoc,
+            700 * cfg.scale,
+            450 * cfg.scale,
+            { scaleFactor: cfg.scale },
+          );
+          StaticScene.renderStaticScene({
+            canvas: batchRec.canvas,
+            rc: rough.canvas(batchRec.canvas),
+            elementsMap,
+            allElementsMap,
+            visibleElements: ordered,
+            scale: cfg.scale,
+            appState,
+            renderConfig,
+          });
+          const batchState = batchRec.getState();
+
+          // Post-render context MUST be 100% clean!
+          expect(batchState.saveCount).toBe(batchState.restoreCount);
+          expect(batchState.stackDepth).toBe(0);
+          expect(batchState.imageSmoothingEnabled).toBe(true);
+          expect(batchState.globalAlpha).toBe(1);
+          expect(batchState.matrix).toEqual([baseScale, 0, 0, baseScale, 0, 0]);
+
+          // 2. Independent standalone per-element renderElement reference pass (no batchState)
+          const snappedState = RendererHelpers.snapScrollToDevicePixels(
+            appState,
+            cfg.scale,
+          );
+          const findBatchBlit = (el: NonDeletedExcalidrawElement) => {
+            const c = elementWithCanvasCache.get(el)?.canvas;
+            expect(c).toBeDefined();
+            return batchState.drawImages.find((d) => d.source === c);
+          };
+
+          const refSingleElement = (
+            el: NonDeletedExcalidrawElement,
+            clipFrame: ExcalidrawFrameElement | null,
+          ): S25BlitRecord => {
+            const singleRec = createS25StateRecorder(
+              ownerDoc,
+              700 * cfg.scale,
+              450 * cfg.scale,
+              { scaleFactor: cfg.scale },
+            );
+            singleRec.reset(baseScale);
+            if (clipFrame) {
+              singleRec.context.save();
+              StaticScene.frameClip(
+                clipFrame,
+                singleRec.context,
+                renderConfig,
+                snappedState,
+              );
+            }
+            renderElement(
+              el,
+              elementsMap,
+              allElementsMap,
+              rough.canvas(singleRec.canvas),
+              singleRec.context,
+              renderConfig,
+              snappedState,
+            );
+            if (clipFrame) {
+              singleRec.context.restore();
+            }
+            const st = singleRec.getState();
+            expect(st.saveCount).toBe(st.restoreCount);
+            expect(st.stackDepth).toBe(0);
+            expect(st.imageSmoothingEnabled).toBe(true);
+            expect(st.globalAlpha).toBe(1);
+            expect(st.matrix).toEqual([baseScale, 0, 0, baseScale, 0, 0]);
+            expect(st.drawImages).toHaveLength(1);
+            return st.drawImages[0];
+          };
+
+          // Assert bit-exact per-blit parity for every non-cropped element against standalone renderElement
+          const parityPairs: Array<
+            [NonDeletedExcalidrawElement, ExcalidrawFrameElement | null]
+          > = [
+            [r1, null],
+            [r2, null],
+            [r3, null],
+            [cBox, null],
+            [cTxt, null],
+            [rotShape, null],
+            [r4, null],
+            [fdStroke, null],
+            [r5, null],
+            [flippedImg, null],
+            [r6, null],
+            [curvedArrow, null],
+            [arrowTxt, null],
+            [fa1, frameA],
+            [faLinked, frameA],
+            [faArrow, null],
+            [fa2, frameA],
+          ];
+          for (const [el, clipFrame] of parityPairs) {
+            const actual = findBatchBlit(el);
+            expect(actual).toBeDefined();
+            const expected = refSingleElement(el, clipFrame);
+            expectBlitsEqual(actual!, expected);
+          }
+
+          // Explicit high-signal transition assertions:
+          const expectedSnappedSmooth = cfg.shouldCacheIgnoreZoom;
+          expect(findBatchBlit(r1)!.imageSmoothingEnabled).toBe(
+            expectedSnappedSmooth,
+          );
+          expect(findBatchBlit(r2)!.globalAlpha).toBeCloseTo(0.5, 5);
+          expect(findBatchBlit(r3)!.globalAlpha).toBeCloseTo(1, 5);
+          // Container uses its override opacity (0.4), while bound text keeps its own opacity (0.5)
+          // and inherits ONLY container's position offset (verified via expectBlitsEqual above!)
+          const expectedBoxAlpha = cfg.overrides ? 0.4 : 0.5;
+          expect(findBatchBlit(cBox)!.globalAlpha).toBeCloseTo(
+            expectedBoxAlpha,
+            5,
+          );
+          expect(findBatchBlit(cTxt)!.globalAlpha).toBeCloseTo(0.5, 5);
+          // Rotated shape & freedraw stroke MUST have imageSmoothingEnabled === true!
+          expect(findBatchBlit(rotShape)!.imageSmoothingEnabled).toBe(true);
+          expect(findBatchBlit(r4)!.imageSmoothingEnabled).toBe(
+            expectedSnappedSmooth,
+          );
+          expect(findBatchBlit(fdStroke)!.imageSmoothingEnabled).toBe(true);
+          expect(findBatchBlit(r5)!.imageSmoothingEnabled).toBe(
+            expectedSnappedSmooth,
+          );
+          // Flipped image negative determinant
+          const flipM = findBatchBlit(flippedImg)!.matrix;
+          expect(flipM[0] * flipM[3] - flipM[1] * flipM[2]).toBeLessThan(0);
+          // Cropped image emits 2 blits between flippedImg and r6: faded (0.1) + clipped (1.0)
+          const flipIdx = batchState.drawImages.findIndex(
+            (d) => d.source === elementWithCanvasCache.get(flippedImg)?.canvas,
+          );
+          const r6Idx = batchState.drawImages.findIndex(
+            (d) => d.source === elementWithCanvasCache.get(r6)?.canvas,
+          );
+          expect(r6Idx).toBe(flipIdx + 3);
+          expect(batchState.drawImages[flipIdx + 1].globalAlpha).toBeCloseTo(
+            0.1,
+            5,
+          );
+          expect(batchState.drawImages[flipIdx + 2].globalAlpha).toBeCloseTo(
+            1,
+            5,
+          );
+          expect(batchState.drawImages[flipIdx + 2].activeClip).not.toBeNull();
+          // Arrow bound-text even-odd clip hole
+          expect(findBatchBlit(curvedArrow)!.clipRule).toBe("evenodd");
+          // Link icon after faLinked is UNCLIPPED with globalAlpha === 1, followed by unclipped faArrow & clipped fa2
+          const faLinkIdx = batchState.drawImages.findIndex(
+            (d) => d.source === elementWithCanvasCache.get(faLinked)?.canvas,
+          );
+          expect(batchState.drawImages[faLinkIdx].activeClip).not.toBeNull();
+          expect(batchState.drawImages[faLinkIdx + 1].activeClip).toBeNull();
+          expect(batchState.drawImages[faLinkIdx + 1].globalAlpha).toBeCloseTo(
+            1,
+            5,
+          );
+          expect(findBatchBlit(faArrow)!.activeClip).toBeNull();
+          expect(findBatchBlit(fa2)!.activeClip).not.toBeNull();
+        }
+      } finally {
+        clearElementCanvasCache();
+      }
+    });
+
+    it("(b) Exception isolation mid-batch, missing getTransform fallback, and isExporting: true isolation", () => {
+      try {
+        clearElementCanvasCache();
+        const ownerDoc = document;
+        const renderEnv = createS25DecodedEnv(ownerDoc);
+
+        const s1 = makeS25Rect("s25b-s1", 20, 20, 60, 40, 25_101, {
+          opacity: 100,
+        });
+        const sThrow = makeS25Rect("s25b-throw", 100, 20, 60, 40, 25_102, {
+          opacity: 50,
+        });
+        const rotAfter = makeS25Rect("s25b-rot", 180, 20, 60, 40, 25_103, {
+          angle: 0.4 as Radians,
+          opacity: 100,
+        });
+        const fdAfter = newFreeDrawElement({
+          type: "freedraw",
+          x: 260,
+          y: 20,
+          width: 70,
+          height: 30,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(70, 30)],
+          pressures: [],
+          simulatePressure: true,
+          seed: 25_104,
+          version: 1,
+          versionNonce: 25_104,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fdAfter.id = "s25b-fd";
+        const sAfter = makeS25Rect("s25b-after", 360, 20, 60, 40, 25_105, {
+          opacity: 100,
+        });
+
+        const ordered = syncInvalidIndices([
+          s1,
+          sThrow,
+          rotAfter,
+          fdAfter,
+          sAfter,
+        ]);
+        const elementsMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(ordered),
+        );
+        const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(ordered),
+        );
+
+        const renderConfig: StaticCanvasRenderConfig = {
+          canvasBackgroundColor: "#ffffff",
+          scale: 2,
+          renderEnvironment: renderEnv,
+          imageCache: new Map(),
+          renderGrid: false,
+          isExporting: false,
+          embedsValidationStatus: new Map(),
+          elementsPendingErasure: new Set(),
+          pendingFlowchartNodes: null,
+          theme: THEME.LIGHT,
+        };
+        const appState = createAppState({
+          width: 600,
+          height: 200,
+          scrollX: 0,
+          scrollY: 0,
+          zoom: { value: 1 as NormalizedZoomValue },
+          shouldCacheIgnoreZoom: false,
+        });
+
+        // 1. Warm caches & capture clean reference blits for rotAfter, fdAfter, sAfter
+        const cleanRec = createS25StateRecorder(ownerDoc, 1200, 400, {
+          scaleFactor: 2,
+        });
+        StaticScene.renderStaticScene({
+          canvas: cleanRec.canvas,
+          rc: rough.canvas(cleanRec.canvas),
+          elementsMap,
+          allElementsMap,
+          visibleElements: ordered,
+          scale: 2,
+          appState,
+          renderConfig,
+        });
+        const cleanBlits = cleanRec.getState().drawImages;
+
+        // Throw inside drawImage on sThrow (while snapped transform is dirty, smoothing=false, alpha=0.5)
+        const poisonCanvas = elementWithCanvasCache.get(sThrow)!.canvas;
+        const throwRec = createS25StateRecorder(ownerDoc, 1200, 400, {
+          scaleFactor: 2,
+          onDrawImage: (source) => {
+            if (source === poisonCanvas) {
+              throw new Error("simulated dirty-state batch drawImage failure");
+            }
+          },
+        });
+        const consoleErrorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        let errorCalls: unknown[][] = [];
+        try {
+          StaticScene.renderStaticScene({
+            canvas: throwRec.canvas,
+            rc: rough.canvas(throwRec.canvas),
+            elementsMap,
+            allElementsMap,
+            visibleElements: ordered,
+            scale: 2,
+            appState,
+            renderConfig,
+          });
+          errorCalls = consoleErrorSpy.mock.calls.slice();
+        } finally {
+          consoleErrorSpy.mockRestore();
+        }
+
+        expect(errorCalls).toHaveLength(1);
+        expect(errorCalls[0][1]).toBe(sThrow.id);
+
+        const throwState = throwRec.getState();
+        // Post-render context MUST have exact clean base matrix, smoothing=true, alpha=1, balanced stack
+        expect(throwState.saveCount).toBe(throwState.restoreCount);
+        expect(throwState.stackDepth).toBe(0);
+        expect(throwState.imageSmoothingEnabled).toBe(true);
+        expect(throwState.globalAlpha).toBe(1);
+        expect(throwState.matrix).toEqual([2, 0, 0, 2, 0, 0]);
+
+        // Surviving elements after throw MUST match clean reference blits 100%!
+        for (const el of [s1, rotAfter, fdAfter, sAfter]) {
+          const c = elementWithCanvasCache.get(el)!.canvas;
+          const actual = throwState.drawImages.find((d) => d.source === c);
+          const expected = cleanBlits.find((d) => d.source === c);
+          expect(actual).toBeDefined();
+          expect(expected).toBeDefined();
+          expectBlitsEqual(actual!, expected!);
+        }
+        expect(
+          throwState.drawImages.find(
+            (d) => d.source === elementWithCanvasCache.get(rotAfter)!.canvas,
+          )!.imageSmoothingEnabled,
+        ).toBe(true);
+        expect(
+          throwState.drawImages.find(
+            (d) => d.source === elementWithCanvasCache.get(fdAfter)!.canvas,
+          )!.imageSmoothingEnabled,
+        ).toBe(true);
+        expect(
+          throwState.drawImages.find(
+            (d) => d.source === elementWithCanvasCache.get(sAfter)!.canvas,
+          )!.imageSmoothingEnabled,
+        ).toBe(false);
+
+        // 2. Context without getTransform (undefined) falls back cleanly at scale=1 and scale=2
+        for (const scaleVal of [1, 2]) {
+          const noTransformRec = createS25StateRecorder(
+            ownerDoc,
+            600 * scaleVal,
+            200 * scaleVal,
+            { scaleFactor: scaleVal, omitGetTransform: true },
+          );
+          const noTransformConfig: StaticCanvasRenderConfig = {
+            ...renderConfig,
+            scale: scaleVal,
+          };
+          StaticScene.renderStaticScene({
+            canvas: noTransformRec.canvas,
+            rc: rough.canvas(noTransformRec.canvas),
+            elementsMap,
+            allElementsMap,
+            visibleElements: ordered,
+            scale: scaleVal,
+            appState,
+            renderConfig: noTransformConfig,
+          });
+          const noTfState = noTransformRec.getState();
+          expect(noTfState.drawImages).toHaveLength(ordered.length);
+          expect(noTfState.saveCount).toBe(noTfState.restoreCount);
+          expect(noTfState.stackDepth).toBe(0);
+          expect(noTfState.imageSmoothingEnabled).toBe(true);
+          expect(noTfState.globalAlpha).toBe(1);
+          expect(noTfState.matrix).toEqual([scaleVal, 0, 0, scaleVal, 0, 0]);
+        }
+
+        // 3. isExporting: true bypasses elementWithCanvasCache batching and draws vectors cleanly
+        clearElementCanvasCache();
+        const exportRec = createS25StateRecorder(ownerDoc, 600, 200);
+        const exportConfig: StaticCanvasRenderConfig = {
+          ...renderConfig,
+          scale: 1,
+          isExporting: true,
+        };
+        StaticScene.renderStaticScene({
+          canvas: exportRec.canvas,
+          rc: rough.canvas(exportRec.canvas),
+          elementsMap,
+          allElementsMap,
+          visibleElements: ordered,
+          scale: 1,
+          appState,
+          renderConfig: exportConfig,
+        });
+        const exportState = exportRec.getState();
+        expect(exportState.drawImages).toHaveLength(0);
+        expect(exportState.vectorOpCount).toBeGreaterThan(0);
+        expect(exportState.saveCount).toBe(exportState.restoreCount);
+        expect(exportState.stackDepth).toBe(0);
+        expect(exportState.imageSmoothingEnabled).toBe(true);
+        expect(exportState.globalAlpha).toBe(1);
+        for (const el of ordered) {
+          expect(elementWithCanvasCache.get(el)).toBeUndefined();
+        }
+      } finally {
+        clearElementCanvasCache();
+      }
+    });
+
+    it("(c) Steady-state drag backdrop parity across frame entry & exit (140 els across 3 unlocked frames)", () => {
+      const ownerDoc = document;
+      const mainRec = createS25StateRecorder(ownerDoc, 1200, 700, {
+        scaleFactor: 1,
+      });
+
+      try {
+        clearElementCanvasCache();
+
+        const frames = [0, 1, 2].map((i) => {
+          const fr = newFrameElement({
+            x: 20 + i * 380,
+            y: 30,
+            width: 340,
+            height: 440,
+            name: `S25C Frame ${i}`,
+            seed: 25_200 + i,
+            version: 1,
+            versionNonce: 25_200 + i,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+          fr.id = `s25c-f${i}`;
+          return fr;
+        });
+
+        let seed = 25_300;
+        const dragEl = makeS25Rect("s25c-drag", 365, 210, 44, 34, ++seed);
+        const baseEls: NonDeletedExcalidrawElement[] = [];
+
+        // Frame 0 (42 children + frame 0)
+        for (let c = 0; c < 42; c++) {
+          baseEls.push(
+            makeS25Rect(
+              `s25c-f0-c${c}`,
+              34 + (c % 6) * 50,
+              46 + Math.floor(c / 6) * 56,
+              36,
+              28,
+              ++seed,
+              { frameId: frames[0].id },
+            ),
+          );
+        }
+        baseEls.push(frames[0]);
+
+        // Dragged element in static gap between Frame 0 and Frame 1
+        baseEls.push(dragEl);
+
+        // Frame 1 (42 children + frame 1)
+        for (let c = 0; c < 42; c++) {
+          baseEls.push(
+            makeS25Rect(
+              `s25c-f1-c${c}`,
+              414 + (c % 6) * 50,
+              46 + Math.floor(c / 6) * 56,
+              36,
+              28,
+              ++seed,
+              { frameId: frames[1].id },
+            ),
+          );
+        }
+        baseEls.push(frames[1]);
+
+        // Frame 2 (42 children + frame 2)
+        for (let c = 0; c < 42; c++) {
+          baseEls.push(
+            makeS25Rect(
+              `s25c-f2-c${c}`,
+              794 + (c % 6) * 50,
+              46 + Math.floor(c / 6) * 56,
+              36,
+              28,
+              ++seed,
+              { frameId: frames[2].id },
+            ),
+          );
+        }
+        baseEls.push(frames[2]);
+
+        // 10 unframed elements (total = 140 elements)
+        for (let u = 0; u < 10; u++) {
+          baseEls.push(
+            makeS25Rect(`s25c-un-${u}`, 30 + u * 110, 520, 52, 32, ++seed),
+          );
+        }
+        expect(baseEls.length).toBe(140);
+
+        const orderedGap = syncInvalidIndices(baseEls);
+        const gapMap = toBrandedType<RenderableElementsMap>(
+          arrayToMap(orderedGap),
+        );
+        const gapAllMap = toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(orderedGap),
+        );
+
+        let recordSlabs = false;
+        const slabRecorders: Array<ReturnType<typeof createS25StateRecorder>> =
+          [];
+        const sharedEnv = createS25DecodedEnv(ownerDoc, () => {
+          if (!recordSlabs) {
+            return ownerDoc.createElement("canvas");
+          }
+          const rec = createS25StateRecorder(ownerDoc, 1200, 700, {
+            scaleFactor: 1,
+          });
+          slabRecorders.push(rec);
+          return rec.canvas;
+        });
+
+        const renderConfig: StaticCanvasRenderConfig = {
+          canvasBackgroundColor: "#ffffff",
+          scale: 1,
+          renderEnvironment: sharedEnv,
+          imageCache: new Map(),
+          renderGrid: false,
+          isExporting: false,
+          embedsValidationStatus: new Map(),
+          elementsPendingErasure: new Set(),
+          pendingFlowchartNodes: null,
+          theme: THEME.LIGHT,
+        };
+
+        const renderNonDragRef = (
+          visibleEls: readonly NonDeletedExcalidrawElement[],
+          elMap: RenderableElementsMap,
+          allMap: NonDeletedSceneElementsMap,
+          frameToHighlight: NonDeleted<ExcalidrawFrameElement> | null,
+          isDragging: boolean,
+        ) => {
+          const prevRecFlag = recordSlabs;
+          recordSlabs = false;
+          const refRec = createS25StateRecorder(ownerDoc, 1200, 700, {
+            scaleFactor: 1,
+          });
+          // Force non-drag or disabled backdrop via elementRenderOverrides empty? No:
+          // use non-drag when frameToHighlight === null, or single-element render for highlighted dragEl
+          const st = createAppState({
+            width: 1200,
+            height: 700,
+            scrollX: 0,
+            scrollY: 0,
+            zoom: { value: 1 as NormalizedZoomValue },
+            selectedElementIds: { [dragEl.id]: true },
+            selectedElementsAreBeingDragged: isDragging,
+            frameToHighlight,
+            frameRendering: {
+              enabled: true,
+              clip: true,
+              outline: true,
+              name: true,
+            },
+          });
+          // Passing a non-empty overrides map for an unrelated id disables drag backdrop
+          // while keeping identical drag/highlight clipping semantics for reference!
+          const refCfg: StaticCanvasRenderConfig = isDragging
+            ? {
+                ...renderConfig,
+                elementRenderOverrides: new Map([
+                  ["__s25c-nonexistent__", { offset: { x: 0, y: 0 } }],
+                ]),
+              }
+            : renderConfig;
+          StaticScene.renderStaticScene({
+            canvas: refRec.canvas,
+            rc: rough.canvas(refRec.canvas),
+            elementsMap: elMap,
+            allElementsMap: allMap,
+            visibleElements: visibleEls,
+            scale: 1,
+            appState: st,
+            renderConfig: refCfg,
+          });
+          recordSlabs = prevRecFlag;
+          return refRec.getState();
+        };
+
+        // Reference pass for Frame 1 (warms elementWithCanvasCache too!)
+        const refFrame1 = renderNonDragRef(
+          orderedGap,
+          gapMap,
+          gapAllMap,
+          null,
+          false,
+        );
+        const canvasToId = new Map<CanvasImageSource, string>();
+        for (const el of orderedGap) {
+          const cached = elementWithCanvasCache.get(el);
+          if (cached) {
+            canvasToId.set(cached.canvas, el.id);
+          }
+        }
+        const refBlitById = new Map<string, S25BlitRecord>();
+        for (const d of refFrame1.drawImages) {
+          const id = canvasToId.get(d.source);
+          if (id) {
+            refBlitById.set(id, d);
+          }
+        }
+        expect(refBlitById.size).toBe(137);
+
+        // Frame 1: Cold drag bake
+        recordSlabs = true;
+        const dragGapState = createAppState({
+          width: 1200,
+          height: 700,
+          scrollX: 0,
+          scrollY: 0,
+          zoom: { value: 1 as NormalizedZoomValue },
+          selectedElementIds: { [dragEl.id]: true },
+          selectedElementsAreBeingDragged: true,
+          frameToHighlight: null,
+          frameRendering: {
+            enabled: true,
+            clip: true,
+            outline: true,
+            name: true,
+          },
+        });
+        StaticScene.renderStaticScene({
+          canvas: mainRec.canvas,
+          rc: rough.canvas(mainRec.canvas),
+          elementsMap: gapMap,
+          allElementsMap: gapAllMap,
+          visibleElements: orderedGap,
+          scale: 1,
+          appState: dragGapState,
+          renderConfig,
+        });
+
+        expect(slabRecorders.length).toBeGreaterThanOrEqual(2);
+        const mainF1 = mainRec.getState();
+        expect(mainF1.saveCount).toBe(mainF1.restoreCount);
+        expect(mainF1.stackDepth).toBe(0);
+        expect(mainF1.imageSmoothingEnabled).toBe(true);
+        expect(mainF1.globalAlpha).toBe(1);
+        for (const sr of slabRecorders) {
+          const st = sr.getState();
+          expect(st.saveCount).toBe(st.restoreCount);
+          expect(st.stackDepth).toBe(0);
+          expect(st.imageSmoothingEnabled).toBe(true);
+          expect(st.globalAlpha).toBe(1);
+        }
+
+        // Every element across slabs + live slice matches non-drag reference!
+        const dragF1ById = new Map<string, S25BlitRecord>();
+        for (const sr of slabRecorders) {
+          for (const d of sr.getState().drawImages) {
+            const id = canvasToId.get(d.source);
+            if (id) {
+              dragF1ById.set(id, d);
+            }
+          }
+        }
+        for (const d of mainF1.drawImages) {
+          const id = canvasToId.get(d.source);
+          if (id) {
+            dragF1ById.set(id, d);
+          }
+        }
+        expect(dragF1ById.size).toBe(refBlitById.size);
+        for (const [id, expected] of refBlitById.entries()) {
+          expectBlitsEqual(dragF1ById.get(id)!, expected);
+        }
+
+        // Frames 2-5: 100% slab cache hit while dragging inside static gap
+        const slabsAfterF1 = slabRecorders.length;
+        const bakedSlabSet = new Set(slabRecorders.map((r) => r.canvas));
+        for (let step = 2; step <= 5; step++) {
+          dragEl.x += 6;
+          dragEl.version += 1;
+          dragEl.versionNonce = ++seed;
+          mainRec.reset();
+          StaticScene.renderStaticScene({
+            canvas: mainRec.canvas,
+            rc: rough.canvas(mainRec.canvas),
+            elementsMap: gapMap,
+            allElementsMap: gapAllMap,
+            visibleElements: orderedGap,
+            scale: 1,
+            appState: dragGapState,
+            renderConfig,
+          });
+          expect(slabRecorders.length).toBe(slabsAfterF1);
+          const st = mainRec.getState();
+          expect(st.saveCount).toBe(st.restoreCount);
+          expect(st.stackDepth).toBe(0);
+          expect(st.imageSmoothingEnabled).toBe(true);
+          expect(st.globalAlpha).toBe(1);
+
+          // Compare live dragEl blit directly against non-drag reference at this position
+          const liveDragBlit = st.drawImages.find(
+            (d) => d.source === elementWithCanvasCache.get(dragEl)?.canvas,
+          );
+          expect(liveDragBlit).toBeDefined();
+          const slabBlits = st.drawImages.filter((d) =>
+            bakedSlabSet.has(d.source as HTMLCanvasElement),
+          );
+          expect(slabBlits.length).toBeGreaterThanOrEqual(2);
+          const refStep = renderNonDragRef(
+            orderedGap,
+            gapMap,
+            gapAllMap,
+            null,
+            false,
+          );
+          const refDragBlit = refStep.drawImages.find(
+            (d) => d.source === elementWithCanvasCache.get(dragEl)?.canvas,
+          );
+          expectBlitsEqual(liveDragBlit!, refDragBlit!);
+        }
+
+        // Frame 6: Drag crosses into Frame 1 (reordered before frames[1], straddling Frame 1 border, frameToHighlight = frames[1])
+        dragEl.x = frames[1].x - 12;
+        dragEl.y = frames[1].y + 80;
+        dragEl.version += 1;
+        dragEl.versionNonce = ++seed;
+        const withoutDrag = orderedGap.filter((e) => e.id !== dragEl.id);
+        const f1Idx = withoutDrag.findIndex((e) => e.id === frames[1].id);
+        const orderedInF1 = [
+          ...withoutDrag.slice(0, f1Idx),
+          dragEl,
+          ...withoutDrag.slice(f1Idx),
+        ];
+        const inF1State = createAppState({
+          ...dragGapState,
+          frameToHighlight: frames[1],
+        });
+        mainRec.reset();
+        StaticScene.renderStaticScene({
+          canvas: mainRec.canvas,
+          rc: rough.canvas(mainRec.canvas),
+          elementsMap: gapMap,
+          allElementsMap: gapAllMap,
+          visibleElements: orderedInF1,
+          scale: 1,
+          appState: inF1State,
+          renderConfig,
+        });
+        const f6Main = mainRec.getState();
+        expect(f6Main.saveCount).toBe(f6Main.restoreCount);
+        expect(f6Main.stackDepth).toBe(0);
+        expect(f6Main.imageSmoothingEnabled).toBe(true);
+        expect(f6Main.globalAlpha).toBe(1);
+        for (const sr of slabRecorders) {
+          const st = sr.getState();
+          expect(st.saveCount).toBe(st.restoreCount);
+          expect(st.stackDepth).toBe(0);
+        }
+        const f6DragBlit = f6Main.drawImages.find(
+          (d) => d.source === elementWithCanvasCache.get(dragEl)?.canvas,
+        );
+        expect(f6DragBlit).toBeDefined();
+        expect(f6DragBlit!.activeClip).not.toBeNull();
+        const f6Ref = renderNonDragRef(
+          orderedInF1,
+          gapMap,
+          gapAllMap,
+          frames[1],
+          true,
+        );
+        const f6RefDragBlit = f6Ref.drawImages.find(
+          (d) => d.source === elementWithCanvasCache.get(dragEl)?.canvas,
+        );
+        expectBlitsEqual(f6DragBlit!, f6RefDragBlit!);
+
+        // Frame 7: Drag exits Frame 1 back to static gap -> unclipped again, balanced stacks
+        dragEl.x = 365;
+        dragEl.y = 210;
+        dragEl.version += 1;
+        dragEl.versionNonce = ++seed;
+        mainRec.reset();
+        StaticScene.renderStaticScene({
+          canvas: mainRec.canvas,
+          rc: rough.canvas(mainRec.canvas),
+          elementsMap: gapMap,
+          allElementsMap: gapAllMap,
+          visibleElements: orderedGap,
+          scale: 1,
+          appState: dragGapState,
+          renderConfig,
+        });
+        const f7Main = mainRec.getState();
+        expect(f7Main.saveCount).toBe(f7Main.restoreCount);
+        expect(f7Main.stackDepth).toBe(0);
+        const f7DragBlit = f7Main.drawImages.find(
+          (d) => d.source === elementWithCanvasCache.get(dragEl)?.canvas,
+        );
+        expect(f7DragBlit).toBeDefined();
+        expect(f7DragBlit!.activeClip).toBeNull();
+      } finally {
+        StaticScene.cancelStaticSceneThrottle(mainRec.canvas);
+        clearElementCanvasCache();
+      }
+    });
+  });
 });

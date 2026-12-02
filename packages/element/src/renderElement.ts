@@ -1046,6 +1046,100 @@ const generateElementWithCanvas = (
   return prevElementWithCanvas;
 };
 
+export type BatchRenderContextState = {
+  baseTransform: {
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+    e: number;
+    f: number;
+  } | null;
+  hasCapturedTransform: boolean;
+  transformDirty: boolean;
+  initialImageSmoothing: boolean;
+  currentImageSmoothing: boolean;
+  initialGlobalAlpha: number;
+  currentGlobalAlpha: number;
+};
+
+export const createBatchRenderContextState = (
+  context: CanvasRenderingContext2D,
+): BatchRenderContextState => {
+  const initialImageSmoothing = context.imageSmoothingEnabled;
+  const initialGlobalAlpha = context.globalAlpha;
+  return {
+    baseTransform: null,
+    hasCapturedTransform: false,
+    transformDirty: false,
+    initialImageSmoothing,
+    currentImageSmoothing: initialImageSmoothing,
+    initialGlobalAlpha,
+    currentGlobalAlpha: initialGlobalAlpha,
+  };
+};
+
+export const flushBatchTransform = (
+  context: CanvasRenderingContext2D,
+  state: BatchRenderContextState,
+): void => {
+  if (state.transformDirty && state.baseTransform !== null) {
+    const base = state.baseTransform;
+    context.setTransform(base.a, base.b, base.c, base.d, base.e, base.f);
+    state.transformDirty = false;
+  }
+};
+
+export const flushBatchRenderContextState = (
+  context: CanvasRenderingContext2D,
+  state: BatchRenderContextState,
+): void => {
+  flushBatchTransform(context, state);
+  if (state.currentImageSmoothing !== state.initialImageSmoothing) {
+    context.imageSmoothingEnabled = state.initialImageSmoothing;
+    state.currentImageSmoothing = state.initialImageSmoothing;
+  }
+  if (state.currentGlobalAlpha !== state.initialGlobalAlpha) {
+    context.globalAlpha = state.initialGlobalAlpha;
+    state.currentGlobalAlpha = state.initialGlobalAlpha;
+  }
+};
+
+export const resetBatchRenderContextStateAfterRestore = (
+  state: BatchRenderContextState,
+): void => {
+  state.baseTransform = null;
+  state.hasCapturedTransform = false;
+  state.transformDirty = false;
+  state.currentImageSmoothing = state.initialImageSmoothing;
+  state.currentGlobalAlpha = state.initialGlobalAlpha;
+};
+
+export const invalidateBatchTransform = (
+  state: BatchRenderContextState,
+): void => {
+  state.baseTransform = null;
+  state.hasCapturedTransform = false;
+  state.transformDirty = false;
+};
+
+export const recoverBatchRenderContextStateAfterError = (
+  context: CanvasRenderingContext2D,
+  state: BatchRenderContextState,
+): void => {
+  if (state.transformDirty && state.baseTransform !== null) {
+    const base = state.baseTransform;
+    context.setTransform(base.a, base.b, base.c, base.d, base.e, base.f);
+  }
+  context.imageSmoothingEnabled = state.initialImageSmoothing;
+  context.globalAlpha = state.initialGlobalAlpha;
+  state.baseTransform = null;
+  state.hasCapturedTransform = false;
+  state.transformDirty = false;
+  state.currentImageSmoothing = state.initialImageSmoothing;
+  state.currentGlobalAlpha = state.initialGlobalAlpha;
+};
+
 /**
  * Whether an element's cached bitmap may be laid on the device-pixel grid:
  * unrotated or at a right angle, and not during a zoom gesture. The cached
@@ -1086,6 +1180,7 @@ const drawElementFromCanvas = (
   allElementsMap: NonDeletedSceneElementsMap,
   positionOffset: RenderPositionOffset,
   shouldSnap = canSnapElement(elementWithCanvas.element, appState),
+  batchState?: BatchRenderContextState,
 ) => {
   const element = elementWithCanvas.element;
   // the backing-store scale the cached bitmap was generated with
@@ -1169,7 +1264,33 @@ const drawElementFromCanvas = (
     hasValidDpr
   ) {
     if (shouldSnap) {
-      const transform = context.getTransform?.();
+      let transform: {
+        a: number;
+        b: number;
+        c: number;
+        d: number;
+        e: number;
+        f: number;
+      } | null = null;
+      if (batchState) {
+        if (!batchState.hasCapturedTransform) {
+          const captured = context.getTransform?.();
+          batchState.baseTransform = captured
+            ? {
+                a: captured.a,
+                b: captured.b,
+                c: captured.c,
+                d: captured.d,
+                e: captured.e,
+                f: captured.f,
+              }
+            : null;
+          batchState.hasCapturedTransform = true;
+        }
+        transform = batchState.baseTransform;
+      } else {
+        transform = context.getTransform?.() ?? null;
+      }
       if (transform) {
         const {
           a: baseA,
@@ -1238,21 +1359,33 @@ const drawElementFromCanvas = (
         }
 
         context.setTransform(a, b, c, d, snappedE, snappedF);
-        try {
+        if (batchState) {
+          batchState.transformDirty = true;
           context.drawImage(canvas, 0, 0, drawWidth, drawHeight);
-        } finally {
-          context.setTransform(baseA, baseB, baseC, baseD, baseE, baseF);
+        } else {
+          try {
+            context.drawImage(canvas, 0, 0, drawWidth, drawHeight);
+          } finally {
+            context.setTransform(baseA, baseB, baseC, baseD, baseE, baseF);
+          }
         }
         return;
       }
     }
 
     if (devicePixelRatio === 1) {
+      if (batchState && batchState.transformDirty) {
+        flushBatchTransform(context, batchState);
+      }
       const drawX = x1 + positionOffset.x + appState.scrollX - padding;
       const drawY = y1 + positionOffset.y + appState.scrollY - padding;
       context.drawImage(canvas, drawX, drawY, drawWidth, drawHeight);
       return;
     }
+  }
+
+  if (batchState && batchState.transformDirty) {
+    flushBatchTransform(context, batchState);
   }
 
   const cx =
@@ -1470,7 +1603,9 @@ export const renderElement = (
     renderConfig,
     allElementsMap,
   ),
+  batchState?: BatchRenderContextState,
 ) => {
+  const activeBatchState = renderConfig.isExporting ? undefined : batchState;
   const reduceAlphaForSelection =
     appState.openDialog?.name === "elementLinkSelector" &&
     !appState.selectedElementIds[element.id] &&
@@ -1485,8 +1620,24 @@ export const renderElement = (
     element.type === "frame" ||
     element.type === "magicframe"
   ) {
+    if (activeBatchState) {
+      flushBatchTransform(context, activeBatchState);
+      if (
+        activeBatchState.currentImageSmoothing !==
+        activeBatchState.initialImageSmoothing
+      ) {
+        context.imageSmoothingEnabled = activeBatchState.initialImageSmoothing;
+        activeBatchState.currentImageSmoothing =
+          activeBatchState.initialImageSmoothing;
+      }
+    }
     context.save();
-    context.globalAlpha = nextAlpha;
+    if (
+      !activeBatchState ||
+      nextAlpha !== activeBatchState.currentGlobalAlpha
+    ) {
+      context.globalAlpha = nextAlpha;
+    }
     // Cached bitmaps apply the offset before pixel snapping. Moving it into
     // the canvas transform first loses precision at half-device-pixel ties.
     if (renderState.offset.x || renderState.offset.y) {
@@ -1506,6 +1657,22 @@ export const renderElement = (
     } finally {
       context.restore();
     }
+  } else if (activeBatchState) {
+    if (nextAlpha !== activeBatchState.currentGlobalAlpha) {
+      context.globalAlpha = nextAlpha;
+      activeBatchState.currentGlobalAlpha = nextAlpha;
+    }
+    drawElement(
+      element,
+      elementsMap,
+      allElementsMap,
+      rc,
+      context,
+      renderConfig,
+      appState,
+      renderState,
+      activeBatchState,
+    );
   } else {
     const prevAlpha = context.globalAlpha;
     const alphaChanged = nextAlpha !== prevAlpha;
@@ -1540,6 +1707,7 @@ const drawElement = (
   renderConfig: StaticCanvasRenderConfig,
   appState: StaticCanvasAppState | InteractiveCanvasAppState,
   renderState: ElementRenderState,
+  batchState?: BatchRenderContextState,
 ) => {
   switch (element.type) {
     case "magicframe":
@@ -1608,6 +1776,14 @@ const drawElement = (
           return;
         }
 
+        if (
+          batchState &&
+          batchState.currentImageSmoothing !== batchState.initialImageSmoothing
+        ) {
+          context.imageSmoothingEnabled = batchState.initialImageSmoothing;
+          batchState.currentImageSmoothing = batchState.initialImageSmoothing;
+        }
+
         drawElementFromCanvas(
           elementWithCanvas,
           context,
@@ -1615,6 +1791,8 @@ const drawElement = (
           appState,
           allElementsMap,
           renderState.offset,
+          undefined,
+          batchState,
         );
       }
 
@@ -1726,14 +1904,21 @@ const drawElement = (
         }
 
         const shouldSnap = canSnapElement(element, appState);
-        const prevImageSmoothingStatus = shouldSnap
-          ? context.imageSmoothingEnabled
-          : false;
+        const prevImageSmoothingStatus =
+          !batchState && shouldSnap ? context.imageSmoothingEnabled : false;
 
         try {
           // see `canSnapElement` for why not during zoom gestures or at
           // other angles
-          if (shouldSnap) {
+          if (batchState) {
+            const desiredSmoothing = shouldSnap
+              ? false
+              : batchState.initialImageSmoothing;
+            if (batchState.currentImageSmoothing !== desiredSmoothing) {
+              context.imageSmoothingEnabled = desiredSmoothing;
+              batchState.currentImageSmoothing = desiredSmoothing;
+            }
+          } else if (shouldSnap) {
             // Disabling smoothing makes output much sharper, especially for
             // text. Unless for non-right angles, where the aliasing is really
             // terrible on Chromium.
@@ -1761,6 +1946,9 @@ const drawElement = (
               : null;
 
           if (uncroppedElementCanvas) {
+            if (batchState) {
+              flushBatchTransform(context, batchState);
+            }
             try {
               // the crop editor shows the uncropped image, faded outside the
               // crop: one bitmap, so cropping moves only the crop's edges over it
@@ -1818,10 +2006,11 @@ const drawElement = (
               allElementsMap,
               renderState.offset,
               shouldSnap,
+              batchState,
             );
           }
         } finally {
-          if (shouldSnap) {
+          if (!batchState && shouldSnap) {
             // reset
             context.imageSmoothingEnabled = prevImageSmoothingStatus;
           }
