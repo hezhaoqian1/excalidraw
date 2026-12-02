@@ -129,6 +129,22 @@ type RestoredAppState = Omit<
 
 const MAX_LINEAR_PX = 75_000;
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+};
+
+const isRestorableElementCandidate = (
+  element: unknown,
+): element is ExcalidrawElement => {
+  return isPlainObject(element) && typeof element.type === "string";
+};
+
+const restoreIdRecord = <T extends Record<string, unknown>>(
+  value: unknown,
+): T => {
+  return isPlainObject(value) ? (value as T) : ({} as T);
+};
+
 const sanitizeFiniteNumber = (value: unknown, fallback: number): number => {
   if (!isFiniteNumber(value)) {
     return fallback;
@@ -371,7 +387,7 @@ const repairBinding = <T extends ExcalidrawArrowElement>(
   startOrEnd: "start" | "end",
 ): FixedPointBinding | null => {
   try {
-    if (!binding) {
+    if (!binding || !isPlainObject(binding)) {
       return null;
     }
 
@@ -523,7 +539,7 @@ const restoreElementWithProperties = <
     versionNonce: sanitizeFiniteNumber(element.versionNonce, 0),
     index: element.index ?? null,
     isDeleted: element.isDeleted ?? false,
-    id: element.id || randomId(),
+    id: typeof element.id === "string" && element.id ? element.id : randomId(),
     fillStyle: element.fillStyle || DEFAULT_ELEMENT_PROPS.fillStyle,
     strokeWidth: sanitizePositiveFiniteNumber(
       element.strokeWidth,
@@ -547,7 +563,9 @@ const restoreElementWithProperties = <
     width: sanitizeFiniteNumber(element.width, 0),
     height: sanitizeFiniteNumber(element.height, 0),
     seed: sanitizeFiniteNumber(element.seed, 1),
-    groupIds: element.groupIds ?? [],
+    groupIds: Array.isArray(element.groupIds)
+      ? element.groupIds.filter((id): id is string => typeof id === "string")
+      : [],
     frameId: element.frameId ?? null,
     roundness: element.roundness
       ? element.roundness
@@ -595,7 +613,10 @@ const restoreElementWithProperties = <
         ? 0
         : element.created
       : null,
-    link: element.link ? normalizeLink(element.link) : null,
+    link:
+      typeof element.link === "string" && element.link
+        ? normalizeLink(element.link)
+        : null,
     locked: element.locked ?? false,
   };
 
@@ -661,20 +682,26 @@ export const restoreElement = (
     deleteInvisibleElements?: boolean;
   },
 ): typeof element | null => {
+  if (!isRestorableElementCandidate(element)) {
+    return null;
+  }
   element = { ...element };
 
   switch (element.type) {
     case "text":
       // temp fix: cleanup legacy obsidian-excalidraw attribute else it'll
       // conflict when porting between the apps
-      delete (element as any).rawText;
+      delete (element as Record<string, unknown>).rawText;
 
       let fontSize = element.fontSize;
       let fontFamily = element.fontFamily;
-      if ("font" in element) {
+      if (
+        "font" in element &&
+        typeof (element as { font?: unknown }).font === "string"
+      ) {
         const [fontPx, _fontFamily]: [string, string] = (
-          element as any
-        ).font.split(" ");
+          element as { font: string }
+        ).font.split(" ") as [string, string];
         fontSize = parseFloat(fontPx);
         fontFamily = getFontFamilyByName(_fontFamily);
       }
@@ -840,7 +867,9 @@ export const restoreElement = (
             ...base,
             elbowed: true,
             fixedSegments:
-              element.fixedSegments?.length && base.points.length >= 4
+              Array.isArray(element.fixedSegments) &&
+              element.fixedSegments.length &&
+              base.points.length >= 4
                 ? element.fixedSegments
                 : null,
             startIsSpecial: element.startIsSpecial,
@@ -1172,15 +1201,21 @@ export const restoreElements = <T extends ExcalidrawElement>(
       }
     | undefined,
 ): CombineBrandsIfNeeded<T, OrderedExcalidrawElement> => {
+  const validCandidates = Array.isArray(targetElements)
+    ? targetElements.filter(isRestorableElementCandidate)
+    : [];
   // used to detect duplicate top-level element ids
   const existingIds = new Set<string>();
-  const targetElementsMap = arrayToMap(targetElements || []);
-  const existingElementsMap = existingElements
-    ? arrayToMap(existingElements)
-    : null;
+  const targetElementsMap = arrayToMap(validCandidates);
+  const existingElementsMap =
+    existingElements instanceof Map
+      ? existingElements
+      : Array.isArray(existingElements)
+      ? arrayToMap(existingElements.filter(isRestorableElementCandidate))
+      : null;
 
   const restoredElements = syncInvalidIndices(
-    (targetElements || []).reduce((elements, element) => {
+    validCandidates.reduce((elements, element) => {
       // filtering out selection, which is legacy, no longer kept in elements,
       // and causing issues if retained
       if (element.type === "selection") {
@@ -1516,9 +1551,18 @@ export const restoreAppState = (
   appState: ImportedDataState["appState"],
   localAppState: Partial<AppState> | null | undefined,
 ): RestoredAppState => {
-  appState = appState || {};
+  const safeAppState: Exclude<ImportedDataState["appState"], null | undefined> =
+    isPlainObject(appState)
+      ? (appState as Exclude<ImportedDataState["appState"], null | undefined>)
+      : {};
+  const safeLocalAppState: Partial<AppState> | null = isPlainObject(
+    localAppState,
+  )
+    ? (localAppState as Partial<AppState>)
+    : null;
   const defaultAppState = getDefaultAppState();
   const nextAppState = {} as typeof defaultAppState;
+  const nextAppStateRecord = nextAppState as unknown as Record<string, unknown>;
 
   // first, migrate all legacy AppState properties to new ones. We do it
   // in one go before migrate the rest of the properties in case the new ones
@@ -1526,25 +1570,25 @@ export const restoreAppState = (
   for (const legacyKey of Object.keys(
     LegacyAppStateMigrations,
   ) as (keyof typeof LegacyAppStateMigrations)[]) {
-    if (legacyKey in appState) {
+    if (Object.prototype.hasOwnProperty.call(safeAppState, legacyKey)) {
       const [nextKey, nextValue] = LegacyAppStateMigrations[legacyKey](
-        appState,
+        safeAppState,
         defaultAppState,
       );
-      (nextAppState as any)[nextKey] = nextValue;
+      nextAppStateRecord[nextKey] = nextValue;
     }
   }
 
   for (const [key, defaultValue] of Object.entries(defaultAppState) as [
     keyof typeof defaultAppState,
-    any,
+    unknown,
   ][]) {
     // if AppState contains a legacy key, prefer that one and migrate its
     // value to the new one
-    const suppliedValue = appState[key];
+    const suppliedValue = safeAppState[key];
 
-    const localValue = localAppState ? localAppState[key] : undefined;
-    (nextAppState as any)[key] =
+    const localValue = safeLocalAppState ? safeLocalAppState[key] : undefined;
+    nextAppStateRecord[key] =
       suppliedValue !== undefined
         ? suppliedValue
         : localValue !== undefined
@@ -1553,74 +1597,228 @@ export const restoreAppState = (
   }
 
   const boxSelectionMode =
-    appState.boxSelectionMode ?? localAppState?.boxSelectionMode;
+    safeAppState.boxSelectionMode ?? safeLocalAppState?.boxSelectionMode;
   if (boxSelectionMode !== undefined) {
     nextAppState.boxSelectionMode = boxSelectionMode;
   }
 
   // drop malformed persisted custom top picks (imported data is untrusted)
+  const rawColorTopPicks = isPlainObject(nextAppState.colorTopPicks)
+    ? nextAppState.colorTopPicks
+    : null;
   nextAppState.colorTopPicks = {
-    elementStroke: restoreColorTopPicksList(
-      nextAppState.colorTopPicks?.elementStroke,
-    ),
+    elementStroke: restoreColorTopPicksList(rawColorTopPicks?.elementStroke),
     elementBackground: restoreColorTopPicksList(
-      nextAppState.colorTopPicks?.elementBackground,
+      rawColorTopPicks?.elementBackground,
     ),
-    bucketFill: restoreColorTopPicksList(
-      nextAppState.colorTopPicks?.bucketFill,
-    ),
+    bucketFill: restoreColorTopPicksList(rawColorTopPicks?.bucketFill),
     stickyNoteStroke: restoreColorTopPicksList(
-      nextAppState.colorTopPicks?.stickyNoteStroke,
+      rawColorTopPicks?.stickyNoteStroke,
     ),
     stickyNoteBackground: restoreColorTopPicksList(
-      nextAppState.colorTopPicks?.stickyNoteBackground,
+      rawColorTopPicks?.stickyNoteBackground,
     ),
   };
   nextAppState.fontTopPicks = restoreFontTopPicks(nextAppState.fontTopPicks);
 
   // legacy
-  if ((appState as any).currentItemStrokeWidth !== undefined) {
+  const legacyStrokeWidth = (safeAppState as Record<string, unknown>)
+    .currentItemStrokeWidth;
+  if (legacyStrokeWidth !== undefined) {
     nextAppState.currentItemStrokeWidthKey =
-      getStrokeWidthKey((appState as any).currentItemStrokeWidth) ??
+      getStrokeWidthKey(legacyStrokeWidth) ??
       defaultAppState.currentItemStrokeWidthKey;
   }
 
+  const rawActiveTool = isPlainObject(nextAppState.activeTool)
+    ? (nextAppState.activeTool as Record<string, unknown>)
+    : null;
+  const activeToolType =
+    rawActiveTool && typeof rawActiveTool.type === "string"
+      ? rawActiveTool.type
+      : null;
+  const isAllowedActiveTool =
+    activeToolType !== null &&
+    Object.prototype.hasOwnProperty.call(
+      AllowedExcalidrawActiveTools,
+      activeToolType,
+    ) &&
+    AllowedExcalidrawActiveTools[
+      activeToolType as AppState["activeTool"]["type"]
+    ] &&
+    (activeToolType !== "custom" ||
+      (typeof rawActiveTool?.customType === "string" &&
+        rawActiveTool.customType.length > 0));
+
+  const rawZoomValue = isFiniteNumber(safeAppState.zoom)
+    ? safeAppState.zoom
+    : isPlainObject(safeAppState.zoom) &&
+      isFiniteNumber(safeAppState.zoom.value)
+    ? safeAppState.zoom.value
+    : defaultAppState.zoom.value;
+
+  const rawFrameRendering = isPlainObject(nextAppState.frameRendering)
+    ? nextAppState.frameRendering
+    : null;
+  const rawPreferredSelectionTool = isPlainObject(
+    nextAppState.preferredSelectionTool,
+  )
+    ? nextAppState.preferredSelectionTool
+    : null;
+  const rawStats = isPlainObject(nextAppState.stats)
+    ? nextAppState.stats
+    : null;
+  const rawOriginSnapOffset = isPlainObject(nextAppState.originSnapOffset)
+    ? nextAppState.originSnapOffset
+    : null;
+
   return {
     ...nextAppState,
-    cursorButton: localAppState?.cursorButton || "up",
+    collaborators:
+      nextAppState.collaborators instanceof Map
+        ? nextAppState.collaborators
+        : safeLocalAppState?.collaborators instanceof Map
+        ? safeLocalAppState.collaborators
+        : defaultAppState.collaborators,
+    currentItemStrokeVariability: restoreStrokeVariability(
+      nextAppState.currentItemStrokeVariability,
+      defaultAppState.currentItemStrokeVariability,
+    ),
+    cursorButton:
+      safeLocalAppState?.cursorButton === "down" ||
+      safeLocalAppState?.cursorButton === "up"
+        ? safeLocalAppState.cursorButton
+        : "up",
     // reset on fresh restore so as to hide the UI button if penMode not active
     penDetected:
-      localAppState?.penDetected ??
-      (appState.penMode ? appState.penDetected ?? false : false),
+      safeLocalAppState?.penDetected ??
+      (safeAppState.penMode ? safeAppState.penDetected ?? false : false),
     activeTool: {
       ...updateActiveTool(
         defaultAppState,
-        nextAppState.activeTool.type &&
-          AllowedExcalidrawActiveTools[nextAppState.activeTool.type]
-          ? nextAppState.activeTool
+        isAllowedActiveTool
+          ? (rawActiveTool as AppState["activeTool"])
           : { type: "selection" },
       ),
       lastActiveTool: null,
-      locked: nextAppState.activeTool.locked ?? false,
+      locked:
+        typeof rawActiveTool?.locked === "boolean"
+          ? rawActiveTool.locked
+          : false,
     },
+    preferredSelectionTool: rawPreferredSelectionTool
+      ? {
+          type:
+            rawPreferredSelectionTool.type === "lasso" ? "lasso" : "selection",
+          initialized:
+            typeof rawPreferredSelectionTool.initialized === "boolean"
+              ? rawPreferredSelectionTool.initialized
+              : false,
+        }
+      : defaultAppState.preferredSelectionTool,
     // Migrates from previous version where appState.zoom was a number
     zoom: {
-      value: getNormalizedZoom(
-        isFiniteNumber(appState.zoom)
-          ? appState.zoom
-          : appState.zoom?.value ?? defaultAppState.zoom.value,
-      ),
+      value: getNormalizedZoom(rawZoomValue),
     },
     openSidebar:
       // string (legacy)
-      typeof (appState.openSidebar as any as string) === "string"
+      typeof (safeAppState.openSidebar as unknown) === "string"
         ? { name: DEFAULT_SIDEBAR.name }
-        : nextAppState.openSidebar,
+        : isPlainObject(nextAppState.openSidebar) &&
+          typeof nextAppState.openSidebar.name === "string"
+        ? {
+            name: nextAppState.openSidebar.name,
+            ...(typeof nextAppState.openSidebar.tab === "string"
+              ? { tab: nextAppState.openSidebar.tab }
+              : {}),
+          }
+        : null,
     gridSize: getNormalizedGridSize(
-      isFiniteNumber(appState.gridSize) ? appState.gridSize : DEFAULT_GRID_SIZE,
+      isFiniteNumber(safeAppState.gridSize)
+        ? safeAppState.gridSize
+        : DEFAULT_GRID_SIZE,
     ),
     gridStep: getNormalizedGridStep(
-      isFiniteNumber(appState.gridStep) ? appState.gridStep : DEFAULT_GRID_STEP,
+      isFiniteNumber(safeAppState.gridStep)
+        ? safeAppState.gridStep
+        : DEFAULT_GRID_STEP,
+    ),
+    frameRendering: rawFrameRendering
+      ? {
+          enabled:
+            typeof rawFrameRendering.enabled === "boolean"
+              ? rawFrameRendering.enabled
+              : defaultAppState.frameRendering.enabled,
+          clip:
+            typeof rawFrameRendering.clip === "boolean"
+              ? rawFrameRendering.clip
+              : defaultAppState.frameRendering.clip,
+          name:
+            typeof rawFrameRendering.name === "boolean"
+              ? rawFrameRendering.name
+              : defaultAppState.frameRendering.name,
+          outline:
+            typeof rawFrameRendering.outline === "boolean"
+              ? rawFrameRendering.outline
+              : defaultAppState.frameRendering.outline,
+        }
+      : defaultAppState.frameRendering,
+    stats: rawStats
+      ? {
+          open:
+            typeof rawStats.open === "boolean"
+              ? rawStats.open
+              : defaultAppState.stats.open,
+          panels: isFiniteNumber(rawStats.panels)
+            ? rawStats.panels
+            : defaultAppState.stats.panels,
+        }
+      : typeof (nextAppState.stats as unknown) === "boolean"
+      ? {
+          ...defaultAppState.stats,
+          open: nextAppState.stats as unknown as boolean,
+        }
+      : defaultAppState.stats,
+    selectedElementIds: restoreIdRecord<AppState["selectedElementIds"]>(
+      nextAppState.selectedElementIds,
+    ),
+    previousSelectedElementIds: restoreIdRecord<
+      AppState["previousSelectedElementIds"]
+    >(nextAppState.previousSelectedElementIds),
+    hoveredElementIds: restoreIdRecord<AppState["hoveredElementIds"]>(
+      nextAppState.hoveredElementIds,
+    ),
+    selectedGroupIds: restoreIdRecord<AppState["selectedGroupIds"]>(
+      nextAppState.selectedGroupIds,
+    ),
+    lockedMultiSelections: restoreIdRecord<AppState["lockedMultiSelections"]>(
+      nextAppState.lockedMultiSelections,
+    ),
+    editingGroupId:
+      typeof nextAppState.editingGroupId === "string" &&
+      nextAppState.editingGroupId
+        ? nextAppState.editingGroupId
+        : null,
+    originSnapOffset: rawOriginSnapOffset
+      ? {
+          x: sanitizeFiniteNumber(rawOriginSnapOffset.x, 0),
+          y: sanitizeFiniteNumber(rawOriginSnapOffset.y, 0),
+        }
+      : defaultAppState.originSnapOffset,
+    snapLines: Array.isArray(nextAppState.snapLines)
+      ? nextAppState.snapLines
+      : defaultAppState.snapLines,
+    scrollX: sanitizeFiniteNumber(
+      nextAppState.scrollX,
+      defaultAppState.scrollX,
+    ),
+    scrollY: sanitizeFiniteNumber(
+      nextAppState.scrollY,
+      defaultAppState.scrollY,
+    ),
+    exportScale: sanitizePositiveFiniteNumber(
+      nextAppState.exportScale,
+      defaultAppState.exportScale,
     ),
     currentItemStickynoteStrokeColor: normalizeStickyNoteStrokeColor(
       nextAppState.currentItemStickynoteStrokeColor,
@@ -1633,6 +1831,9 @@ export const restoreAppState = (
 };
 
 const restoreLibraryItem = (libraryItem: LibraryItem): LibraryItem | null => {
+  if (!Array.isArray(libraryItem.elements)) {
+    return null;
+  }
   const elements = getNonDeletedElements(
     restoreElements(libraryItem.elements, null),
   );
@@ -1643,6 +1844,9 @@ export const restoreLibraryItems = (
   libraryItems: ImportedDataState["libraryItems"] = [],
   defaultStatus: LibraryItem["status"],
 ) => {
+  if (!Array.isArray(libraryItems)) {
+    return [];
+  }
   const restoredItems: LibraryItem[] = [];
   for (const item of libraryItems) {
     // migrate older libraries
@@ -1656,16 +1860,22 @@ export const restoreLibraryItems = (
       if (restoredItem) {
         restoredItems.push(restoredItem);
       }
-    } else {
+    } else if (isPlainObject(item) && Array.isArray(item.elements)) {
       const _item = item as MarkOptional<
         LibraryItem,
         "id" | "status" | "created"
       >;
       const restoredItem = restoreLibraryItem({
         ..._item,
-        id: _item.id || randomId(),
-        status: _item.status || defaultStatus,
-        created: _item.created || Date.now(),
+        id: typeof _item.id === "string" && _item.id ? _item.id : randomId(),
+        status:
+          _item.status === "published" || _item.status === "unpublished"
+            ? _item.status
+            : defaultStatus,
+        created:
+          isFiniteNumber(_item.created) && _item.created >= 0
+            ? _item.created
+            : Date.now(),
       });
       if (restoredItem) {
         restoredItems.push(restoredItem);

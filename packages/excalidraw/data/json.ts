@@ -28,6 +28,10 @@ export type JSONExportData = {
   files: BinaryFiles;
 };
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+};
+
 /**
  * Strips out files which are only referenced by deleted elements
  */
@@ -35,12 +39,14 @@ const filterOutDeletedFiles = (
   elements: readonly ExcalidrawElement[],
   files: BinaryFiles,
 ) => {
-  const nextFiles: BinaryFiles = {};
+  const nextFiles: BinaryFiles = Object.create(null);
   for (const element of elements) {
     if (
       !element.isDeleted &&
       "fileId" in element &&
       element.fileId &&
+      files &&
+      Object.prototype.hasOwnProperty.call(files, element.fileId) &&
       files[element.fileId]
     ) {
       nextFiles[element.fileId] = files[element.fileId];
@@ -112,26 +118,41 @@ export const loadFromJSON = async (
   return loadFromBlob(file, localAppState, localElements, file.handle);
 };
 
-export const isValidExcalidrawData = (data?: {
-  type?: any;
-  elements?: any;
-  appState?: any;
-}): data is ImportedDataState => {
+export const isValidExcalidrawData = (
+  data?: unknown,
+): data is ImportedDataState => {
   return (
-    data?.type === EXPORT_DATA_TYPES.excalidraw &&
-    (!data.elements ||
-      (Array.isArray(data.elements) &&
-        (!data.appState || typeof data.appState === "object")))
+    isPlainRecord(data) &&
+    data.type === EXPORT_DATA_TYPES.excalidraw &&
+    (data.elements == null || Array.isArray(data.elements)) &&
+    (data.appState == null || isPlainRecord(data.appState)) &&
+    (data.files == null || isPlainRecord(data.files))
   );
 };
 
-export const isValidLibrary = (json: any): json is ImportedLibraryData => {
-  return (
-    typeof json === "object" &&
-    json &&
-    json.type === EXPORT_DATA_TYPES.excalidrawLibrary &&
-    (json.version === 1 || json.version === 2)
-  );
+export const isValidLibrary = (json: unknown): json is ImportedLibraryData => {
+  if (
+    !isPlainRecord(json) ||
+    json.type !== EXPORT_DATA_TYPES.excalidrawLibrary
+  ) {
+    return false;
+  }
+
+  if (json.version === 2) {
+    return (
+      Array.isArray(json.libraryItems) &&
+      (json.library == null || Array.isArray(json.library))
+    );
+  }
+
+  if (json.version === 1) {
+    return (
+      Array.isArray(json.library) &&
+      (json.libraryItems == null || Array.isArray(json.libraryItems))
+    );
+  }
+
+  return false;
 };
 
 export const serializeLibraryAsJSON = (libraryItems: LibraryItems) => {
