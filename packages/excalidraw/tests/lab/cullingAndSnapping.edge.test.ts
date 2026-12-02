@@ -28361,5 +28361,58 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(redoRes.elements.find((e) => e.id === hRect.id)!.x).toBe(444);
       }
     });
+
+    it("36c: World-space rectanguloid side distance & collision preserve 0-ULP exact boundary parity", () => {
+      const rect1 = newElement({
+        type: "rectangle",
+        x: -100,
+        y: -50,
+        width: 100,
+        height: 100,
+        roundness: null,
+        seed: 36_201,
+      });
+      const map = arrayToMap([rect1]);
+      const edgeFocus = pointFrom<GlobalPoint>(0, -50 + 100 * 0.5001);
+
+      // Must be exact 0 (not 7.1e-15) so `threshold: 0` outline hit stays true
+      expect(distanceToElement(rect1, map, edgeFocus)).toBe(0);
+      expect(
+        hitElementItself({
+          point: edgeFocus,
+          element: rect1,
+          elementsMap: map,
+          threshold: 0,
+          overrideShouldTestInside: true,
+        }),
+      ).toBe(true);
+
+      // Right-edge intersection with offset=6 must produce exact integer x === 6
+      const hits = intersectElementWithLineSegment(
+        rect1,
+        map,
+        lineSegment<GlobalPoint>(
+          edgeFocus,
+          pointFrom<GlobalPoint>(100, edgeFocus[1]),
+        ),
+        6,
+      );
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0][0]).toBe(6);
+      expect(Number.isInteger(hits[0][0])).toBe(true);
+
+      // Huge finite offset (overflow guard) must fall back safely without throwing
+      expect(() =>
+        intersectElementWithLineSegment(
+          rect1,
+          map,
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(10, 0),
+          ),
+          1e308,
+        ),
+      ).not.toThrow();
+    });
   });
 });
