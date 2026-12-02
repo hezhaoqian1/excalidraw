@@ -23,24 +23,20 @@ type IframeDataWithSandbox = MarkRequired<IframeData, "sandbox">;
 
 const embeddedLinkCache = new Map<string, IframeDataWithSandbox>();
 
-const RE_YOUTUBE =
-  /^(?:http(?:s)?:\/\/)?(?:www\.)?youtu(?:be\.com|\.be)\/(embed\/|watch\?v=|shorts\/|live\/|playlist\?list=|embed\/videoseries\?list=)?([a-zA-Z0-9_-]+)/;
-
 const RE_VIMEO =
   /^(?:http(?:s)?:\/\/)?(?:(?:w){3}\.)?(?:player\.)?vimeo\.com\/(?:video\/)?([^?\s]+)(?:\?.*)?$/;
-const RE_FIGMA = /^https:\/\/(?:www\.)?figma\.com/;
+const RE_FIGMA = /^https:\/\/(?:www\.)?figma\.com(?:\/|$)/;
 
 const RE_GH_GIST = /^https:\/\/gist\.github\.com\/([\w_-]+)\/([\w_-]+)/;
 const RE_GH_GIST_EMBED =
-  /^<script[\s\S]*?\ssrc=["'](https:\/\/gist\.github\.com\/.*?)\.js["']/i;
+  /^<script[\s\S]*?\ssrc=["'](https:\/\/gist\.github\.com\/[^"']*?)\.js["']/i;
 
 const RE_MSFORMS = /^(?:https?:\/\/)?forms\.microsoft\.com\//;
 
-// not anchored to start to allow <blockquote> twitter embeds
 const RE_TWITTER =
-  /(?:https?:\/\/)?(?:(?:w){3}\.)?(?:twitter|x)\.com\/[^/]+\/status\/(\d+)/;
+  /^(?:https?:\/\/)?(?:(?:www|mobile)\.)?(?:twitter|x)\.com\/[^/\s]+\/status\/(\d+)(?:[/?#]|$)/;
 const RE_TWITTER_EMBED =
-  /^<blockquote[\s\S]*?\shref=["'](https?:\/\/(?:twitter|x)\.com\/[^"']*)/i;
+  /^<blockquote[\s\S]*?\shref=["'](https?:\/\/(?:(?:www|mobile)\.)?(?:twitter|x)\.com\/[^"']*)/i;
 
 const RE_VALTOWN =
   /^https:\/\/(?:www\.)?val\.town\/(v|embed)\/[a-zA-Z_$][0-9a-zA-Z_$]+\.[a-zA-Z_$][0-9a-zA-Z_$]+/;
@@ -49,7 +45,7 @@ const RE_GENERIC_EMBED =
   /^<(?:iframe|blockquote)[\s\S]*?\s(?:src|href)=["']([^"']*)["'][\s\S]*?>$/i;
 
 const RE_GIPHY =
-  /giphy.com\/(?:clips|embed|gifs)\/[a-zA-Z0-9]*?-?([a-zA-Z0-9]+)(?:[^a-zA-Z0-9]|$)/;
+  /^(?:https?:\/\/)?(?:www\.)?giphy\.com\/(?:clips|embed|gifs)\/(?:[a-zA-Z0-9-]+-)?([a-zA-Z0-9]+)(?:[/?#]|$)/;
 
 const RE_REDDIT =
   /^(?:http(?:s)?:\/\/)?(?:www\.)?reddit\.com\/r\/([a-zA-Z0-9_]+)\/comments\/([a-zA-Z0-9_]+)\/([a-zA-Z0-9_]+)\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/;
@@ -62,11 +58,94 @@ const RE_REDDIT_EMBED =
 const RE_INSTAGRAM =
   /^(?:https?:\/\/)?(?:www\.)?instagram\.com\/(?:[\w.]+\/)?(p|reels?|tv)\/([\w-]+)/;
 
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]+$/;
+
+const RE_EXPLICIT_AUTHORITY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const RE_SCHEMELESS_HOST_PORT =
+  /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
+const RE_URI_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+const normalizeLinkForUrlParsing = (link: string): string => {
+  const trimmed = link.trim();
+  if (RE_EXPLICIT_AUTHORITY_SCHEME.test(trimmed)) {
+    return trimmed;
+  }
+  if (!RE_SCHEMELESS_HOST_PORT.test(trimmed) && RE_URI_SCHEME.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed.replace(/^\/+/, "")}`;
+};
+
+const parseYouTubeLink = (
+  url: string,
+): { kind: "video" | "playlist"; id: string; isShorts: boolean } | null => {
+  try {
+    const urlObj = new URL(normalizeLinkForUrlParsing(url));
+    if (urlObj.protocol !== "https:" && urlObj.protocol !== "http:") {
+      return null;
+    }
+    const hostname = urlObj.hostname.toLowerCase().replace(/^www\./, "");
+
+    if (hostname === "youtu.be") {
+      const match = urlObj.pathname.match(/^\/([a-zA-Z0-9_-]+)(?:\/|$)/);
+      return match?.[1]
+        ? { kind: "video", id: match[1], isShorts: false }
+        : null;
+    }
+
+    if (
+      hostname !== "youtube.com" &&
+      hostname !== "m.youtube.com" &&
+      hostname !== "youtube-nocookie.com"
+    ) {
+      return null;
+    }
+
+    const pathname = urlObj.pathname;
+    if (pathname === "/watch" || pathname === "/watch/") {
+      const videoId = urlObj.searchParams.get("v");
+      return videoId && YOUTUBE_ID_RE.test(videoId)
+        ? { kind: "video", id: videoId, isShorts: false }
+        : null;
+    }
+
+    const shortsMatch = pathname.match(/^\/shorts\/([a-zA-Z0-9_-]+)(?:\/|$)/);
+    if (shortsMatch?.[1]) {
+      return { kind: "video", id: shortsMatch[1], isShorts: true };
+    }
+
+    const liveMatch = pathname.match(/^\/live\/([a-zA-Z0-9_-]+)(?:\/|$)/);
+    if (liveMatch?.[1]) {
+      return { kind: "video", id: liveMatch[1], isShorts: false };
+    }
+
+    if (
+      pathname === "/playlist" ||
+      pathname === "/playlist/" ||
+      pathname === "/embed/videoseries" ||
+      pathname === "/embed/videoseries/"
+    ) {
+      const listId = urlObj.searchParams.get("list");
+      return listId && YOUTUBE_ID_RE.test(listId)
+        ? { kind: "playlist", id: listId, isShorts: false }
+        : null;
+    }
+
+    const embedMatch = pathname.match(/^\/embed\/([a-zA-Z0-9_-]+)(?:\/|$)/);
+    if (embedMatch?.[1] && embedMatch[1] !== "videoseries") {
+      return { kind: "video", id: embedMatch[1], isShorts: false };
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return null;
+};
+
 const parseYouTubeLikeTimestamp = (url: string): number => {
   let timeParam: string | null | undefined;
 
   try {
-    const urlObj = new URL(url.startsWith("http") ? url : `https://${url}`);
+    const urlObj = new URL(normalizeLinkForUrlParsing(url));
     timeParam =
       urlObj.searchParams.get("t") || urlObj.searchParams.get("start");
   } catch (error) {
@@ -95,8 +174,11 @@ const parseGoogleDriveVideoLink = (
   url: string,
 ): { fileId: string; resourceKey?: string; timestamp?: number } | null => {
   try {
-    const urlObj = new URL(url.startsWith("http") ? url : `https://${url}`);
-    const hostname = urlObj.hostname.replace(/^www\./, "");
+    const urlObj = new URL(normalizeLinkForUrlParsing(url));
+    if (urlObj.protocol !== "https:" && urlObj.protocol !== "http:") {
+      return null;
+    }
+    const hostname = urlObj.hostname.toLowerCase().replace(/^www\./, "");
     if (hostname !== "drive.google.com") {
       return null;
     }
@@ -138,6 +220,8 @@ const parseGoogleDriveVideoLink = (
 
 const ALLOWED_DOMAINS = new Set([
   "youtube.com",
+  "m.youtube.com",
+  "youtube-nocookie.com",
   "youtu.be",
   "vimeo.com",
   "player.vimeo.com",
@@ -146,7 +230,9 @@ const ALLOWED_DOMAINS = new Set([
   "link.excalidraw.com",
   "gist.github.com",
   "twitter.com",
+  "mobile.twitter.com",
   "x.com",
+  "mobile.x.com",
   "*.simplepdf.eu",
   "stackblitz.com",
   "val.town",
@@ -158,13 +244,17 @@ const ALLOWED_DOMAINS = new Set([
 
 const ALLOW_SAME_ORIGIN = new Set([
   "youtube.com",
+  "m.youtube.com",
+  "youtube-nocookie.com",
   "youtu.be",
   "vimeo.com",
   "player.vimeo.com",
   "drive.google.com",
   "figma.com",
   "twitter.com",
+  "mobile.twitter.com",
   "x.com",
+  "mobile.x.com",
   "*.simplepdf.eu",
   "stackblitz.com",
   "reddit.com",
@@ -188,46 +278,32 @@ export const getEmbedLink = (
   }
 
   const originalLink = link;
+  const normalizedLink = normalizeLinkForUrlParsing(link);
 
-  const allowSameOrigin = ALLOW_SAME_ORIGIN.has(
-    matchHostname(link, ALLOW_SAME_ORIGIN) || "",
+  const allowSameOrigin = Boolean(
+    matchHostname(normalizedLink, ALLOW_SAME_ORIGIN),
   );
 
   let type: "video" | "generic" = "generic";
   let aspectRatio = { w: 560, h: 840 };
-  const ytLink = link.match(RE_YOUTUBE);
-  if (ytLink?.[2]) {
+  const ytLink = parseYouTubeLink(link);
+  if (ytLink) {
     const startTime = parseYouTubeLikeTimestamp(originalLink);
     const time = startTime > 0 ? `&start=${startTime}` : ``;
-    const isPortrait = link.includes("shorts");
     type = "video";
-    switch (ytLink[1]) {
-      case "embed/":
-      case "watch?v=":
-      case "shorts/":
-        link = `https://www.youtube.com/embed/${ytLink[2]}?enablejsapi=1${time}`;
-        break;
-      case "playlist?list=":
-      case "embed/videoseries?list=":
-        link = `https://www.youtube.com/embed/videoseries?list=${ytLink[2]}&enablejsapi=1${time}`;
-        break;
-      default:
-        link = `https://www.youtube.com/embed/${ytLink[2]}?enablejsapi=1${time}`;
-        break;
-    }
-    aspectRatio = isPortrait ? { w: 315, h: 560 } : { w: 560, h: 315 };
-    embeddedLinkCache.set(originalLink, {
-      link,
-      intrinsicSize: aspectRatio,
-      type,
-      sandbox: { allowSameOrigin },
-    });
-    return {
+    link =
+      ytLink.kind === "playlist"
+        ? `https://www.youtube.com/embed/videoseries?list=${ytLink.id}&enablejsapi=1${time}`
+        : `https://www.youtube.com/embed/${ytLink.id}?enablejsapi=1${time}`;
+    aspectRatio = ytLink.isShorts ? { w: 315, h: 560 } : { w: 560, h: 315 };
+    const ret: IframeDataWithSandbox = {
       link,
       intrinsicSize: aspectRatio,
       type,
       sandbox: { allowSameOrigin },
     };
+    embeddedLinkCache.set(originalLink, ret);
+    return ret;
   }
 
   const vimeoLink = link.match(RE_VIMEO);
@@ -413,22 +489,18 @@ export const getEmbedLink = (
       intrinsicSize: { w: 550, h: 720 },
       sandbox: { allowSameOrigin },
     };
-    embeddedLinkCache.set(link, ret);
+    embeddedLinkCache.set(originalLink, ret);
     return ret;
   }
 
-  embeddedLinkCache.set(link, {
-    link,
-    intrinsicSize: aspectRatio,
-    type,
-    sandbox: { allowSameOrigin },
-  });
-  return {
+  const ret: IframeDataWithSandbox = {
     link,
     intrinsicSize: aspectRatio,
     type,
     sandbox: { allowSameOrigin },
   };
+  embeddedLinkCache.set(originalLink, ret);
+  return ret;
 };
 
 export const createPlaceholderEmbeddableLabel = (
@@ -470,36 +542,80 @@ export const createPlaceholderEmbeddableLabel = (
   });
 };
 
-const matchHostname = (
+const matchSingleHostname = (
+  hostname: string,
+  bareDomain: string,
+  allowedHostname: string,
+): string | null => {
+  const normalizedAllowed = allowedHostname.trim().toLowerCase();
+  if (!normalizedAllowed) {
+    return null;
+  }
+
+  if (normalizedAllowed.startsWith("*.")) {
+    const suffix = normalizedAllowed.slice(2);
+    if (!suffix || suffix.startsWith(".")) {
+      return null;
+    }
+    if (
+      !hostname.startsWith(".") &&
+      hostname.endsWith(`.${suffix}`) &&
+      hostname.length > suffix.length + 1
+    ) {
+      return normalizedAllowed;
+    }
+    return null;
+  }
+
+  const bareAllowed = normalizedAllowed.replace(/^www\./, "");
+  if (hostname === normalizedAllowed || bareDomain === bareAllowed) {
+    return bareAllowed;
+  }
+
+  return null;
+};
+
+export const matchHostname = (
   url: string,
   /** using a Set assumes it already contains normalized bare domains */
   allowedHostnames: Set<string> | string,
 ): string | null => {
   try {
-    const { hostname } = new URL(url);
+    const urlObj = new URL(url);
+    if (urlObj.protocol !== "https:" && urlObj.protocol !== "http:") {
+      return null;
+    }
+    const hostname = urlObj.hostname.toLowerCase();
+    if (!hostname) {
+      return null;
+    }
 
     const bareDomain = hostname.replace(/^www\./, "");
 
     if (allowedHostnames instanceof Set) {
-      if (ALLOWED_DOMAINS.has(bareDomain)) {
+      if (allowedHostnames.has(bareDomain)) {
         return bareDomain;
       }
+      if (allowedHostnames.has(hostname)) {
+        return hostname;
+      }
 
-      const bareDomainWithFirstSubdomainWildcarded = bareDomain.replace(
-        /^([^.]+)/,
-        "*",
-      );
-      if (ALLOWED_DOMAINS.has(bareDomainWithFirstSubdomainWildcarded)) {
-        return bareDomainWithFirstSubdomainWildcarded;
+      let dotIndex = hostname.indexOf(".");
+      while (dotIndex > 0) {
+        const wildcardCandidate = `*${hostname.slice(dotIndex)}`;
+        if (
+          wildcardCandidate.length > 2 &&
+          allowedHostnames.has(wildcardCandidate)
+        ) {
+          return wildcardCandidate;
+        }
+        dotIndex = hostname.indexOf(".", dotIndex + 1);
       }
       return null;
     }
 
-    const bareAllowedHostname = allowedHostnames.replace(/^www\./, "");
-    if (bareDomain === bareAllowedHostname) {
-      return bareAllowedHostname;
-    }
-  } catch (error) {
+    return matchSingleHostname(hostname, bareDomain, allowedHostnames);
+  } catch {
     // ignore
   }
   return null;
