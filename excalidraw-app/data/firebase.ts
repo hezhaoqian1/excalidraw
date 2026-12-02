@@ -34,10 +34,14 @@ import type { UploadMetadata } from "firebase/storage";
 // private
 // -----------------------------------------------------------------------------
 
-let FIREBASE_CONFIG: Record<string, any>;
+let FIREBASE_CONFIG: Record<string, unknown>;
 try {
-  FIREBASE_CONFIG = JSON.parse(import.meta.env.VITE_APP_FIREBASE_CONFIG);
-} catch (error: any) {
+  const parsed: unknown = JSON.parse(import.meta.env.VITE_APP_FIREBASE_CONFIG);
+  FIREBASE_CONFIG =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+} catch (error: unknown) {
   console.warn(
     `Error JSON parsing firebase config. Supplied value: ${
       import.meta.env.VITE_APP_FIREBASE_CONFIG
@@ -151,6 +155,10 @@ export const saveFilesToFirebase = async ({
   prefix: string;
   files: { id: FileId; buffer: Uint8Array }[];
 }) => {
+  if (!files.length) {
+    return { savedFiles: [] as FileId[], erroredFiles: [] as FileId[] };
+  }
+
   // failing to load the SDK must fail the whole save rather than be reported
   // per file as `erroredFiles` (which share links ignore, and collab never
   // retries)
@@ -290,9 +298,11 @@ export const loadFilesFromFirebase = async (
       try {
         const url = `https://firebasestorage.googleapis.com/v0/b/${
           FIREBASE_CONFIG.storageBucket
-        }/o/${encodeURIComponent(prefix.replace(/^\//, ""))}%2F${id}`;
+        }/o/${encodeURIComponent(
+          prefix.replace(/^\//, ""),
+        )}%2F${encodeURIComponent(id)}`;
         const response = await fetch(`${url}?alt=media`);
-        if (response.status < 400) {
+        if (response.status >= 200 && response.status < 400) {
           const arrayBuffer = await response.arrayBuffer();
 
           const { data, metadata } = await decompressData<BinaryFileMetadata>(
@@ -304,17 +314,26 @@ export const loadFilesFromFirebase = async (
 
           const dataURL = new TextDecoder().decode(data) as DataURL;
 
+          const created =
+            typeof metadata?.created === "number" &&
+            Number.isFinite(metadata.created)
+              ? metadata.created
+              : Date.now();
+
           loadedFiles.push({
-            mimeType: metadata.mimeType || MIME_TYPES.binary,
+            mimeType:
+              typeof metadata?.mimeType === "string" && metadata.mimeType
+                ? (metadata.mimeType as BinaryFileMetadata["mimeType"])
+                : MIME_TYPES.binary,
             id,
             dataURL,
-            created: metadata?.created || Date.now(),
-            lastRetrieved: metadata?.created || Date.now(),
+            created,
+            lastRetrieved: created,
           });
         } else {
           erroredFiles.set(id, true);
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
         erroredFiles.set(id, true);
         console.error(error);
       }

@@ -1,3 +1,5 @@
+import { MIME_TYPES } from "@excalidraw/common";
+import * as encodeModule from "@excalidraw/excalidraw/data/encode";
 import { vi } from "vitest";
 
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
@@ -12,6 +14,7 @@ import type { AppState } from "@excalidraw/excalidraw/types";
 
 import {
   isSavedToFirebase,
+  loadFilesFromFirebase,
   saveFilesToFirebase,
   saveToFirebase,
 } from "../data/firebase";
@@ -109,6 +112,60 @@ describe("saveFilesToFirebase", () => {
         files: [{ id: "file" as FileId, buffer: new Uint8Array([1]) }],
       }),
     ).rejects.toThrow();
+  });
+
+  it("returns empty saved/errored arrays without loading Firebase SDK when files is empty (#115)", async () => {
+    firebaseMockState.shouldFailSdk = true;
+    await expect(
+      saveFilesToFirebase({
+        prefix: "/files/shareLinks/id",
+        files: [],
+      }),
+    ).resolves.toEqual({ savedFiles: [], erroredFiles: [] });
+  });
+});
+
+describe("loadFilesFromFirebase (#115)", () => {
+  it("encodes file id in storage URL and handles null/missing metadata safely", async () => {
+    const rawId = "a/b?foo=1#bar&baz=2%20" as FileId;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+    } as unknown as Response);
+
+    const decompressSpy = vi
+      .spyOn(encodeModule, "decompressData")
+      .mockResolvedValueOnce({
+        data: new TextEncoder().encode(
+          "data:application/octet-stream;base64,AA==",
+        ),
+        metadata: null as unknown as Record<string, unknown>,
+      });
+
+    try {
+      const { loadedFiles, erroredFiles } = await loadFilesFromFirebase(
+        "/files/rooms/room1",
+        "test-key",
+        [rawId],
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const requestedUrl = String(fetchSpy.mock.calls[0][0]);
+      expect(requestedUrl).toContain(
+        `files%2Frooms%2Froom1%2F${encodeURIComponent(rawId)}?alt=media`,
+      );
+      expect(erroredFiles.size).toBe(0);
+      expect(loadedFiles).toHaveLength(1);
+      expect(loadedFiles[0].id).toBe(rawId);
+      expect(loadedFiles[0].mimeType).toBe(MIME_TYPES.binary);
+      expect(loadedFiles[0].dataURL).toBe(
+        "data:application/octet-stream;base64,AA==",
+      );
+    } finally {
+      decompressSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
   });
 });
 
