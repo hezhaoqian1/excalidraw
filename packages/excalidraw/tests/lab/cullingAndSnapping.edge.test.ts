@@ -23,12 +23,14 @@ import {
   DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
   ElementBounds,
   ElementsDelta,
+  FlowChartNavigator,
   LinearElementEditor,
   Scene,
   ShapeCache,
   Store,
   StoreChange,
   StoreSnapshot,
+  addNewNodes,
   alignElements,
   bindBindingElement,
   charWidth,
@@ -83,6 +85,7 @@ import {
   isElementIntersectingFrame,
   isFrameLikeElement,
   isIframeLikeElement,
+  isNodeInFlowchart,
   isPointInBindingArea,
   isPointInElement,
   isSelectedViaGroup,
@@ -132,6 +135,12 @@ import {
   wrapText,
 } from "@excalidraw/element";
 import {
+  curve,
+  curveClosestParameter,
+  curveIntersectLineSegment,
+  curveLength,
+  curveLengthAtParameter,
+  curvePointAtLength,
   curvePointDistance,
   distanceToLineSegment,
   isRightAngleRads,
@@ -190,11 +199,17 @@ import {
 } from "../../../../excalidraw-app/app_constants";
 import { LocalData } from "../../../../excalidraw-app/data/LocalData";
 import { Excalidraw } from "../../index";
+import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
 import { actionDeselect } from "../../actions/actionDeselect";
 import {
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
+import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  getSelectionStateForElements,
+  selectGroupsForSelectedElements,
+} from "../../components/App.selection";
 import { getDefaultAppState } from "../../appState";
 import { getClientColor } from "../../clients";
 import { getLanguage } from "../../i18n";
@@ -25321,6 +25336,565 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       // Fragmented nested groups + interleaved bound text
       const norm = normalizeElementOrder([t1, loose, gPeer, c1]);
       expect(norm.map((e) => e.id)).toEqual(["c1", "t1", "g-peer", "loose"]);
+    });
+  });
+
+  // =========================================================================
+  // Suite 33: Phase-3 Shot #14 — Zero-Alloc Bezier Kernel, Bulk Frame
+  //           Delete/Group/Ungroup, Selection & Flowchart Edge Cases
+  // =========================================================================
+  describe("Suite 33: Shot #14 Bezier Kernel, Delete/Group/Ungroup, Selection & Flowchart Edge Cases", () => {
+    it("33a. curve.ts extreme scales (1e120 / 1e-120 hypot fallback), NaN, 3-root S-curve, hull reject & arc length", () => {
+      // 1. Extreme large & extreme tiny scales must NOT overflow/underflow via squared distance
+      const bigCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(1e120, 0),
+        pointFrom<GlobalPoint>(2e120, 0),
+        pointFrom<GlobalPoint>(3e120, 0),
+      );
+      const bigDist = curvePointDistance(
+        bigCurve,
+        pointFrom<GlobalPoint>(1.5e120, 4e119),
+      );
+      expect(Number.isFinite(bigDist)).toBe(true);
+      expect(bigDist / 4e119).toBeCloseTo(1, 3);
+
+      const tinyCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(1e-120, 0),
+        pointFrom<GlobalPoint>(2e-120, 0),
+        pointFrom<GlobalPoint>(3e-120, 0),
+      );
+      const tinyDist = curvePointDistance(
+        tinyCurve,
+        pointFrom<GlobalPoint>(1.5e-120, 4e-121),
+      );
+      expect(tinyDist).toBeGreaterThan(0);
+      expect(tinyDist / 4e-121).toBeCloseTo(1, 3);
+
+      // NaN coordinates propagate NaN in curvePointDistance and yield [] in curveIntersectLineSegment
+      const nanCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(10, NaN),
+        pointFrom<GlobalPoint>(20, 0),
+        pointFrom<GlobalPoint>(30, 0),
+      );
+      expect(
+        Number.isNaN(
+          curvePointDistance(nanCurve, pointFrom<GlobalPoint>(15, 5)),
+        ),
+      ).toBe(true);
+      expect(
+        curveIntersectLineSegment(
+          nanCurve,
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(0, -10),
+            pointFrom<GlobalPoint>(30, 10),
+          ),
+        ),
+      ).toEqual([]);
+
+      // 2. 3-root S-curve intersection, convex-hull reject, degenerate point curve & zero-length segment
+      const sCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(0, -40),
+        pointFrom<GlobalPoint>(30, 120),
+        pointFrom<GlobalPoint>(70, -120),
+        pointFrom<GlobalPoint>(100, 40),
+      );
+      const threeHits = curveIntersectLineSegment(
+        sCurve,
+        lineSegment<GlobalPoint>(
+          pointFrom<GlobalPoint>(-10, 0),
+          pointFrom<GlobalPoint>(110, 0),
+        ),
+      );
+      expect(threeHits.length).toBe(3);
+      for (const hit of threeHits) {
+        expect(Math.abs(hit[1])).toBeLessThan(1e-3);
+      }
+
+      // Strictly outside Y convex hull & strictly outside X convex hull
+      expect(
+        curveIntersectLineSegment(
+          sCurve,
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(0, 200),
+            pointFrom<GlobalPoint>(100, 200),
+          ),
+        ),
+      ).toEqual([]);
+      expect(
+        curveIntersectLineSegment(
+          sCurve,
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(200, -100),
+            pointFrom<GlobalPoint>(250, 100),
+          ),
+        ),
+      ).toEqual([]);
+
+      // Degenerate point curve on segment & zero-length segment on curve
+      const ptCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(50, 0),
+        pointFrom<GlobalPoint>(50, 0),
+        pointFrom<GlobalPoint>(50, 0),
+        pointFrom<GlobalPoint>(50, 0),
+      );
+      const ptHits = curveIntersectLineSegment(
+        ptCurve,
+        lineSegment<GlobalPoint>(
+          pointFrom<GlobalPoint>(0, 0),
+          pointFrom<GlobalPoint>(100, 0),
+        ),
+      );
+      expect(ptHits.length).toBe(1);
+      expect(ptHits[0][0]).toBe(50);
+      expect(Object.is(ptHits[0][1], 0)).toBe(true);
+
+      const zeroSegHits = curveIntersectLineSegment(
+        sCurve,
+        lineSegment<GlobalPoint>(
+          pointFrom<GlobalPoint>(0, -40),
+          pointFrom<GlobalPoint>(0, -40),
+        ),
+        { tolerance: 1e-3 },
+      );
+      expect(zeroSegHits.length).toBe(1);
+
+      // 3. Arc length & curvePointAtLength exact parity on a diagonal straight cubic
+      const diagCurve = curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(10, 10),
+        pointFrom<GlobalPoint>(20, 20),
+        pointFrom<GlobalPoint>(30, 30),
+      );
+      const exactLen = Math.hypot(30, 30);
+      expect(curveLength(diagCurve)).toBeCloseTo(exactLen, 6);
+      expect(curveLengthAtParameter(diagCurve, 0)).toBe(0);
+      expect(curveLengthAtParameter(diagCurve, 0.5)).toBeCloseTo(
+        exactLen / 2,
+        6,
+      );
+      expect(curveLengthAtParameter(diagCurve, 1)).toBeCloseTo(exactLen, 6);
+      const mid = curvePointAtLength(diagCurve, 0.5);
+      expect(mid[0]).toBeCloseTo(15, 3);
+      expect(mid[1]).toBeCloseTo(15, 3);
+      expect(
+        curveClosestParameter(diagCurve, pointFrom<GlobalPoint>(15, 15)),
+      ).toBeCloseTo(0.5, 2);
+      expect(
+        curveClosestParameter(diagCurve, pointFrom<GlobalPoint>(15, 15), 1e-5),
+      ).toBeCloseTo(0.5, 4);
+    });
+
+    it("33b. actionDeleteSelected, actionGroup/Ungroup, App.selection & flowchart edge invariants", () => {
+      // 1. actionDeleteSelected & actionGroup: locked child + locked bound text (stale boundElements!)
+      const frame1 = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 240,
+        name: "F1",
+        seed: 33_001,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      const frame2 = newFrameElement({
+        x: 400,
+        y: 0,
+        width: 300,
+        height: 240,
+        name: "F2",
+        seed: 33_002,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      const unlockedChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: frame1.id,
+        seed: 33_003,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const childWithLockedText = newElement({
+        type: "rectangle",
+        x: 420,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: frame2.id,
+        // intentionally omit boundElements back-pointer to verify lockedBoundContainerIds scan
+        boundElements: null,
+        seed: 33_004,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const lockedBoundTxt = newTextElement({
+        x: 430,
+        y: 30,
+        text: "Locked",
+        containerId: childWithLockedText.id,
+        frameId: frame2.id,
+        locked: true,
+        seed: 33_005,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const lockedFrame = newFrameElement({
+        x: 800,
+        y: 0,
+        width: 200,
+        height: 200,
+        name: "LockedF",
+        locked: true,
+        seed: 33_006,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      const gLockedMember = newElement({
+        type: "rectangle",
+        x: 820,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: lockedFrame.id,
+        groupIds: ["grp-locked" as GroupId],
+        seed: 33_007,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const gUnlockedPeer = newElement({
+        type: "rectangle",
+        x: 1050,
+        y: 20,
+        width: 60,
+        height: 40,
+        groupIds: ["grp-locked" as GroupId],
+        seed: 33_008,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      // Nested group inside frame1 where inner group is outside frame1 bounds -> unframed on ungroup!
+      const farNestedA = newElement({
+        type: "rectangle",
+        x: 1400,
+        y: 400,
+        width: 60,
+        height: 40,
+        frameId: frame1.id,
+        groupIds: ["inner-far" as GroupId, "outer-mix" as GroupId],
+        seed: 33_009,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const farNestedB = newElement({
+        type: "rectangle",
+        x: 1500,
+        y: 400,
+        width: 60,
+        height: 40,
+        frameId: frame1.id,
+        groupIds: ["inner-far" as GroupId, "outer-mix" as GroupId],
+        seed: 33_010,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const nearNested = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 50,
+        width: 60,
+        height: 40,
+        frameId: frame1.id,
+        groupIds: ["inner-near" as GroupId, "outer-mix" as GroupId],
+        seed: 33_011,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const farBoundArrow = newArrowElement({
+        type: "arrow",
+        x: 1460,
+        y: 420,
+        width: 40,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(40, 0)],
+        frameId: frame1.id,
+        groupIds: ["outer-mix" as GroupId],
+        seed: 33_012,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      farBoundArrow.startBinding = {
+        elementId: farNestedA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      farBoundArrow.endBinding = {
+        elementId: farNestedB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      farNestedA.boundElements = [{ id: farBoundArrow.id, type: "arrow" }];
+      farNestedB.boundElements = [{ id: farBoundArrow.id, type: "arrow" }];
+
+      const allEls = syncInvalidIndices([
+        frame1,
+        frame2,
+        unlockedChild,
+        childWithLockedText,
+        lockedBoundTxt,
+        lockedFrame,
+        gLockedMember,
+        gUnlockedPeer,
+        farNestedA,
+        farNestedB,
+        nearNested,
+        farBoundArrow,
+      ]);
+      const scene = new Scene(allEls);
+      const baseState: AppState = {
+        ...getDefaultAppState(),
+        width: 1400,
+        height: 900,
+        offsetTop: 0,
+        offsetLeft: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+      };
+      const mockApp = {
+        scene,
+        state: baseState,
+      } as unknown as AppClassProperties;
+
+      // enableActionGroup: false when frame2 has a locked child (lockedBoundTxt)
+      expect(
+        actionGroup.predicate!(
+          allEls,
+          {
+            ...baseState,
+            selectedElementIds: { [frame1.id]: true, [frame2.id]: true },
+          },
+          {} as never,
+          mockApp,
+        ),
+      ).toBe(false);
+
+      // canUngroup: false when group member sits inside lockedFrame (both with & without app!)
+      const lockedGrpState: AppState = {
+        ...baseState,
+        selectedElementIds: {
+          [gLockedMember.id]: true,
+          [gUnlockedPeer.id]: true,
+        },
+        selectedGroupIds: { ["grp-locked" as GroupId]: true },
+      };
+      expect(
+        actionUngroup.predicate!(allEls, lockedGrpState, {} as never, mockApp),
+      ).toBe(false);
+      expect(
+        actionUngroup.predicate!(
+          allEls,
+          lockedGrpState,
+          {} as never,
+          undefined as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+
+      // actionUngroup.perform: unframes farNestedA/B + farBoundArrow while keeping nearNested in frame1!
+      const ungroupRes = actionUngroup.perform(
+        allEls,
+        {
+          ...baseState,
+          selectedElementIds: {
+            [farNestedA.id]: true,
+            [farNestedB.id]: true,
+            [nearNested.id]: true,
+            [farBoundArrow.id]: true,
+          },
+          selectedGroupIds: { ["outer-mix" as GroupId]: true },
+        },
+        null,
+        mockApp,
+      );
+      expect(
+        ungroupRes && !("then" in ungroupRes) && ungroupRes.elements,
+      ).toBeTruthy();
+      const ungroupedEls: readonly ExcalidrawElement[] =
+        ungroupRes && !("then" in ungroupRes) && ungroupRes.elements
+          ? ungroupRes.elements
+          : [];
+      const ungroupedById = arrayToMap(ungroupedEls);
+      expect(ungroupedById.get(farNestedA.id)?.frameId).toBeNull();
+      expect(ungroupedById.get(farNestedB.id)?.frameId).toBeNull();
+      expect(ungroupedById.get(farBoundArrow.id)?.frameId).toBeNull();
+      expect(ungroupedById.get(nearNested.id)?.frameId).toBe(frame1.id);
+
+      // actionDeleteSelected: deleting both frames withFrameChildren=false unframes children
+      // and NEVER deletes childWithLockedText (protected by lockedBoundContainerIds)
+      const delRes = actionDeleteSelected.perform(
+        allEls,
+        {
+          ...baseState,
+          selectedElementIds: { [frame1.id]: true, [frame2.id]: true },
+        },
+        { withFrameChildren: false },
+        mockApp,
+      );
+      expect(delRes && !("then" in delRes) && delRes.elements).toBeTruthy();
+      const delEls: readonly ExcalidrawElement[] =
+        delRes && !("then" in delRes) && delRes.elements ? delRes.elements : [];
+      const delById = arrayToMap(delEls);
+      expect(delById.get(frame1.id)?.isDeleted).toBe(true);
+      expect(delById.get(frame2.id)?.isDeleted).toBe(true);
+      expect(delById.get(unlockedChild.id)?.isDeleted).toBe(false);
+      expect(delById.get(unlockedChild.id)?.frameId).toBeNull();
+      expect(delById.get(childWithLockedText.id)?.isDeleted).toBe(false);
+      expect(delById.get(childWithLockedText.id)?.frameId).toBeNull();
+      expect(delById.get(lockedBoundTxt.id)?.isDeleted).toBe(false);
+      expect(delById.get(lockedBoundTxt.id)?.frameId).toBeNull();
+      expect(
+        delRes &&
+          !("then" in delRes) &&
+          delRes.appState?.selectedElementIds?.[unlockedChild.id],
+      ).toBe(true);
+
+      // 2. App.selection.ts: ungrouped fast path + prototype groupId safety + unnormalized linear editor
+      selectGroupsForSelectedElements.clearCache();
+      const protoA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: ["toString" as GroupId],
+        seed: 33_020,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const protoB = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: ["toString" as GroupId],
+        seed: 33_021,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const normArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 100,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        seed: 33_022,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const unnormArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 200,
+        width: 80,
+        height: 20,
+        points: [pointFrom<LocalPoint>(15, -10), pointFrom<LocalPoint>(95, 10)],
+        seed: 33_023,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+
+      const selPool = [protoA, protoB, normArrow, unnormArrow];
+      const normSel = getSelectionStateForElements(
+        [normArrow],
+        selPool,
+        baseState,
+      );
+      expect(normSel.selectedLinearElement?.elementId).toBe(normArrow.id);
+      expect(Object.keys(normSel.selectedGroupIds).length).toBe(0);
+
+      // Prototype-named group still expands cleanly without colliding with Object.prototype
+      const protoSel = getSelectionStateForElements(
+        [protoA],
+        selPool,
+        baseState,
+      );
+      expect(protoSel.selectedElementIds[protoA.id]).toBe(true);
+      expect(protoSel.selectedElementIds[protoB.id]).toBe(true);
+
+      // Unnormalized linear element still falls back to arrayToMap & normalizes points[0] to [0, 0]
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const unnormSel = getSelectionStateForElements(
+          [unnormArrow],
+          selPool,
+          baseState,
+        );
+        expect(unnormSel.selectedLinearElement?.elementId).toBe(unnormArrow.id);
+        expect(unnormArrow.points[0]).toEqual([0, 0]);
+      } finally {
+        errSpy.mockRestore();
+      }
+
+      // 3. flowchart.ts: addNewNodes with framed startNode + bound text, navigator successor priority & stale boundElements isNodeInFlowchart
+      const fNodeA = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 40,
+        width: 100,
+        height: 60,
+        frameId: frame1.id,
+        seed: 33_030,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const fNodeAText = newTextElement({
+        x: 30,
+        y: 55,
+        text: "Start",
+        containerId: fNodeA.id,
+        frameId: frame1.id,
+        seed: 33_031,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      fNodeA.boundElements = [{ id: fNodeAText.id, type: "text" }];
+
+      const fNodeB = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 40,
+        width: 100,
+        height: 60,
+        boundElements: null, // intentionally stale to test fallback scan in isNodeInFlowchart
+        seed: 33_032,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const fLink = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 70,
+        width: 140,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+        elbowed: true,
+        seed: 33_033,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      fLink.startBinding = {
+        elementId: fNodeA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      fLink.endBinding = {
+        elementId: fNodeB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      fNodeA.boundElements = [
+        ...(fNodeA.boundElements ?? []),
+        { id: fLink.id, type: "arrow" },
+      ];
+
+      const fScene = new Scene(
+        syncInvalidIndices([frame1, fNodeA, fNodeAText, fNodeB, fLink]),
+      );
+      const fMap = fScene.getNonDeletedElementsMap();
+
+      // O(deg) fast path (fNodeA has boundElements) & fallback scan (fNodeB has null boundElements)
+      expect(isNodeInFlowchart(fNodeA, fMap)).toBe(true);
+      expect(isNodeInFlowchart(fNodeB, fMap)).toBe(true);
+
+      // FlowChartNavigator finds fNodeB to the right and fNodeA to the left
+      const nav = new FlowChartNavigator();
+      expect(nav.exploreByDirection(fNodeA, fMap, "right")).toBe(fNodeB.id);
+      expect(nav.exploreByDirection(fNodeB, fMap, "left")).toBe(fNodeA.id);
+
+      // addNewNodes creates 2 nodes + 2 elbow arrows without mutating fNodeA.boundElements
+      const prevBoundCount = fNodeA.boundElements.length;
+      const { nodes: addedNodes } = addNewNodes(
+        fNodeA,
+        baseState,
+        "down",
+        fScene,
+        2,
+      );
+      expect(addedNodes.length).toBe(4);
+      expect(fNodeA.boundElements.length).toBe(prevBoundCount);
+      for (let i = 1; i < addedNodes.length; i += 2) {
+        const arr = addedNodes[i] as ExcalidrawArrowElement;
+        expect(arr.type).toBe("arrow");
+        expect(arr.startBinding?.elementId).toBe(fNodeA.id);
+        expect(arr.endBinding?.elementId).toBe(addedNodes[i - 1].id);
+        expect(validateElbowPoints(arr.points)).toBe(true);
+      }
     });
   });
 });

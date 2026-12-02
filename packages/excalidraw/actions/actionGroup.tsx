@@ -11,7 +11,6 @@ import {
 import {
   elementOverlapsWithFrame,
   frameAndChildrenSelectedTogether,
-  getFrameChildren,
   getRootElements,
   isArrowEndInFrame,
 } from "@excalidraw/element";
@@ -33,6 +32,7 @@ import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
+  NonDeletedExcalidrawElement,
   OrderedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -91,18 +91,32 @@ const enableActionGroup = (appState: UIAppState, app: AppClassProperties) => {
     return false;
   }
 
-  for (const element of selectedElements) {
+  let selectedFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+  for (let i = 0; i < selectedElements.length; i++) {
+    const element = selectedElements[i];
     if (isElementOrBoundTextLocked(element, elementsMap)) {
       return false;
     }
-    if (
-      isFrameLikeElement(element) &&
-      getFrameChildren(elementsMap, element.id).some(
-        (child) =>
-          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
-      )
-    ) {
-      return false;
+    if (isFrameLikeElement(element)) {
+      if (selectedFrameIds === null) {
+        selectedFrameIds = new Set();
+      }
+      selectedFrameIds.add(element.id);
+    }
+  }
+
+  // Single O(N) pass across all selected frames (replaces O(F * N) per-frame
+  // `getFrameChildren(elementsMap, element.id)` scans on every Styles Panel render).
+  if (selectedFrameIds !== null) {
+    for (const child of elementsMap.values()) {
+      if (
+        !child.isDeleted &&
+        child.frameId &&
+        selectedFrameIds.has(child.frameId) &&
+        isElementOrBoundTextLocked(child, elementsMap)
+      ) {
+        return false;
+      }
     }
   }
 
@@ -376,7 +390,12 @@ export const actionGroup = register({
       onClick={() => updateData(null)}
       title={`${t("labels.group")} — ${getShortcutKey("CtrlOrCmd+G")}`}
       aria-label={t("labels.group")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={isSomeElementSelected(
+        elements === app.scene.getElementsIncludingDeleted()
+          ? app.scene.getNonDeletedElements()
+          : getNonDeletedElements(elements),
+        appState,
+      )}
     ></IconButton>
   ),
 });
@@ -384,6 +403,7 @@ export const actionGroup = register({
 const canUngroup = (
   elements: readonly ExcalidrawElement[],
   appState: UIAppState,
+  app?: AppClassProperties,
 ) => {
   if (appState.viewModeEnabled) {
     return false;
@@ -393,14 +413,51 @@ const canUngroup = (
     return false;
   }
   const groupIdSet = new Set(groupIds);
-  const elementsMap = arrayToMap(elements);
-  for (const element of elements) {
-    if (
-      !element.isDeleted &&
-      element.groupIds.some((gid) => groupIdSet.has(gid)) &&
-      isElementOrBoundTextLocked(element, elementsMap)
-    ) {
+  let elementsMap: ReadonlyMap<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  > | null = null;
+
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (element.isDeleted) {
+      continue;
+    }
+    const gids = element.groupIds;
+    if (gids.length === 0) {
+      continue;
+    }
+    let inSelectedGroup = false;
+    for (let j = 0; j < gids.length; j++) {
+      if (groupIdSet.has(gids[j])) {
+        inSelectedGroup = true;
+        break;
+      }
+    }
+    if (!inSelectedGroup) {
+      continue;
+    }
+    if (element.locked) {
       return false;
+    }
+    // `isElementOrBoundTextLocked` only queries `elementsMap` when the element
+    // is in a frame, bound to a container, or owns a bound text element.
+    if (
+      element.frameId ||
+      isBoundToContainer(element) ||
+      getBoundTextElementId(element)
+    ) {
+      if (elementsMap === null) {
+        elementsMap =
+          app &&
+          (elements === app.scene.getElementsIncludingDeleted() ||
+            elements === app.scene.getNonDeletedElements())
+            ? app.scene.getNonDeletedElementsMap()
+            : arrayToMap(elements);
+      }
+      if (isElementOrBoundTextLocked(element, elementsMap)) {
+        return false;
+      }
     }
   }
   return true;
@@ -411,8 +468,8 @@ export const actionUngroup = register({
   label: "labels.ungroup",
   icon: (appState) => <UngroupIcon theme={appState.theme} />,
   trackEvent: { category: "element" },
-  perform: (elements, appState) => {
-    if (!canUngroup(elements, appState)) {
+  perform: (elements, appState, _, app) => {
+    if (!canUngroup(elements, appState, app)) {
       return false;
     }
 
@@ -420,23 +477,27 @@ export const actionUngroup = register({
       ExcalidrawElement["id"],
       readonly ExcalidrawElement["groupIds"][number][]
     >();
-    const previewElements: ExcalidrawElement[] = elements.map((element) => {
+    const previewElements = new Array<ExcalidrawElement>(elements.length);
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
       if (element.isDeleted) {
-        return element;
+        previewElements[i] = element;
+        continue;
       }
       const nextGroupIds = removeFromSelectedGroups(
         element.groupIds,
         appState.selectedGroupIds,
       );
       if (nextGroupIds.length === element.groupIds.length) {
-        return element;
+        previewElements[i] = element;
+        continue;
       }
       nextGroupIdsByElementId.set(element.id, nextGroupIds);
-      return {
+      previewElements[i] = {
         ...element,
         groupIds: nextGroupIds,
       };
-    });
+    }
 
     if (nextGroupIdsByElementId.size === 0) {
       return {
@@ -449,10 +510,18 @@ export const actionUngroup = register({
     // Re-evaluate frame membership ONLY for ungrouped elements already in a
     // live frame (never hijacking unframed overlays or mutating untouched
     // siblings / deleted tombstones).
-    const previewNonDeleted = getNonDeletedElements(previewElements);
-    const previewMap = arrayToMap(previewNonDeleted);
+    const previewNonDeleted: ExcalidrawElement[] = [];
+    const previewMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+    for (let i = 0; i < previewElements.length; i++) {
+      const el = previewElements[i];
+      if (!el.isDeleted) {
+        previewNonDeleted.push(el);
+        previewMap.set(el.id, el);
+      }
+    }
     const idsToUnframe = new Set<ExcalidrawElement["id"]>();
     const checkedRemainingGroups = new Map<string, boolean>();
+    let frameGroupMembersMap: Map<string, ExcalidrawElement[]> | null = null;
 
     for (const elementId of nextGroupIdsByElementId.keys()) {
       const element = previewMap.get(elementId);
@@ -477,16 +546,42 @@ export const actionUngroup = register({
         if (cached !== undefined) {
           staysInFrame = cached;
         } else {
-          const groupMembers = getElementsInGroup(
-            previewNonDeleted,
-            outerGid,
-          ).filter(
-            (member) =>
-              member.frameId === frame.id && !isBoundToContainer(member),
-          );
-          staysInFrame = groupMembers.some((member) =>
-            elementOverlapsWithFrame(member, frame, previewMap),
-          );
+          // Lazily index all framed non-bound group members once in O(N)
+          // instead of scanning `previewNonDeleted` per distinct remaining group.
+          if (frameGroupMembersMap === null) {
+            frameGroupMembersMap = new Map();
+            for (let i = 0; i < previewNonDeleted.length; i++) {
+              const member = previewNonDeleted[i];
+              if (
+                !member.frameId ||
+                member.groupIds.length === 0 ||
+                isBoundToContainer(member)
+              ) {
+                continue;
+              }
+              for (let j = 0; j < member.groupIds.length; j++) {
+                const key = `${member.frameId}:${member.groupIds[j]}`;
+                let list = frameGroupMembersMap.get(key);
+                if (!list) {
+                  list = [member];
+                  frameGroupMembersMap.set(key, list);
+                } else {
+                  list.push(member);
+                }
+              }
+            }
+          }
+          const groupMembers = frameGroupMembersMap.get(cacheKey);
+          if (groupMembers) {
+            for (let i = 0; i < groupMembers.length; i++) {
+              if (
+                elementOverlapsWithFrame(groupMembers[i], frame, previewMap)
+              ) {
+                staysInFrame = true;
+                break;
+              }
+            }
+          }
           checkedRemainingGroups.set(cacheKey, staysInFrame);
         }
       } else if (isArrowElement(element)) {
@@ -508,12 +603,16 @@ export const actionUngroup = register({
     }
 
     // Re-evaluate ungrouped arrows and arrows bound to newly unframed elements
-    // against post-unframe membership.
-    const postUnframeMap = new Map(previewMap);
-    for (const id of idsToUnframe) {
-      const el = postUnframeMap.get(id);
-      if (el) {
-        postUnframeMap.set(id, { ...el, frameId: null });
+    // against post-unframe membership. Skip cloning the entire 10k Map when no
+    // elements were unframed.
+    const postUnframeMap =
+      idsToUnframe.size > 0 ? new Map(previewMap) : previewMap;
+    if (idsToUnframe.size > 0) {
+      for (const id of idsToUnframe) {
+        const el = postUnframeMap.get(id);
+        if (el) {
+          postUnframeMap.set(id, { ...el, frameId: null });
+        }
       }
     }
 
@@ -568,26 +667,34 @@ export const actionUngroup = register({
       }
     }
 
-    const nextElements = elements.map((element) => {
+    const nextElements = new Array<ExcalidrawElement>(elements.length);
+    const nonDeletedNextElements: NonDeletedExcalidrawElement[] = [];
+    const nextSelectedElements: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
       if (element.isDeleted) {
-        return element;
+        nextElements[i] = element;
+        continue;
       }
       const nextGroupIds = nextGroupIdsByElementId.get(element.id);
       const shouldUnframe = idsToUnframe.has(element.id);
-      if (!nextGroupIds && !shouldUnframe) {
-        return element;
+      const nextEl =
+        !nextGroupIds && !shouldUnframe
+          ? element
+          : newElementWith(element, {
+              ...(nextGroupIds ? { groupIds: nextGroupIds } : null),
+              ...(shouldUnframe ? { frameId: null } : null),
+            });
+      nextElements[i] = nextEl;
+      const liveEl = nextEl as NonDeletedExcalidrawElement;
+      nonDeletedNextElements.push(liveEl);
+      if (
+        appState.selectedElementIds[liveEl.id] &&
+        !isBoundToContainer(liveEl)
+      ) {
+        nextSelectedElements.push(liveEl);
       }
-      return newElementWith(element, {
-        ...(nextGroupIds ? { groupIds: nextGroupIds } : null),
-        ...(shouldUnframe ? { frameId: null } : null),
-      });
-    });
-
-    const nonDeletedNextElements = getNonDeletedElements(nextElements);
-    const nextSelectedElements = nonDeletedNextElements.filter(
-      (element) =>
-        appState.selectedElementIds[element.id] && !isBoundToContainer(element),
-    );
+    }
     const updateAppState = getSelectionStateForElements(
       nextSelectedElements,
       nonDeletedNextElements,
@@ -604,17 +711,23 @@ export const actionUngroup = register({
     event.shiftKey &&
     event[KEYS.CTRL_OR_CMD] &&
     event.key === KEYS.G.toUpperCase(),
-  predicate: (elements, appState) => canUngroup(elements, appState),
+  predicate: (elements, appState, _?, app?) =>
+    canUngroup(elements, appState, app),
 
-  PanelComponent: ({ elements, appState, updateData }) => (
+  PanelComponent: ({ elements, appState, updateData, app }) => (
     <IconButton
       type="button"
-      hidden={!canUngroup(elements, appState)}
+      hidden={!canUngroup(elements, appState, app)}
       icon={<UngroupIcon theme={appState.theme} />}
       onClick={() => updateData(null)}
       title={`${t("labels.ungroup")} — ${getShortcutKey("CtrlOrCmd+Shift+G")}`}
       aria-label={t("labels.ungroup")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={isSomeElementSelected(
+        elements === app.scene.getElementsIncludingDeleted()
+          ? app.scene.getNonDeletedElements()
+          : getNonDeletedElements(elements),
+        appState,
+      )}
     ></IconButton>
   ),
 });
