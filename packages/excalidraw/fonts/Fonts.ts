@@ -232,23 +232,43 @@ export class Fonts {
     const families = Fonts.getUniqueFamilies(elements);
     const charsPerFamily = Fonts.getCharsPerFamily(elements);
 
-    // for simplicity, assuming we have just one family with the CJK handdrawn fallback
-    const familyWithCJK = families.find((x) =>
-      getFontFamilyFallbacks(x).includes(CJK_HAND_DRAWN_FALLBACK_FONT),
-    );
+    const cjkChars = new Set<string>();
+    for (const family of families) {
+      if (
+        !getFontFamilyFallbacks(family).includes(CJK_HAND_DRAWN_FALLBACK_FONT)
+      ) {
+        continue;
+      }
 
-    if (familyWithCJK) {
-      const characters = Fonts.getCharacters(charsPerFamily, familyWithCJK);
-
+      const characters = Fonts.getCharacters(charsPerFamily, family);
       if (containsCJK(characters)) {
-        const family = FONT_FAMILY_FALLBACKS[CJK_HAND_DRAWN_FALLBACK_FONT];
+        for (const char of charsPerFamily[family] ?? []) {
+          cjkChars.add(char);
+        }
+      }
+    }
 
-        // adding the same characters to the CJK handrawn family
-        charsPerFamily[family] = new Set(characters);
+    if (cjkChars.size > 0) {
+      const fallbackFamily =
+        FONT_FAMILY_FALLBACKS[CJK_HAND_DRAWN_FALLBACK_FONT];
 
-        // the order between the families and fallbacks is important, as fallbacks need to be defined first and in the reversed order
-        // so that they get overriden with the later defined font faces, i.e. in case they share some codepoints
-        families.unshift(FONT_FAMILY_FALLBACKS[CJK_HAND_DRAWN_FALLBACK_FONT]);
+      // merge characters into the CJK hand-drawn fallback family without clobbering existing entries
+      if (!charsPerFamily[fallbackFamily]) {
+        charsPerFamily[fallbackFamily] = new Set(cjkChars);
+      } else {
+        for (const char of cjkChars) {
+          charsPerFamily[fallbackFamily].add(char);
+        }
+      }
+
+      // the order between the families and fallbacks is important, as fallbacks need to be defined first and in the reversed order
+      // so that they get overriden with the later defined font faces, i.e. in case they share some codepoints
+      const existingFallbackIdx = families.indexOf(fallbackFamily);
+      if (existingFallbackIdx === -1) {
+        families.unshift(fallbackFamily);
+      } else if (existingFallbackIdx > 0) {
+        families.splice(existingFallbackIdx, 1);
+        families.unshift(fallbackFamily);
       }
     }
 
