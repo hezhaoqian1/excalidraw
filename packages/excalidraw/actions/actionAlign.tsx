@@ -1,16 +1,16 @@
-import { getNonDeletedElements } from "@excalidraw/element";
-
-import { isFrameLikeElement } from "@excalidraw/element";
-
-import { updateFrameMembershipOfSelectedElements } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  alignElements,
+  getBoundTextElement,
+  getNonDeletedElements,
+  getSelectedGroupIds,
+  isBoundToContainer,
+  isFrameLikeElement,
+  isSelectedViaGroup,
+  updateFrameMembershipOfSelectedElements,
+} from "@excalidraw/element";
 
 import { KEYS, arrayToMap } from "@excalidraw/common";
-
-import { alignElements } from "@excalidraw/element";
-
-import { CaptureUpdateAction } from "@excalidraw/element";
-
-import { getSelectedElementsByGroup } from "@excalidraw/element";
 
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
@@ -37,6 +37,18 @@ import { register } from "./register";
 
 import type { AppClassProperties, AppState, UIAppState } from "../types";
 
+const hasSelectedElementsForAlignPanel = (
+  elements: readonly ExcalidrawElement[],
+  appState: UIAppState,
+  app: AppClassProperties,
+) =>
+  isSomeElementSelected(
+    elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements),
+    appState,
+  );
+
 export const alignActionsPredicate = (
   appState: UIAppState,
   app: AppClassProperties,
@@ -46,25 +58,77 @@ export const alignActionsPredicate = (
   }
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(appState);
-  if (
-    getSelectedElementsByGroup(
-      selectedElements,
-      elementsMap,
-      appState as Readonly<AppState>,
-    ).length <= 1 ||
-    // TODO enable aligning frames when implemented properly
-    selectedElements.some((el) => isFrameLikeElement(el))
-  ) {
+  if (selectedElements.length <= 1) {
     return false;
   }
-  const expandedSelected = app.scene.getSelectedElements({
-    selectedElementIds: appState.selectedElementIds,
-    includeBoundTextElement: true,
-    includeElementsInFrames: true,
-  });
-  return !expandedSelected.some((el) =>
-    isElementEffectivelyLocked(el, elementsMap),
-  );
+
+  const selectedGroupIds = getSelectedGroupIds(appState);
+  const selectedGroupFlags = appState.selectedGroupIds;
+  let isSingleSelectedGroupCase = selectedGroupIds.length === 1;
+  if (isSingleSelectedGroupCase) {
+    for (let i = 0; i < selectedElements.length; i++) {
+      if (!isSelectedViaGroup(appState, selectedElements[i])) {
+        isSingleSelectedGroupCase = false;
+        break;
+      }
+    }
+  }
+
+  // Single zero-allocation pass: rejects frames & locked elements (including
+  // bound text) while checking whether >= 2 distinct alignment buckets exist
+  // (exact parity with `getSelectedElementsByGroup(...).length > 1`).
+  let firstBucketKey: string | null = null;
+  let hasMultipleBuckets = false;
+  for (let i = 0; i < selectedElements.length; i++) {
+    const el = selectedElements[i];
+    // TODO enable aligning frames when implemented properly
+    if (isFrameLikeElement(el)) {
+      return false;
+    }
+    if (isElementEffectivelyLocked(el, elementsMap)) {
+      return false;
+    }
+    if (el.boundElements && el.boundElements.length > 0) {
+      const boundText = getBoundTextElement(el, elementsMap);
+      if (boundText && isElementEffectivelyLocked(boundText, elementsMap)) {
+        return false;
+      }
+    }
+
+    if (!hasMultipleBuckets && !isBoundToContainer(el)) {
+      const groupIds = el.groupIds;
+      let selectedGroupIndex = -1;
+      for (let g = 0; g < groupIds.length; g++) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            selectedGroupFlags,
+            groupIds[g],
+          ) &&
+          selectedGroupFlags[groupIds[g]]
+        ) {
+          selectedGroupIndex = g;
+          break;
+        }
+      }
+      let bucketKey: string;
+      if (selectedGroupIndex === -1) {
+        bucketKey = `${el.id}_element`;
+      } else {
+        const keyIndex = isSingleSelectedGroupCase
+          ? selectedGroupIndex - 1
+          : selectedGroupIndex;
+        bucketKey =
+          keyIndex < 0 ? `${el.id}_element` : `${groupIds[keyIndex]}_group`;
+      }
+      if (firstBucketKey === null) {
+        firstBucketKey = bucketKey;
+      } else if (bucketKey !== firstBucketKey) {
+        hasMultipleBuckets = true;
+      }
+    }
+  }
+
+  return hasMultipleBuckets;
 };
 
 const alignSelectedElements = (
@@ -127,7 +191,7 @@ export const actionAlignTop = register({
         "CtrlOrCmd+Shift+Up",
       )}`}
       aria-label={t("labels.alignTop")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });
@@ -167,7 +231,7 @@ export const actionAlignBottom = register({
         "CtrlOrCmd+Shift+Down",
       )}`}
       aria-label={t("labels.alignBottom")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });
@@ -207,7 +271,7 @@ export const actionAlignLeft = register({
         "CtrlOrCmd+Shift+Left",
       )}`}
       aria-label={t("labels.alignLeft")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });
@@ -247,7 +311,7 @@ export const actionAlignRight = register({
         "CtrlOrCmd+Shift+Right",
       )}`}
       aria-label={t("labels.alignRight")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });
@@ -280,7 +344,7 @@ export const actionAlignVerticallyCentered = register({
       onClick={() => updateData(null)}
       title={t("labels.centerVertically")}
       aria-label={t("labels.centerVertically")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });
@@ -313,7 +377,7 @@ export const actionAlignHorizontallyCentered = register({
       onClick={() => updateData(null)}
       title={t("labels.centerHorizontally")}
       aria-label={t("labels.centerHorizontally")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForAlignPanel(elements, appState, app)}
     />
   ),
 });

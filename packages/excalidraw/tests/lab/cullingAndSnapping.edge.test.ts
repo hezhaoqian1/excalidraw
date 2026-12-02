@@ -208,9 +208,14 @@ import {
 } from "../../../../excalidraw-app/app_constants";
 import { LocalData } from "../../../../excalidraw-app/data/LocalData";
 import { Excalidraw } from "../../index";
+import {
+  actionAlignTop,
+  alignActionsPredicate,
+} from "../../actions/actionAlign";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
 import { actionDeselect } from "../../actions/actionDeselect";
 import {
+  distributeActionsPredicate,
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
@@ -224,6 +229,13 @@ import {
   changeProperty,
   getFormValue,
 } from "../../actions/actionProperties";
+import {
+  actionCopyStyles,
+  actionPasteStyles,
+} from "../../actions/actionStyles";
+import { EraserTrail } from "../../eraser";
+import { LassoTrail } from "../../lasso";
+import { getLassoSelectedElementIds } from "../../lasso/utils";
 import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
@@ -26724,6 +26736,806 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(resizedText.fontSize).toBe(36);
         expect(resizedText.height).toBeGreaterThan(unboundText.height);
       }
+    });
+  });
+
+  describe("Suite 35: Phase-3 Perf Shot #16 invariants (eraser, lasso, actionStyles, actionAlign & actionDistribute)", () => {
+    it("35a: EraserTrail & LassoTrail/getLassoSelectedElementIds edge parity (cache invalidation, locks, restore, groups, frame clips & hyperlinks)", () => {
+      // 1. EraserTrail: freedraw interior hit, grouped erase + restore, locked-bound-text block & mid-drag lock invalidation
+      const fdLoop = newFreeDrawElement({
+        type: "freedraw",
+        x: 100,
+        y: 100,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(80, 80),
+          pointFrom<LocalPoint>(0, 80),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+        simulatePressure: true,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+        seed: 35_001,
+      });
+      const grpA = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 100,
+        width: 50,
+        height: 50,
+        groupIds: ["s35-grp" as GroupId],
+        seed: 35_002,
+      });
+      const grpB = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 100,
+        width: 50,
+        height: 50,
+        groupIds: ["s35-grp" as GroupId],
+        seed: 35_003,
+      });
+      const lockedBox = newElement({
+        type: "rectangle",
+        x: 340,
+        y: 100,
+        width: 60,
+        height: 50,
+        seed: 35_004,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const lockedBoxText = newTextElement({
+        x: 350,
+        y: 115,
+        text: "NoErase",
+        containerId: lockedBox.id,
+        locked: true,
+        seed: 35_005,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      lockedBox.boundElements = [{ id: lockedBoxText.id, type: "text" }];
+
+      const eraserScene = new Scene(
+        syncInvalidIndices([fdLoop, grpA, grpB, lockedBox, lockedBoxText]),
+      );
+      const eraserState = createAppState();
+      const eraserApp = {
+        scene: eraserScene,
+        state: eraserState,
+        get visibleElements() {
+          return eraserScene.getNonDeletedElements();
+        },
+      } as unknown as App;
+
+      const eraser = new EraserTrail(eraserApp);
+      try {
+        // Erase across freedraw interior, grpA (pulls in grpB), and lockedBox (blocked by locked bound text)
+        eraser.startPath(130, 130);
+        let pending = eraser.addPointToPath(145, 145, false);
+        expect(pending).toContain(fdLoop.id);
+
+        pending = eraser.addPointToPath(265, 125, false);
+        expect(pending).toContain(grpA.id);
+        expect(pending).toContain(grpB.id);
+
+        pending = eraser.addPointToPath(370, 125, false);
+        expect(pending).not.toContain(lockedBox.id);
+        expect(pending).not.toContain(lockedBoxText.id);
+
+        // Locking grpA mid-drag bumps sceneNonce -> cache invalidates & prunes grpA from pending
+        eraserScene.mutateElement(grpA, { locked: true });
+        pending = eraser.addPointToPath(380, 125, false);
+        expect(pending).not.toContain(grpA.id);
+        expect(pending).toContain(grpB.id);
+
+        // Restore mode over grpB removes grpB
+        eraser.addPointToPath(490, 125, true);
+        pending = eraser.addPointToPath(525, 125, true);
+        expect(pending).not.toContain(grpB.id);
+      } finally {
+        eraser.endPath();
+        eraser.stop();
+      }
+
+      // 2. LassoTrail & getLassoSelectedElementIds: contain incomplete groups, editingGroupId depth, frame clip, overlap & hyperlink popup
+      const lassoFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 120,
+        seed: 35_010,
+      });
+      // Clipped rect extends far right (x=80..260), visible portion is x=80..120 inside lassoFrame
+      const clippedRect = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 20,
+        width: 180,
+        height: 40,
+        frameId: lassoFrame.id,
+        seed: 35_011,
+      });
+      const incGrp1 = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: ["s35-inc" as GroupId],
+        seed: 35_012,
+      });
+      const incGrp2 = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: ["s35-inc" as GroupId],
+        seed: 35_013,
+      });
+      const fullGrp1 = newElement({
+        type: "rectangle",
+        x: 360,
+        y: 20,
+        width: 30,
+        height: 30,
+        groupIds: ["s35-inner" as GroupId, "s35-outer" as GroupId],
+        seed: 35_014,
+      });
+      const fullGrp2 = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 20,
+        width: 30,
+        height: 30,
+        groupIds: ["s35-inner" as GroupId, "s35-outer" as GroupId],
+        seed: 35_015,
+      });
+      const linkedRect = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 300,
+        width: 60,
+        height: 40,
+        link: "https://excalidraw.com",
+        seed: 35_016,
+      });
+
+      const lassoScene = new Scene(
+        syncInvalidIndices([
+          lassoFrame,
+          clippedRect,
+          incGrp1,
+          incGrp2,
+          fullGrp1,
+          fullGrp2,
+          linkedRect,
+        ]),
+      );
+      let lassoState = createAppState({ boxSelectionMode: "contain" });
+      const lassoApp = {
+        scene: lassoScene,
+        get state() {
+          return lassoState;
+        },
+        setState(
+          updater:
+            | Partial<AppState>
+            | ((prev: AppState) => Partial<AppState> | null),
+        ) {
+          const patch =
+            typeof updater === "function" ? updater(lassoState) : updater;
+          if (patch) {
+            lassoState = { ...lassoState, ...patch };
+          }
+        },
+        get visibleElements() {
+          return lassoScene.getNonDeletedElements();
+        },
+        interactiveCanvas: null,
+      } as unknown as App;
+
+      const lasso = new LassoTrail(lassoApp);
+      try {
+        // Contain box around x=280..460, y=0..90 encloses incGrp1 (incomplete -> excluded!) and fullGrp1+fullGrp2 (complete -> included!)
+        lasso.startPath(280, 0);
+        lasso.addPointToPath(460, 0);
+        lasso.addPointToPath(460, 90);
+        lasso.addPointToPath(280, 90);
+        expect(lassoState.selectedElementIds[incGrp1.id]).toBeUndefined();
+        expect(lassoState.selectedElementIds[fullGrp1.id]).toBe(true);
+        expect(lassoState.selectedElementIds[fullGrp2.id]).toBe(true);
+        expect(lassoState.showHyperlinkPopup).toBe(false);
+        lasso.endPath();
+
+        // Contain box around visible clipped portion of clippedRect (x=60..130, y=10..80) selects clippedRect via Liang-Barsky clip
+        lasso.startPath(60, 10);
+        lasso.addPointToPath(130, 10);
+        lasso.addPointToPath(130, 80);
+        lasso.addPointToPath(60, 80);
+        expect(lassoState.selectedElementIds[clippedRect.id]).toBe(true);
+        lasso.endPath();
+
+        // Sole linked element triggers showHyperlinkPopup: "info"
+        lasso.startPath(480, 280);
+        lasso.addPointToPath(580, 280);
+        lasso.addPointToPath(580, 360);
+        lasso.addPointToPath(480, 360);
+        expect(lassoState.selectedElementIds[linkedRect.id]).toBe(true);
+        expect(lassoState.showHyperlinkPopup).toBe("info");
+        lasso.endPath();
+      } finally {
+        lasso.endPath();
+        lasso.stop();
+      }
+
+      // Direct one-shot getLassoSelectedElementIds (lazySegments: false) excludes incomplete group & handles empty segments via boundsCorners
+      const directRes = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(280, 0),
+          pointFrom<GlobalPoint>(460, 0),
+          pointFrom<GlobalPoint>(460, 90),
+          pointFrom<GlobalPoint>(280, 90),
+        ],
+        elements: lassoScene.getNonDeletedElements(),
+        elementsMap: lassoScene.getNonDeletedElementsMap(),
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "contain",
+      });
+      expect(directRes.selectedElementIds).not.toContain(incGrp1.id);
+      expect(directRes.selectedElementIds).toContain(fullGrp1.id);
+      expect(directRes.selectedElementIds).toContain(fullGrp2.id);
+
+      // Regression [P1 #1]: queued async/batched setState must not drop ["a"] -> ["a","b"] -> ["a"] before flush,
+      // and dismissing showHyperlinkPopup must not stay stale on repeated identical ids
+      let asyncState = createAppState();
+      const pendingUpdaters: Array<
+        (prev: AppState) => Partial<AppState> | null
+      > = [];
+      const flushAsyncState = () => {
+        while (pendingUpdaters.length > 0) {
+          const fn = pendingUpdaters.shift()!;
+          const patch = fn(asyncState);
+          if (patch) {
+            asyncState = { ...asyncState, ...patch };
+          }
+        }
+      };
+      const asyncLassoApp = {
+        scene: lassoScene,
+        get state() {
+          return asyncState;
+        },
+        setState(
+          updater:
+            | Partial<AppState>
+            | ((prev: AppState) => Partial<AppState> | null),
+        ) {
+          pendingUpdaters.push(
+            typeof updater === "function" ? updater : () => updater,
+          );
+        },
+        get visibleElements() {
+          return lassoScene.getNonDeletedElements();
+        },
+        interactiveCanvas: null,
+      } as unknown as App;
+      const asyncLasso = new LassoTrail(asyncLassoApp);
+      try {
+        // 1. Commit ["linkedRect"]
+        const mutableIds = [linkedRect.id];
+        asyncLasso.selectElementsFromIds(mutableIds);
+        flushAsyncState();
+        expect(asyncState.selectedElementIds[linkedRect.id]).toBe(true);
+        expect(asyncState.showHyperlinkPopup).toBe("info");
+
+        // 2. Queue ["linkedRect", "clippedRect"] then revert to ["linkedRect"] BEFORE React flushes
+        asyncLasso.selectElementsFromIds([linkedRect.id, clippedRect.id]);
+        asyncLasso.selectElementsFromIds([linkedRect.id]);
+        flushAsyncState();
+        expect(asyncState.selectedElementIds[linkedRect.id]).toBe(true);
+        expect(asyncState.selectedElementIds[clippedRect.id]).toBeUndefined();
+
+        // 3. Dismiss showHyperlinkPopup while keeping selectedElementIds ref identical -> next call restores it
+        asyncState = { ...asyncState, showHyperlinkPopup: false };
+        asyncLasso.selectElementsFromIds([linkedRect.id]);
+        flushAsyncState();
+        expect(asyncState.showHyperlinkPopup).toBe("info");
+      } finally {
+        asyncLasso.endPath();
+        asyncLasso.stop();
+      }
+
+      // Regression [P1 #2]: NaN strokeWidth must NOT suppress intersection hits in overlap mode
+      const nanStrokeRect = {
+        ...newElement({
+          type: "rectangle",
+          x: 700,
+          y: 300,
+          width: 80,
+          height: 60,
+          seed: 35_017,
+        }),
+        strokeWidth: Number.NaN,
+      };
+      const nanSceneMap = arrayToMap([nanStrokeRect]) as ElementsMap;
+      const nanOverlapRes = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(720, 280),
+          pointFrom<GlobalPoint>(740, 280),
+          pointFrom<GlobalPoint>(740, 380),
+          pointFrom<GlobalPoint>(720, 380),
+        ],
+        elements: [nanStrokeRect],
+        elementsMap: nanSceneMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "overlap",
+        lazySegments: true,
+      });
+      expect(nanOverlapRes.selectedElementIds).toContain(nanStrokeRect.id);
+
+      // Regression [Main Red-Team P1]: thick freedraw (strokeWidth = 4) outer stroke outline
+      // extends ~8.5px past its centerline — intersectionTest uses getFreedrawMaxStrokeRadius
+      // (and disables pruning if stroke radius is non-finite) so stroke-band hits are never pruned.
+      const thickFreedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 800,
+        y: 300,
+        points: [
+          pointFrom<LocalPoint>(0, 40),
+          pointFrom<LocalPoint>(40, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(120, 40),
+        ],
+        strokeWidth: 4,
+        simulatePressure: false,
+        seed: 35_018,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      thickFreedraw.pressures = [1, 1, 1, 1];
+      const thickFdOutline = getFreedrawOutlinePoints(thickFreedraw);
+      let peakPt = thickFdOutline[0];
+      for (let i = 1; i < thickFdOutline.length; i++) {
+        if (thickFdOutline[i][1] < peakPt[1]) {
+          peakPt = thickFdOutline[i];
+        }
+      }
+      const peakX = thickFreedraw.x + peakPt[0];
+      const minOutlineY = thickFreedraw.y + peakPt[1];
+      // Confirm outline extends well beyond raw strokeWidth (4px) above centerline y=300
+      expect(thickFreedraw.y - minOutlineY).toBeGreaterThan(
+        thickFreedraw.strokeWidth + 2,
+      );
+      const bandY = minOutlineY + 1.5; // strictly above centerline - strokeWidth, strictly inside outline
+      const thickFdMap = arrayToMap([thickFreedraw]) as ElementsMap;
+
+      // Overlap lasso crossing the upper outer stroke band at (peakX, bandY)
+      const thickFdOverlap = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(peakX - 10, 260),
+          pointFrom<GlobalPoint>(peakX - 10, 305),
+          pointFrom<GlobalPoint>(peakX + 10, bandY),
+          pointFrom<GlobalPoint>(peakX + 10, 260),
+        ],
+        elements: [thickFreedraw],
+        elementsMap: thickFdMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "overlap",
+        lazySegments: true,
+      });
+      expect(thickFdOverlap.selectedElementIds).toContain(thickFreedraw.id);
+
+      // Contain mode: concave notch dipping across the upper stroke band -> must NOT be contained
+      const thickFdContainNotch = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(770, 260),
+          pointFrom<GlobalPoint>(peakX - 5, 260),
+          pointFrom<GlobalPoint>(peakX - 5, 302),
+          pointFrom<GlobalPoint>(peakX + 5, 302),
+          pointFrom<GlobalPoint>(peakX + 5, 260),
+          pointFrom<GlobalPoint>(950, 260),
+          pointFrom<GlobalPoint>(950, 360),
+          pointFrom<GlobalPoint>(770, 360),
+        ],
+        elements: [thickFreedraw],
+        elementsMap: thickFdMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "contain",
+        lazySegments: true,
+      });
+      expect(thickFdContainNotch.selectedElementIds).not.toContain(
+        thickFreedraw.id,
+      );
+    });
+
+    it("35b: actionStyles.ts (plain/text/bound-arrow/sticky/elbow) + actionAlign & actionDistribute exact predicate & panel parity", () => {
+      // 1. actionStyles.ts: copy big-font/arrowhead styles and paste across container+bound text+bound arrow, sticky note, and elbow arrow
+      const srcBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        strokeColor: "#e03131",
+        backgroundColor: "#ffc9c9",
+        strokeWidth: 4,
+        seed: 35_101,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const srcBoxText = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Src",
+        fontSize: 36,
+        strokeColor: "#1971c2",
+        containerId: srcBox.id,
+        seed: 35_102,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      srcBox.boundElements = [{ id: srcBoxText.id, type: "text" }];
+
+      const dstBox = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 60,
+        height: 40,
+        strokeColor: "#1e1e1e",
+        seed: 35_103,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const dstBoxText = newTextElement({
+        x: 205,
+        y: 10,
+        text: "Long bound label text that expands box",
+        fontSize: 12,
+        strokeColor: "#1e1e1e",
+        containerId: dstBox.id,
+        seed: 35_104,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const boundArrow = newArrowElement({
+        type: "arrow",
+        x: 260,
+        y: 20,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 35_105,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      boundArrow.startBinding = {
+        elementId: dstBox.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      dstBox.boundElements = [
+        { id: dstBoxText.id, type: "text" },
+        { id: boundArrow.id, type: "arrow" },
+      ];
+
+      const plainRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 200,
+        width: 80,
+        height: 50,
+        strokeColor: "#1e1e1e",
+        seed: 35_106,
+      });
+      const lockedRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 200,
+        width: 80,
+        height: 50,
+        strokeColor: "#1e1e1e",
+        locked: true,
+        seed: 35_107,
+      });
+      const sticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 220,
+        y: 200,
+        width: 140,
+        height: 140,
+        strokeColor: "#1e1e1e",
+        backgroundColor: "#fff3bf",
+        seed: 35_108,
+      }) as Mutable<NonDeleted<ExcalidrawStickyNoteElement>>;
+      const stickyText = newTextElement({
+        x: 230,
+        y: 210,
+        text: "Sticky",
+        fontSize: 16,
+        strokeColor: "#1e1e1e",
+        containerId: sticky.id,
+        seed: 35_109,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      sticky.boundElements = [{ id: stickyText.id, type: "text" }];
+
+      const styleScene = new Scene(
+        syncInvalidIndices([
+          srcBox,
+          srcBoxText,
+          dstBox,
+          dstBoxText,
+          boundArrow,
+          plainRect,
+          lockedRect,
+          sticky,
+          stickyText,
+        ]),
+      );
+      const styleApp = createMockApp(createAppState(), styleScene);
+      const allStyleEls = styleScene.getElementsIncludingDeleted();
+
+      actionCopyStyles.perform(
+        allStyleEls,
+        createAppState({ selectedElementIds: { [srcBox.id]: true } }),
+        null,
+        styleApp,
+      );
+
+      // All-locked selection returns false
+      expect(
+        actionPasteStyles.perform(
+          allStyleEls,
+          createAppState({ selectedElementIds: { [lockedRect.id]: true } }),
+          null,
+          styleApp,
+        ),
+      ).toBe(false);
+
+      // Plain rect paste (skips Pass 2/3/4 heavy Maps while syncing style)
+      const plainPasteRes = actionPasteStyles.perform(
+        allStyleEls,
+        createAppState({ selectedElementIds: { [plainRect.id]: true } }),
+        null,
+        styleApp,
+      );
+      expect(plainPasteRes).not.toBe(false);
+      if (
+        plainPasteRes &&
+        !("then" in plainPasteRes) &&
+        plainPasteRes.elements
+      ) {
+        const pastedPlain = plainPasteRes.elements.find(
+          (e) => e.id === plainRect.id,
+        )!;
+        expect(pastedPlain.strokeColor).toBe("#e03131");
+        expect(pastedPlain.backgroundColor).toBe("#ffc9c9");
+      }
+
+      // Container + bound text paste grows dstBox & re-routes boundArrow WITHOUT mutating live boundArrow
+      const origArrowVersion = boundArrow.version;
+      const origArrowX = boundArrow.x;
+      const boxPasteRes = actionPasteStyles.perform(
+        allStyleEls,
+        createAppState({ selectedElementIds: { [dstBox.id]: true } }),
+        null,
+        styleApp,
+      );
+      expect(boxPasteRes).not.toBe(false);
+      if (boxPasteRes && !("then" in boxPasteRes) && boxPasteRes.elements) {
+        const updatedBox = boxPasteRes.elements.find(
+          (e) => e.id === dstBox.id,
+        )!;
+        const updatedArrow = boxPasteRes.elements.find(
+          (e) => e.id === boundArrow.id,
+        )!;
+        expect(updatedBox.height).toBeGreaterThan(dstBox.height);
+        expect(updatedArrow).not.toBe(boundArrow);
+        expect(boundArrow.version).toBe(origArrowVersion);
+        expect(boundArrow.x).toBe(origArrowX);
+      }
+
+      // Sticky note paste triggers ink sync & relayout cleanly
+      const stickyPasteRes = actionPasteStyles.perform(
+        allStyleEls,
+        createAppState({ selectedElementIds: { [sticky.id]: true } }),
+        null,
+        styleApp,
+      );
+      expect(stickyPasteRes).not.toBe(false);
+      if (
+        stickyPasteRes &&
+        !("then" in stickyPasteRes) &&
+        stickyPasteRes.elements
+      ) {
+        const updatedSticky = stickyPasteRes.elements.find(
+          (e) => e.id === sticky.id,
+        )!;
+        const updatedStickyText = stickyPasteRes.elements.find(
+          (e) => e.id === stickyText.id,
+        )!;
+        expect(updatedSticky.strokeColor).toBe(updatedStickyText.strokeColor);
+      }
+
+      // 2. actionAlign & actionDistribute exact predicate parity vs getSelectedElementsByGroup oracle
+      const a1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["g-inner-a" as GroupId, "g-outer" as GroupId],
+        seed: 35_120,
+      });
+      const a2 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["g-inner-a" as GroupId, "g-outer" as GroupId],
+        seed: 35_121,
+      });
+      const a3 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["g-outer" as GroupId],
+        seed: 35_122,
+      });
+      const b1 = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 35_123,
+      });
+      const b2 = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 35_124,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const b2LockedText = newTextElement({
+        x: 265,
+        y: 10,
+        text: "Lock",
+        containerId: b2.id,
+        locked: true,
+        seed: 35_125,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      b2.boundElements = [{ id: b2LockedText.id, type: "text" }];
+      const fr = newFrameElement({
+        x: 350,
+        y: 0,
+        width: 100,
+        height: 100,
+        seed: 35_126,
+      });
+
+      const alignScene = new Scene(
+        syncInvalidIndices([a1, a2, a3, b1, b2, b2LockedText, fr]),
+      );
+      const alignMap = alignScene.getNonDeletedElementsMap();
+
+      const cases: Array<{
+        state: AppState;
+        expectAlign: boolean;
+        expectDist: boolean;
+      }> = [
+        // Single selected outer group containing 1 inner group (a1,a2) + 1 loose member (a3) -> 2 buckets (align true, dist false)
+        {
+          state: createAppState({
+            selectedElementIds: { [a1.id]: true, [a2.id]: true, [a3.id]: true },
+            selectedGroupIds: { "g-outer": true },
+          }),
+          expectAlign: true,
+          expectDist: false,
+        },
+        // Single selected inner group containing 2 elements (a1, a2) -> 2 buckets (align true, dist false)
+        {
+          state: createAppState({
+            selectedElementIds: { [a1.id]: true, [a2.id]: true },
+            selectedGroupIds: { "g-inner-a": true },
+          }),
+          expectAlign: true,
+          expectDist: false,
+        },
+        // Outer group (1 bucket) + b1 (1 bucket) -> 2 buckets (align true, dist false)
+        {
+          state: createAppState({
+            selectedElementIds: {
+              [a1.id]: true,
+              [a2.id]: true,
+              [a3.id]: true,
+              [b1.id]: true,
+            },
+            selectedGroupIds: { "g-outer": true },
+          }),
+          expectAlign: true,
+          expectDist: false,
+        },
+        // 3 ungrouped/inner items while editing g-outer -> 3 buckets (both true)
+        {
+          state: createAppState({
+            selectedElementIds: { [a1.id]: true, [a3.id]: true, [b1.id]: true },
+          }),
+          expectAlign: true,
+          expectDist: true,
+        },
+        // Container b2 with locked bound text blocks both align & distribute
+        {
+          state: createAppState({
+            selectedElementIds: { [a1.id]: true, [a3.id]: true, [b2.id]: true },
+          }),
+          expectAlign: false,
+          expectDist: false,
+        },
+        // Frame in selection blocks both
+        {
+          state: createAppState({
+            selectedElementIds: { [a1.id]: true, [b1.id]: true, [fr.id]: true },
+          }),
+          expectAlign: false,
+          expectDist: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const mockApp = createMockApp(tc.state, alignScene);
+        const sel = alignScene.getSelectedElements(tc.state);
+        const oracleBuckets = getSelectedElementsByGroup(
+          sel,
+          alignMap,
+          tc.state,
+        ).length;
+        const oracleHasFrame = sel.some(isFrameLikeElement);
+        const oracleHasLocked = alignScene
+          .getSelectedElements({
+            selectedElementIds: tc.state.selectedElementIds,
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          })
+          .some((el) => el.locked);
+
+        expect(alignActionsPredicate(tc.state, mockApp)).toBe(tc.expectAlign);
+        expect(alignActionsPredicate(tc.state, mockApp)).toBe(
+          !oracleHasFrame && !oracleHasLocked && oracleBuckets > 1,
+        );
+        expect(distributeActionsPredicate(tc.state, mockApp)).toBe(
+          tc.expectDist,
+        );
+        expect(distributeActionsPredicate(tc.state, mockApp)).toBe(
+          !oracleHasFrame && !oracleHasLocked && oracleBuckets > 2,
+        );
+      }
+
+      // PanelComponent visibility works on both live scene array and non-scene copy
+      const sel3State = cases[3].state;
+      const sel3App = createMockApp(sel3State, alignScene);
+      const AlignPanel = actionAlignTop.PanelComponent!;
+      const DistPanel = distributeHorizontally.PanelComponent!;
+      const alignNode = AlignPanel({
+        elements: alignScene.getElementsIncludingDeleted(),
+        appState: sel3State,
+        appProps: sel3App.props,
+        updateData: () => {},
+        app: sel3App,
+        renderAction: () => null,
+      }) as { props?: { hidden?: boolean; visible?: boolean } } | null;
+      const distNode = DistPanel({
+        elements: [...alignScene.getElementsIncludingDeleted()],
+        appState: sel3State,
+        appProps: sel3App.props,
+        updateData: () => {},
+        app: sel3App,
+        renderAction: () => null,
+      }) as { props?: { hidden?: boolean; visible?: boolean } } | null;
+      expect(alignNode?.props?.hidden).toBe(false);
+      expect(alignNode?.props?.visible).toBe(true);
+      expect(distNode?.props?.hidden).toBe(false);
+      expect(distNode?.props?.visible).toBe(true);
     });
   });
 });

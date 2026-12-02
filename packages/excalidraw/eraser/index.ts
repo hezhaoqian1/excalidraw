@@ -2,7 +2,6 @@ import { easeOut, THEME } from "@excalidraw/common";
 
 import {
   computeBoundTextPosition,
-  doBoundsIntersect,
   getBoundTextElement,
   getElementBounds,
   getElementLineSegments,
@@ -18,7 +17,6 @@ import {
   lineSegment,
   lineSegmentsDistance,
   pointFrom,
-  polygon,
   polygonIncludesPointNonZero,
 } from "@excalidraw/math";
 
@@ -26,8 +24,6 @@ import { getElementsInGroup } from "@excalidraw/element";
 
 import { shouldTestInside } from "@excalidraw/element";
 import { hasBoundTextElement, isBoundToContainer } from "@excalidraw/element";
-
-import type { Bounds } from "@excalidraw/common";
 
 import type { GlobalPoint, LineSegment } from "@excalidraw/math/types";
 import type {
@@ -51,6 +47,9 @@ export const collectErasableRelatedElements = (
   lockedBoundContainerIds: ReadonlySet<
     ExcalidrawElement["id"]
   > = getLockedBoundContainerIds(nonDeletedElementsMap),
+  groupMembersLookup?: (
+    groupId: string,
+  ) => readonly NonDeletedExcalidrawElement[],
 ): Set<ExcalidrawElement["id"]> => {
   const elementIds = new Set<ExcalidrawElement["id"]>();
   const isDeletionBlocked = (el: ExcalidrawElement) =>
@@ -79,11 +78,11 @@ export const collectErasableRelatedElements = (
     erasableContainer?.groupIds.at(-1) ?? element.groupIds.at(-1);
 
   if (shallowestGroupId) {
-    const elementsInGroup = getElementsInGroup(
-      nonDeletedElementsMap,
-      shallowestGroupId,
-    );
-    for (const elementInGroup of elementsInGroup) {
+    const elementsInGroup = groupMembersLookup
+      ? groupMembersLookup(shallowestGroupId)
+      : getElementsInGroup(nonDeletedElementsMap, shallowestGroupId);
+    for (let i = 0; i < elementsInGroup.length; i++) {
+      const elementInGroup = elementsInGroup[i];
       if (!isDeletionBlocked(elementInGroup)) {
         elementIds.add(elementInGroup.id);
       }
@@ -116,6 +115,12 @@ export const collectErasableRelatedElements = (
 
 export class EraserTrail extends AnimatedTrail {
   private elementsToErase: Set<ExcalidrawElement["id"]> = new Set();
+  private lockedBoundContainerCache: {
+    elementsMap: NonDeletedSceneElementsMap;
+    sceneNonce: number | undefined;
+    ids: Set<ExcalidrawElement["id"]>;
+    groupMembersById: Map<string, NonDeletedExcalidrawElement[]> | null;
+  } | null = null;
 
   constructor(app: App) {
     super(app, {
@@ -147,6 +152,7 @@ export class EraserTrail extends AnimatedTrail {
     this.endPath();
     super.startPath(x, y);
     this.elementsToErase.clear();
+    this.lockedBoundContainerCache = null;
   }
 
   addPointToPath(x: number, y: number, restore = false) {
@@ -168,77 +174,136 @@ export class EraserTrail extends AnimatedTrail {
       return [];
     }
 
-    const eraserPath: GlobalPoint[] =
-      super
-        .getCurrentTrail()
-        ?.originalPoints?.map((p) => pointFrom<GlobalPoint>(p[0], p[1])) || [];
-
-    if (eraserPath.length < 2) {
+    const originalPoints = super.getCurrentTrail()?.originalPoints;
+    if (!originalPoints || originalPoints.length < 2) {
       return [];
     }
 
-    // for efficiency and avoid unnecessary calculations,
-    // take only POINTS_ON_TRAIL points to form some number of segments
-    const pathSegment = lineSegment<GlobalPoint>(
-      eraserPath[eraserPath.length - 1],
-      eraserPath[eraserPath.length - 2],
-    );
+    // Read only the trailing segment in O(1) instead of remapping the full trail
+    // on every pointermove.
+    const trailLen = originalPoints.length;
+    const p0Raw = originalPoints[trailLen - 1];
+    const p1Raw = originalPoints[trailLen - 2];
+    const p0 = pointFrom<GlobalPoint>(p0Raw[0], p0Raw[1]);
+    const p1 = pointFrom<GlobalPoint>(p1Raw[0], p1Raw[1]);
+    const pathSegment = lineSegment<GlobalPoint>(p0, p1);
 
     const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
-    const lockedBoundContainerIds = getLockedBoundContainerIds(
-      nonDeletedElementsMap,
-    );
-    const isDeletionBlocked = (el: ExcalidrawElement) =>
-      isElementDeletionBlocked(
-        el,
+    const sceneNonce = this.app.scene.getSceneNonce();
+    let lockedBoundContainerIds: Set<ExcalidrawElement["id"]>;
+    if (
+      this.lockedBoundContainerCache &&
+      sceneNonce !== undefined &&
+      this.lockedBoundContainerCache.elementsMap === nonDeletedElementsMap &&
+      this.lockedBoundContainerCache.sceneNonce === sceneNonce
+    ) {
+      lockedBoundContainerIds = this.lockedBoundContainerCache.ids;
+    } else {
+      lockedBoundContainerIds = getLockedBoundContainerIds(
         nonDeletedElementsMap,
-        lockedBoundContainerIds,
       );
+      this.lockedBoundContainerCache = {
+        elementsMap: nonDeletedElementsMap,
+        sceneNonce,
+        ids: lockedBoundContainerIds,
+        groupMembersById: null,
+      };
+    }
+    const cacheEntry = this.lockedBoundContainerCache;
+    const lookupGroupMembers = (
+      groupId: string,
+    ): readonly NonDeletedExcalidrawElement[] => {
+      if (cacheEntry.groupMembersById === null) {
+        const byGroup = new Map<string, NonDeletedExcalidrawElement[]>();
+        for (const el of nonDeletedElementsMap.values()) {
+          const groupIds = el.groupIds;
+          for (let g = 0; g < groupIds.length; g++) {
+            const gid = groupIds[g];
+            let list = byGroup.get(gid);
+            if (!list) {
+              list = [];
+              byGroup.set(gid, list);
+            }
+            list.push(el);
+          }
+        }
+        cacheEntry.groupMembersById = byGroup;
+      }
+      return cacheEntry.groupMembersById.get(groupId) ?? [];
+    };
 
-    for (const id of Array.from(this.elementsToErase)) {
-      const existing = nonDeletedElementsMap.get(id);
-      if (!existing || isDeletionBlocked(existing)) {
-        this.elementsToErase.delete(id);
+    if (this.elementsToErase.size > 0) {
+      for (const id of this.elementsToErase) {
+        const existing = nonDeletedElementsMap.get(id);
+        if (
+          !existing ||
+          isElementDeletionBlocked(
+            existing,
+            nonDeletedElementsMap,
+            lockedBoundContainerIds,
+          )
+        ) {
+          this.elementsToErase.delete(id);
+        }
       }
     }
 
-    const candidateElements = this.app.visibleElements.filter(
-      (el) => !isDeletionBlocked(el),
-    );
+    const segMinX = Math.min(p0[0], p1[0]);
+    const segMinY = Math.min(p0[1], p1[1]);
+    const segMaxX = Math.max(p0[0], p1[0]);
+    const segMaxY = Math.max(p0[1], p1[1]);
+    const zoom = this.app.state.zoom.value;
+    const visibleElements = this.app.visibleElements;
 
-    for (const element of candidateElements) {
-      // restore only if already added to the to-be-erased set
-      if (restoreToErase && this.elementsToErase.has(element.id)) {
-        const intersects = eraserTest(
-          pathSegment,
+    for (let i = 0; i < visibleElements.length; i++) {
+      const element = visibleElements[i];
+      const isPendingErase = this.elementsToErase.has(element.id);
+      if (restoreToErase ? !isPendingErase : isPendingErase) {
+        continue;
+      }
+
+      // Quick scalar AABB reject matching doBoundsIntersect before lock checks
+      // and geometric intersection tests.
+      const threshold = isFreeDrawElement(element)
+        ? 15
+        : element.strokeWidth / 2;
+      const origBounds = getElementBounds(element, nonDeletedElementsMap);
+      if (
+        !(
+          segMinX - threshold < origBounds[2] + threshold &&
+          segMaxX + threshold > origBounds[0] - threshold &&
+          segMinY - threshold < origBounds[3] + threshold &&
+          segMaxY + threshold > origBounds[1] - threshold
+        )
+      ) {
+        continue;
+      }
+
+      if (
+        isElementDeletionBlocked(
           element,
           nonDeletedElementsMap,
-          this.app.state.zoom.value,
-        );
+          lockedBoundContainerIds,
+        )
+      ) {
+        continue;
+      }
 
-        if (intersects) {
-          for (const id of collectErasableRelatedElements(
-            element,
-            nonDeletedElementsMap,
-            lockedBoundContainerIds,
-          )) {
+      if (
+        eraserTestAfterBounds(pathSegment, element, nonDeletedElementsMap, zoom)
+      ) {
+        const relatedIds = collectErasableRelatedElements(
+          element,
+          nonDeletedElementsMap,
+          lockedBoundContainerIds,
+          lookupGroupMembers,
+        );
+        if (restoreToErase) {
+          for (const id of relatedIds) {
             this.elementsToErase.delete(id);
           }
-        }
-      } else if (!restoreToErase && !this.elementsToErase.has(element.id)) {
-        const intersects = eraserTest(
-          pathSegment,
-          element,
-          nonDeletedElementsMap,
-          this.app.state.zoom.value,
-        );
-
-        if (intersects) {
-          for (const id of collectErasableRelatedElements(
-            element,
-            nonDeletedElementsMap,
-            lockedBoundContainerIds,
-          )) {
+        } else {
+          for (const id of relatedIds) {
             this.elementsToErase.add(id);
           }
         }
@@ -252,36 +317,17 @@ export class EraserTrail extends AnimatedTrail {
     super.endPath();
     super.clearTrails();
     this.elementsToErase.clear();
+    this.lockedBoundContainerCache = null;
   }
 }
 
-const eraserTest = (
+const eraserTestAfterBounds = (
   pathSegment: LineSegment<GlobalPoint>,
   element: ExcalidrawElement,
   elementsMap: ElementsMap,
   zoom: number,
 ): boolean => {
   const lastPoint = pathSegment[1];
-
-  // PERF: Do a quick bounds intersection test first because it's cheap
-  const threshold = isFreeDrawElement(element) ? 15 : element.strokeWidth / 2;
-  const segmentBounds = [
-    Math.min(pathSegment[0][0], pathSegment[1][0]) - threshold,
-    Math.min(pathSegment[0][1], pathSegment[1][1]) - threshold,
-    Math.max(pathSegment[0][0], pathSegment[1][0]) + threshold,
-    Math.max(pathSegment[0][1], pathSegment[1][1]) + threshold,
-  ] as Bounds;
-  const origElementBounds = getElementBounds(element, elementsMap);
-  const elementBounds: Bounds = [
-    origElementBounds[0] - threshold,
-    origElementBounds[1] - threshold,
-    origElementBounds[2] + threshold,
-    origElementBounds[3] + threshold,
-  ];
-
-  if (!doBoundsIntersect(segmentBounds, elementBounds)) {
-    return false;
-  }
 
   // There are shapes where the inner area should trigger erasing
   // even though the eraser path segment doesn't intersect with or
@@ -305,22 +351,19 @@ const eraserTest = (
     );
     const tolerance = Math.max(2.25, 5 / zoom); // NOTE: Visually fine-tuned approximation
 
-    for (const seg of strokeSegments) {
-      if (lineSegmentsDistance(seg, pathSegment) <= tolerance) {
+    for (let i = 0; i < strokeSegments.length; i++) {
+      if (lineSegmentsDistance(strokeSegments[i], pathSegment) <= tolerance) {
         return true;
       }
     }
 
-    const poly = polygon(
-      ...(outlinePoints.map(([x, y]) =>
-        pointFrom<GlobalPoint>(element.x + x, element.y + y),
-      ) as GlobalPoint[]),
-    );
-
-    // PERF: Check only one point of the eraser segment. If the eraser segment
-    // start is inside the closed freedraw shape, the other point is either also
-    // inside or the eraser segment will intersect the shape outline anyway
-    if (polygonIncludesPointNonZero(pathSegment[0], poly)) {
+    // PERF: Test in element-local coordinates directly against the cached
+    // outline without mapping or spreading all vertices into a global polygon.
+    const localStart: [number, number] = [
+      pathSegment[0][0] - element.x,
+      pathSegment[0][1] - element.y,
+    ];
+    if (polygonIncludesPointNonZero(localStart, outlinePoints)) {
       return true;
     }
 

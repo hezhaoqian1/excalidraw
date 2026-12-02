@@ -1,16 +1,16 @@
-import { getNonDeletedElements } from "@excalidraw/element";
-
-import { isFrameLikeElement } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  distributeElements,
+  getBoundTextElement,
+  getNonDeletedElements,
+  getSelectedGroupIds,
+  isBoundToContainer,
+  isFrameLikeElement,
+  isSelectedViaGroup,
+  updateFrameMembershipOfSelectedElements,
+} from "@excalidraw/element";
 
 import { CODES, KEYS, arrayToMap } from "@excalidraw/common";
-
-import { updateFrameMembershipOfSelectedElements } from "@excalidraw/element";
-
-import { distributeElements } from "@excalidraw/element";
-
-import { CaptureUpdateAction } from "@excalidraw/element";
-
-import { getSelectedElementsByGroup } from "@excalidraw/element";
 
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 
@@ -33,6 +33,18 @@ import { register } from "./register";
 
 import type { AppClassProperties, AppState, UIAppState } from "../types";
 
+const hasSelectedElementsForDistributePanel = (
+  elements: readonly ExcalidrawElement[],
+  appState: UIAppState,
+  app: AppClassProperties,
+) =>
+  isSomeElementSelected(
+    elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements),
+    appState,
+  );
+
 export const distributeActionsPredicate = (
   appState: UIAppState,
   app: AppClassProperties,
@@ -42,22 +54,82 @@ export const distributeActionsPredicate = (
   }
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const selectedElements = app.scene.getSelectedElements(appState);
-  if (
-    getSelectedElementsByGroup(selectedElements, elementsMap, appState)
-      .length <= 2 ||
-    // TODO enable distributing frames when implemented properly
-    selectedElements.some((el) => isFrameLikeElement(el))
-  ) {
+  if (selectedElements.length <= 2) {
     return false;
   }
-  const expandedSelected = app.scene.getSelectedElements({
-    selectedElementIds: appState.selectedElementIds,
-    includeBoundTextElement: true,
-    includeElementsInFrames: true,
-  });
-  return !expandedSelected.some((el) =>
-    isElementEffectivelyLocked(el, elementsMap),
-  );
+
+  const selectedGroupIds = getSelectedGroupIds(appState);
+  const selectedGroupFlags = appState.selectedGroupIds;
+  let isSingleSelectedGroupCase = selectedGroupIds.length === 1;
+  if (isSingleSelectedGroupCase) {
+    for (let i = 0; i < selectedElements.length; i++) {
+      if (!isSelectedViaGroup(appState, selectedElements[i])) {
+        isSingleSelectedGroupCase = false;
+        break;
+      }
+    }
+  }
+
+  // Single zero-allocation pass: rejects frames & locked elements (including
+  // bound text) while checking whether >= 3 distinct distribution buckets exist
+  // (exact parity with `getSelectedElementsByGroup(...).length > 2`).
+  let bucket0: string | null = null;
+  let bucket1: string | null = null;
+  let hasEnoughBuckets = false;
+  for (let i = 0; i < selectedElements.length; i++) {
+    const el = selectedElements[i];
+    // TODO enable distributing frames when implemented properly
+    if (isFrameLikeElement(el)) {
+      return false;
+    }
+    if (isElementEffectivelyLocked(el, elementsMap)) {
+      return false;
+    }
+    if (el.boundElements && el.boundElements.length > 0) {
+      const boundText = getBoundTextElement(el, elementsMap);
+      if (boundText && isElementEffectivelyLocked(boundText, elementsMap)) {
+        return false;
+      }
+    }
+
+    if (!hasEnoughBuckets && !isBoundToContainer(el)) {
+      const groupIds = el.groupIds;
+      let selectedGroupIndex = -1;
+      for (let g = 0; g < groupIds.length; g++) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            selectedGroupFlags,
+            groupIds[g],
+          ) &&
+          selectedGroupFlags[groupIds[g]]
+        ) {
+          selectedGroupIndex = g;
+          break;
+        }
+      }
+      let bucketKey: string;
+      if (selectedGroupIndex === -1) {
+        bucketKey = `${el.id}_element`;
+      } else {
+        const keyIndex = isSingleSelectedGroupCase
+          ? selectedGroupIndex - 1
+          : selectedGroupIndex;
+        bucketKey =
+          keyIndex < 0 ? `${el.id}_element` : `${groupIds[keyIndex]}_group`;
+      }
+      if (bucket0 === null) {
+        bucket0 = bucketKey;
+      } else if (bucketKey !== bucket0) {
+        if (bucket1 === null) {
+          bucket1 = bucketKey;
+        } else if (bucketKey !== bucket1) {
+          hasEnoughBuckets = true;
+        }
+      }
+    }
+  }
+
+  return hasEnoughBuckets;
 };
 
 const distributeSelectedElements = (
@@ -121,7 +193,7 @@ export const distributeHorizontally = register({
         "Alt+H",
       )}`}
       aria-label={t("labels.distributeHorizontally")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForDistributePanel(elements, appState, app)}
     />
   ),
 });
@@ -159,7 +231,7 @@ export const distributeVertically = register({
       onClick={() => updateData(null)}
       title={`${t("labels.distributeVertically")} — ${getShortcutKey("Alt+V")}`}
       aria-label={t("labels.distributeVertically")}
-      visible={isSomeElementSelected(getNonDeletedElements(elements), appState)}
+      visible={hasSelectedElementsForDistributePanel(elements, appState, app)}
     />
   ),
 });
