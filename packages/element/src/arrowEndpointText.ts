@@ -64,6 +64,17 @@ export const getUnboundArrowEndpointAtPoint = (
   elementsMap: ElementsMap,
   zoom: AppState["zoom"],
 ): ArrowEndpoint | null => {
+  const px = scenePointer[0];
+  const py = scenePointer[1];
+  const zoomValue = zoom.value;
+  const threshold = LinearElementEditor.POINT_HANDLE_SIZE + 1;
+  const useScalarPreReject = zoomValue > 0 && Number.isFinite(zoomValue);
+  // Generous margin over threshold / zoomValue so near-boundary points always
+  // reach the exact pointDistance() * zoomValue < threshold check (0-ULP parity).
+  const maxDistWithMargin = useScalarPreReject
+    ? (threshold / zoomValue) * 1.0001 + 1e-9
+    : 0;
+
   // front to back, so the top-most arrow wins when endpoints overlap
   for (let index = elements.length - 1; index >= 0; index--) {
     const element = elements[index];
@@ -74,6 +85,48 @@ export const getUnboundArrowEndpointAtPoint = (
       element.points.length < 2
     ) {
       continue;
+    }
+
+    const canCheckEnd = !element.endBinding;
+    const canCheckStart = !element.startBinding;
+    if (!canCheckEnd && !canCheckStart) {
+      continue;
+    }
+
+    const points = element.points;
+    const lastIdx = points.length - 1;
+    const isUnrotated = element.angle === 0;
+
+    // Fast scalar rejection for unrotated arrows before frame-lock Map lookup
+    // or global-coordinate / tuple allocations.
+    let endMaybeNear = canCheckEnd;
+    let startMaybeNear = canCheckStart;
+    if (isUnrotated && useScalarPreReject) {
+      if (endMaybeNear) {
+        const endPt = points[lastIdx];
+        const ex = element.x + endPt[0];
+        const ey = element.y + endPt[1];
+        if (
+          Math.abs(px - ex) > maxDistWithMargin ||
+          Math.abs(py - ey) > maxDistWithMargin
+        ) {
+          endMaybeNear = false;
+        }
+      }
+      if (startMaybeNear) {
+        const startPt = points[0];
+        const sx = element.x + startPt[0];
+        const sy = element.y + startPt[1];
+        if (
+          Math.abs(px - sx) > maxDistWithMargin ||
+          Math.abs(py - sy) > maxDistWithMargin
+        ) {
+          startMaybeNear = false;
+        }
+      }
+      if (!endMaybeNear && !startMaybeNear) {
+        continue;
+      }
     }
 
     const containingFrame = element.frameId
@@ -88,42 +141,36 @@ export const getUnboundArrowEndpointAtPoint = (
     }
 
     // prefer the end (arrowhead) over the start when both are within range
-    for (const startOrEnd of ["end", "start"] as const) {
-      if (element[startOrEnd === "start" ? "startBinding" : "endBinding"]) {
-        continue;
-      }
-
+    if (endMaybeNear) {
       // a zero-length tail has no direction to place a text along, so
       // `getTextBindingForArrowEndpoint` would refuse the endpoint — don't
       // offer it at all rather than highlight something a click won't honor
-      if (
-        pointsEqual(
-          element.points[
-            startOrEnd === "start" ? 0 : element.points.length - 1
-          ],
-          element.points[
-            startOrEnd === "start" ? 1 : element.points.length - 2
-          ],
-        )
-      ) {
-        continue;
+      if (!pointsEqual(points[lastIdx], points[lastIdx - 1])) {
+        const point = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          element,
+          -1,
+          elementsMap,
+        );
+        // same reach as grabbing a point handle in the linear editor
+        // (`LinearElementEditor.getPointIndexUnderCursor`), which can't be
+        // reused here: it reports whichever point is nearest, with no way to
+        // skip an endpoint that is already bound and fall through to the other
+        if (pointDistance(scenePointer, point) * zoomValue < threshold) {
+          return { arrow: element, startOrEnd: "end" };
+        }
       }
+    }
 
-      const point = LinearElementEditor.getPointAtIndexGlobalCoordinates(
-        element,
-        startOrEnd === "start" ? 0 : -1,
-        elementsMap,
-      );
-
-      // same reach as grabbing a point handle in the linear editor
-      // (`LinearElementEditor.getPointIndexUnderCursor`), which can't be
-      // reused here: it reports whichever point is nearest, with no way to
-      // skip an endpoint that is already bound and fall through to the other
-      if (
-        pointDistance(scenePointer, point) * zoom.value <
-        LinearElementEditor.POINT_HANDLE_SIZE + 1
-      ) {
-        return { arrow: element, startOrEnd };
+    if (startMaybeNear) {
+      if (!pointsEqual(points[0], points[1])) {
+        const point = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          element,
+          0,
+          elementsMap,
+        );
+        if (pointDistance(scenePointer, point) * zoomValue < threshold) {
+          return { arrow: element, startOrEnd: "start" };
+        }
       }
     }
   }

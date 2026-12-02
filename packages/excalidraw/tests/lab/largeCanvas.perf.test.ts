@@ -30,6 +30,7 @@ import {
   addNewNodes,
   alignElements,
   bindBindingElement,
+  bindElementsToFramesAfterDuplication,
   boundsContainBounds,
   charWidth,
   clearElementCanvasCache,
@@ -60,6 +61,7 @@ import {
   getMinCharWidth,
   getSelectedElements,
   getSelectedElementsByGroup,
+  getUnboundArrowEndpointAtPoint,
   getVisibleAndNonSelectedElements,
   getWrappedTextLines,
   handleBindTextResize,
@@ -252,6 +254,7 @@ import {
   actionSendBackward,
   actionSendToBack,
 } from "../../actions/actionZindex";
+import { ActionManager } from "../../actions/manager";
 import * as AppModule from "../../components/App";
 import { resolveBucketFillInsertionIndex } from "../../components/App.bucketFill";
 import { AppDuplicate } from "../../components/App.duplicate";
@@ -262,6 +265,7 @@ import {
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
 import { AppSelectionTool } from "../../components/App.selectionTool";
+import { AppText } from "../../components/App.text";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import {
@@ -275,9 +279,11 @@ import { getShapeActionPredicates } from "../../components/shapeActionPredicates
 import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
+import { getLassoSelectedElementIds } from "../../lasso/utils";
 import { exportScene } from "../../scene/export";
 
 import type App from "../../components/App";
+import type { Action, ActionName } from "../../actions/types";
 import type { SearchQuery } from "../../components/SearchMenu";
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
@@ -16984,6 +16990,339 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #22 Baseline: 30a(handleHash=${handleHash30a}), 30b(selStateHash=${selStateHash30b}), 30c(borders=${multiBorderCount30c}, multiBorderHash=${multiBorderHash30c}), 30d(fillDupHash=${fillDupHash30d})`,
+    );
+  }, 60_000);
+
+  it("31. Phase-3 Shot #23 Baseline (60Hz text-tool hover + Scene.getElementIndex + frame.ts 10k + lasso AABB + ActionManager.handleKeyDown)", () => {
+    const hashNum31 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr31 = (h: number, s: string) => {
+      let acc = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState31: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Build shared 10k scene: 30 frames (5 children each = 180), 1,500 arrows, 8,320 shapes (incl. 200 groups)
+    const rawEls31: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const frames31: NonDeleted<ExcalidrawFrameElement>[] = [];
+    for (let f = 0; f < 30; f++) {
+      const fId = `s23-frame-${f}` as ExcalidrawFrameLikeElement["id"];
+      const fx = f * 350;
+      const fy = 0;
+      for (let c = 0; c < 5; c++) {
+        const child = newElement({
+          type: "rectangle",
+          x: fx + 15 + c * 50,
+          y: fy + 20,
+          width: 40,
+          height: 35,
+          frameId: fId,
+          seed: 950_000 + f * 10 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        child.id = `s23-f${f}-c${c}`;
+        rawEls31.push(child);
+      }
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 300,
+        height: 150,
+        name: `Frame ${f}`,
+        seed: 951_000 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = fId;
+      frames31.push(frame);
+      rawEls31.push(frame);
+    }
+
+    // 1,500 arrows (mostly unrotated, 10% rotated)
+    const arrows31: NonDeleted<ExcalidrawArrowElement>[] = [];
+    for (let i = 0; i < 1_500; i++) {
+      const ax = (i % 50) * 200;
+      const ay = 250 + Math.floor(i / 50) * 120;
+      const arr = newArrowElement({
+        type: "arrow",
+        x: ax,
+        y: ay,
+        angle: (i % 10 === 0 ? 0.35 : 0) as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(90, 20)],
+        seed: 952_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s23-arr-${i}`;
+      arrows31.push(arr);
+      rawEls31.push(arr);
+    }
+
+    // Remaining shapes up to 10,000 (first 1,000 in 200 groups of 5, rest ungrouped)
+    for (let i = rawEls31.length; i < 10_000; i++) {
+      const idx = i - 1_680;
+      const gIds: GroupId[] =
+        idx < 1_000
+          ? [
+              `s23-grp-inner-${Math.floor(idx / 5)}` as GroupId,
+              `s23-grp-outer-${Math.floor(idx / 25)}` as GroupId,
+            ]
+          : [];
+      const r = newElement({
+        type: "rectangle",
+        x: (idx % 100) * 120,
+        y: 4_000 + Math.floor(idx / 100) * 90,
+        width: 80,
+        height: 55,
+        backgroundColor: idx % 3 === 0 ? "#a5d8ff" : "transparent",
+        groupIds: gIds,
+        seed: 960_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s23-rect-${idx}`;
+      rawEls31.push(r);
+    }
+
+    const scene31 = new Scene(syncInvalidIndices(rawEls31), {
+      skipValidation: true,
+    });
+    const nonDel31 = scene31.getNonDeletedElements();
+    const nonDelMap31 = scene31.getNonDeletedElementsMap();
+
+    // -------------------------------------------------------------------------
+    // 31a. 60Hz Text-Tool Hover (40x getUnboundArrowEndpointAtPoint +
+    //      AppText.getTextBindableContainerAtPosition + 2x Scene.getElementIndex on 10k)
+    // -------------------------------------------------------------------------
+    const textApp31 = {
+      scene: scene31,
+      state: baseState31,
+      isClippedByFrameAt: () => false,
+      getElementHitThreshold: () => 10,
+    } as unknown as App;
+    const appText31 = new AppText(textApp31, {
+      getContainer: () => null,
+      getStylesPanelMode: () => "full",
+    });
+    const hoverProbes31: Array<[number, number]> = [
+      [arrows31[750].x + 90, arrows31[750].y + 20], // arrow end hit
+      [arrows31[1200].x, arrows31[1200].y], // arrow start hit
+      [40, 4_025], // rect container hit
+      [15_000, 15_000], // empty canvas miss
+    ];
+
+    let textHoverHash31a = 0;
+    const bench31a = measureBenchmark(
+      "31a. 60Hz Text-Tool Hover (40x arrowEndpointText + AppText container + Scene.getElementIndex on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 40; i++) {
+          const [px, py] = hoverProbes31[i % hoverProbes31.length];
+          const ep = getUnboundArrowEndpointAtPoint(
+            pointFrom<GlobalPoint>(px, py),
+            nonDel31,
+            nonDelMap31,
+            baseState31.zoom,
+          );
+          const cont = appText31.getTextBindableContainerAtPosition(px, py);
+          const idx1 = scene31.getElementIndex(
+            ep ? ep.arrow.id : "s23-rect-8000",
+          );
+          const idx2 = scene31.getElementIndex(cont ? cont.id : "s23-arr-1499");
+          h = hashStr31(h, ep ? `${ep.arrow.id}:${ep.startOrEnd}` : "none");
+          h = hashStr31(h, cont ? cont.id : "none");
+          h = hashNum31(h, idx1);
+          h = hashNum31(h, idx2);
+        }
+        textHoverHash31a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 31b. frame.ts 10k hotspots (30x isElementInFrame nested-group drag +
+    //      30x omitGroupsContainingFrameLikes + 10x getElementsInResizingFrame +
+    //      15x bindElementsToFramesAfterDuplication on non-framed dup)
+    // -------------------------------------------------------------------------
+    const groupedDragEl31 = scene31.getNonDeletedElement("s23-rect-10")!;
+    const editingDragState31: AppState = {
+      ...baseState31,
+      selectedElementIds: { [groupedDragEl31.id]: true },
+      selectedElementsAreBeingDragged: true,
+      editingGroupId: groupedDragEl31.groupIds[0],
+      frameToHighlight: frames31[0],
+    };
+    const groupedDragNoHighlightState31: AppState = {
+      ...baseState31,
+      selectedElementIds: { [groupedDragEl31.id]: true },
+      selectedElementsAreBeingDragged: true,
+      editingGroupId: null,
+      frameToHighlight: frames31[0],
+    };
+    const ungroupedSel31 = nonDel31.slice(3_000, 3_050);
+    const nonFramedOrig31 = nonDel31.slice(4_000, 4_005);
+    const dummyDupMap31 = new Map<string, string>(
+      nonFramedOrig31.map((el) => [el.id, `${el.id}-dup`]),
+    );
+    const allEls31 = scene31.getElementsIncludingDeleted();
+
+    let frameHotHash31b = 0;
+    const bench31b = measureBenchmark(
+      "31b. frame.ts 10k (30x isElementInFrame + 30x omitGroups + 10x resizingFrame + 15x bindDup)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 30; i++) {
+          const inF1 = isElementInFrame(
+            groupedDragEl31,
+            nonDelMap31,
+            editingDragState31,
+            { targetFrame: frames31[0] },
+          );
+          const inF2 = isElementInFrame(
+            groupedDragEl31,
+            nonDelMap31,
+            groupedDragNoHighlightState31,
+            { targetFrame: frames31[0] },
+          );
+          const kept = omitGroupsContainingFrameLikes(nonDel31, ungroupedSel31);
+          h = hashNum31(h, inF1 ? 1 : 0);
+          h = hashNum31(h, inF2 ? 1 : 0);
+          h = hashNum31(h, kept.length);
+        }
+        for (let i = 0; i < 10; i++) {
+          const res = getElementsInResizingFrame(
+            allEls31,
+            frames31[i % frames31.length],
+            baseState31,
+            nonDelMap31,
+          );
+          h = hashNum31(h, res.length);
+        }
+        for (let i = 0; i < 15; i++) {
+          bindElementsToFramesAfterDuplication(
+            allEls31,
+            nonFramedOrig31,
+            dummyDupMap31,
+          );
+          h = hashNum31(h, i + 1);
+        }
+        frameHotHash31b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 31c. lasso/utils.ts getLassoSelectedElementIds (20x on 10k: overlap + contain)
+    // -------------------------------------------------------------------------
+    const lassoPath31: GlobalPoint[] = [
+      pointFrom<GlobalPoint>(10, 3_980),
+      pointFrom<GlobalPoint>(420, 3_980),
+      pointFrom<GlobalPoint>(420, 4_250),
+      pointFrom<GlobalPoint>(10, 4_250),
+    ];
+
+    let lassoHotHash31c = 0;
+    const bench31c = measureBenchmark(
+      "31c. lasso/utils.ts getLassoSelectedElementIds (20x overlap+contain on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 20; i++) {
+          const mode = i % 2 === 0 ? "overlap" : "contain";
+          const res = getLassoSelectedElementIds({
+            lassoPath: lassoPath31,
+            elements: nonDel31,
+            elementsMap: nonDelMap31,
+            elementsSegments: new Map(),
+            intersectedElements: new Set(),
+            enclosedElements: new Set(),
+            mode,
+            lazySegments: true,
+          });
+          h = hashNum31(h, res.selectedElementIds.length);
+          if (res.selectedElementIds.length > 0) {
+            h = hashStr31(h, res.selectedElementIds[0]);
+          }
+        }
+        lassoHotHash31c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 31d. ActionManager.handleKeyDown (1,000x keydowns across 60 actions)
+    // -------------------------------------------------------------------------
+    const mockKeyApp31 = {
+      props: { UIOptions: { canvasActions: {} } },
+      isInteractionEnabled: () => true,
+      isNavigationEnabled: () => true,
+      viewport: { isLockedTransitionPending: false },
+      editorInterface: { formFactor: "desktop" },
+    } as unknown as AppClassProperties;
+    const am31 = new ActionManager(
+      () => {},
+      () => baseState31,
+      () => allEls31,
+      mockKeyApp31,
+    );
+    for (let i = 0; i < 60; i++) {
+      const targetKey = `F${i}`;
+      am31.registerAction({
+        name: `benchAction${i}` as ActionName,
+        label: "",
+        trackEvent: false,
+        keyPriority: i % 5,
+        perform: () => false,
+        keyTest: (ev) => ev.key === targetKey,
+      } as Action);
+    }
+    const missKeyEv31 = {
+      key: "a",
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    } as unknown as KeyboardEvent;
+    const hitKeyEv31 = {
+      key: "F42",
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    } as unknown as KeyboardEvent;
+
+    let keyDownHash31d = 0;
+    const bench31d = measureBenchmark(
+      "31d. ActionManager.handleKeyDown (1,000x keydowns across 60 actions)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 1_000; i++) {
+          const handled = am31.handleKeyDown(
+            i % 10 === 0 ? hitKeyEv31 : missKeyEv31,
+          );
+          h = hashNum31(h, handled ? 1 : 0);
+        }
+        keyDownHash31d = h;
+      },
+    );
+
+    expect(bench31a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench31b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench31c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench31d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(textHoverHash31a).not.toBe(0);
+    expect(frameHotHash31b).not.toBe(0);
+    expect(lassoHotHash31c).not.toBe(0);
+    expect(keyDownHash31d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #23 Baseline: 31a(textHoverHash=${textHoverHash31a}), 31b(frameHotHash=${frameHotHash31b}), 31c(lassoHotHash=${lassoHotHash31c}), 31d(keyDownHash=${keyDownHash31d})`,
     );
   }, 60_000);
 });

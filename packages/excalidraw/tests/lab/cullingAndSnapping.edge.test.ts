@@ -43,6 +43,7 @@ import {
   addNewNodes,
   alignElements,
   bindBindingElement,
+  bindElementsToFramesAfterDuplication,
   charWidth,
   clearElementCanvasCache,
   deconstructDiamondElement,
@@ -87,6 +88,7 @@ import {
   getTextHeight,
   getTextWidth,
   getTransformHandleTypeFromCoords,
+  getUnboundArrowEndpointAtPoint,
   getWrappedTextLines,
   handleBindTextResize,
   hasBoundingBox,
@@ -95,6 +97,7 @@ import {
   hitElementItself,
   intersectElementWithLineSegment,
   isCursorInFrame,
+  isElementInFrame,
   isElementInViewport,
   isElementIntersectingFrame,
   isFrameLikeElement,
@@ -126,6 +129,7 @@ import {
   normalizeElementOrder,
   normalizeFixedPoint,
   normalizeText,
+  omitGroupsContainingFrameLikes,
   orderByFractionalIndex,
   parseTokens,
   redrawTextBoundingBox,
@@ -292,11 +296,13 @@ import {
   actionSendBackward,
   actionSendToBack,
 } from "../../actions/actionZindex";
+import { ActionManager } from "../../actions/manager";
 import * as AppModule from "../../components/App";
 import { resolveBucketFillInsertionIndex } from "../../components/App.bucketFill";
 import { AppDuplicate } from "../../components/App.duplicate";
 import { AppFlowchart } from "../../components/App.flowchart";
 import { AppSelectionTool } from "../../components/App.selectionTool";
+import { AppText } from "../../components/App.text";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import ElementLinkDialog from "../../components/ElementLinkDialog";
@@ -383,7 +389,7 @@ import type {
   SnapLine,
   Snaps,
 } from "../../snapping";
-import type { Action } from "../../actions/types";
+import type { Action, ActionName } from "../../actions/types";
 import type App from "../../components/App";
 import type {
   AppClassProperties,
@@ -32065,6 +32071,578 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         postLiveTarget.boundElements?.some((b) => b.id === dragArrow.id),
       ).toBe(true);
       expect(dScene.getNonDeletedElements()).toHaveLength(3); // liveTarget + origArrow + dupArrow
+    });
+  });
+
+  describe("Suite 42: Shot #23 60Hz Text-Tool Hover, Scene.getElementIndex, frame.ts 10k, Lasso AABB & ActionManager.handleKeyDown", () => {
+    it("42a: Scene.getElementIndex lazy cache/invalidation, arrowEndpointText edge parity & AppText.getTextBindableContainerAtPosition", () => {
+      // 1. Scene.getElementIndex first-seen semantics, replaceAllElements & destroy invalidation
+      const r0 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 42_001,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r0.id = "s42-dup";
+      const r1 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 42_002,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r1.id = "s42-mid";
+      const r0Dup = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 42_003,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r0Dup.id = "s42-dup";
+
+      const idxScene = new Scene(syncInvalidIndices([r0, r1, r0Dup]), {
+        skipValidation: true,
+      });
+      // First-seen index on duplicate ID matches Array.findIndex
+      expect(idxScene.getElementIndex("s42-dup")).toBe(0);
+      expect(idxScene.getElementIndex("s42-mid")).toBe(1);
+      expect(idxScene.getElementIndex("missing-42")).toBe(-1);
+
+      // Reorder via replaceAllElements invalidates cache
+      idxScene.replaceAllElements(syncInvalidIndices([r1, r0]));
+      expect(idxScene.getElementIndex("s42-mid")).toBe(0);
+      expect(idxScene.getElementIndex("s42-dup")).toBe(1);
+
+      // destroy() invalidates cache
+      idxScene.destroy();
+      expect(idxScene.getElementIndex("s42-mid")).toBe(-1);
+
+      // 2. arrowEndpointText.ts: end-over-start priority, zero-length tail, bound skip, locked frame, NaN middle point & rotated arrow
+      const lockedFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+        locked: true,
+        seed: 42_010,
+      });
+      const arrowInLockedFrame = newArrowElement({
+        type: "arrow",
+        x: 20,
+        y: 20,
+        frameId: lockedFrame.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        seed: 42_011,
+      });
+      const shortArrow = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 50,
+        // Both start (200,50) and end (205,50) are within handle reach of (202,50) -> MUST prefer "end"
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(5, 0)],
+        seed: 42_012,
+      });
+      const zeroTailArrow = newArrowElement({
+        type: "arrow",
+        x: 400,
+        y: 50,
+        // Zero-length end tail -> end MUST be skipped, start (400,50) still offered
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        seed: 42_013,
+      });
+      const nanEndArrow = newArrowElement({
+        type: "arrow",
+        x: 600,
+        y: 50,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(Number.NaN, 0),
+        ],
+        seed: 42_014,
+      });
+      const rotArrow = newArrowElement({
+        type: "arrow",
+        x: 800,
+        y: 50,
+        angle: (Math.PI / 2) as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 42_015,
+      });
+
+      const epScene = new Scene(
+        syncInvalidIndices([
+          arrowInLockedFrame,
+          lockedFrame,
+          shortArrow,
+          zeroTailArrow,
+          nanEndArrow,
+          rotArrow,
+        ]),
+        { skipValidation: true },
+      );
+      const epEls = epScene.getNonDeletedElements();
+      const epMap = epScene.getNonDeletedElementsMap();
+      const zoom1 = { value: 1 as NormalizedZoomValue };
+
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(100, 20),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toBeNull();
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(202, 50),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toEqual({ arrow: shortArrow, startOrEnd: "end" });
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(500, 50),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toBeNull();
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(400, 50),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toEqual({ arrow: zeroTailArrow, startOrEnd: "start" });
+      // NaN endpoint does not crash or falsely match; finite start on same arrow still resolves
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(700, 50),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toBeNull();
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(600, 50),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toEqual({ arrow: nanEndArrow, startOrEnd: "start" });
+      // Rotated 90deg around center (850, 50): end (900, 50) rotates to (850, 100)
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(850, 100),
+          epEls,
+          epMap,
+          zoom1,
+        ),
+      ).toEqual({ arrow: rotArrow, startOrEnd: "end" });
+      // Non-finite zoom falls back cleanly without false hits
+      expect(
+        getUnboundArrowEndpointAtPoint(
+          pointFrom<GlobalPoint>(202, 50),
+          epEls,
+          epMap,
+          { value: Number.NaN as NormalizedZoomValue },
+        ),
+      ).toBeNull();
+
+      // 3. AppText.getTextBindableContainerAtPosition: opaque break, transparent pass-through,
+      //    negative-width skip, 2-pt unrotated & rotated arrows, frame clipping
+      const bottomBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 150,
+        backgroundColor: "#a5d8ff",
+        seed: 42_020,
+      });
+      const transparentTop = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 180,
+        height: 130,
+        backgroundColor: "transparent",
+        seed: 42_021,
+      });
+      const negBox = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 10,
+        width: -100,
+        height: 80,
+        seed: 42_022,
+      });
+      const hitArrow = newArrowElement({
+        type: "arrow",
+        x: 500,
+        y: 50,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 42_023,
+      });
+      const cScene = new Scene(
+        syncInvalidIndices([bottomBox, transparentTop, negBox, hitArrow]),
+        { skipValidation: true },
+      );
+      const appText = new AppText(
+        {
+          scene: cScene,
+          state: createAppState(),
+          isClippedByFrameAt: () => false,
+          getElementHitThreshold: () => 10,
+        } as unknown as App,
+        {
+          getContainer: () => null,
+          getStylesPanelMode: () => "full",
+        },
+      );
+
+      // Transparent top doesn't block, and centered on smaller inner box picks transparentTop
+      expect(appText.getTextBindableContainerAtPosition(100, 75)?.id).toBe(
+        transparentTop.id,
+      );
+      // Negative width has x1=400 > x2=300 -> !(x1 < x && x < x2) returns null
+      expect(appText.getTextBindableContainerAtPosition(350, 50)).toBeNull();
+      // 2-point unrotated arrow hit & far miss
+      expect(appText.getTextBindableContainerAtPosition(560, 50)?.id).toBe(
+        hitArrow.id,
+      );
+      expect(appText.getTextBindableContainerAtPosition(560, 200)).toBeNull();
+    });
+
+    it("42b: frame.ts (isElementInFrame/omitGroups/bindDup/resizingFrame), lasso AABB/clip parity & ActionManager.handleKeyDown cache", () => {
+      // 1. frame.ts: bindElementsToFramesAfterDuplication, omitGroupsContainingFrameLikes, isElementInFrame
+      const frame1 = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 150,
+        seed: 42_100,
+      });
+      const framedOrig = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: frame1.id,
+        seed: 42_101,
+      });
+      const unframedOrig = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 50,
+        height: 40,
+        seed: 42_102,
+      });
+      const dupFrame1 = newFrameElement({
+        x: 10,
+        y: 10,
+        width: 200,
+        height: 150,
+        seed: 42_103,
+      });
+      const dupChild = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 30,
+        width: 50,
+        height: 40,
+        frameId: frame1.id,
+        seed: 42_104,
+      });
+      // Unframed fast exit doesn't mutate anything
+      const preVersion = dupChild.version;
+      bindElementsToFramesAfterDuplication(
+        [frame1, framedOrig, unframedOrig, dupFrame1, dupChild],
+        [unframedOrig],
+        new Map([[unframedOrig.id, dupChild.id]]),
+      );
+      expect(dupChild.version).toBe(preVersion);
+      // Framed path rebinds dupChild to dupFrame1
+      bindElementsToFramesAfterDuplication(
+        [frame1, framedOrig, unframedOrig, dupFrame1, dupChild],
+        [framedOrig],
+        new Map([
+          [framedOrig.id, dupChild.id],
+          [frame1.id, dupFrame1.id],
+        ]),
+      );
+      expect(dupChild.frameId).toBe(dupFrame1.id);
+
+      // omitGroupsContainingFrameLikes: ungrouped returns fresh copy; grouped frame-group is omitted
+      const grpFrame = newFrameElement({
+        x: 0,
+        y: 300,
+        width: 150,
+        height: 100,
+        groupIds: ["gf-42"],
+        seed: 42_110,
+      });
+      const grpMember = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 300,
+        width: 50,
+        height: 40,
+        groupIds: ["gf-42"],
+        seed: 42_111,
+      });
+      const plainSel = [unframedOrig];
+      const keptUngrouped = omitGroupsContainingFrameLikes(
+        [grpFrame, grpMember, unframedOrig],
+        plainSel,
+      );
+      expect(keptUngrouped).toEqual([unframedOrig]);
+      expect(keptUngrouped).not.toBe(plainSel);
+      expect(
+        omitGroupsContainingFrameLikes(
+          [grpFrame, grpMember, unframedOrig],
+          [grpMember, unframedOrig],
+        ),
+      ).toEqual([unframedOrig]);
+
+      // isElementInFrame: editingGroup + frameToHighlight !== null returns true WITHOUT populating checkedGroups;
+      // editingGroup + frameToHighlight === null skips live selected elements and populates checkedGroups;
+      // group containing a frame-like member returns false and sets checkedGroups to false!
+      const gA = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: ["g-edit-42"],
+        seed: 42_120,
+      });
+      const gB = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 40,
+        groupIds: ["g-edit-42"],
+        seed: 42_121,
+      });
+      const fMap = arrayToMap([frame1, gA, gB, grpFrame, grpMember]);
+      const checkedHighlight = new Map<string, boolean>();
+      expect(
+        isElementInFrame(
+          gA,
+          fMap,
+          createAppState({
+            selectedElementIds: { [gA.id]: true },
+            selectedElementsAreBeingDragged: true,
+            editingGroupId: "g-edit-42",
+            frameToHighlight: frame1,
+          }),
+          { targetFrame: frame1, checkedGroups: checkedHighlight },
+        ),
+      ).toBe(true);
+      expect(checkedHighlight.size).toBe(0);
+
+      // When gA (the overlapping one) is selected while dragging with frameToHighlight === null,
+      // gA is excluded from group overlap check; gB is far outside -> false!
+      const checkedNoHighlight = new Map<string, boolean>();
+      expect(
+        isElementInFrame(
+          gA,
+          fMap,
+          createAppState({
+            selectedElementIds: { [gA.id]: true },
+            selectedElementsAreBeingDragged: true,
+            editingGroupId: "g-edit-42",
+            frameToHighlight: null,
+          }),
+          { targetFrame: frame1, checkedGroups: checkedNoHighlight },
+        ),
+      ).toBe(false);
+      expect(checkedNoHighlight.get("g-edit-42")).toBe(false);
+
+      // Group containing grpFrame -> returns false and marks checkedGroups false
+      const checkedWithFrame = new Map<string, boolean>();
+      expect(
+        isElementInFrame(
+          grpMember,
+          fMap,
+          createAppState({
+            selectedElementIds: { [grpMember.id]: true },
+            selectedElementsAreBeingDragged: true,
+          }),
+          { targetFrame: frame1, checkedGroups: checkedWithFrame },
+        ),
+      ).toBe(false);
+      expect(checkedWithFrame.get("gf-42")).toBe(false);
+
+      // 2. lasso/utils.ts: frame-clipped, negative-dim, touching-edge, and rotated shapes
+      const lFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        seed: 42_200,
+      });
+      const lClipped = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 200, // extends past frame right edge (100), clipped to [20..100]
+        height: 40,
+        frameId: lFrame.id,
+        seed: 42_201,
+      });
+      const lOutside = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 50,
+        height: 40,
+        seed: 42_202,
+      });
+      const lNegDim = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 20,
+        width: -40, // covers x=[40..80]
+        height: 40,
+        seed: 42_203,
+      });
+      const lEls = [lFrame, lClipped, lOutside, lNegDim];
+      const lMap = arrayToMap(lEls);
+      // Lasso encloses [10..110, 10..90]: contains clipped portion of lClipped AND lNegDim, excludes lOutside
+      const lassoRes = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(10, 10),
+          pointFrom<GlobalPoint>(110, 10),
+          pointFrom<GlobalPoint>(110, 90),
+          pointFrom<GlobalPoint>(10, 90),
+        ],
+        elements: lEls,
+        elementsMap: lMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "contain",
+        lazySegments: true,
+      });
+      expect(lassoRes.selectedElementIds).toContain(lClipped.id);
+      expect(lassoRes.selectedElementIds).toContain(lNegDim.id);
+      expect(lassoRes.selectedElementIds).not.toContain(lOutside.id);
+
+      // 3. ActionManager.handleKeyDown: priority sort, dynamic override cache invalidation,
+      //    canvasActions disable & multiple-match warning in priority order
+      let performedName = "";
+      let stateForAm = createAppState();
+      const am = new ActionManager(
+        () => {},
+        () => stateForAm,
+        () => [],
+        {
+          props: {
+            UIOptions: { canvasActions: { disabledAct: false } },
+          },
+          isInteractionEnabled: () => true,
+          isNavigationEnabled: () => true,
+          viewport: { isLockedTransitionPending: false },
+          editorInterface: { formFactor: "desktop" },
+        } as unknown as AppClassProperties,
+      );
+      am.registerAction({
+        name: "lowPri" as ActionName,
+        label: "",
+        trackEvent: false,
+        keyPriority: 1,
+        keyTest: (ev) => ev.key === "k",
+        perform: () => {
+          performedName = "lowPri";
+          return false;
+        },
+      } as Action);
+      am.registerAction({
+        name: "disabledAct" as ActionName,
+        label: "",
+        trackEvent: false,
+        keyPriority: 10,
+        keyTest: (ev) => ev.key === "k",
+        perform: () => {
+          performedName = "disabledAct";
+          return false;
+        },
+      } as Action);
+
+      const kEv = {
+        key: "k",
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as unknown as KeyboardEvent;
+      expect(am.handleKeyDown(kEv)).toBe(true);
+      expect(performedName).toBe("lowPri");
+
+      // Re-registering same action name MUST invalidate sortedKeyTestActions cache!
+      am.registerAction({
+        name: "lowPri" as ActionName,
+        label: "",
+        trackEvent: false,
+        keyPriority: 1,
+        keyTest: (ev) => ev.key === "k",
+        perform: () => {
+          performedName = "lowPri-v2";
+          return false;
+        },
+      } as Action);
+      expect(am.handleKeyDown(kEv)).toBe(true);
+      expect(performedName).toBe("lowPri-v2");
+
+      // Multiple matches logs priority-ordered actions & returns false
+      am.registerAction({
+        name: "highPri" as ActionName,
+        label: "",
+        trackEvent: false,
+        keyPriority: 99,
+        keyTest: (ev) => ev.key === "k",
+        perform: () => false,
+      } as Action);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(am.handleKeyDown(kEv)).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const logged = warnSpy.mock.calls[0][1] as Action[];
+        expect(logged.map((a) => a.name)).toEqual(["highPri", "lowPri"]);
+      } finally {
+        warnSpy.mockRestore();
+      }
+      // ViewMode blocks non-viewMode action
+      stateForAm = createAppState({ viewModeEnabled: true });
+      am.registerAction({
+        name: "onlyEdit" as ActionName,
+        label: "",
+        trackEvent: false,
+        keyTest: (ev) => ev.key === "z",
+        perform: () => false,
+      } as Action);
+      expect(
+        am.handleKeyDown({
+          key: "z",
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as unknown as KeyboardEvent),
+      ).toBe(false);
     });
   });
 });

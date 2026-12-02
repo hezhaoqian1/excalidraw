@@ -26,6 +26,7 @@ import {
   isElementInGroup,
   isFrameClippable,
   isFreeDrawElement,
+  isLinearElement,
   pointInsideBoundsInclusive,
 } from "@excalidraw/element";
 
@@ -137,6 +138,8 @@ export const getLassoSelectedElementIds = (input: {
     return cachedLassoSegments;
   };
 
+  let frameBoundsCache: Map<string, Bounds> | null = null;
+
   for (let i = 0; i < elements.length; i++) {
     const element = elements[i];
     // bound text is never selected on its own, it's covered by its container;
@@ -149,10 +152,50 @@ export const getLassoSelectedElementIds = (input: {
       continue;
     }
 
+    // Fast scalar AABB rejection for unrotated non-linear, non-freedraw
+    // elements before calling `getElementBounds` or `getFrameClipBounds`.
+    // Frame clipping can only shrink bounds, so a disjoint unclipped box
+    // cannot intersect `lassoBounds` after clipping.
+    if (
+      element.angle === 0 &&
+      !isLinearElement(element) &&
+      !isFreeDrawElement(element) &&
+      element.width >= 0 &&
+      element.height >= 0
+    ) {
+      const ex1 = element.x;
+      const ey1 = element.y;
+      const ex2 = ex1 + element.width;
+      const ey2 = ey1 + element.height;
+      if (
+        ex2 <= lassoMinX ||
+        ex1 >= lassoMaxX ||
+        ey2 <= lassoMinY ||
+        ey1 >= lassoMaxY
+      ) {
+        continue;
+      }
+    }
+
     // Only the visible (frame-clipped) portion of an element is relevant for
     // selection, so everything outside of its frame is disregarded below
     const bounds = getElementBounds(element, elementsMap);
-    const clipBounds = getFrameClipBounds(element, bounds, elementsMap);
+    if (!doBoundsIntersect(lassoBounds, bounds)) {
+      continue;
+    }
+
+    let clipBounds: Bounds | null = null;
+    if (element.frameId) {
+      if (frameBoundsCache === null) {
+        frameBoundsCache = new Map();
+      }
+      clipBounds = getFrameClipBounds(
+        element,
+        bounds,
+        elementsMap,
+        frameBoundsCache,
+      );
+    }
 
     // First check if the lasso segment intersects the element's axis-aligned
     // bounding box as it is much faster than checking intersection against
@@ -237,6 +280,7 @@ const getFrameClipBounds = (
   element: ExcalidrawElement,
   elementBounds: Bounds,
   elementsMap: ElementsMap,
+  frameBoundsCache?: Map<string, Bounds>,
 ): Bounds | null => {
   const frame = getContainingFrame(element, elementsMap);
 
@@ -244,7 +288,11 @@ const getFrameClipBounds = (
     return null;
   }
 
-  const frameBounds = getElementBounds(frame, elementsMap);
+  let frameBounds = frameBoundsCache?.get(frame.id);
+  if (!frameBounds) {
+    frameBounds = getElementBounds(frame, elementsMap);
+    frameBoundsCache?.set(frame.id, frameBounds);
+  }
 
   // nothing is clipped away from an element fitting inside its frame
   if (boundsContainBounds(frameBounds, elementBounds)) {

@@ -182,6 +182,8 @@ export class LassoTrail extends AnimatedTrail {
         targetElements,
         nonDeletedElements,
         baseState,
+        false,
+        nonDeletedElementsMap,
       );
       let soleSelectedElement: NonDeletedExcalidrawElement | null = null;
       const nextSelectedIds = nextSelection.selectedElementIds;
