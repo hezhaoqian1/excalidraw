@@ -14,6 +14,7 @@ import {
   LinearElementEditor,
   Scene,
   ShapeCache,
+  bindBindingElement,
   boundsContainBounds,
   clearElementCanvasCache,
   doBoundsIntersect,
@@ -22,6 +23,7 @@ import {
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   elementsOverlappingBBox,
+  getAllHoveredElementAtPoint,
   getCommonBounds,
   getDraggedElementsBounds,
   getElementAbsoluteCoords,
@@ -30,10 +32,14 @@ import {
   getElementsInNewFrame,
   getElementsInResizingFrame,
   getElementsOverlappingFrame,
+  getHoveredElementForBinding,
   getMaximumGroups,
   getSelectedElements,
   getSelectedElementsByGroup,
   getVisibleAndNonSelectedElements,
+  hitElementBoundText,
+  hitElementBoundingBox,
+  hitElementItself,
   isArrowElement,
   isBindableElement,
   isBoundToContainer,
@@ -48,8 +54,10 @@ import {
   moveOneRight,
   newArrowElement,
   newElement,
+  newEmbeddableElement,
   newFrameElement,
   newFreeDrawElement,
+  newIframeElement,
   newImageElement,
   newLinearElement,
   newStickyNoteElement,
@@ -138,6 +146,7 @@ import type {
   AppClassProperties,
   AppState,
   Collaborator,
+  FrameNameBounds,
   KeyboardModifiersObject,
   NormalizedZoomValue,
   PointerDownState,
@@ -8992,6 +9001,990 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #7 Baseline: 15a(total=${dup15aTotalCount}, new=${dup15aNewCount}, structHash=${dup15aStructuralHash}), 15b(len=${zindex15bFinalLen}, rollingIdHash=${zindex15bRollingHash}), 15c(selGroups=${c15SelectedGroupCount}, buckets=${c15ByGroupBucketCount}, frameSel=${c15FrameSelCount}, resizeFrame=${c15ResizeFrameCount}, newFrame=${c15NewFrameCount}, checksum=${c15Checksum})`,
+    );
+  }, 30_000);
+
+  it("Bench #16: collision.ts Hover/Binding, bounds.ts Marquee & dragElements.ts 60Hz PointerMove (5,000 els)", () => {
+    const hashStrStep = (h: number, s: string): number => {
+      let out = h;
+      for (let i = 0; i < s.length; i++) {
+        out = ((out << 5) - out + s.charCodeAt(i)) | 0;
+      }
+      return out >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 16a. collision.ts 60Hz hover & binding hit-testing on 5,000 elements
+    // -------------------------------------------------------------------------
+    const rng16a = createMulberry32(16016);
+    const elements16a: NonDeletedExcalidrawElement[] = [];
+    const frameNameBounds16a = new Map<
+      ExcalidrawElement["id"],
+      FrameNameBounds
+    >();
+    const selectedSet16a = new Set<ExcalidrawElement["id"]>();
+    let nonce16a = 160_000;
+
+    // 20 Frames (half locked, half unlocked) x 20 children (some protruding past frame edge) + 20 frames = 420 els
+    for (let fIdx = 0; fIdx < 20; fIdx++) {
+      const fx = (fIdx % 5) * 420 + 40;
+      const fy = Math.floor(fIdx / 5) * 320 + 60;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 340,
+        height: 240,
+        name: `HitFrame ${fIdx}`,
+        locked: fIdx % 2 === 1,
+        seed: 160_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `b16a-f-${fIdx}`;
+      frameNameBounds16a.set(frame.id, {
+        x: fx,
+        y: fy - 22,
+        width: 90,
+        height: 18,
+      });
+
+      for (let c = 0; c < 20; c++) {
+        // Place c === 19 protruding right past frame border to test clipped-off exteriors
+        const cx = c === 19 ? fx + 310 : fx + 12 + (c % 5) * 62;
+        const cy = c === 19 ? fy + 100 : fy + 16 + Math.floor(c / 5) * 52;
+        const child = newElement({
+          type: c % 3 === 0 ? "rectangle" : c % 3 === 1 ? "diamond" : "ellipse",
+          x: cx,
+          y: cy,
+          width: c === 19 ? 80 : 44,
+          height: 32,
+          frameId: frame.id,
+          backgroundColor: c % 2 === 0 ? "#a5d8ff" : "transparent",
+          fillStyle: "solid",
+          seed: 161_000 + fIdx * 25 + c,
+          version: 1,
+          versionNonce: ++nonce16a,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        child.id = `b16a-f${fIdx}-c${c}`;
+        elements16a.push(child);
+      }
+      elements16a.push(frame);
+    }
+
+    // 250 containers with bound text (some protruding wide labels) = 500 els
+    for (let i = 0; i < 250; i++) {
+      const bx = (i % 25) * 140 + 40;
+      const by = 1400 + Math.floor(i / 25) * 90;
+      const boxId = `b16a-box-${i}`;
+      const txtId = `b16a-btxt-${i}`;
+      const box = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 80,
+        height: 44,
+        backgroundColor: "#b2f2bb",
+        fillStyle: "solid",
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 162_000 + i * 2,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = boxId;
+
+      const txt = newTextElement({
+        x: bx - 16,
+        y: by + 10,
+        text: `Protruding Label ${i}`,
+        originalText: `Protruding Label ${i}`,
+        containerId: boxId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 162_000 + i * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = txtId;
+      txt.width = 112;
+      txt.height = 24;
+      elements16a.push(box, txt);
+      if (i < 15) {
+        selectedSet16a.add(box.id);
+      }
+    }
+
+    // 200 rotated shapes
+    for (let i = 0; i < 200; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: (i % 20) * 160 + 60,
+        y: 2400 + Math.floor(i / 20) * 90,
+        width: 72,
+        height: 48,
+        angle: (0.25 + (i % 7) * 0.2) as Radians,
+        backgroundColor: "#ffc9c9",
+        fillStyle: "solid",
+        seed: 163_000 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16a-rot-${i}`;
+      elements16a.push(el);
+    }
+
+    // 200 arrows + 200 lines + 100 freedraw strokes = 500 els
+    for (let i = 0; i < 200; i++) {
+      const ax = (i % 20) * 160 + 40;
+      const ay = 3400 + Math.floor(i / 20) * 80;
+      const arr = newArrowElement({
+        type: "arrow",
+        x: ax,
+        y: ay,
+        width: 110,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(55, 28),
+          pointFrom<LocalPoint>(110, 40),
+        ],
+        roundness: i % 2 === 0 ? { type: ROUNDNESS.PROPORTIONAL_RADIUS } : null,
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 164_000 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `b16a-arr-${i}`;
+      elements16a.push(arr);
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const lx = (i % 20) * 160 + 40;
+      const ly = 4250 + Math.floor(i / 20) * 70;
+      const ln = newLinearElement({
+        type: "line",
+        x: lx,
+        y: ly,
+        width: 100,
+        height: 36,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 36),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        seed: 164_500 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawLineElement>>;
+      ln.id = `b16a-line-${i}`;
+      elements16a.push(ln);
+    }
+
+    for (let i = 0; i < 100; i++) {
+      const fx = (i % 20) * 160 + 40;
+      const fy = 5000 + Math.floor(i / 20) * 80;
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < 12; p++) {
+        pts.push(pointFrom<LocalPoint>(p * 8, Math.sin(p * 0.6 + i) * 16));
+      }
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x: fx,
+        y: fy,
+        width: 88,
+        height: 32,
+        points: pts,
+        pressures: [],
+        simulatePressure: true,
+        seed: 165_000 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = `b16a-fd-${i}`;
+      elements16a.push(fd);
+    }
+
+    // 15 iframes + 15 embeddables + 50 locked shapes + 300 standalone texts = 380 els
+    for (let i = 0; i < 15; i++) {
+      const ifr = newIframeElement({
+        type: "iframe",
+        x: i * 180 + 40,
+        y: 5450,
+        width: 140,
+        height: 90,
+        seed: 165_500 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      ifr.id = `b16a-iframe-${i}`;
+      elements16a.push(ifr);
+
+      const emb = newEmbeddableElement({
+        type: "embeddable",
+        x: i * 180 + 40,
+        y: 5570,
+        width: 140,
+        height: 90,
+        seed: 165_600 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      emb.id = `b16a-embed-${i}`;
+      elements16a.push(emb);
+    }
+
+    for (let i = 0; i < 50; i++) {
+      const lk = newElement({
+        type: "rectangle",
+        x: (i % 25) * 110 + 40,
+        y: 5700 + Math.floor(i / 25) * 70,
+        width: 80,
+        height: 44,
+        locked: true,
+        backgroundColor: "#ffec99",
+        fillStyle: "solid",
+        seed: 165_700 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      lk.id = `b16a-locked-${i}`;
+      elements16a.push(lk);
+    }
+
+    for (let i = 0; i < 300; i++) {
+      const txt = newTextElement({
+        x: (i % 30) * 110 + 40,
+        y: 5900 + Math.floor(i / 30) * 50,
+        text: `Text ${i}`,
+        originalText: `Text ${i}`,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 166_000 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `b16a-txt-${i}`;
+      txt.width = 64;
+      txt.height = 22;
+      elements16a.push(txt);
+    }
+
+    // 3,000 mixed rectangles/diamonds/ellipses (total = 5,000 elements)
+    for (let i = 0; i < 3_000; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: (i % 60) * 84 + Math.floor(rng16a() * 12),
+        y: 6500 + Math.floor(i / 60) * 64 + Math.floor(rng16a() * 8),
+        width: 56 + Math.floor(rng16a() * 20),
+        height: 40 + Math.floor(rng16a() * 16),
+        backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+        fillStyle: "solid",
+        seed: 167_000 + i,
+        version: 1,
+        versionNonce: ++nonce16a,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16a-s-${i}`;
+      elements16a.push(el);
+    }
+
+    expect(elements16a.length).toBe(5_000);
+    const ordered16a = syncInvalidIndices(elements16a);
+    const nonDeletedMap16a = toBrandedType<NonDeletedSceneElementsMap>(
+      arrayToMap(ordered16a),
+    );
+    const zoom16a = { value: 1 as NormalizedZoomValue };
+
+    // 60 deterministic probe points across empty space, frames, clipped exteriors, protruding bound text,
+    // rotated shapes, arrows, freedraw, iframes, locked shapes, and dense grid shapes
+    const probes16a: GlobalPoint[] = [
+      // Empty space probes (10)
+      pointFrom(-200, -200),
+      pointFrom(9_500, 9_500),
+      pointFrom(2_500, 10),
+      pointFrom(10, 1_350),
+      pointFrom(4_000, 2_200),
+      pointFrom(4_500, 3_300),
+      pointFrom(4_200, 5_350),
+      pointFrom(5_500, 6_450),
+      pointFrom(-50, 4_000),
+      pointFrom(8_000, 1_000),
+      // Clipped frame interiors (5) & clipped-off protruding exteriors (5) & frame labels (5)
+      pointFrom(70, 90),
+      pointFrom(490, 90),
+      pointFrom(910, 90),
+      pointFrom(1_330, 90),
+      pointFrom(1_750, 90),
+      pointFrom(405, 175), // protrudes right outside frame 0 (fx=40, w=340 -> right=380)
+      pointFrom(825, 175), // protrudes right outside frame 1
+      pointFrom(1_245, 175),
+      pointFrom(1_665, 175),
+      pointFrom(2_085, 175),
+      pointFrom(80, 46), // frame 0 name label
+      pointFrom(500, 46), // frame 1 name label
+      pointFrom(920, 46),
+      pointFrom(1_340, 46),
+      pointFrom(1_760, 46),
+      // Protruding bound text & container interiors (10)
+      pointFrom(30, 1_420), // protruding left of box 0 (bx=40, txt starts at 24)
+      pointFrom(170, 1_420),
+      pointFrom(310, 1_420),
+      pointFrom(450, 1_420),
+      pointFrom(590, 1_420),
+      pointFrom(80, 1_422),
+      pointFrom(220, 1_422),
+      pointFrom(360, 1_422),
+      pointFrom(500, 1_422),
+      pointFrom(640, 1_422),
+      // Rotated shapes, arrows, lines, freedraw, iframes, locked (15)
+      pointFrom(96, 2_424),
+      pointFrom(256, 2_424),
+      pointFrom(416, 2_424),
+      pointFrom(95, 3_428),
+      pointFrom(255, 3_428),
+      pointFrom(90, 4_286),
+      pointFrom(250, 4_286),
+      pointFrom(72, 5_008),
+      pointFrom(232, 5_008),
+      pointFrom(100, 5_490),
+      pointFrom(280, 5_610),
+      pointFrom(80, 5_720),
+      pointFrom(190, 5_720),
+      pointFrom(60, 5_910),
+      pointFrom(170, 5_910),
+      // Dense 3,000-shape region (10)
+      pointFrom(70, 6_525),
+      pointFrom(500, 6_650),
+      pointFrom(1_000, 7_000),
+      pointFrom(1_500, 7_500),
+      pointFrom(2_000, 8_000),
+      pointFrom(2_500, 8_200),
+      pointFrom(3_000, 8_600),
+      pointFrom(3_500, 8_900),
+      pointFrom(4_000, 9_200),
+      pointFrom(4_500, 9_500),
+    ];
+    expect(probes16a.length).toBe(60);
+
+    let hoverHits16a = 0;
+    let bindingHits16a = 0;
+    let hitHash16a = 0;
+
+    const bench16a = measureBenchmark(
+      "16a. collision.ts Hover + Binding Hit-Testing (5,000 els x 60 pointermove probes)",
+      1,
+      3,
+      () => {
+        let h = 5381;
+        let hCount = 0;
+        let bCount = 0;
+        const threshold = 8.5;
+
+        for (let p = 0; p < probes16a.length; p++) {
+          const pt = probes16a[p];
+
+          // 1. Binding proximity & occlusion scan across all 5,000 elements
+          const hoveredBindable = getHoveredElementForBinding(
+            pt,
+            ordered16a,
+            nonDeletedMap16a,
+            zoom16a,
+          );
+          const allBindables = getAllHoveredElementAtPoint(
+            pt,
+            ordered16a,
+            nonDeletedMap16a,
+            zoom16a,
+          );
+          if (hoveredBindable) {
+            bCount++;
+            h = hashStrStep(h, `B:${hoveredBindable.id}`);
+          }
+          h = (h * 31 + allBindables.length) >>> 0;
+          for (let k = 0; k < allBindables.length; k++) {
+            h = hashStrStep(h, allBindables[k].id);
+          }
+
+          // 2. Full-scene pointer hover pass exercising hitElementItself, hitElementBoundingBox & hitElementBoundText
+          for (let i = 0; i < ordered16a.length; i++) {
+            const el = ordered16a[i];
+            if (el.type === "text" && el.containerId) {
+              continue;
+            }
+            const hitBox =
+              selectedSet16a.has(el.id) &&
+              hitElementBoundingBox(pt, el, nonDeletedMap16a, threshold);
+            const hitText =
+              !hitBox &&
+              el.boundElements !== null &&
+              el.boundElements.length > 0 &&
+              hitElementBoundText(pt, el, nonDeletedMap16a);
+            const hitSelf =
+              hitBox ||
+              hitText ||
+              hitElementItself({
+                point: pt,
+                element: el,
+                threshold,
+                elementsMap: nonDeletedMap16a,
+                frameNameBound: isFrameLikeElement(el)
+                  ? frameNameBounds16a.get(el.id) ?? null
+                  : null,
+              });
+            if (hitSelf) {
+              hCount++;
+              h = hashStrStep(h, `H:${el.id}`);
+            }
+          }
+        }
+
+        hoverHits16a = hCount;
+        bindingHits16a = bCount;
+        hitHash16a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 16b. bounds.ts elementsOverlappingBBox marquee selection (5,000 els x 40 ticks)
+    // -------------------------------------------------------------------------
+    const rng16b = createMulberry32(16017);
+    const elements16b: NonDeletedExcalidrawElement[] = [];
+    let nonce16b = 170_000;
+
+    // 20 frames x 25 children + 20 frames = 520 els
+    for (let fIdx = 0; fIdx < 20; fIdx++) {
+      const fx = (fIdx % 5) * 380 + 20;
+      const fy = Math.floor(fIdx / 5) * 300 + 20;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 320,
+        height: 240,
+        name: `MarqueeFrame ${fIdx}`,
+        seed: 170_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `b16b-f-${fIdx}`;
+
+      for (let c = 0; c < 25; c++) {
+        const child = newElement({
+          type: c % 2 === 0 ? "rectangle" : "ellipse",
+          x: fx + 10 + (c % 5) * 58,
+          y: fy + 12 + Math.floor(c / 5) * 44,
+          width: c === 24 ? 90 : 42,
+          height: 28,
+          frameId: frame.id,
+          seed: 171_000 + fIdx * 30 + c,
+          version: 1,
+          versionNonce: ++nonce16b,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        child.id = `b16b-f${fIdx}-c${c}`;
+        elements16b.push(child);
+      }
+      elements16b.push(frame);
+    }
+
+    // 150 groups x 12 elements = 1,800 els (incl. nested 2-level groups)
+    for (let gIdx = 0; gIdx < 150; gIdx++) {
+      const outerG = `b16b-go-${gIdx}` as GroupId;
+      const innerG = `b16b-gi-${gIdx}` as GroupId;
+      for (let m = 0; m < 12; m++) {
+        const el = newElement({
+          type: m % 3 === 0 ? "rectangle" : m % 3 === 1 ? "diamond" : "ellipse",
+          x: (gIdx % 15) * 180 + (m % 4) * 38 + 20,
+          y: 1300 + Math.floor(gIdx / 15) * 140 + Math.floor(m / 4) * 36,
+          width: 30,
+          height: 24,
+          groupIds: m < 6 ? [innerG, outerG] : [outerG],
+          seed: 173_000 + gIdx * 12 + m,
+          version: 1,
+          versionNonce: ++nonce16b,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = `b16b-g${gIdx}-m${m}`;
+        elements16b.push(el);
+      }
+    }
+
+    // 150 arrows with bound text labels = 300 els
+    for (let i = 0; i < 150; i++) {
+      const ax = (i % 15) * 180 + 20;
+      const ay = 2800 + Math.floor(i / 15) * 70;
+      const arrId = `b16b-arr-${i}`;
+      const txtId = `b16b-atxt-${i}`;
+      const arr = newArrowElement({
+        type: "arrow",
+        x: ax,
+        y: ay,
+        width: 120,
+        height: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 20)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 176_000 + i * 2,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = arrId;
+      const txt = newTextElement({
+        x: ax + 40,
+        y: ay,
+        text: `AL${i}`,
+        originalText: `AL${i}`,
+        containerId: arrId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 176_000 + i * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = txtId;
+      txt.width = 40;
+      txt.height = 18;
+      elements16b.push(arr, txt);
+    }
+
+    // 200 rotated + 150 freedraw + 2,030 mixed shapes = 5,000 total
+    for (let i = 0; i < 200; i++) {
+      const el = newElement({
+        type: i % 2 === 0 ? "rectangle" : "diamond",
+        x: (i % 20) * 130 + 20,
+        y: 3550 + Math.floor(i / 20) * 80,
+        width: 64,
+        height: 40,
+        angle: (0.3 + (i % 5) * 0.2) as Radians,
+        seed: 177_000 + i,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16b-rot-${i}`;
+      elements16b.push(el);
+    }
+
+    for (let i = 0; i < 150; i++) {
+      const fx = (i % 15) * 180 + 20;
+      const fy = 4400 + Math.floor(i / 15) * 70;
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x: fx,
+        y: fy,
+        width: 80,
+        height: 30,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(28, 22),
+          pointFrom<LocalPoint>(56, 8),
+          pointFrom<LocalPoint>(80, 30),
+        ],
+        pressures: [],
+        simulatePressure: true,
+        seed: 177_500 + i,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = `b16b-fd-${i}`;
+      elements16b.push(fd);
+    }
+
+    for (let i = 0; i < 2_030; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: (i % 50) * 72 + Math.floor(rng16b() * 10),
+        y: 5150 + Math.floor(i / 50) * 56,
+        width: 48,
+        height: 34,
+        seed: 178_000 + i,
+        version: 1,
+        versionNonce: ++nonce16b,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16b-s-${i}`;
+      elements16b.push(el);
+    }
+
+    expect(elements16b.length).toBe(5_000);
+    const ordered16b = syncInvalidIndices(elements16b);
+    const map16b = arrayToMap(ordered16b) as ElementsMap;
+
+    // 40 sweeping/expanding marquee boxes across overlap/contain & excludeElementsInFrames true/false
+    const marquees16b: Array<{
+      bounds: Bounds;
+      type: "overlap" | "contain";
+      excludeElementsInFrames: boolean;
+    }> = [];
+    for (let t = 0; t < 40; t++) {
+      const mode: "overlap" | "contain" = t < 25 ? "overlap" : "contain";
+      const excludeFrames = t < 15 || (t >= 25 && t < 35);
+      const bx = (t % 8) * 320;
+      const by = Math.floor(t / 8) * 1_400 + (t % 3) * 120;
+      const bw = 220 + (t % 5) * 140;
+      const bh = 180 + (t % 4) * 160;
+      marquees16b.push({
+        bounds: [bx, by, bx + bw, by + bh] as Bounds,
+        type: mode,
+        excludeElementsInFrames: excludeFrames,
+      });
+    }
+
+    let marqueeMatches16b = 0;
+    let marqueeHash16b = 0;
+
+    const bench16b = measureBenchmark(
+      "16b. bounds.ts elementsOverlappingBBox Marquee (5,000 els x 40 sweeping ticks)",
+      1,
+      3,
+      () => {
+        let h = 5381;
+        let totalMatches = 0;
+        for (let t = 0; t < marquees16b.length; t++) {
+          const mq = marquees16b[t];
+          const matched = elementsOverlappingBBox({
+            elements: ordered16b,
+            elementsMap: map16b,
+            bounds: mq.bounds,
+            type: mq.type,
+            excludeElementsInFrames: mq.excludeElementsInFrames,
+          });
+          totalMatches += matched.length;
+          h = (h * 31 + matched.length) >>> 0;
+          for (let i = 0; i < matched.length; i++) {
+            h = hashStrStep(h, matched[i].id);
+          }
+        }
+        marqueeMatches16b = totalMatches;
+        marqueeHash16b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 16c. dragElements.ts dragSelectedElements over 60 pointermove ticks on 5,000 elements
+    // -------------------------------------------------------------------------
+    const elements16c: NonDeletedExcalidrawElement[] = [];
+    let nonce16c = 185_000;
+
+    // 1 populated Frame with 250 children (200 shapes + 20 bound-text pairs + 10 bound arrows)
+    const bigDragFrame = newFrameElement({
+      x: 100,
+      y: 100,
+      width: 1_200,
+      height: 800,
+      name: "BigDragFrame",
+      seed: 185_001,
+      version: 1,
+      versionNonce: ++nonce16c,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    bigDragFrame.id = "b16c-big-frame";
+
+    const frameShapeChildren16c: Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >[] = [];
+    for (let c = 0; c < 200; c++) {
+      const child = newElement({
+        type: "rectangle",
+        x: 120 + (c % 20) * 56,
+        y: 120 + Math.floor(c / 20) * 60,
+        width: 44,
+        height: 36,
+        frameId: bigDragFrame.id,
+        seed: 185_100 + c,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      child.id = `b16c-fc-${c}`;
+      elements16c.push(child);
+      frameShapeChildren16c.push(child);
+    }
+
+    for (let b = 0; b < 20; b++) {
+      const bx = 120 + (b % 10) * 110;
+      const by = 740 + Math.floor(b / 10) * 70;
+      const boxId = `b16c-fbox-${b}`;
+      const txtId = `b16c-ftxt-${b}`;
+      const box = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 90,
+        height: 44,
+        frameId: bigDragFrame.id,
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 185_400 + b * 2,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = boxId;
+      const txt = newTextElement({
+        x: bx + 8,
+        y: by + 10,
+        text: `FB${b}`,
+        originalText: `FB${b}`,
+        containerId: boxId,
+        frameId: bigDragFrame.id,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 185_400 + b * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = txtId;
+      txt.width = 50;
+      txt.height = 18;
+      elements16c.push(box, txt);
+    }
+
+    // 10 external targets for bound arrows from bigDragFrame children
+    const externalTargets16c: Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >[] = [];
+    for (let e = 0; e < 10; e++) {
+      const ext = newElement({
+        type: "rectangle",
+        x: 1_500 + (e % 2) * 140,
+        y: 120 + Math.floor(e / 2) * 140,
+        width: 80,
+        height: 50,
+        seed: 185_600 + e,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      ext.id = `b16c-ext-${e}`;
+      externalTargets16c.push(ext);
+    }
+
+    // 10 bound arrows attached to frame children (5 internal frame->frame, 5 frame->external)
+    const boundArrows16c: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+    for (let a = 0; a < 10; a++) {
+      const src = frameShapeChildren16c[a * 2];
+      const dst =
+        a < 5 ? frameShapeChildren16c[a * 2 + 1] : externalTargets16c[a];
+      const arr = newArrowElement({
+        type: "arrow",
+        x: src.x + src.width,
+        y: src.y + src.height / 2,
+        width: dst.x - (src.x + src.width),
+        height: dst.y - src.y,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(dst.x - (src.x + src.width), dst.y - src.y),
+        ],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: a < 5 ? bigDragFrame.id : null,
+        seed: 185_700 + a,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `b16c-arr-${a}`;
+      elements16c.push(arr);
+      boundArrows16c.push(arr);
+    }
+    elements16c.push(bigDragFrame, ...externalTargets16c);
+
+    // 150-element group (120 shapes + 15 bound-text pairs)
+    const dragGroupId16c = "b16c-drag-group" as GroupId;
+    const groupSelectedEls16c: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0; i < 120; i++) {
+      const el = newElement({
+        type: i % 2 === 0 ? "rectangle" : "ellipse",
+        x: 100 + (i % 15) * 60,
+        y: 1_050 + Math.floor(i / 15) * 50,
+        width: 44,
+        height: 32,
+        groupIds: [dragGroupId16c],
+        seed: 186_000 + i,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16c-grp-${i}`;
+      elements16c.push(el);
+      groupSelectedEls16c.push(el);
+    }
+    for (let i = 0; i < 15; i++) {
+      const bx = 100 + i * 74;
+      const by = 1_500;
+      const boxId = `b16c-gbox-${i}`;
+      const txtId = `b16c-gtxt-${i}`;
+      const box = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 62,
+        height: 36,
+        groupIds: [dragGroupId16c],
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 186_200 + i * 2,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = boxId;
+      const txt = newTextElement({
+        x: bx + 6,
+        y: by + 8,
+        text: `G${i}`,
+        originalText: `G${i}`,
+        containerId: boxId,
+        groupIds: [dragGroupId16c],
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 186_200 + i * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = txtId;
+      txt.width = 40;
+      txt.height = 18;
+      elements16c.push(box, txt);
+      groupSelectedEls16c.push(box);
+    }
+
+    // 4,589 static background shapes = 5,000 total elements
+    for (let i = 0; i < 4_589; i++) {
+      const el = newElement({
+        type: i % 2 === 0 ? "rectangle" : "diamond",
+        x: 2_000 + (i % 70) * 60,
+        y: 100 + Math.floor(i / 70) * 50,
+        width: 40,
+        height: 30,
+        seed: 187_000 + i,
+        version: 1,
+        versionNonce: ++nonce16c,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b16c-bg-${i}`;
+      elements16c.push(el);
+    }
+
+    expect(elements16c.length).toBe(5_000);
+    const ordered16c = syncInvalidIndices(elements16c);
+    const scene16c = new Scene(ordered16c, { skipValidation: true });
+    // Properly bind the 10 arrows to their source & destination shapes in scene16c
+    const zoom16c = { value: 1 as NormalizedZoomValue };
+    for (let a = 0; a < 10; a++) {
+      const src = frameShapeChildren16c[a * 2];
+      const dst =
+        a < 5 ? frameShapeChildren16c[a * 2 + 1] : externalTargets16c[a];
+      bindBindingElement(
+        boundArrows16c[a],
+        src,
+        "orbit",
+        "start",
+        scene16c,
+        zoom16c,
+      );
+      bindBindingElement(
+        boundArrows16c[a],
+        dst,
+        "orbit",
+        "end",
+        scene16c,
+        zoom16c,
+      );
+    }
+
+    const selectedDragEls16c: NonDeletedExcalidrawElement[] = [
+      bigDragFrame,
+      ...groupSelectedEls16c,
+    ];
+    const pointerDown16c = createPointerDownState(scene16c);
+
+    let dragCoordChecksum16c = 0;
+    let dragTriggerUpdates16c = 0;
+
+    const triggerSpy16c = vi.spyOn(scene16c, "triggerUpdate");
+    let bench16c: ReturnType<typeof measureBenchmark>;
+    try {
+      bench16c = measureBenchmark(
+        "16c. dragElements.ts dragSelectedElements (5,000 els: 250-child frame + 150-el group x 60 ticks)",
+        1,
+        3,
+        () => {
+          triggerSpy16c.mockClear();
+          for (let tick = 1; tick <= 60; tick++) {
+            dragSelectedElements(
+              pointerDown16c,
+              selectedDragEls16c,
+              { x: tick * 3, y: tick * 2 },
+              scene16c,
+              { x: 0, y: 0 },
+              null,
+            );
+          }
+
+          let coordSum = 0;
+          const allAfter = scene16c.getNonDeletedElements();
+          for (let i = 0; i < allAfter.length; i++) {
+            const el = allAfter[i];
+            if (
+              el.id === bigDragFrame.id ||
+              el.frameId === bigDragFrame.id ||
+              el.groupIds.includes(dragGroupId16c) ||
+              el.id.startsWith("b16c-arr-")
+            ) {
+              coordSum += Math.round((el.x * 1.13 + el.y * 2.27) * 1e2) / 1e2;
+              if (el.type === "arrow") {
+                const lastPt = el.points[el.points.length - 1];
+                coordSum +=
+                  Math.round((lastPt[0] * 0.31 + lastPt[1] * 0.47) * 1e2) / 1e2;
+              }
+            }
+          }
+          dragCoordChecksum16c = coordSum;
+          dragTriggerUpdates16c = triggerSpy16c.mock.calls.length;
+        },
+      );
+    } finally {
+      triggerSpy16c.mockRestore();
+    }
+
+    expect(bench16a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench16b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench16c.medianMs).toBeGreaterThanOrEqual(0);
+
+    expect(hoverHits16a).toBeGreaterThan(0);
+    expect(bindingHits16a).toBeGreaterThan(0);
+    expect(hitHash16a).not.toBe(0);
+
+    expect(marqueeMatches16b).toBeGreaterThan(0);
+    expect(marqueeHash16b).not.toBe(0);
+
+    // Strictly 1 scene.triggerUpdate() per drag tick (60 ticks = 60 triggerUpdate calls)
+    expect(dragTriggerUpdates16c).toBe(60);
+    expect(Number.isFinite(dragCoordChecksum16c)).toBe(true);
+    expect(dragCoordChecksum16c).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #8 Baseline: 16a(hoverHits=${hoverHits16a}, bindingHits=${bindingHits16a}, hitHash=${hitHash16a}), 16b(matches=${marqueeMatches16b}, marqueeHash=${marqueeHash16b}), 16c(triggerUpdates=${dragTriggerUpdates16c}, coordChecksum=${dragCoordChecksum16c.toFixed(
+        2,
+      )})`,
     );
   }, 30_000);
 });

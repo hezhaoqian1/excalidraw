@@ -41,7 +41,6 @@ import { LinearElementEditor } from "./linearElementEditor";
 import { getBoundTextElement, getContainerElement } from "./textElement";
 import {
   isArrowElement,
-  isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
   isFreeDrawElement,
@@ -72,6 +71,7 @@ import type {
   ExcalidrawDiamondElement,
   ExcalidrawElement,
   ExcalidrawEllipseElement,
+  ExcalidrawFrameLikeElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawLinearElement,
   ExcalidrawRectanguloidElement,
@@ -314,10 +314,11 @@ export class ElementBounds {
     nonRotated: boolean = false,
   ): Bounds {
     const isNonRotated = nonRotated && element.angle !== 0;
+    const elType = element.type;
 
     // Bound text position can depend on its container (e.g. arrows) without
     // bumping the label's own version; skip both cache read and write.
-    if (isBoundToContainer(element)) {
+    if (elType === "text" && element.containerId != null) {
       return isNonRotated
         ? ElementBounds.calculateBounds(
             {
@@ -332,13 +333,15 @@ export class ElementBounds {
     const cache = isNonRotated
       ? ElementBounds.nonRotatedBoundsCache
       : ElementBounds.boundsCache;
-    const isLinear = isLinearElement(element);
-    const isFreeDraw = !isLinear && isFreeDrawElement(element);
+    const isLinear = elType === "line" || elType === "arrow";
+    const isFreeDraw = elType === "freedraw";
     const points = isLinear || isFreeDraw ? element.points : null;
     const pointsLength = points ? points.length : 0;
-    const boundTextElement = isLinear
-      ? getBoundTextElement(element, elementsMap)
-      : null;
+    let boundTextElement: NonDeleted<ExcalidrawTextElementWithContainer> | null =
+      null;
+    if (isLinear && element.boundElements && element.boundElements.length > 0) {
+      boundTextElement = getBoundTextElement(element, elementsMap);
+    }
 
     const roundnessType = isLinear ? element.roundness?.type ?? null : null;
     const roundnessValue = isLinear ? element.roundness?.value ?? null : null;
@@ -800,6 +803,21 @@ export class ElementBounds {
       const ww = Math.hypot(w * cos, h * sin);
       const hh = Math.hypot(h * cos, w * sin);
       bounds = [cx - ww, cy - hh, cx + ww, cy + hh];
+    } else if (
+      element.angle === 0 &&
+      Number.isFinite(x1) &&
+      Number.isFinite(y1) &&
+      Number.isFinite(x2) &&
+      Number.isFinite(y2)
+    ) {
+      bounds =
+        x1 <= x2
+          ? y1 <= y2
+            ? [x1, y1, x2, y2]
+            : [x1, y2, x2, y1]
+          : y1 <= y2
+          ? [x2, y1, x1, y2]
+          : [x2, y2, x1, y1];
     } else {
       const [x11, y11] = pointRotateRads(
         pointFrom(x1, y1),
@@ -2430,8 +2448,11 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   const framesInSelection = excludeElementsInFrames
     ? new Set<ExcalidrawElement["id"]>()
     : null;
-  const groups: Record<string, T[]> = {};
   const elementsInSelection: Set<T> = new Set();
+
+  let lastFrameId: ExcalidrawElement["id"] | null = null;
+  let lastFrame: ExcalidrawFrameLikeElement | null = null;
+  let lastFrameAABB: Bounds | null = null;
 
   for (let i = 0, len = elements.length; i < len; i++) {
     const element = elements[i];
@@ -2442,44 +2463,151 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
       continue;
     }
 
-    // Track only selectable group members at the active editing depth, so
-    // ignored elements such as bound text and locked elements don't affect
-    // group selection.
-    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
-    if (groupId) {
-      let group = groups[groupId];
-      if (!group) {
-        group = [];
-        groups[groupId] = group;
-      }
-      group.push(element);
-    }
-
     const strokeWidth = includeStroke ? element.strokeWidth : 0;
     const halfStroke = strokeWidth / 2;
-    const rawBounds = getElementBounds(element, elementsMap);
-    let elMinX = rawBounds[0] - halfStroke;
-    let elMinY = rawBounds[1] - halfStroke;
-    let elMaxX = rawBounds[2] + halfStroke;
-    let elMaxY = rawBounds[3] + halfStroke;
+    const elType = element.type;
+    let isSimpleBox =
+      elType !== "line" && elType !== "arrow" && elType !== "freedraw";
 
-    // Fast scalar AABB reject for elements without arrow bound labels:
-    // frame clipping can only shrink bounds, so a strictly disjoint AABB can
-    // never satisfy containment or intersection (NaN fails all < / > checks
-    // and falls through safely).
-    const mayHaveArrowLabel =
-      element.type === "arrow" &&
-      element.boundElements !== null &&
-      element.boundElements.length > 0;
-    if (
-      !mayHaveArrowLabel &&
-      (elMaxX < selectionX1 ||
+    if (isSimpleBox && elType === "text" && element.containerId != null) {
+      const container = elementsMap.get(element.containerId);
+      if (container && container.type === "arrow") {
+        isSimpleBox = false;
+        // Arrow bounds already enclose its bound text label; fast-reject if
+        // the parent arrow's cached AABB is strictly disjoint from the marquee.
+        if (
+          element.angle === 0 &&
+          element.width >= 0 &&
+          element.height >= 0 &&
+          container.boundElements &&
+          container.boundElements.length > 0
+        ) {
+          let isListedOnArrow = false;
+          for (let b = 0; b < container.boundElements.length; b++) {
+            const bound = container.boundElements[b];
+            if (bound.type === "text") {
+              isListedOnArrow = bound.id === element.id;
+              break;
+            }
+          }
+          if (isListedOnArrow) {
+            const arrowBounds = getElementBounds(container, elementsMap);
+            if (
+              arrowBounds[2] + halfStroke < selectionX1 ||
+              arrowBounds[0] - halfStroke > selectionX2 ||
+              arrowBounds[3] + halfStroke < selectionY1 ||
+              arrowBounds[1] - halfStroke > selectionY2
+            ) {
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    let elMinX: number;
+    let elMinY: number;
+    let elMaxX: number;
+    let elMaxY: number;
+
+    if (isSimpleBox) {
+      const x = element.x;
+      const y = element.y;
+      const w = element.width;
+      const h = element.height;
+      if (element.angle === 0) {
+        if (w >= 0 && h >= 0) {
+          elMinX = x - halfStroke;
+          elMaxX = x + w + halfStroke;
+          if (elMaxX < selectionX1 || elMinX > selectionX2) {
+            continue;
+          }
+          elMinY = y - halfStroke;
+          elMaxY = y + h + halfStroke;
+          if (elMaxY < selectionY1 || elMinY > selectionY2) {
+            continue;
+          }
+        } else {
+          const x1 = w >= 0 ? x : x + w;
+          const x2 = w >= 0 ? x + w : x;
+          const y1 = h >= 0 ? y : y + h;
+          const y2 = h >= 0 ? y + h : y;
+          elMinX = x1 - halfStroke;
+          elMinY = y1 - halfStroke;
+          elMaxX = x2 + halfStroke;
+          elMaxY = y2 + halfStroke;
+          if (
+            elMaxX < selectionX1 ||
+            elMinX > selectionX2 ||
+            elMaxY < selectionY1 ||
+            elMinY > selectionY2
+          ) {
+            continue;
+          }
+        }
+        // NaN guard: fall through to exact getElementBounds when non-finite
+        if (
+          !(
+            Number.isFinite(elMinX) &&
+            Number.isFinite(elMinY) &&
+            Number.isFinite(elMaxX) &&
+            Number.isFinite(elMaxY)
+          )
+        ) {
+          const rawBounds = getElementBounds(element, elementsMap);
+          elMinX = rawBounds[0] - halfStroke;
+          elMinY = rawBounds[1] - halfStroke;
+          elMaxX = rawBounds[2] + halfStroke;
+          elMaxY = rawBounds[3] + halfStroke;
+        }
+      } else {
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        const maxHalf = (Math.abs(w) + Math.abs(h)) / 2 + halfStroke + 1e-6;
+        if (
+          cx + maxHalf < selectionX1 ||
+          cx - maxHalf > selectionX2 ||
+          cy + maxHalf < selectionY1 ||
+          cy - maxHalf > selectionY2
+        ) {
+          continue;
+        }
+        const rawBounds = getElementBounds(element, elementsMap);
+        elMinX = rawBounds[0] - halfStroke;
+        elMinY = rawBounds[1] - halfStroke;
+        elMaxX = rawBounds[2] + halfStroke;
+        elMaxY = rawBounds[3] + halfStroke;
+        if (
+          elMaxX < selectionX1 ||
+          elMinX > selectionX2 ||
+          elMaxY < selectionY1 ||
+          elMinY > selectionY2
+        ) {
+          continue;
+        }
+      }
+    } else {
+      const rawBounds = getElementBounds(element, elementsMap);
+      elMinX = rawBounds[0] - halfStroke;
+      elMinY = rawBounds[1] - halfStroke;
+      elMaxX = rawBounds[2] + halfStroke;
+      elMaxY = rawBounds[3] + halfStroke;
+      // Fast scalar AABB reject: for arrows with bound labels, `getElementBounds`
+      // already merges the label's AABB into `rawBounds`, and frame clipping can
+      // only shrink bounds. NaN fails all < / > checks and falls through safely.
+      if (
+        elMaxX < selectionX1 ||
         elMinX > selectionX2 ||
         elMaxY < selectionY1 ||
-        elMinY > selectionY2)
-    ) {
-      continue;
+        elMinY > selectionY2
+      ) {
+        continue;
+      }
     }
+
+    const mayHaveArrowLabel =
+      elType === "arrow" &&
+      Boolean(element.boundElements && element.boundElements.length > 0);
 
     let hasLabel = false;
     let labelMinX = 0;
@@ -2505,25 +2633,39 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
 
     // Clip element bounds by its containing frame (if any), since only the
     // visible (frame-clipped) portion of the element is relevant for selection.
-    const associatedFrame = element.frameId
-      ? getContainingFrame(element, elementsMap)
-      : null;
-    if (
-      associatedFrame &&
-      isFrameClippable(element, elementsMap) &&
-      elementOverlapsWithFrame(element, associatedFrame, elementsMap)
-    ) {
-      const frameAABB = getElementBounds(associatedFrame, elementsMap);
-      elMinX = Math.max(elMinX, frameAABB[0]);
-      elMinY = Math.max(elMinY, frameAABB[1]);
-      elMaxX = Math.min(elMaxX, frameAABB[2]);
-      elMaxY = Math.min(elMaxY, frameAABB[3]);
+    const frameId = element.frameId;
+    if (frameId) {
+      let associatedFrame: ExcalidrawFrameLikeElement | null;
+      let frameAABB: Bounds | null;
+      if (frameId === lastFrameId) {
+        associatedFrame = lastFrame;
+        frameAABB = lastFrameAABB;
+      } else {
+        associatedFrame = getContainingFrame(element, elementsMap);
+        frameAABB = associatedFrame
+          ? getElementBounds(associatedFrame, elementsMap)
+          : null;
+        lastFrameId = frameId;
+        lastFrame = associatedFrame;
+        lastFrameAABB = frameAABB;
+      }
+      if (
+        associatedFrame &&
+        frameAABB &&
+        isFrameClippable(element, elementsMap) &&
+        elementOverlapsWithFrame(element, associatedFrame, elementsMap)
+      ) {
+        elMinX = Math.max(elMinX, frameAABB[0]);
+        elMinY = Math.max(elMinY, frameAABB[1]);
+        elMaxX = Math.min(elMaxX, frameAABB[2]);
+        elMaxY = Math.min(elMaxY, frameAABB[3]);
 
-      if (hasLabel) {
-        labelMinX = Math.max(labelMinX, frameAABB[0]);
-        labelMinY = Math.max(labelMinY, frameAABB[1]);
-        labelMaxX = Math.min(labelMaxX, frameAABB[2]);
-        labelMaxY = Math.min(labelMaxY, frameAABB[3]);
+        if (hasLabel) {
+          labelMinX = Math.max(labelMinX, frameAABB[0]);
+          labelMinY = Math.max(labelMinY, frameAABB[1]);
+          labelMaxX = Math.min(labelMaxX, frameAABB[2]);
+          labelMaxY = Math.min(labelMaxY, frameAABB[3]);
+        }
       }
     }
 
@@ -2583,56 +2725,81 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
       // Preliminary check potential intersection imprecision
       if (isLinearElement(element) || isFreeDrawElement(element)) {
         const center = elementCenterPoint(element, elementsMap);
-        hasIntersection = element.points.some((point) => {
-          const rotatedPoint = pointRotateRads(
-            pointFrom<GlobalPoint>(element.x + point[0], element.y + point[1]),
-            center,
-            element.angle,
-          );
-
-          return pointInsideBounds(rotatedPoint, selectionBounds);
-        });
+        const cx = center[0];
+        const cy = center[1];
+        const angle = element.angle;
+        const cos = angle !== 0 ? Math.cos(angle) : 1;
+        const sin = angle !== 0 ? Math.sin(angle) : 0;
+        const pts = element.points;
+        for (let p = 0; p < pts.length; p++) {
+          const gx = element.x + pts[p][0];
+          const gy = element.y + pts[p][1];
+          const rx = angle !== 0 ? (gx - cx) * cos - (gy - cy) * sin + cx : gx;
+          const ry = angle !== 0 ? (gx - cx) * sin + (gy - cy) * cos + cy : gy;
+          if (
+            rx > selectionX1 &&
+            rx < selectionX2 &&
+            ry > selectionY1 &&
+            ry < selectionY2
+          ) {
+            hasIntersection = true;
+            break;
+          }
+        }
       } else {
         const nonRotatedElementBounds = getElementBounds(
           element,
           elementsMap,
           true,
         );
-        const center = elementCenterPoint(element, elementsMap);
-        hasIntersection = [
-          pointRotateRads(
-            pointFrom<GlobalPoint>(
-              (nonRotatedElementBounds[0] + nonRotatedElementBounds[2]) / 2,
-              nonRotatedElementBounds[1],
-            ),
-            center,
-            element.angle,
-          ),
-          pointRotateRads(
-            pointFrom<GlobalPoint>(
-              nonRotatedElementBounds[2],
-              (nonRotatedElementBounds[1] + nonRotatedElementBounds[3]) / 2,
-            ),
-            center,
-            element.angle,
-          ),
-          pointRotateRads(
-            pointFrom<GlobalPoint>(
-              (nonRotatedElementBounds[0] + nonRotatedElementBounds[2]) / 2,
-              nonRotatedElementBounds[3],
-            ),
-            center,
-            element.angle,
-          ),
-          pointRotateRads(
-            pointFrom<GlobalPoint>(
-              nonRotatedElementBounds[0],
-              (nonRotatedElementBounds[1] + nonRotatedElementBounds[3]) / 2,
-            ),
-            center,
-            element.angle,
-          ),
-        ].some((point) => pointInsideBounds(point, selectionBounds));
+        const b0 = nonRotatedElementBounds[0];
+        const b1 = nonRotatedElementBounds[1];
+        const b2 = nonRotatedElementBounds[2];
+        const b3 = nonRotatedElementBounds[3];
+        const midX = (b0 + b2) / 2;
+        const midY = (b1 + b3) / 2;
+        if (element.angle === 0) {
+          hasIntersection =
+            (midX > selectionX1 &&
+              midX < selectionX2 &&
+              b1 > selectionY1 &&
+              b1 < selectionY2) ||
+            (b2 > selectionX1 &&
+              b2 < selectionX2 &&
+              midY > selectionY1 &&
+              midY < selectionY2) ||
+            (midX > selectionX1 &&
+              midX < selectionX2 &&
+              b3 > selectionY1 &&
+              b3 < selectionY2) ||
+            (b0 > selectionX1 &&
+              b0 < selectionX2 &&
+              midY > selectionY1 &&
+              midY < selectionY2);
+        } else {
+          const center = elementCenterPoint(element, elementsMap);
+          const cx = center[0];
+          const cy = center[1];
+          const cos = Math.cos(element.angle);
+          const sin = Math.sin(element.angle);
+          const testMidpoint = (mx: number, my: number) => {
+            const dx = mx - cx;
+            const dy = my - cy;
+            const rx = dx * cos - dy * sin + cx;
+            const ry = dx * sin + dy * cos + cy;
+            return (
+              rx > selectionX1 &&
+              rx < selectionX2 &&
+              ry > selectionY1 &&
+              ry < selectionY2
+            );
+          };
+          hasIntersection =
+            testMidpoint(midX, b1) ||
+            testMidpoint(b2, midY) ||
+            testMidpoint(midX, b3) ||
+            testMidpoint(b0, midY);
+        }
       }
 
       if (!hasIntersection) {
@@ -2686,48 +2853,95 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
     return [];
   }
 
-  if (framesInSelection) {
+  if (framesInSelection && framesInSelection.size > 0) {
     elementsInSelection.forEach((element) => {
       if (element.frameId && framesInSelection.has(element.frameId)) {
         elementsInSelection.delete(element);
       }
     });
+    if (elementsInSelection.size === 0) {
+      return [];
+    }
+  }
+
+  // Lazy group resolution: collect ONLY the effective group IDs touched by
+  // currently matched elements instead of eagerly bucketing all N elements.
+  let touchedGroupIds: Set<GroupId> | null = null;
+  for (const element of elementsInSelection) {
+    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+    if (groupId) {
+      if (touchedGroupIds === null) {
+        touchedGroupIds = new Set();
+      }
+      touchedGroupIds.add(groupId);
+    }
+  }
+
+  if (touchedGroupIds === null) {
+    // Elements were inserted into `elementsInSelection` in original `elements`
+    // order and no group expansion occurred, so Set order is already exact.
+    return Array.from(elementsInSelection);
   }
 
   if (type === "overlap") {
-    Array.from(elementsInSelection).forEach((element) => {
-      const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
-      const group = groupId ? groups[groupId] : null;
-
-      if (group) {
-        for (let i = 0, len = group.length; i < len; i++) {
-          elementsInSelection.add(group[i]);
+    // Combine group expansion and original-order emission into a single pass.
+    const result: T[] = [];
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      if (elementsInSelection.has(element)) {
+        result.push(element);
+      } else if (
+        element.groupIds.length > 0 &&
+        !(
+          framesInSelection &&
+          element.frameId &&
+          framesInSelection.has(element.frameId)
+        ) &&
+        !shouldIgnoreElementFromSelection?.(element) &&
+        (!editingGroupId || element.groupIds.includes(editingGroupId))
+      ) {
+        const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+        if (groupId && touchedGroupIds.has(groupId)) {
+          result.push(element);
         }
       }
-    });
-  } else if (type === "contain") {
-    elementsInSelection.forEach((element) => {
-      const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
-      const group = groupId ? groups[groupId] : null;
-
-      if (
-        group &&
-        !group.every((groupElement) => elementsInSelection.has(groupElement))
-      ) {
-        elementsInSelection.delete(element);
-      }
-    });
+    }
+    return result;
   }
 
-  if (elementsInSelection.size === 0) {
-    return [];
-  }
-
-  // to maintain original order elements (namely for group selection)
-  const result: T[] = [];
+  // type === "contain": omit any group that has at least one selectable member
+  // outside `elementsInSelection`.
+  let incompleteGroupIds: Set<GroupId> | null = null;
   for (let i = 0, len = elements.length; i < len; i++) {
     const element = elements[i];
-    if (elementsInSelection.has(element)) {
+    if (
+      element.groupIds.length === 0 ||
+      elementsInSelection.has(element) ||
+      (framesInSelection &&
+        element.frameId &&
+        framesInSelection.has(element.frameId)) ||
+      shouldIgnoreElementFromSelection?.(element) ||
+      (editingGroupId && !element.groupIds.includes(editingGroupId))
+    ) {
+      continue;
+    }
+    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+    if (groupId && touchedGroupIds.has(groupId)) {
+      if (incompleteGroupIds === null) {
+        incompleteGroupIds = new Set();
+      }
+      incompleteGroupIds.add(groupId);
+    }
+  }
+
+  if (incompleteGroupIds === null) {
+    return Array.from(elementsInSelection);
+  }
+
+  const result: T[] = [];
+  for (const element of elementsInSelection) {
+    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+    if (!groupId || !incompleteGroupIds.has(groupId)) {
       result.push(element);
     }
   }
