@@ -51,6 +51,7 @@ const trackAction = (
 
 export class ActionManager {
   actions = {} as Record<ActionName, Action>;
+  private sortedKeyTestActions: Action[] | null = null;
 
   updater: (actionResult: ActionResult | Promise<ActionResult>) => void;
 
@@ -80,10 +81,30 @@ export class ActionManager {
 
   registerAction(action: Action) {
     this.actions[action.name] = action;
+    this.sortedKeyTestActions = null;
   }
 
   registerAll(actions: readonly Action[]) {
     actions.forEach((action) => this.registerAction(action));
+  }
+
+  private getSortedKeyTestActions(): Action[] {
+    if (this.sortedKeyTestActions === null) {
+      const actionsWithKeyTest: Action[] = [];
+      for (const name in this.actions) {
+        if (Object.prototype.hasOwnProperty.call(this.actions, name)) {
+          const action = this.actions[name as ActionName];
+          if (action.keyTest) {
+            actionsWithKeyTest.push(action);
+          }
+        }
+      }
+      actionsWithKeyTest.sort(
+        (a, b) => (b.keyPriority || 0) - (a.keyPriority || 0),
+      );
+      this.sortedKeyTestActions = actionsWithKeyTest;
+    }
+    return this.sortedKeyTestActions;
   }
 
   private isActionBlockedByViewportTransition = (action: Action) =>
@@ -95,30 +116,43 @@ export class ActionManager {
     }
 
     const canvasActions = this.app.props.UIOptions.canvasActions;
-    const data = Object.values(this.actions)
-      .sort((a, b) => (b.keyPriority || 0) - (a.keyPriority || 0))
-      .filter(
-        (action) =>
-          (action.name in canvasActions
-            ? canvasActions[action.name as keyof typeof canvasActions]
-            : true) &&
-          action.keyTest &&
-          action.keyTest(
-            event,
-            this.getAppState(),
-            this.getElementsIncludingDeleted(),
-            this.app,
-          ),
-      );
+    const keyTestAppState = this.getAppState();
+    const keyTestElements = this.getElementsIncludingDeleted();
+    const keyTestActions = this.getSortedKeyTestActions();
+    let matchedAction: Action | null = null;
+    let multipleMatches: Action[] | null = null;
 
-    if (data.length !== 1) {
-      if (data.length > 1) {
-        console.warn("Canceling as multiple actions match this shortcut", data);
+    for (let i = 0; i < keyTestActions.length; i++) {
+      const action = keyTestActions[i];
+      if (
+        action.name in canvasActions &&
+        !canvasActions[action.name as keyof typeof canvasActions]
+      ) {
+        continue;
       }
+      if (action.keyTest!(event, keyTestAppState, keyTestElements, this.app)) {
+        if (matchedAction === null) {
+          matchedAction = action;
+        } else if (multipleMatches === null) {
+          multipleMatches = [matchedAction, action];
+        } else {
+          multipleMatches.push(action);
+        }
+      }
+    }
+
+    if (matchedAction === null) {
+      return false;
+    }
+    if (multipleMatches !== null) {
+      console.warn(
+        "Canceling as multiple actions match this shortcut",
+        multipleMatches,
+      );
       return false;
     }
 
-    const action = data[0];
+    const action = matchedAction;
 
     // in the non-interactive editor, only navigation actions are allowed
     // (when navigation itself is)
@@ -144,7 +178,7 @@ export class ActionManager {
 
     event.preventDefault();
     event.stopPropagation();
-    this.updater(data[0].perform(elements, appState, value, this.app));
+    this.updater(action.perform(elements, appState, value, this.app));
     return true;
   }
 

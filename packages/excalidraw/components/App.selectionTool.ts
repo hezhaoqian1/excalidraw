@@ -1225,6 +1225,8 @@ export class AppSelectionTool {
                   selectedGroupIds: {},
                   editingGroupId: activeEditingGroupId,
                 },
+                false,
+                nonDeletedElementsMap,
               );
             } else {
               const liveHitElement = nonDeletedElementsMap.get(
@@ -1236,12 +1238,19 @@ export class AppSelectionTool {
                     nonDeletedElements,
                     prevState,
                     true,
+                    nonDeletedElementsMap,
                   )
-                : getSelectionStateForElements([], nonDeletedElements, {
-                    ...prevState,
-                    selectedGroupIds: {},
-                    editingGroupId: activeEditingGroupId,
-                  });
+                : getSelectionStateForElements(
+                    [],
+                    nonDeletedElements,
+                    {
+                      ...prevState,
+                      selectedGroupIds: {},
+                      editingGroupId: activeEditingGroupId,
+                    },
+                    false,
+                    nonDeletedElementsMap,
+                  );
             }
           } else {
             const baseState = isShiftSelection
@@ -1726,15 +1735,19 @@ export class AppSelectionTool {
                 remainingElements.push(el);
               }
             }
+            const nonDeletedElementsMap =
+              this.app.scene.getNonDeletedElementsMap();
             const selectionState = getSelectionStateForElements(
               remainingElements,
               nonDeletedElements,
               prevState,
+              false,
+              nonDeletedElementsMap,
             );
             const selectedIds = Object.keys(selectionState.selectedElementIds);
             const singleSelectedElement =
               selectedIds.length === 1
-                ? this.app.scene.getNonDeletedElementsMap().get(selectedIds[0])
+                ? nonDeletedElementsMap.get(selectedIds[0])
                 : null;
 
             return {

@@ -106,6 +106,7 @@ export class Scene {
   >[] = [];
   private frames: readonly ExcalidrawFrameLikeElement[] = [];
   private elementsMap = toBrandedType<SceneElementsMap>(new Map());
+  private elementIndexById: Map<string, number> | null = null;
   private selectedElementsCache: {
     selectedElementIds: AppState["selectedElementIds"] | null;
     elements: readonly NonDeletedExcalidrawElement[] | null;
@@ -364,6 +365,7 @@ export class Scene {
 
     this.nonDeletedElements = nextNonDeletedElements;
     this.nonDeletedElementsMap = nextNonDeletedElementsMap;
+    this.elementIndexById = null;
     this.frames = nextFrameLikes;
     this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
@@ -412,6 +414,7 @@ export class Scene {
     this.nonDeletedIframeLikes = [];
     this.frames = [];
     this.elementsMap.clear();
+    this.elementIndexById = null;
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
     this.selectedElementsCache.cache[0] = null;
@@ -461,7 +464,19 @@ export class Scene {
   };
 
   getElementIndex(elementId: string) {
-    return this.elements.findIndex((element) => element.id === elementId);
+    if (this.elementIndexById === null) {
+      const indexById = new Map<string, number>();
+      const elements = this.elements;
+      for (let i = 0; i < elements.length; i++) {
+        const id = elements[i].id;
+        // Preserve Array.prototype.findIndex first-seen semantics
+        if (!indexById.has(id)) {
+          indexById.set(id, i);
+        }
+      }
+      this.elementIndexById = indexById;
+    }
+    return this.elementIndexById.get(elementId) ?? -1;
   }
 
   getContainerElement = (

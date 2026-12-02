@@ -44,6 +44,8 @@ import {
   isArrowElement,
   isBindableElement,
   isFrameLikeElement,
+  isFreeDrawElement,
+  isLinearElement,
   isNonDeletedElement,
   isOpaqueForBinding,
   isStickyNoteElement,
@@ -261,35 +263,41 @@ export class AppText {
       );
       const maxWidth = this.getMaxTextWidth(textViewportOffsets);
 
-      this.app.scene.replaceAllElements([
-        // Not sure why we include deleted elements as well hence using deleted elements map
-        ...this.app.scene.getElementsIncludingDeleted().map((_element) => {
-          if (
-            stickyLayout &&
-            _element.id === stickyContainer?.id &&
-            isStickyNoteElement(_element)
-          ) {
-            return newElementWith(_element, stickyLayout.container);
+      const currentElements = this.app.scene.getElementsIncludingDeleted();
+      const nextElements = currentElements.slice();
+      const textIdx = this.app.scene.getElementIndex(latestTextElement.id);
+      if (textIdx !== -1) {
+        const _element = nextElements[textIdx];
+        if (isTextElement(_element)) {
+          nextElements[textIdx] = newElementWith(_element, {
+            originalText: nextOriginalText,
+            isDeleted: isDeleted ?? _element.isDeleted,
+            ...(stickyLayout?.text ??
+              // returns (wrapped) text and new dimensions
+              refreshTextDimensions(
+                _element,
+                getContainerElement(_element, elementsMap),
+                elementsMap,
+                nextOriginalText,
+                maxWidth,
+                this.app.renderEnvironment,
+              )),
+          });
+        }
+      }
+      if (stickyLayout && stickyContainer) {
+        const stickyIdx = this.app.scene.getElementIndex(stickyContainer.id);
+        if (stickyIdx !== -1) {
+          const _element = nextElements[stickyIdx];
+          if (isStickyNoteElement(_element)) {
+            nextElements[stickyIdx] = newElementWith(
+              _element,
+              stickyLayout.container,
+            );
           }
-          if (_element.id === latestTextElement.id && isTextElement(_element)) {
-            return newElementWith(_element, {
-              originalText: nextOriginalText,
-              isDeleted: isDeleted ?? _element.isDeleted,
-              ...(stickyLayout?.text ??
-                // returns (wrapped) text and new dimensions
-                refreshTextDimensions(
-                  _element,
-                  getContainerElement(_element, elementsMap),
-                  elementsMap,
-                  nextOriginalText,
-                  maxWidth,
-                  this.app.renderEnvironment,
-                )),
-            });
-          }
-          return _element;
-        }),
-      ]);
+        }
+      }
+      this.app.scene.replaceAllElements(nextElements);
 
       const updatedTextElement = this.app.scene.getNonDeletedElement(
         latestTextElement.id,
@@ -868,26 +876,95 @@ export class AppText {
       const element = elements[index];
       // to allow binding to containers within frames,
       // ignore frames in hit testing
-      if (
-        isFrameLikeElement(element) ||
-        this.app.isClippedByFrameAt(x, y, element)
-      ) {
+      if (isFrameLikeElement(element)) {
         continue;
       }
-      const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+
       const isArrow = isArrowElement(element);
-      if (
-        isArrow
-          ? // an arrow has no inside to hit
-            !hitElementItself({
-              point: pointFrom(x, y),
-              element,
-              elementsMap,
-              threshold: this.app.getElementHitThreshold(element),
-            })
-          : !(x1 < x && x < x2 && y1 < y && y < y2)
+      let x1 = 0;
+      let y1 = 0;
+      let x2 = 0;
+      let y2 = 0;
+      if (isArrow) {
+        // For unrotated 2-point straight arrows (no curve bulge), quickly
+        // reject points far outside the padded endpoint AABB before calling
+        // `isClippedByFrameAt` or `hitElementItself`. Note `x1..y2` are unused
+        // for arrows (`area` is 0).
+        const threshold = this.app.getElementHitThreshold(element);
+        if (
+          element.angle === 0 &&
+          element.points.length === 2 &&
+          Number.isFinite(threshold) &&
+          threshold >= 0
+        ) {
+          const p0 = element.points[0];
+          const p1 = element.points[1];
+          const ax0 = element.x + p0[0];
+          const ay0 = element.y + p0[1];
+          const ax1 = element.x + p1[0];
+          const ay1 = element.y + p1[1];
+          if (
+            Number.isFinite(ax0) &&
+            Number.isFinite(ay0) &&
+            Number.isFinite(ax1) &&
+            Number.isFinite(ay1)
+          ) {
+            const minX = ax0 < ax1 ? ax0 : ax1;
+            const maxX = ax0 > ax1 ? ax0 : ax1;
+            const minY = ay0 < ay1 ? ay0 : ay1;
+            const maxY = ay0 > ay1 ? ay0 : ay1;
+            const pad =
+              threshold +
+              (Number.isFinite(element.strokeWidth) && element.strokeWidth > 0
+                ? element.strokeWidth * 4
+                : 0) +
+              60;
+            if (
+              x < minX - pad ||
+              x > maxX + pad ||
+              y < minY - pad ||
+              y > maxY + pad
+            ) {
+              continue;
+            }
+          }
+        }
+        if (
+          this.app.isClippedByFrameAt(x, y, element) ||
+          !hitElementItself({
+            point: pointFrom(x, y),
+            element,
+            elementsMap,
+            threshold,
+          })
+        ) {
+          continue;
+        }
+      } else if (
+        !isLinearElement(element) &&
+        !isFreeDrawElement(element) &&
+        !(isTextElement(element) && element.containerId !== null)
       ) {
-        continue;
+        // Matches `getElementAbsoluteCoords` identically for non-linear,
+        // non-freedraw, non-bound-text elements without tuple allocations.
+        x1 = element.x;
+        y1 = element.y;
+        x2 = x1 + element.width;
+        y2 = y1 + element.height;
+        if (!(x1 < x && x < x2 && y1 < y && y < y2)) {
+          continue;
+        }
+        if (this.app.isClippedByFrameAt(x, y, element)) {
+          continue;
+        }
+      } else {
+        if (this.app.isClippedByFrameAt(x, y, element)) {
+          continue;
+        }
+        [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+        if (!(x1 < x && x < x2 && y1 < y && y < y2)) {
+          continue;
+        }
       }
       if (
         isTextBindableContainer(element, false) &&
@@ -903,22 +980,27 @@ export class AppText {
       }
     }
 
-    const innermostCentered = hits
-      .filter(({ container }) =>
+    if (hits.length === 0) {
+      return null;
+    }
+
+    let innermostCentered: typeof hits[number] | null = null;
+    for (let i = 0; i < hits.length; i++) {
+      const hit = hits[i];
+      if (
         this.getTextWysiwygSnappedToCenterPosition(
           x,
           y,
           this.app.state,
-          container,
-        ),
-      )
-      .reduce<typeof hits[number] | null>(
-        (innermost, hit) =>
-          !innermost || hit.area < innermost.area ? hit : innermost,
-        null,
-      );
+          hit.container,
+        ) &&
+        (!innermostCentered || hit.area < innermostCentered.area)
+      ) {
+        innermostCentered = hit;
+      }
+    }
 
-    return (innermostCentered ?? hits[0])?.container ?? null;
+    return (innermostCentered ?? hits[0]).container;
   }
 
   /**

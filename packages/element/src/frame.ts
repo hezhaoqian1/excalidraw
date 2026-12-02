@@ -14,11 +14,8 @@ import type {
 
 import type { ReadonlySetLike } from "@excalidraw/common/utility-types";
 
-import {
-  getSelectedElements,
-  shouldIgnoreElementFromSelection,
-} from "./selection";
-import { getElementsInGroup, selectGroupsFromGivenElements } from "./groups";
+import { shouldIgnoreElementFromSelection } from "./selection";
+import { selectGroupsFromGivenElements } from "./groups";
 
 import {
   getElementLineSegmentsReadonly,
@@ -47,7 +44,7 @@ import {
   isTextElement,
 } from "./typeChecks";
 
-import { getNonDeletedElements } from ".";
+import { getNonDeletedElements, isNonDeletedElement } from ".";
 
 import type { ExcalidrawElementsIncludingDeleted } from "./Scene";
 
@@ -67,6 +64,17 @@ export const bindElementsToFramesAfterDuplication = (
   origElements: readonly ExcalidrawElement[],
   origIdToDuplicateId: Map<ExcalidrawElement["id"], ExcalidrawElement["id"]>,
 ) => {
+  let hasFramedOrig = false;
+  for (let i = 0; i < origElements.length; i++) {
+    if (origElements[i].frameId) {
+      hasFramedOrig = true;
+      break;
+    }
+  }
+  if (!hasFramedOrig) {
+    return;
+  }
+
   const nextElementMap = arrayToMap(nextElements) as Map<
     ExcalidrawElement["id"],
     ExcalidrawElement
@@ -471,27 +479,46 @@ export const getElementsInResizingFrame = (
   const prevElementsInFrame = getFrameChildren(allElements, frame.id);
   const nextElementsInFrame = new Set<ExcalidrawElement>(prevElementsInFrame);
 
-  const elementsCompletelyInFrame = new Set([
-    ...getElementsCompletelyInFrame(allElements, frame, elementsMap),
-    ...prevElementsInFrame.filter((element) =>
-      isElementContainingFrame(element, frame, elementsMap),
-    ),
-  ]);
-
-  const elementsNotCompletelyInFrame = prevElementsInFrame.filter(
-    (element) => !elementsCompletelyInFrame.has(element),
+  const elementsCompletelyInFrame = new Set<ExcalidrawElement>(
+    getElementsCompletelyInFrame(allElements, frame, elementsMap),
   );
+  for (let i = 0; i < prevElementsInFrame.length; i++) {
+    const element = prevElementsInFrame[i];
+    if (isElementContainingFrame(element, frame, elementsMap)) {
+      elementsCompletelyInFrame.add(element);
+    }
+  }
+
+  const elementsNotCompletelyInFrame: ExcalidrawElement[] = [];
+  for (let i = 0; i < prevElementsInFrame.length; i++) {
+    const element = prevElementsInFrame[i];
+    if (!elementsCompletelyInFrame.has(element)) {
+      elementsNotCompletelyInFrame.push(element);
+    }
+  }
 
   // for elements that are completely in the frame
   // if they are part of some groups, then those groups are still
   // considered to belong to the frame
-  const groupsToKeep = new Set<string>(
-    Array.from(elementsCompletelyInFrame).flatMap(
-      (element) => element.groupIds,
-    ),
-  );
+  const groupsToKeep = new Set<string>();
+  const nonDeletedNewGroupElementsCompletelyInFrame: NonDeletedExcalidrawElement[] =
+    [];
+  for (const element of elementsCompletelyInFrame) {
+    const elGroupIds = element.groupIds;
+    if (elGroupIds.length === 0) {
+      nextElementsInFrame.add(element);
+    } else {
+      for (let g = 0; g < elGroupIds.length; g++) {
+        groupsToKeep.add(elGroupIds[g]);
+      }
+      if (isNonDeletedElement(element)) {
+        nonDeletedNewGroupElementsCompletelyInFrame.push(element);
+      }
+    }
+  }
 
-  for (const element of elementsNotCompletelyInFrame) {
+  for (let i = 0; i < elementsNotCompletelyInFrame.length; i++) {
+    const element = elementsNotCompletelyInFrame[i];
     if (!isElementIntersectingFrame(element, frame, elementsMap)) {
       if (element.groupIds.length === 0) {
         nextElementsInFrame.delete(element);
@@ -499,19 +526,21 @@ export const getElementsInResizingFrame = (
     } else if (element.groupIds.length > 0) {
       // group element intersects with the frame, we should keep the groups
       // that this element is part of
-      for (const id of element.groupIds) {
-        groupsToKeep.add(id);
+      for (let g = 0; g < element.groupIds.length; g++) {
+        groupsToKeep.add(element.groupIds[g]);
       }
     }
   }
 
-  for (const element of elementsNotCompletelyInFrame) {
+  for (let i = 0; i < elementsNotCompletelyInFrame.length; i++) {
+    const element = elementsNotCompletelyInFrame[i];
     if (element.groupIds.length > 0) {
       let shouldRemoveElement = true;
 
-      for (const id of element.groupIds) {
-        if (groupsToKeep.has(id)) {
+      for (let g = 0; g < element.groupIds.length; g++) {
+        if (groupsToKeep.has(element.groupIds[g])) {
           shouldRemoveElement = false;
+          break;
         }
       }
 
@@ -521,73 +550,64 @@ export const getElementsInResizingFrame = (
     }
   }
 
-  const individualElementsCompletelyInFrame = Array.from(
-    elementsCompletelyInFrame,
-  ).filter((element) => element.groupIds.length === 0);
+  if (nonDeletedNewGroupElementsCompletelyInFrame.length > 0) {
+    const groupIds = selectGroupsFromGivenElements(
+      nonDeletedNewGroupElementsCompletelyInFrame,
+      appState,
+    );
 
-  for (const element of individualElementsCompletelyInFrame) {
-    nextElementsInFrame.add(element);
-  }
-
-  const newGroupElementsCompletelyInFrame = Array.from(
-    elementsCompletelyInFrame,
-  ).filter((element) => element.groupIds.length > 0);
-  const nonDeletedNewGroupElementsCompletelyInFrame = getNonDeletedElements(
-    newGroupElementsCompletelyInFrame,
-  );
-
-  const groupIds = selectGroupsFromGivenElements(
-    nonDeletedNewGroupElementsCompletelyInFrame,
-    appState,
-  );
-
-  // new group elements
-  const selectedGroupIdList: string[] = [];
-  let selectedGroupIdSet: Set<string> | null = null;
-  for (const [id, isSelected] of Object.entries(groupIds)) {
-    if (isSelected) {
-      selectedGroupIdList.push(id);
-      if (selectedGroupIdSet === null) {
-        selectedGroupIdSet = new Set();
+    // new group elements
+    const selectedGroupIdList: string[] = [];
+    let selectedGroupIdSet: Set<string> | null = null;
+    for (const id in groupIds) {
+      if (Object.prototype.hasOwnProperty.call(groupIds, id) && groupIds[id]) {
+        selectedGroupIdList.push(id);
+        if (selectedGroupIdSet === null) {
+          selectedGroupIdSet = new Set();
+        }
+        selectedGroupIdSet.add(id);
       }
-      selectedGroupIdSet.add(id);
     }
-  }
 
-  if (selectedGroupIdSet !== null) {
-    const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
-    for (let i = 0; i < allElements.length; i++) {
-      const element = allElements[i];
-      const elGroupIds = element.groupIds;
-      for (let g = 0; g < elGroupIds.length; g++) {
-        const gid = elGroupIds[g];
-        if (selectedGroupIdSet.has(gid)) {
-          let bucket = elementsByGroupId.get(gid);
-          if (!bucket) {
-            bucket = [];
-            elementsByGroupId.set(gid, bucket);
+    if (selectedGroupIdSet !== null) {
+      const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
+      for (let i = 0; i < allElements.length; i++) {
+        const element = allElements[i];
+        const elGroupIds = element.groupIds;
+        for (let g = 0; g < elGroupIds.length; g++) {
+          const gid = elGroupIds[g];
+          if (selectedGroupIdSet.has(gid)) {
+            let bucket = elementsByGroupId.get(gid);
+            if (!bucket) {
+              bucket = [];
+              elementsByGroupId.set(gid, bucket);
+            }
+            if (bucket[bucket.length - 1] !== element) {
+              bucket.push(element);
+            }
           }
-          if (bucket[bucket.length - 1] !== element) {
-            bucket.push(element);
+        }
+      }
+
+      for (let i = 0; i < selectedGroupIdList.length; i++) {
+        const elementsInGroup =
+          elementsByGroupId.get(selectedGroupIdList[i]) ?? [];
+        if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
+          for (let j = 0; j < elementsInGroup.length; j++) {
+            nextElementsInFrame.add(elementsInGroup[j]);
           }
         }
       }
     }
-
-    for (let i = 0; i < selectedGroupIdList.length; i++) {
-      const elementsInGroup =
-        elementsByGroupId.get(selectedGroupIdList[i]) ?? [];
-      if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
-        for (let j = 0; j < elementsInGroup.length; j++) {
-          nextElementsInFrame.add(elementsInGroup[j]);
-        }
-      }
-    }
   }
 
-  return [...nextElementsInFrame].filter((element) => {
-    return !(isTextElement(element) && element.containerId);
-  });
+  const result: ExcalidrawElement[] = [];
+  for (const element of nextElementsInFrame) {
+    if (!(isTextElement(element) && element.containerId)) {
+      result.push(element);
+    }
+  }
+  return result;
 };
 
 export const getElementsInNewFrame = (
@@ -1208,6 +1228,19 @@ export const omitGroupsContainingFrameLikes = (
    */
   selectedElements?: readonly ExcalidrawElement[],
 ) => {
+  if (selectedElements) {
+    let hasGroupedSelection = false;
+    for (let i = 0; i < selectedElements.length; i++) {
+      if (selectedElements[i].groupIds.length > 0) {
+        hasGroupedSelection = true;
+        break;
+      }
+    }
+    if (!hasGroupedSelection) {
+      return selectedElements.slice();
+    }
+  }
+
   const elements = selectedElements || allElements;
   const rejectedGroupIds = new Set<string>();
 
@@ -1316,42 +1349,55 @@ export const isElementInFrame = (
     }
   }
 
-  const allElementsInGroup = new Set(
-    _element.groupIds
-      .filter((gid) => {
-        if (opts?.checkedGroups) {
-          return !opts.checkedGroups.has(gid);
-        }
-        return true;
-      })
-      .flatMap((gid) => getElementsInGroup(allElementsMap, gid)),
-  );
-
-  if (appState.editingGroupId && appState.selectedElementsAreBeingDragged) {
-    const selectedElements = new Set(
-      getSelectedElements(allElementsMap, appState),
-    );
-
-    const editingGroupOverlapsFrame = appState.frameToHighlight !== null;
-
-    if (editingGroupOverlapsFrame) {
-      return true;
-    }
-
-    selectedElements.forEach((selectedElement) => {
-      allElementsInGroup.delete(selectedElement);
-    });
+  const isEditingGroupDrag =
+    Boolean(appState.editingGroupId) &&
+    appState.selectedElementsAreBeingDragged;
+  if (isEditingGroupDrag && appState.frameToHighlight !== null) {
+    return true;
   }
 
-  for (const elementInGroup of allElementsInGroup) {
-    if (isFrameLikeElement(elementInGroup)) {
+  // Collect all elements across `_element.groupIds` in a single O(N) pass
+  // (instead of G separate O(N) `getElementsInGroup` scans + a separate
+  // `getSelectedElements` scan). None of `_element.groupIds` were in
+  // `opts.checkedGroups` (otherwise the loop above returned early).
+  const targetGroupIds = new Set<string>(_element.groupIds);
+  const allElementsInGroup: ExcalidrawElement[] = [];
+  const selectedIds = appState.selectedElementIds;
+
+  for (const candidate of allElementsMap.values()) {
+    const candidateGroups = candidate.groupIds;
+    if (candidateGroups.length === 0) {
+      continue;
+    }
+    let inTargetGroup = false;
+    for (let g = 0; g < candidateGroups.length; g++) {
+      if (targetGroupIds.has(candidateGroups[g])) {
+        inTargetGroup = true;
+        break;
+      }
+    }
+    if (!inTargetGroup) {
+      continue;
+    }
+    if (
+      isEditingGroupDrag &&
+      !candidate.isDeleted &&
+      Object.prototype.hasOwnProperty.call(selectedIds, candidate.id) &&
+      selectedIds[candidate.id]
+    ) {
+      continue;
+    }
+    if (isFrameLikeElement(candidate)) {
       setGroupsInFrame(false);
       return false;
     }
+    allElementsInGroup.push(candidate);
   }
 
-  for (const elementInGroup of allElementsInGroup) {
-    if (elementOverlapsWithFrame(elementInGroup, frame, allElementsMap)) {
+  for (let i = 0; i < allElementsInGroup.length; i++) {
+    if (
+      elementOverlapsWithFrame(allElementsInGroup[i], frame, allElementsMap)
+    ) {
       setGroupsInFrame(true);
       return true;
     }
