@@ -716,6 +716,10 @@ class App extends React.Component<AppProps, AppState> {
 
   public files: BinaryFiles = {};
   public imageCache: AppClassProperties["imageCache"] = new Map();
+  private erroredImageFiles = new Map<
+    FileId,
+    Pick<BinaryFileData, "dataURL" | "mimeType">
+  >();
   private iFrameRefs = new Map<ExcalidrawElement["id"], HTMLIFrameElement>();
   /**
    * Indicates whether the embeddable's url has been validated for rendering.
@@ -4097,6 +4101,7 @@ class App extends React.Component<AppProps, AppState> {
     (opts?: { resetLoadingState: boolean }) => {
       this.cancelStatsInputScrub(false);
       this.clearDirectSnapLines();
+      this.erroredImageFiles.clear();
       this.elementRenderOverrides = new Map();
       this.elementRenderOffsets = new Map();
       this.scene.replaceAllElements([]);
@@ -4338,10 +4343,17 @@ class App extends React.Component<AppProps, AppState> {
   };
 
   private clearImageShapeCache(filesMap?: BinaryFiles) {
+    if (!filesMap) {
+      this.erroredImageFiles.clear();
+    }
     const files = filesMap ?? this.files;
     this.scene.getNonDeletedElements().forEach((element) => {
-      if (isInitializedImageElement(element) && files[element.fileId]) {
+      if (
+        isInitializedImageElement(element) &&
+        Object.prototype.hasOwnProperty.call(files, element.fileId)
+      ) {
         this.imageCache.delete(element.fileId);
+        this.erroredImageFiles.delete(element.fileId);
         ShapeCache.delete(element);
       }
     });
@@ -4477,6 +4489,8 @@ class App extends React.Component<AppProps, AppState> {
     this.renderer = new Renderer(this.scene);
     this.files = {};
     this.imageCache.clear();
+    this.erroredImageFiles.clear();
+    this.scheduleImageRefresh.cancel();
     this.resizeObserver?.disconnect();
     this.unmounted = true;
     this.text.destroy();
@@ -5765,16 +5779,32 @@ class App extends React.Component<AppProps, AppState> {
     files: BinaryFiles | BinaryFileData[],
     replace = false,
   ) => {
+    if (replace) {
+      this.erroredImageFiles.clear();
+    }
     const nextFiles = replace ? {} : { ...this.files };
     const addedFiles: BinaryFiles = {};
 
     const _files = Array.isArray(files) ? files : Object.values(files);
 
     for (const fileData of _files) {
-      if (nextFiles[fileData.id]) {
-        continue;
+      const existingFile = Object.prototype.hasOwnProperty.call(
+        nextFiles,
+        fileData.id,
+      )
+        ? nextFiles[fileData.id]
+        : undefined;
+      if (existingFile) {
+        if (
+          !this.erroredImageFiles.has(fileData.id) ||
+          (existingFile.dataURL === fileData.dataURL &&
+            existingFile.mimeType === fileData.mimeType)
+        ) {
+          continue;
+        }
       }
 
+      this.erroredImageFiles.delete(fileData.id);
       addedFiles[fileData.id] = fileData;
       nextFiles[fileData.id] = fileData;
 
@@ -12485,12 +12515,29 @@ class App extends React.Component<AppProps, AppState> {
     };
   };
 
+  private isErroredImageFile = (fileData: BinaryFileData) => {
+    const errored = this.erroredImageFiles.get(fileData.id);
+    return (
+      errored !== undefined &&
+      errored.dataURL === fileData.dataURL &&
+      errored.mimeType === fileData.mimeType
+    );
+  };
+
   /** updates image cache, refreshing updated elements and/or setting status
       to error for images that fail during <img> element creation */
   private updateImageCache = async (
     elements: readonly InitializedExcalidrawImageElement[],
     files = this.files,
   ) => {
+    if (this.unmounted) {
+      return {
+        updatedFiles: new Map<FileId, true>(),
+        erroredFiles: new Map<FileId, true>(),
+      };
+    }
+
+    const usedAppFiles = files === this.files;
     const { updatedFiles, erroredFiles } = await _updateImageCache({
       imageCache: this.imageCache,
       fileIds: elements.map((element) => element.fileId),
@@ -12498,21 +12545,74 @@ class App extends React.Component<AppProps, AppState> {
       createImage: () => this.renderEnvironment.createImage(),
     });
 
-    if (erroredFiles.size) {
-      this.store.scheduleAction(CaptureUpdateAction.NEVER);
-      this.scene.replaceAllElements(
-        this.scene.getElementsIncludingDeleted().map((element) => {
+    if (this.unmounted) {
+      return { updatedFiles, erroredFiles };
+    }
+
+    for (const fileId of updatedFiles.keys()) {
+      this.erroredImageFiles.delete(fileId);
+    }
+
+    const activeErroredFiles = new Map<FileId, true>();
+    for (const fileId of erroredFiles.keys()) {
+      if (Object.prototype.hasOwnProperty.call(files, fileId)) {
+        const fileData = files[fileId];
+        if (usedAppFiles) {
+          const currentFile = Object.prototype.hasOwnProperty.call(
+            this.files,
+            fileId,
+          )
+            ? this.files[fileId]
+            : undefined;
           if (
-            isInitializedImageElement(element) &&
-            erroredFiles.has(element.fileId)
+            !currentFile ||
+            currentFile.dataURL !== fileData.dataURL ||
+            currentFile.mimeType !== fileData.mimeType
           ) {
-            return newElementWith(element, {
-              status: "error",
-            });
+            continue;
+          }
+        }
+        this.erroredImageFiles.set(fileId, {
+          dataURL: fileData.dataURL,
+          mimeType: fileData.mimeType,
+        });
+        activeErroredFiles.set(fileId, true);
+      }
+    }
+
+    if (activeErroredFiles.size || updatedFiles.size) {
+      let didChangeStatus = false;
+      const nextElements = this.scene
+        .getElementsIncludingDeleted()
+        .map((element) => {
+          if (isInitializedImageElement(element)) {
+            if (
+              activeErroredFiles.has(element.fileId) &&
+              element.status !== "error"
+            ) {
+              didChangeStatus = true;
+              return newElementWith(element, {
+                status: "error",
+              });
+            }
+            if (
+              !element.isDeleted &&
+              updatedFiles.has(element.fileId) &&
+              element.status === "error"
+            ) {
+              didChangeStatus = true;
+              return newElementWith(element, {
+                status: "saved",
+              });
+            }
           }
           return element;
-        }),
-      );
+        });
+
+      if (didChangeStatus) {
+        this.store.scheduleAction(CaptureUpdateAction.NEVER);
+        this.scene.replaceAllElements(nextElements);
+      }
     }
 
     return { updatedFiles, erroredFiles };
@@ -12525,9 +12625,19 @@ class App extends React.Component<AppProps, AppState> {
     ),
     files: BinaryFiles = this.files,
   ) => {
-    const uncachedImageElements = imageElements.filter(
-      (element) => !element.isDeleted && !this.imageCache.has(element.fileId),
-    );
+    if (this.unmounted) {
+      return;
+    }
+
+    const uncachedImageElements = imageElements.filter((element) => {
+      if (element.isDeleted || this.imageCache.has(element.fileId)) {
+        return false;
+      }
+      if (!Object.prototype.hasOwnProperty.call(files, element.fileId)) {
+        return false;
+      }
+      return !this.isErroredImageFile(files[element.fileId]);
+    });
 
     if (uncachedImageElements.length) {
       const { updatedFiles } = await this.updateImageCache(
@@ -12535,15 +12645,16 @@ class App extends React.Component<AppProps, AppState> {
         files,
       );
 
+      if (this.unmounted) {
+        return;
+      }
+
       if (updatedFiles.size) {
         for (const element of uncachedImageElements) {
           if (updatedFiles.has(element.fileId)) {
             ShapeCache.delete(element);
           }
         }
-      }
-
-      if (updatedFiles.size) {
         this.scene.triggerUpdate();
       }
     }
