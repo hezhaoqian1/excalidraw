@@ -52,8 +52,13 @@ export const localStorageQuotaExceededAtom = atom(false);
 
 class LocalFileManager extends FileManager {
   clearObsoleteFiles = async (opts: { currentFileIds: FileId[] }) => {
-    await entries(filesStore).then((entries) => {
-      for (const [id, imageData] of entries as [FileId, BinaryFileData][]) {
+    try {
+      const storedEntries = await entries(filesStore);
+      const deletions: Promise<void>[] = [];
+      for (const [id, imageData] of storedEntries as [
+        FileId,
+        BinaryFileData,
+      ][]) {
         // if image is unused (not on canvas) & is older than 1 day, delete it
         // from storage. We check `lastRetrieved` we care about the last time
         // the image was used (loaded on canvas), not when it was initially
@@ -63,10 +68,17 @@ class LocalFileManager extends FileManager {
             Date.now() - imageData.lastRetrieved > 24 * 3600 * 1000) &&
           !opts.currentFileIds.includes(id as FileId)
         ) {
-          del(id, filesStore);
+          deletions.push(
+            del(id, filesStore).catch((error) => {
+              console.warn(error);
+            }),
+          );
         }
       }
-    });
+      await Promise.all(deletions);
+    } catch (error) {
+      console.warn(error);
+    }
   };
 }
 
@@ -145,13 +157,18 @@ export class LocalData {
       files: BinaryFiles,
       onFilesSaved: () => void,
     ) => {
+      if (this.locker.isLocked()) {
+        return;
+      }
       saveDataStateToLocalStorage(elements, appState);
 
       await this.fileStorage.saveFiles({
         elements,
         files,
       });
-      onFilesSaved();
+      if (!this.locker.isLocked()) {
+        onFilesSaved();
+      }
     },
     SAVE_TO_LOCAL_STORAGE_TIMEOUT,
   );
@@ -178,6 +195,9 @@ export class LocalData {
   };
 
   static flushSave = () => {
+    if (this.locker.isLocked()) {
+      return;
+    }
     if (this.deferredSaveArgs) {
       const args = this.deferredSaveArgs;
       this.deferredSaveArgs = null;
@@ -190,6 +210,7 @@ export class LocalData {
 
   static pauseSave = (lockType: SavingLockTypes) => {
     this.deferredSaveArgs = null;
+    this._save.cancel();
     this.locker.lock(lockType);
   };
 
@@ -227,11 +248,13 @@ export class LocalData {
             }
           });
 
-          try {
-            // save loaded files back to storage with updated `lastRetrieved`
-            setMany(filesToSave, filesStore);
-          } catch (error) {
-            console.warn(error);
+          if (filesToSave.length) {
+            try {
+              // save loaded files back to storage with updated `lastRetrieved`
+              await setMany(filesToSave, filesStore);
+            } catch (error) {
+              console.warn(error);
+            }
           }
 
           return { loadedFiles, erroredFiles };
