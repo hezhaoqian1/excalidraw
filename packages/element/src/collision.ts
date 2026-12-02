@@ -1,5 +1,6 @@
 import { invariant, isTransparent, type Bounds } from "@excalidraw/common";
 import {
+  curve,
   curveIntersectLineSegment,
   lineSegment,
   lineSegmentIntersectionPoints,
@@ -1076,34 +1077,48 @@ const intersectLocalDeconstructedShape = (
   center: GlobalPoint,
   angle: Radians,
   onlyFirst: boolean,
+  worldSides?: readonly LineSegment<GlobalPoint>[],
 ): GlobalPoint[] => {
-  const s0x = rotatedIntersector[0][0] - offsetX;
-  const s0y = rotatedIntersector[0][1] - offsetY;
-  const s1x = rotatedIntersector[1][0] - offsetX;
-  const s1y = rotatedIntersector[1][1] - offsetY;
-  const localSegment = lineSegment<GlobalPoint>(
-    pointFrom<GlobalPoint>(s0x, s0y),
-    pointFrom<GlobalPoint>(s1x, s1y),
-  );
-
   const intersections: GlobalPoint[] = [];
 
-  for (let i = 0; i < localLines.length; i++) {
-    const hit = lineSegmentIntersectionPoints(localLines[i], localSegment);
-    if (hit) {
-      const worldHit = pointFrom<GlobalPoint>(
-        hit[0] + offsetX,
-        hit[1] + offsetY,
+  if (worldSides) {
+    for (let i = 0; i < worldSides.length; i++) {
+      const hit = lineSegmentIntersectionPoints(
+        worldSides[i],
+        rotatedIntersector,
       );
-      intersections.push(
-        angle === 0 ? worldHit : pointRotateRads(worldHit, center, angle),
+      if (hit) {
+        intersections.push(
+          angle === 0 ? hit : pointRotateRads(hit, center, angle),
+        );
+        if (onlyFirst) {
+          return intersections;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < localLines.length; i++) {
+      const l = localLines[i];
+      const worldLine = lineSegment<GlobalPoint>(
+        pointFrom<GlobalPoint>(l[0][0] + offsetX, l[0][1] + offsetY),
+        pointFrom<GlobalPoint>(l[1][0] + offsetX, l[1][1] + offsetY),
       );
-      if (onlyFirst) {
-        return intersections;
+      const hit = lineSegmentIntersectionPoints(worldLine, rotatedIntersector);
+      if (hit) {
+        intersections.push(
+          angle === 0 ? hit : pointRotateRads(hit, center, angle),
+        );
+        if (onlyFirst) {
+          return intersections;
+        }
       }
     }
   }
 
+  const s0x = rotatedIntersector[0][0] - offsetX;
+  const s0y = rotatedIntersector[0][1] - offsetY;
+  const s1x = rotatedIntersector[1][0] - offsetX;
+  const s1y = rotatedIntersector[1][1] - offsetY;
   const b2MinX = Math.min(s0x, s1x) - CURVE_BOUNDS_EPSILON;
   const b2MinY = Math.min(s0y, s1y) - CURVE_BOUNDS_EPSILON;
   const b2MaxX = Math.max(s0x, s1x) + CURVE_BOUNDS_EPSILON;
@@ -1117,15 +1132,18 @@ const intersectLocalDeconstructedShape = (
       continue;
     }
 
-    const hits = curveIntersectLineSegment(localCurves[i], localSegment);
+    const c = localCurves[i];
+    const worldCurve = curve<GlobalPoint>(
+      pointFrom<GlobalPoint>(c[0][0] + offsetX, c[0][1] + offsetY),
+      pointFrom<GlobalPoint>(c[1][0] + offsetX, c[1][1] + offsetY),
+      pointFrom<GlobalPoint>(c[2][0] + offsetX, c[2][1] + offsetY),
+      pointFrom<GlobalPoint>(c[3][0] + offsetX, c[3][1] + offsetY),
+    );
+    const hits = curveIntersectLineSegment(worldCurve, rotatedIntersector);
     if (hits.length > 0) {
       for (let j = 0; j < hits.length; j++) {
-        const worldHit = pointFrom<GlobalPoint>(
-          hits[j][0] + offsetX,
-          hits[j][1] + offsetY,
-        );
         intersections.push(
-          angle === 0 ? worldHit : pointRotateRads(worldHit, center, angle),
+          angle === 0 ? hits[j] : pointRotateRads(hits[j], center, angle),
         );
       }
       if (onlyFirst) {
@@ -1169,6 +1187,51 @@ const intersectRectanguloidWithLineSegment = (
 
   const localEntry = getLocalDeconstructedRectanguloidElement(element, offset);
   if (localEntry) {
+    let worldSides: LineSegment<GlobalPoint>[] | undefined;
+    const radius = localEntry.radius;
+    if (
+      radius !== undefined &&
+      radius > 0 &&
+      element.width > 0 &&
+      element.height > 0
+    ) {
+      const x0 = element.x;
+      const y0 = element.y;
+      const x1 = x0 + element.width;
+      const y1 = y0 + element.height;
+      const eff = offset > 0 ? offset : 0;
+      if (
+        Number.isFinite(x1) &&
+        Number.isFinite(y1) &&
+        Number.isFinite(x0 - eff) &&
+        Number.isFinite(x1 + eff) &&
+        Number.isFinite(y0 - eff) &&
+        Number.isFinite(y1 + eff) &&
+        x0 + radius !== x0 &&
+        x1 - radius !== x1 &&
+        y0 + radius !== y0 &&
+        y1 - radius !== y1
+      ) {
+        worldSides = [
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(x0 + radius, y0 - eff),
+            pointFrom<GlobalPoint>(x1 - radius, y0 - eff),
+          ),
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(x1 + eff, y0 + radius),
+            pointFrom<GlobalPoint>(x1 + eff, y1 - radius),
+          ),
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(x1 - radius, y1 + eff),
+            pointFrom<GlobalPoint>(x0 + radius, y1 + eff),
+          ),
+          lineSegment<GlobalPoint>(
+            pointFrom<GlobalPoint>(x0 - eff, y1 - radius),
+            pointFrom<GlobalPoint>(x0 - eff, y0 + radius),
+          ),
+        ];
+      }
+    }
     return intersectLocalDeconstructedShape(
       localEntry.shape[0],
       localEntry.shape[1],
@@ -1179,6 +1242,7 @@ const intersectRectanguloidWithLineSegment = (
       center,
       angle,
       onlyFirst,
+      worldSides,
     );
   }
 

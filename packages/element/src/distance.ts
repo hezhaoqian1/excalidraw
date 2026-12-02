@@ -65,6 +65,34 @@ export const distanceToElement = (
   }
 };
 
+const distanceToSegmentScalars = (
+  x: number,
+  y: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number => {
+  const C = x2 - x1;
+  const D = y2 - y1;
+  const A = x - x1;
+  const B = y - y1;
+
+  const dot = A * C + B * D;
+  const lenSq = C * C + D * D;
+  let param = 0;
+  if (Number.isFinite(lenSq) && lenSq > 0) {
+    const candidate = dot / lenSq;
+    if (Number.isFinite(candidate)) {
+      param = candidate <= 0 ? 0 : candidate >= 1 ? 1 : candidate;
+    }
+  }
+
+  const px = x1 + param * C;
+  const py = y1 + param * D;
+  return Math.hypot(px - x, py - y);
+};
+
 const distanceToLocalShape = (
   localEntry: LocalDeconstructedElementShape,
   localP: GlobalPoint,
@@ -237,16 +265,120 @@ const distanceToRectanguloidElement = (
     rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
   }
 
-  // Reuse origin-local cached shape + precomputed curve AABBs when possible
+  // Reuse origin-local cached shape + precomputed curve AABBs when possible,
+  // while evaluating the 4 straight sides directly in world coordinates so
+  // exact boundary checks (`distance <= 0`) preserve bit-exact IEEE-754 parity.
   const localEntry = getLocalDeconstructedRectanguloidElement(element, 0);
-  if (localEntry) {
-    return distanceToLocalShape(
-      localEntry,
-      pointFrom<GlobalPoint>(
-        rotatedPoint[0] - element.x,
-        rotatedPoint[1] - element.y,
-      ),
-    );
+  if (localEntry && localEntry.radius !== undefined) {
+    const x0 = element.x;
+    const y0 = element.y;
+    const x1 = x0 + element.width;
+    const y1 = y0 + element.height;
+    const r = localEntry.radius;
+    const lx = x0 + r;
+    const rx = x1 - r;
+    const ty = y0 + r;
+    const by = y1 - r;
+    if (
+      Number.isFinite(x1) &&
+      Number.isFinite(y1) &&
+      Number.isFinite(lx) &&
+      Number.isFinite(rx) &&
+      Number.isFinite(ty) &&
+      Number.isFinite(by)
+    ) {
+      const px = rotatedPoint[0];
+      const py = rotatedPoint[1];
+      let minDist = Infinity;
+
+      const d0 = distanceToSegmentScalars(px, py, lx, y0, rx, y0);
+      if (Number.isNaN(d0)) {
+        return NaN;
+      }
+      if (d0 < minDist) {
+        minDist = d0;
+      }
+
+      const d1 = distanceToSegmentScalars(px, py, x1, ty, x1, by);
+      if (Number.isNaN(d1)) {
+        return NaN;
+      }
+      if (d1 < minDist) {
+        minDist = d1;
+      }
+
+      const d2 = distanceToSegmentScalars(px, py, rx, y1, lx, y1);
+      if (Number.isNaN(d2)) {
+        return NaN;
+      }
+      if (d2 < minDist) {
+        minDist = d2;
+      }
+
+      const d3 = distanceToSegmentScalars(px, py, x0, by, x0, ty);
+      if (Number.isNaN(d3)) {
+        return NaN;
+      }
+      if (d3 < minDist) {
+        minDist = d3;
+      }
+
+      const curves = localEntry.shape[1];
+      const curveBounds = localEntry.curveBounds;
+      const localPx = px - x0;
+      const localPy = py - y0;
+      const finiteLocalPoint =
+        Number.isFinite(localPx) && Number.isFinite(localPy);
+      let minDistSq = minDist * minDist;
+      let canPruneCurves = finiteLocalPoint && Number.isFinite(minDistSq);
+      let localP: GlobalPoint | null = null;
+
+      for (let i = 0; i < curves.length; i++) {
+        if (canPruneCurves) {
+          const cb = curveBounds[i];
+          if (
+            Number.isFinite(cb[0]) &&
+            Number.isFinite(cb[1]) &&
+            Number.isFinite(cb[2]) &&
+            Number.isFinite(cb[3])
+          ) {
+            const dx =
+              localPx < cb[0]
+                ? cb[0] - localPx
+                : localPx > cb[2]
+                ? localPx - cb[2]
+                : 0;
+            const dy =
+              localPy < cb[1]
+                ? cb[1] - localPy
+                : localPy > cb[3]
+                ? localPy - cb[3]
+                : 0;
+            if (
+              dx >= minDist ||
+              dy >= minDist ||
+              dx * dx + dy * dy >= minDistSq
+            ) {
+              continue;
+            }
+          }
+        }
+        if (localP === null) {
+          localP = pointFrom<GlobalPoint>(localPx, localPy);
+        }
+        const d = curvePointDistance(curves[i], localP);
+        if (Number.isNaN(d)) {
+          return NaN;
+        }
+        if (d < minDist) {
+          minDist = d;
+          minDistSq = d * d;
+          canPruneCurves = finiteLocalPoint && Number.isFinite(minDistSq);
+        }
+      }
+
+      return minDist;
+    }
   }
 
   // Get the element's building components we can test against

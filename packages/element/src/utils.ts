@@ -96,6 +96,7 @@ const ElementShapesCache = new WeakMap<
 export type LocalDeconstructedElementShape = {
   readonly shape: ElementShape;
   readonly curveBounds: readonly Bounds[];
+  readonly radius?: number;
 };
 
 // Bounded translation-invariant cache of origin-local unrotated shapes
@@ -111,6 +112,7 @@ const localDeconstructedShapeCache = new Map<
 
 const buildLocalShapeEntry = (
   shape: ElementShape,
+  radius?: number,
 ): LocalDeconstructedElementShape => {
   const curves = shape[1];
   const curveBounds = new Array<Bounds>(curves.length);
@@ -118,7 +120,9 @@ const buildLocalShapeEntry = (
     const c = curves[i];
     curveBounds[i] = getCubicBezierCurveBound(c[0], c[1], c[2], c[3]);
   }
-  return { shape, curveBounds };
+  return radius !== undefined
+    ? { shape, curveBounds, radius }
+    : { shape, curveBounds };
 };
 
 const getCachedLocalShape = (
@@ -517,6 +521,7 @@ export function getLocalDeconstructedRectanguloidElement(
         radius,
         offset,
       ),
+      radius,
     );
     setCachedLocalShape(cacheKey, entry);
   }
