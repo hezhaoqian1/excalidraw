@@ -1,8 +1,11 @@
+import { vi } from "vitest";
+
 import {
   applyDarkModeFilter,
   COLOR_PALETTE,
   removeDarkModeFilter,
   rgbToHex,
+  setColorAlpha,
 } from "@excalidraw/common";
 
 describe("COLOR_PALETTE", () => {
@@ -301,5 +304,49 @@ describe("rgbToHex", () => {
       // 0.05 * 255 = 12.75 -> rounds to 13 = 0x0d
       expect(rgbToHex(255, 0, 0, 0.05)).toBe("#ff00000d");
     });
+  });
+
+  describe("clamping, rounding, and non-finite inputs (#128)", () => {
+    it("clamps and rounds out-of-range, float, and non-finite channels and alpha", () => {
+      expect(rgbToHex(0, 0, -1)).toBe("#000000");
+      expect(rgbToHex(256, 0, 0)).toBe("#ff0000");
+      expect(rgbToHex(0, 0, 12.5)).toBe("#00000d");
+      expect(rgbToHex(255, 0, 0, -0.5)).toBe("#ff000000");
+      expect(rgbToHex(255, 0, 0, 1.5)).toBe("#ff0000");
+      expect(rgbToHex(NaN, Infinity, -Infinity, NaN)).toBe("#00ff00");
+      expect(rgbToHex(255, 0, 0, -Infinity)).toBe("#ff000000");
+      expect(rgbToHex(255, 0, 0, Infinity)).toBe("#ff0000");
+
+      expect(setColorAlpha("#ff0000", -0.5)).toBe("#ff000000");
+      expect(setColorAlpha("#ff0000", 2)).toBe("#ff0000");
+    });
+  });
+});
+
+describe("dark mode filter hardening (#128)", () => {
+  it("returns invalid colors unchanged in applyDarkModeFilter and removeDarkModeFilter while preserving transparent", () => {
+    for (const invalidColor of ["", "not-a-color", "var(--my-color)"]) {
+      expect(applyDarkModeFilter(invalidColor)).toBe(invalidColor);
+      expect(removeDarkModeFilter(invalidColor)).toBe(invalidColor);
+    }
+
+    expect(applyDarkModeFilter("transparent")).toBe("#ededed00");
+  });
+
+  it("bounds DARK_MODE_COLORS_CACHE by evicting oldest entries past 1024 distinct colors", () => {
+    const deleteSpy = vi.spyOn(Map.prototype, "delete");
+    try {
+      let lastResult = "";
+      for (let i = 0; i < 1100; i++) {
+        const hex = `#${i.toString(16).padStart(6, "0")}`;
+        lastResult = applyDarkModeFilter(hex);
+      }
+      expect(lastResult).toMatch(/^#[0-9a-f]{6}$/);
+      expect(deleteSpy.mock.calls.length).toBeGreaterThanOrEqual(76);
+      // Previously evicted color still computes identically on re-entry
+      expect(applyDarkModeFilter("#000000")).toBe("#ededed");
+    } finally {
+      deleteSpy.mockRestore();
+    }
   });
 });

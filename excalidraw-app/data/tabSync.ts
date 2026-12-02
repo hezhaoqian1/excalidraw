@@ -9,27 +9,40 @@ const LOCAL_STATE_VERSIONS = {
 
 type BrowserStateTypes = keyof typeof LOCAL_STATE_VERSIONS;
 
-export const isBrowserStorageStateNewer = (type: BrowserStateTypes) => {
+const readBrowserStateVersion = (type: BrowserStateTypes): number | null => {
   try {
     const raw = localStorage.getItem(type);
     if (raw == null) {
-      return false;
+      return null;
     }
     const storageTimestamp = JSON.parse(raw);
     if (
       typeof storageTimestamp !== "number" ||
       !Number.isFinite(storageTimestamp)
     ) {
-      return false;
+      return null;
     }
-    return storageTimestamp > LOCAL_STATE_VERSIONS[type];
+    return storageTimestamp;
   } catch {
-    return false;
+    return null;
   }
 };
 
+export const isBrowserStorageStateNewer = (type: BrowserStateTypes) => {
+  const storageTimestamp = readBrowserStateVersion(type);
+  if (storageTimestamp === null) {
+    return false;
+  }
+  return storageTimestamp > LOCAL_STATE_VERSIONS[type];
+};
+
 export const updateBrowserStateVersion = (type: BrowserStateTypes) => {
-  const timestamp = Date.now();
+  const storageTimestamp = readBrowserStateVersion(type);
+  const timestamp = Math.max(
+    Date.now(),
+    LOCAL_STATE_VERSIONS[type] + 1,
+    storageTimestamp !== null ? storageTimestamp + 1 : -Infinity,
+  );
   try {
     localStorage.setItem(type, JSON.stringify(timestamp));
     LOCAL_STATE_VERSIONS[type] = timestamp;
@@ -39,15 +52,13 @@ export const updateBrowserStateVersion = (type: BrowserStateTypes) => {
 };
 
 export const resetBrowserStateVersions = () => {
-  try {
-    for (const key of Object.keys(
-      LOCAL_STATE_VERSIONS,
-    ) as BrowserStateTypes[]) {
-      const timestamp = -1;
+  for (const key of Object.keys(LOCAL_STATE_VERSIONS) as BrowserStateTypes[]) {
+    const timestamp = -1;
+    LOCAL_STATE_VERSIONS[key] = timestamp;
+    try {
       localStorage.setItem(key, JSON.stringify(timestamp));
-      LOCAL_STATE_VERSIONS[key] = timestamp;
+    } catch (error) {
+      console.error("error while resetting browser state verison", error);
     }
-  } catch (error) {
-    console.error("error while resetting browser state verison", error);
   }
 };

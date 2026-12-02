@@ -17,6 +17,7 @@ import { LocalData } from "../data/LocalData";
 import {
   isBrowserStorageStateNewer,
   resetBrowserStateVersions,
+  updateBrowserStateVersion,
 } from "../data/tabSync";
 
 const idbMocks = vi.hoisted(() => ({
@@ -302,5 +303,88 @@ describe("LocalData, tabSync & FileManager hardening (#110)", () => {
     } finally {
       compressSpy.mockRestore();
     }
+  });
+
+  it("advances updateBrowserStateVersion monotonically across same-ms updates, backward clock skew, and ahead storage (#128)", () => {
+    let now = 10_000;
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    try {
+      // Initial update writes Date.now()
+      updateBrowserStateVersion(STORAGE_KEYS.VERSION_DATA_STATE);
+      const v1 = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.VERSION_DATA_STATE)!,
+      );
+      expect(v1).toBe(10_000);
+
+      // Same-ms rapid update must advance strictly past v1
+      updateBrowserStateVersion(STORAGE_KEYS.VERSION_DATA_STATE);
+      const v2 = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.VERSION_DATA_STATE)!,
+      );
+      expect(v2).toBeGreaterThan(v1);
+
+      // Backward clock skew must still advance strictly past v2
+      now = 5_000;
+      updateBrowserStateVersion(STORAGE_KEYS.VERSION_DATA_STATE);
+      const v3 = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.VERSION_DATA_STATE)!,
+      );
+      expect(v3).toBeGreaterThan(v2);
+
+      // Another tab with clock far ahead in localStorage: our update must advance past storage
+      localStorage.setItem(
+        STORAGE_KEYS.VERSION_DATA_STATE,
+        JSON.stringify(50_000),
+      );
+      updateBrowserStateVersion(STORAGE_KEYS.VERSION_DATA_STATE);
+      const v4 = JSON.parse(
+        localStorage.getItem(STORAGE_KEYS.VERSION_DATA_STATE)!,
+      );
+      expect(v4).toBeGreaterThan(50_000);
+      expect(isBrowserStorageStateNewer(STORAGE_KEYS.VERSION_DATA_STATE)).toBe(
+        false,
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("resets all in-memory browser state versions and remaining keys even when localStorage.setItem throws (#128)", () => {
+    // Seed both keys to high versions
+    updateBrowserStateVersion(STORAGE_KEYS.VERSION_DATA_STATE);
+    updateBrowserStateVersion(STORAGE_KEYS.VERSION_FILES);
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    let firstCall = true;
+    const setItemSpy = vi
+      .spyOn(localStorage, "setItem")
+      .mockImplementation((key: string, value: string) => {
+        if (firstCall && key === STORAGE_KEYS.VERSION_DATA_STATE) {
+          firstCall = false;
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        }
+        return origSetItem(key, value);
+      });
+
+    try {
+      resetBrowserStateVersions();
+
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      // Second key in localStorage must still have been reset to -1
+      expect(localStorage.getItem(STORAGE_KEYS.VERSION_FILES)).toBe("-1");
+    } finally {
+      setItemSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+
+    // Both in-memory LOCAL_STATE_VERSIONS must have been reset to -1, so stored 0 is newer!
+    localStorage.setItem(STORAGE_KEYS.VERSION_DATA_STATE, JSON.stringify(0));
+    localStorage.setItem(STORAGE_KEYS.VERSION_FILES, JSON.stringify(0));
+    expect(isBrowserStorageStateNewer(STORAGE_KEYS.VERSION_DATA_STATE)).toBe(
+      true,
+    );
+    expect(isBrowserStorageStateNewer(STORAGE_KEYS.VERSION_FILES)).toBe(true);
   });
 });
