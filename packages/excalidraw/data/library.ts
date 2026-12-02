@@ -116,6 +116,22 @@ export const libraryItemsAtom = atom<{
 const cloneLibraryItems = (libraryItems: LibraryItems): LibraryItems =>
   cloneJSON(libraryItems);
 
+const getErrorMessage = (error: unknown): string | undefined =>
+  error &&
+  typeof error === "object" &&
+  "message" in error &&
+  typeof error.message === "string"
+    ? error.message
+    : undefined;
+
+const isAbortError = (error: unknown): boolean =>
+  Boolean(
+    error &&
+      typeof error === "object" &&
+      "name" in error &&
+      error.name === "AbortError",
+  );
+
 /**
  * checks if library item does not exist already in current library
  */
@@ -124,6 +140,10 @@ const isUniqueItem = (
   targetLibraryItem: LibraryItem,
 ) => {
   return !existingLibraryItems.find((libraryItem) => {
+    if (libraryItem.id && libraryItem.id === targetLibraryItem.id) {
+      return true;
+    }
+
     if (libraryItem.elements.length !== targetLibraryItem.elements.length) {
       return false;
     }
@@ -146,9 +166,9 @@ export const mergeLibraryItems = (
   localItems: LibraryItems,
   otherItems: LibraryItems,
 ): LibraryItems => {
-  const newItems = [];
+  const newItems: LibraryItem[] = [];
   for (const item of otherItems) {
-    if (isUniqueItem(localItems, item)) {
+    if (isUniqueItem(localItems, item) && isUniqueItem(newItems, item)) {
       newItems.push(item);
     }
   }
@@ -203,6 +223,8 @@ class Library {
 
   private app: App;
 
+  private isDestroyed = false;
+
   constructor(app: App) {
     this.app = app;
   }
@@ -214,6 +236,9 @@ class Library {
   };
 
   private notifyListeners = () => {
+    if (this.isDestroyed) {
+      return;
+    }
     if (this.updateQueue.length > 0) {
       editorJotaiStore.set(libraryItemsAtom, (s) => ({
         status: "loading",
@@ -247,8 +272,10 @@ class Library {
 
   /** call on excalidraw instance unmount */
   destroy = () => {
+    this.isDestroyed = true;
     this.updateQueue = [];
     this.currLibraryItems = [];
+    this.prevLibraryItems = [];
     editorJotaiStore.set(libraryItemSvgsCache, new Map());
     // TODO uncomment after/if we make jotai store scoped to each excal instance
     // jotaiStore.set(libraryItemsAtom, {
@@ -266,7 +293,7 @@ class Library {
    * @returns latest cloned libraryItems. Awaits all in-progress updates first.
    */
   getLatestLibrary = async (): Promise<LibraryItems> => {
-    while (this.updateQueue.length > 0) {
+    while (this.updateQueue.length > 0 && !this.isDestroyed) {
       const lastTask = this.getLastUpdateTask();
       if (!lastTask) {
         break;
@@ -297,26 +324,40 @@ class Library {
     openLibraryMenu?: boolean;
     defaultStatus?: "unpublished" | "published";
   }): Promise<LibraryItems> => {
+    // Attach a no-op rejection handler upfront so a pre-rejected Promise
+    // queued behind an earlier task (or passed to a destroyed Library)
+    // never triggers an unhandled rejection before `setLibrary` runs this callback.
+    if (libraryItems instanceof Promise) {
+      libraryItems.catch(() => {});
+    }
+
+    if (this.isDestroyed) {
+      return [];
+    }
+
     if (openLibraryMenu) {
       this.app.setState({
         openSidebar: { name: DEFAULT_SIDEBAR.name, tab: LIBRARY_SIDEBAR_TAB },
       });
     }
 
-    // Attach a no-op rejection handler upfront so a pre-rejected Promise
-    // queued behind an earlier task never triggers an unhandled rejection
-    // before `setLibrary` runs this callback.
-    if (libraryItems instanceof Promise) {
-      libraryItems.catch(() => {});
-    }
-
     return this.setLibrary((latestLibraryItems) => {
       return new Promise<LibraryItems>(async (resolve, reject) => {
         try {
+          if (this.isDestroyed) {
+            resolve([]);
+            return;
+          }
+
           const source = await (typeof libraryItems === "function" &&
           !(libraryItems instanceof Blob)
             ? libraryItems(latestLibraryItems)
             : libraryItems);
+
+          if (this.isDestroyed) {
+            resolve([]);
+            return;
+          }
 
           let nextItems;
 
@@ -325,6 +366,12 @@ class Library {
           } else {
             nextItems = restoreLibraryItems(source, defaultStatus);
           }
+
+          if (this.isDestroyed) {
+            resolve([]);
+            return;
+          }
+
           if (
             !prompt ||
             this.app.ownerWindow.confirm(
@@ -333,6 +380,11 @@ class Library {
               }),
             )
           ) {
+            if (this.isDestroyed) {
+              resolve([]);
+              return;
+            }
+
             if (prompt) {
               // focus container if we've prompted. We focus conditionally
               // lest `props.autoFocus` is disabled (in which case we should
@@ -346,9 +398,17 @@ class Library {
               resolve(nextItems);
             }
           } else {
+            if (this.isDestroyed) {
+              resolve([]);
+              return;
+            }
             reject(new AbortError());
           }
-        } catch (error: any) {
+        } catch (error: unknown) {
+          if (this.isDestroyed) {
+            resolve([]);
+            return;
+          }
           reject(error);
         }
       });
@@ -373,40 +433,63 @@ class Library {
           latestLibraryItems: LibraryItems,
         ) => LibraryItems | Promise<LibraryItems>),
   ): Promise<LibraryItems> => {
-    const prevTask = this.getLastUpdateTask();
     // Attach a no-op rejection handler upfront so a pre-rejected Promise
-    // waiting behind an earlier queued task never triggers an unhandled
-    // rejection before `await libraryItems` observes it.
+    // waiting behind an earlier queued task (or passed to a destroyed Library)
+    // never triggers an unhandled rejection before `await libraryItems` observes it.
     if (libraryItems instanceof Promise) {
       libraryItems.catch(() => {});
     }
+
+    if (this.isDestroyed) {
+      return Promise.resolve([]);
+    }
+
+    const prevTask = this.getLastUpdateTask();
     const task = new Promise<LibraryItems>(async (resolve, reject) => {
       try {
         if (prevTask) {
           await prevTask.catch(() => {});
         }
 
+        if (this.isDestroyed) {
+          resolve([]);
+          return;
+        }
+
         if (typeof libraryItems === "function") {
           libraryItems = libraryItems(cloneLibraryItems(this.currLibraryItems));
         }
 
-        this.currLibraryItems = cloneLibraryItems(await libraryItems);
+        const nextLibraryItems = await libraryItems;
+
+        if (this.isDestroyed) {
+          resolve([]);
+          return;
+        }
+
+        this.currLibraryItems = cloneLibraryItems(nextLibraryItems);
 
         resolve(cloneLibraryItems(this.currLibraryItems));
-      } catch (error: any) {
+      } catch (error: unknown) {
+        if (this.isDestroyed) {
+          resolve([]);
+          return;
+        }
         reject(error);
       }
     })
-      .catch((error) => {
-        if (error?.name === "AbortError") {
+      .catch((error: unknown) => {
+        if (isAbortError(error)) {
           console.warn("Library update aborted by user");
           return cloneLibraryItems(this.currLibraryItems);
         }
         throw error;
       })
       .finally(() => {
-        this.updateQueue = this.updateQueue.filter((_task) => _task !== task);
-        this.notifyListeners();
+        if (!this.isDestroyed) {
+          this.updateQueue = this.updateQueue.filter((_task) => _task !== task);
+          this.notifyListeners();
+        }
       });
 
     this.updateQueue.push(task);
@@ -685,8 +768,10 @@ class AdapterTransaction {
   }
 }
 
-let lastSavedLibraryItemsHash = 0;
-let librarySaveCounter = 0;
+type LibraryPersistenceState = {
+  lastSavedLibraryItemsHash: number;
+  saveCounter: number;
+};
 
 const getLibraryItemHash = (item: LibraryItem) => {
   return `${item.id}:${item.name || ""}:${hashElementsVersion(item.elements)}`;
@@ -704,9 +789,10 @@ export const getLibraryItemsHash = (items: LibraryItems) => {
 const persistLibraryUpdate = async (
   adapter: LibraryPersistenceAdapter,
   update: LibraryUpdate,
+  persistenceState: LibraryPersistenceState,
 ): Promise<LibraryItems> => {
   try {
-    librarySaveCounter++;
+    persistenceState.saveCounter++;
 
     return await AdapterTransaction.run(adapter, async (transaction) => {
       const nextLibraryItemsMap = arrayToMap(
@@ -758,16 +844,19 @@ const persistLibraryUpdate = async (
 
       const version = getLibraryItemsHash(nextLibraryItems);
 
-      if (version !== lastSavedLibraryItemsHash) {
+      if (version !== persistenceState.lastSavedLibraryItemsHash) {
         await adapter.save({ libraryItems: nextLibraryItems });
       }
 
-      lastSavedLibraryItemsHash = version;
+      persistenceState.lastSavedLibraryItemsHash = version;
 
       return nextLibraryItems;
     });
   } finally {
-    librarySaveCounter--;
+    persistenceState.saveCounter = Math.max(
+      0,
+      persistenceState.saveCounter - 1,
+    );
   }
 };
 
@@ -803,11 +892,18 @@ export const useHandleLibrary = (
   optsRef.current = opts;
 
   const isLibraryLoadedRef = useRef(false);
+  const persistenceStateRef = useRef<LibraryPersistenceState>({
+    lastSavedLibraryItemsHash: 0,
+    saveCounter: 0,
+  });
 
   useEffect(() => {
     if (!excalidrawAPI) {
       return;
     }
+
+    let isUnmounted = false;
+    const cleanups: Array<() => void> = [];
 
     // reset on editor remount (excalidrawAPI changed)
     isLibraryLoadedRef.current = false;
@@ -833,7 +929,7 @@ export const useHandleLibrary = (
           }
           const blob = await request.blob();
           resolve(blob);
-        } catch (error: any) {
+        } catch (error: unknown) {
           reject(error);
         }
       });
@@ -845,13 +941,27 @@ export const useHandleLibrary = (
 
       // wait for the tab to be focused before continuing in case we'll prompt
       // for confirmation
-      await (shouldPrompt && document.hidden
-        ? new Promise<void>((resolve) => {
-            window.addEventListener("focus", () => resolve(), {
-              once: true,
-            });
-          })
-        : null);
+      if (shouldPrompt && document.hidden) {
+        await new Promise<void>((resolve) => {
+          const cleanupFocusWait = () => {
+            window.removeEventListener("focus", onFocus);
+            const idx = cleanups.indexOf(cleanupFocusWait);
+            if (idx !== -1) {
+              cleanups.splice(idx, 1);
+            }
+            resolve();
+          };
+          const onFocus = () => {
+            cleanupFocusWait();
+          };
+          window.addEventListener("focus", onFocus, { once: true });
+          cleanups.push(cleanupFocusWait);
+        });
+      }
+
+      if (isUnmounted) {
+        return;
+      }
 
       try {
         await excalidrawAPI.updateLibrary({
@@ -861,26 +971,37 @@ export const useHandleLibrary = (
           defaultStatus: "published",
           openLibraryMenu: true,
         });
-      } catch (error: any) {
+      } catch (error: unknown) {
+        if (isUnmounted) {
+          return;
+        }
         excalidrawAPI.updateScene({
           appState: {
-            errorMessage: error?.message || t("alerts.couldNotLoadInvalidFile"),
+            errorMessage:
+              getErrorMessage(error) || t("alerts.couldNotLoadInvalidFile"),
           },
         });
         throw error;
       } finally {
-        if (window.location.hash.includes(URL_HASH_KEYS.addLibrary)) {
-          const hash = new URLSearchParams(window.location.hash.slice(1));
-          hash.delete(URL_HASH_KEYS.addLibrary);
-          window.history.replaceState({}, APP_NAME, `#${hash.toString()}`);
-        } else if (window.location.search.includes(URL_QUERY_KEYS.addLibrary)) {
-          const query = new URLSearchParams(window.location.search);
-          query.delete(URL_QUERY_KEYS.addLibrary);
-          window.history.replaceState({}, APP_NAME, `?${query.toString()}`);
+        if (!isUnmounted) {
+          if (window.location.hash.includes(URL_HASH_KEYS.addLibrary)) {
+            const hash = new URLSearchParams(window.location.hash.slice(1));
+            hash.delete(URL_HASH_KEYS.addLibrary);
+            window.history.replaceState({}, APP_NAME, `#${hash.toString()}`);
+          } else if (
+            window.location.search.includes(URL_QUERY_KEYS.addLibrary)
+          ) {
+            const query = new URLSearchParams(window.location.search);
+            query.delete(URL_QUERY_KEYS.addLibrary);
+            window.history.replaceState({}, APP_NAME, `?${query.toString()}`);
+          }
         }
       }
     };
     const onHashChange = (event: HashChangeEvent) => {
+      if (isUnmounted) {
+        return;
+      }
       event.preventDefault();
       const libraryUrlTokens = parseLibraryTokensFromUrl();
       if (libraryUrlTokens) {
@@ -918,9 +1039,15 @@ export const useHandleLibrary = (
         "useHandleLibrar `opts.getInitialLibraryItems` is deprecated. Use `opts.adapter` instead.",
       );
 
-      Promise.resolve(optsRef.current.getInitialLibraryItems())
+      promiseTry(optsRef.current.getInitialLibraryItems)
         .then((libraryItems) => {
-          excalidrawAPI.updateLibrary({
+          if (isUnmounted) {
+            if (libraryItems instanceof Promise) {
+              libraryItems.catch(() => {});
+            }
+            return;
+          }
+          return excalidrawAPI.updateLibrary({
             libraryItems,
             // merge with current library items because we may have already
             // populated it (e.g. by installing 3rd party library which can
@@ -928,9 +1055,11 @@ export const useHandleLibrary = (
             merge: true,
           });
         })
-        .catch((error: any) => {
+        .catch((error: unknown) => {
           console.error(
-            `UseHandeLibrary getInitialLibraryItems failed: ${error?.message}`,
+            `UseHandeLibrary getInitialLibraryItems failed: ${getErrorMessage(
+              error,
+            )}`,
           );
         });
     }
@@ -957,6 +1086,9 @@ export const useHandleLibrary = (
         initDataPromise.resolve(
           promiseTry(migrationAdapter.load)
             .then(async (libraryData) => {
+              if (isUnmounted) {
+                return null;
+              }
               let restoredData: LibraryItems | null = null;
               try {
                 // if no library data to migrate, assume no migration needed
@@ -976,27 +1108,37 @@ export const useHandleLibrary = (
                 const nextItems = await persistLibraryUpdate(
                   adapter,
                   createLibraryUpdate([], restoredData),
+                  persistenceStateRef.current,
                 );
                 try {
                   await migrationAdapter.clear();
-                } catch (error: any) {
+                } catch (error: unknown) {
                   console.error(
-                    `couldn't delete legacy library data: ${error.message}`,
+                    `couldn't delete legacy library data: ${getErrorMessage(
+                      error,
+                    )}`,
                   );
                 }
                 // migration suceeded, load migrated data
                 return nextItems;
-              } catch (error: any) {
+              } catch (error: unknown) {
                 console.error(
-                  `couldn't migrate legacy library data: ${error.message}`,
+                  `couldn't migrate legacy library data: ${getErrorMessage(
+                    error,
+                  )}`,
                 );
                 // migration failed, load data from previous store, if any
                 return restoredData;
               }
             })
             // errors caught during `migrationAdapter.load()`
-            .catch((error: any) => {
-              console.error(`error during library migration: ${error.message}`);
+            .catch((error: unknown) => {
+              console.error(
+                `error during library migration: ${getErrorMessage(error)}`,
+              );
+              if (isUnmounted) {
+                return null;
+              }
               // as a default, load latest library from current data source
               return AdapterTransaction.getLibraryItems(adapter, "load");
             }),
@@ -1007,28 +1149,43 @@ export const useHandleLibrary = (
         );
       }
 
+      const preparedLibraryItems = initDataPromise.then((libraryItems) => {
+        const _libraryItems = libraryItems || [];
+        if (!isUnmounted) {
+          persistenceStateRef.current.lastSavedLibraryItemsHash =
+            getLibraryItemsHash(_libraryItems);
+        }
+        return _libraryItems;
+      });
+      preparedLibraryItems.catch(() => {});
+
       // load initial (or migrated) library
       excalidrawAPI
         .updateLibrary({
-          libraryItems: initDataPromise.then((libraryItems) => {
-            const _libraryItems = libraryItems || [];
-            lastSavedLibraryItemsHash = getLibraryItemsHash(_libraryItems);
-            return _libraryItems;
-          }),
+          libraryItems: preparedLibraryItems,
           // merge with current library items because we may have already
           // populated it (e.g. by installing 3rd party library which can
           // happen before the DB data is loaded)
           merge: true,
         })
+        .catch((error: unknown) => {
+          console.error(`error loading library: ${error}`);
+        })
         .finally(() => {
-          isLibraryLoadedRef.current = true;
+          if (!isUnmounted) {
+            isLibraryLoadedRef.current = true;
+          }
         });
     }
     // ---------------------------------------------- data source datapter -----
 
     window.addEventListener(EVENT.HASHCHANGE, onHashChange);
     return () => {
+      isUnmounted = true;
       window.removeEventListener(EVENT.HASHCHANGE, onHashChange);
+      for (const cleanup of cleanups.splice(0)) {
+        cleanup();
+      }
     };
   }, [
     // important this useEffect only depends on excalidrawAPI so it only reruns
@@ -1045,6 +1202,8 @@ export const useHandleLibrary = (
   // do anything.
   useEffect(
     () => {
+      let isEffectUnmounted = false;
+
       // on update, merge with current library items and persist
       // -----------------------------------------------------------------------
       const unsubOnLibraryUpdate = onLibraryUpdateEmitter.on(
@@ -1055,6 +1214,7 @@ export const useHandleLibrary = (
           // isn't stable
           const adapter =
             ("adapter" in optsRef.current && optsRef.current.adapter) || null;
+          const persistenceState = persistenceStateRef.current;
           try {
             if (adapter) {
               if (
@@ -1062,20 +1222,24 @@ export const useHandleLibrary = (
                 // exit early, even if actual upstream state ends up being
                 // different (e.g. has more data than we have locally), as it'd
                 // be low-impact scenario.
-                lastSavedLibraryItemsHash !==
+                persistenceState.lastSavedLibraryItemsHash !==
                 getLibraryItemsHash(nextLibraryItems)
               ) {
-                await persistLibraryUpdate(adapter, update);
+                await persistLibraryUpdate(adapter, update, persistenceState);
               }
             }
-          } catch (error: any) {
+          } catch (error: unknown) {
             console.error(
-              `couldn't persist library update: ${error.message}`,
+              `couldn't persist library update: ${getErrorMessage(error)}`,
               update,
             );
 
             // currently we only show error if an editor is loaded
-            if (isLoaded && optsRef.current.excalidrawAPI) {
+            if (
+              !isEffectUnmounted &&
+              isLoaded &&
+              optsRef.current.excalidrawAPI
+            ) {
               optsRef.current.excalidrawAPI.updateScene({
                 appState: {
                   errorMessage: t("errors.saveLibraryError"),
@@ -1087,7 +1251,7 @@ export const useHandleLibrary = (
       );
 
       const onUnload = (event: Event) => {
-        if (librarySaveCounter) {
+        if (persistenceStateRef.current.saveCounter > 0) {
           preventUnload(event);
         }
       };
@@ -1095,10 +1259,13 @@ export const useHandleLibrary = (
       window.addEventListener(EVENT.BEFORE_UNLOAD, onUnload);
 
       return () => {
+        isEffectUnmounted = true;
         window.removeEventListener(EVENT.BEFORE_UNLOAD, onUnload);
         unsubOnLibraryUpdate();
-        lastSavedLibraryItemsHash = 0;
-        librarySaveCounter = 0;
+        persistenceStateRef.current = {
+          lastSavedLibraryItemsHash: 0,
+          saveCounter: 0,
+        };
       };
     },
     [

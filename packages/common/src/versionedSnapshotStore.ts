@@ -33,14 +33,21 @@ export class VersionedSnapshotStore<T> {
     this.version += 1;
 
     const snapshot = this.getSnapshot();
-
-    for (const subscriber of this.subscribers) {
-      subscriber(snapshot);
-    }
-    for (const waiter of this.waiters) {
-      waiter(snapshot);
-    }
+    const waiters = Array.from(this.waiters);
     this.waiters.clear();
+    const subscribers = Array.from(this.subscribers);
+
+    try {
+      for (const subscriber of subscribers) {
+        if (this.subscribers.has(subscriber)) {
+          subscriber(snapshot);
+        }
+      }
+    } finally {
+      for (const waiter of waiters) {
+        waiter(snapshot);
+      }
+    }
 
     return true;
   }
