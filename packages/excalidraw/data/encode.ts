@@ -47,23 +47,30 @@ const byteStringToString = (byteString: string) => {
  *  due to reencoding
  */
 export const stringToBase64 = (str: string, isByteString = false) => {
-  return isByteString ? window.btoa(str) : window.btoa(toByteString(str));
+  return isByteString
+    ? globalThis.btoa(str)
+    : globalThis.btoa(toByteString(str));
 };
 
 // async to align with stringToBase64
 export const base64ToString = (base64: string, isByteString = false) => {
   return isByteString
-    ? window.atob(base64)
-    : byteStringToString(window.atob(base64));
+    ? globalThis.atob(base64)
+    : byteStringToString(globalThis.atob(base64));
 };
 
 export const base64ToArrayBuffer = (base64: string): ArrayBuffer => {
   if (typeof Buffer !== "undefined") {
-    // Node.js environment
-    return Buffer.from(base64, "base64").buffer;
+    // Node.js environment: copy only this Buffer's slice so we never leak
+    // unrelated bytes from Node's shared 8KB slab pool and always return a
+    // current-realm ArrayBuffer.
+    const buf = Buffer.from(base64, "base64");
+    const arrayBuffer = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(arrayBuffer).set(buf);
+    return arrayBuffer;
   }
-  // Browser environment
-  return byteStringToArrayBuffer(atob(base64));
+  // Browser / Worker environment
+  return byteStringToArrayBuffer(globalThis.atob(base64));
 };
 
 // -----------------------------------------------------------------------------
@@ -71,7 +78,7 @@ export const base64ToArrayBuffer = (base64: string): ArrayBuffer => {
 // -----------------------------------------------------------------------------
 
 export const base64urlToString = (str: string) => {
-  return window.atob(
+  return globalThis.atob(
     // normalize base64URL to base64
     str
       .replace(/-/g, "+")
@@ -192,18 +199,29 @@ function dataView(
   offset: number,
   value?: number,
 ): Uint8Array | number {
+  const view = new DataView(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  );
   if (value != null) {
-    if (value > Math.pow(2, DATA_VIEW_BITS_MAP[bytes]) - 1) {
+    const maxValue = Math.pow(2, DATA_VIEW_BITS_MAP[bytes]) - 1;
+    if (value > maxValue) {
       throw new Error(
         `attempting to set value higher than the allocated bytes (value: ${value}, bytes: ${bytes})`,
       );
     }
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(
+        `attempting to set invalid unsigned integer value (value: ${value}, bytes: ${bytes})`,
+      );
+    }
     const method = `setUint${DATA_VIEW_BITS_MAP[bytes]}` as const;
-    new DataView(buffer.buffer)[method](offset, value);
+    view[method](offset, value);
     return buffer;
   }
   const method = `getUint${DATA_VIEW_BITS_MAP[bytes]}` as const;
-  return new DataView(buffer.buffer)[method](offset);
+  return view[method](offset);
 }
 
 // -----------------------------------------------------------------------------
@@ -222,7 +240,9 @@ function dataView(
  *
  * @param buffers each buffer (chunk) must be at most 2^32 bits large (~4GB)
  */
-const concatBuffers = (...buffers: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+export const concatBuffers = (
+  ...buffers: Uint8Array[]
+): Uint8Array<ArrayBuffer> => {
   const bufferView = new Uint8Array(
     VERSION_DATAVIEW_BYTES +
       NEXT_CHUNK_SIZE_DATAVIEW_BYTES * buffers.length +
@@ -252,27 +272,38 @@ const concatBuffers = (...buffers: Uint8Array[]): Uint8Array<ArrayBuffer> => {
 };
 
 /** can only be used on buffers created via `concatBuffers()` */
-const splitBuffers = (concatenatedBuffer: Uint8Array) => {
-  const buffers = [];
+export const splitBuffers = (
+  concatenatedBuffer: Uint8Array,
+): Uint8Array<ArrayBuffer>[] => {
+  if (concatenatedBuffer.byteLength < VERSION_DATAVIEW_BYTES) {
+    throw new Error(
+      `invalid buffer: expected at least ${VERSION_DATAVIEW_BYTES} header bytes, got ${concatenatedBuffer.byteLength}`,
+    );
+  }
+
+  const buffers: Uint8Array<ArrayBuffer>[] = [];
 
   let cursor = 0;
 
   // first chunk is the version
-  const version = dataView(
-    concatenatedBuffer,
-    NEXT_CHUNK_SIZE_DATAVIEW_BYTES,
-    cursor,
-  );
+  const version = dataView(concatenatedBuffer, VERSION_DATAVIEW_BYTES, cursor);
   // If version is outside of the supported versions, throw an error.
   // This usually means the buffer wasn't encoded using this API, so we'd only
   // waste compute.
-  if (version > CONCAT_BUFFERS_VERSION) {
+  if (version < 1 || version > CONCAT_BUFFERS_VERSION) {
     throw new Error(`invalid version ${version}`);
   }
 
   cursor += VERSION_DATAVIEW_BYTES;
 
-  while (true) {
+  while (cursor < concatenatedBuffer.byteLength) {
+    if (
+      concatenatedBuffer.byteLength - cursor <
+      NEXT_CHUNK_SIZE_DATAVIEW_BYTES
+    ) {
+      throw new Error("invalid buffer: truncated chunk size header");
+    }
+
     const chunkSize = dataView(
       concatenatedBuffer,
       NEXT_CHUNK_SIZE_DATAVIEW_BYTES,
@@ -280,11 +311,18 @@ const splitBuffers = (concatenatedBuffer: Uint8Array) => {
     );
     cursor += NEXT_CHUNK_SIZE_DATAVIEW_BYTES;
 
-    buffers.push(concatenatedBuffer.slice(cursor, cursor + chunkSize));
-    cursor += chunkSize;
-    if (cursor >= concatenatedBuffer.byteLength) {
-      break;
+    if (chunkSize > concatenatedBuffer.byteLength - cursor) {
+      throw new Error(
+        `invalid buffer: truncated chunk (expected ${chunkSize} bytes, got ${
+          concatenatedBuffer.byteLength - cursor
+        })`,
+      );
     }
+
+    const chunk = new Uint8Array(chunkSize);
+    chunk.set(concatenatedBuffer.subarray(cursor, cursor + chunkSize));
+    buffers.push(chunk);
+    cursor += chunkSize;
   }
 
   return buffers;
@@ -376,14 +414,20 @@ export const decompressData = async <T extends Record<string, any>>(
   options: { decryptionKey: string },
 ) => {
   // first chunk is encoding metadata (ignored for now)
-  const [encodingMetadataBuffer, iv, buffer] = splitBuffers(bufferView);
+  const chunks = splitBuffers(bufferView);
+  if (chunks.length < 3) {
+    throw new Error(
+      `invalid encoded buffer: expected 3 chunks, got ${chunks.length}`,
+    );
+  }
+  const [encodingMetadataBuffer, iv, buffer] = chunks;
 
   const encodingMetadata: FileEncodingInfo = JSON.parse(
     new TextDecoder().decode(encodingMetadataBuffer),
   );
 
   try {
-    const [contentsMetadataBuffer, contentsBuffer] = splitBuffers(
+    const innerChunks = splitBuffers(
       await _decryptAndDecompress(
         iv,
         buffer,
@@ -391,6 +435,12 @@ export const decompressData = async <T extends Record<string, any>>(
         !!encodingMetadata.compression,
       ),
     );
+    if (innerChunks.length < 2) {
+      throw new Error(
+        `invalid decrypted buffer: expected 2 chunks, got ${innerChunks.length}`,
+      );
+    }
+    const [contentsMetadataBuffer, contentsBuffer] = innerChunks;
 
     const metadata = JSON.parse(
       new TextDecoder().decode(contentsMetadataBuffer),
