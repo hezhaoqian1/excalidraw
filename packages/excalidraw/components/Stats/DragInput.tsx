@@ -3,8 +3,6 @@ import { useEffect, useRef, useState } from "react";
 
 import { EVENT, KEYS, POINTER_BUTTON, cloneJSON } from "@excalidraw/common";
 
-import { deepCopyElement } from "@excalidraw/element";
-
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
@@ -18,7 +16,7 @@ import type { Scene } from "@excalidraw/element";
 import { useApp, useExcalidrawSetAppState } from "../App";
 import { InlineIcon } from "../InlineIcon";
 
-import { SMALLEST_DELTA } from "./utils";
+import { buildStatsOriginalElementsMap, SMALLEST_DELTA } from "./utils";
 
 import "./DragInput.scss";
 
@@ -107,13 +105,15 @@ const StatsDragInput = <
 
   const stateRef = useRef<{
     originalAppState: AppState;
+    hasAppStateSnapshot: boolean;
     originalElements: readonly E[];
     lastUpdatedValue: string;
     updatePending: boolean;
   }>(null!);
   if (!stateRef.current) {
     stateRef.current = {
-      originalAppState: cloneJSON(appState),
+      originalAppState: appState,
+      hasAppStateSnapshot: false,
       originalElements: elements,
       lastUpdatedValue: inputValue,
       updatePending: false,
@@ -133,12 +133,15 @@ const StatsDragInput = <
   ) => {
     if (isEditingBlocked()) {
       stateRef.current.updatePending = false;
+      stateRef.current.hasAppStateSnapshot = false;
       return false;
     }
     if (!stateRef.current.updatePending) {
+      stateRef.current.hasAppStateSnapshot = false;
       return false;
     }
     stateRef.current.updatePending = false;
+    stateRef.current.hasAppStateSnapshot = false;
 
     const parsed = Number(updatedValue);
     // Number.isFinite also rejects "Infinity"/"1e999", which `isNaN` lets
@@ -159,15 +162,12 @@ const StatsDragInput = <
     // reason: idempotent to avoid unnecessary
     if (isNaN(original) || Math.abs(rounded - original) >= SMALLEST_DELTA) {
       stateRef.current.lastUpdatedValue = updatedValue;
-      // a real snapshot (copies), like the pointer-drag path builds: the
-      // callbacks derive gesture-start values from it — e.g. a sticky note's
-      // width and its label's font ceiling — and the live map would already
-      // carry the change they apply. A typed value is applied once, so the
-      // scene at this point still is the original.
-      const originalElementsMap: ElementsMap = new Map();
-      for (const element of app.scene.getNonDeletedElements()) {
-        originalElementsMap.set(element.id, deepCopyElement(element));
-      }
+      // Build a selective relational-closure snapshot (seeds + frames/children
+      // + bound texts/arrows) rather than deep-copying all 10k scene elements.
+      const originalElementsMap = buildStatsOriginalElementsMap(
+        elements,
+        app.scene,
+      );
       dragInputCallback({
         accumulatedChange: 0,
         instantChange: 0,
@@ -200,6 +200,7 @@ const StatsDragInput = <
   useEffect(() => {
     if (isViewMode) {
       stateRef.current.updatePending = false;
+      stateRef.current.hasAppStateSnapshot = false;
       setInputValue(value.toString());
       if (labelRef.current) {
         labelRef.current.style.cursor = "";
@@ -223,6 +224,7 @@ const StatsDragInput = <
         );
       } else {
         stateRef.current.updatePending = false;
+        stateRef.current.hasAppStateSnapshot = false;
       }
 
       // Tear down any active label scrub so window listeners, cursor class,
@@ -277,12 +279,8 @@ const StatsDragInput = <
               y: number;
             } | null = null;
 
-            let originalElementsMap: ElementsMap | null = app.scene
-              .getNonDeletedElements()
-              .reduce((acc: ElementsMap, element) => {
-                acc.set(element.id, deepCopyElement(element));
-                return acc;
-              }, new Map());
+            let originalElementsMap: ElementsMap | null =
+              buildStatsOriginalElementsMap(elements, app.scene);
 
             let originalElements: readonly E[] | null = elements.map(
               (element) => originalElementsMap!.get(element.id) as E,
@@ -456,6 +454,11 @@ const StatsDragInput = <
           if (!canEdit || isEditingBlocked()) {
             return;
           }
+          if (!stateRef.current.hasAppStateSnapshot) {
+            stateRef.current.originalElements = elements;
+            stateRef.current.originalAppState = cloneJSON(appState);
+            stateRef.current.hasAppStateSnapshot = true;
+          }
           stateRef.current.updatePending = true;
           setInputValue(event.target.value);
         }}
@@ -466,14 +469,18 @@ const StatsDragInput = <
           event.target.select();
           stateRef.current.originalElements = elements;
           stateRef.current.originalAppState = cloneJSON(appState);
+          stateRef.current.hasAppStateSnapshot = true;
         }}
         onBlur={(event) => {
           if (!canEdit || isEditingBlocked()) {
             stateRef.current.updatePending = false;
+            stateRef.current.hasAppStateSnapshot = false;
             setInputValue(value.toString());
             return;
           }
           if (!inputValue) {
+            stateRef.current.updatePending = false;
+            stateRef.current.hasAppStateSnapshot = false;
             setInputValue(value.toString());
           } else {
             handleInputValue(

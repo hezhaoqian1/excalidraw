@@ -3,6 +3,7 @@ import { KEYS, CODES, arrayToMap, isDarwin } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
   getNonDeletedElements,
+  isFrameLikeElement,
   moveOneLeft,
   moveOneRight,
   moveAllLeft,
@@ -21,7 +22,10 @@ import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
 import { getShortcutKey } from "../shortcut";
 
-import { isElementEffectivelyLocked } from "./actionDeleteSelected";
+import {
+  getLockedBoundContainerIdsForScene,
+  isElementEffectivelyLocked,
+} from "./actionDeleteSelected";
 import { register } from "./register";
 
 import type { AppClassProperties, AppState } from "../types";
@@ -49,8 +53,38 @@ const canReorderSelectedElements = (
     return false;
   }
 
-  if (app) {
+  if (
+    app &&
+    (elements === app.scene.getElementsIncludingDeleted() ||
+      elements === app.scene.getNonDeletedElements())
+  ) {
     const elementsMap = app.scene.getNonDeletedElementsMap();
+    const rawSelected = app.scene.getSelectedElements(appState);
+    if (rawSelected.length === 0) {
+      return false;
+    }
+    let hasSelectedFrame = false;
+    for (let i = 0; i < rawSelected.length; i++) {
+      if (isFrameLikeElement(rawSelected[i])) {
+        hasSelectedFrame = true;
+        break;
+      }
+    }
+    if (!hasSelectedFrame) {
+      const lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
+        app.scene,
+      );
+      for (let i = 0; i < rawSelected.length; i++) {
+        const el = rawSelected[i];
+        if (
+          isElementEffectivelyLocked(el, elementsMap) ||
+          lockedBoundContainerIds.has(el.id)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
     const selectedElements = app.scene.getSelectedElements({
       selectedElementIds: appState.selectedElementIds,
       includeBoundTextElement: true,

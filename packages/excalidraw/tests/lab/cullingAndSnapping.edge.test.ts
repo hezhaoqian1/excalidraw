@@ -1,3 +1,8 @@
+import {
+  cleanup,
+  fireEvent,
+  render as rtlRender,
+} from "@testing-library/react";
 import React from "react";
 import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
@@ -215,8 +220,12 @@ import {
   actionAlignTop,
   alignActionsPredicate,
 } from "../../actions/actionAlign";
-import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import {
+  actionDeleteSelected,
+  getLockedBoundContainerIdsForScene,
+} from "../../actions/actionDeleteSelected";
 import { actionDeselect } from "../../actions/actionDeselect";
+import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
   distributeActionsPredicate,
   distributeHorizontally,
@@ -252,7 +261,21 @@ import {
   actionCopyStyles,
   actionPasteStyles,
 } from "../../actions/actionStyles";
+import {
+  actionBringForward,
+  actionBringToFront,
+  actionSendBackward,
+  actionSendToBack,
+} from "../../actions/actionZindex";
+import * as AppModule from "../../components/App";
 import { executeSearch } from "../../components/SearchMenu";
+import StatsDragInput from "../../components/Stats/DragInput";
+import {
+  buildStatsOriginalElementsMap,
+  getAtomicUnits,
+  moveElementsWithBindings,
+} from "../../components/Stats/utils";
+import { getShapeActionPredicates } from "../../components/shapeActionPredicates";
 import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
@@ -28413,6 +28436,672 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           1e308,
         ),
       ).not.toThrow();
+    });
+  });
+
+  describe("Suite 37: Phase-3 Shot #18 Edge Cases (Stats Closure/AtomicUnits/DragInput + Cached LockedBoundContainerIds + Delete/Duplicate/ZIndex/Predicates)", () => {
+    it("37a: Stats buildStatsOriginalElementsMap relational closure, getAtomicUnits order, multi-frame moveElementsWithBindings & DragInput lazy snapshot", async () => {
+      // 1. buildStatsOriginalElementsMap: minimal relational closure + isolated deep copies
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+        seed: 37_001,
+      });
+      const childRect = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 30,
+        width: 100,
+        height: 60,
+        frameId: frame.id,
+        seed: 37_002,
+      });
+      // Bound text of framed container with frameId: null (must still be included!)
+      const childLabel = newTextElement({
+        x: 40,
+        y: 45,
+        text: "child-label",
+        originalText: "child-label",
+        containerId: childRect.id,
+        frameId: null,
+        seed: 37_003,
+      });
+      const extTarget = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 30,
+        width: 80,
+        height: 50,
+        seed: 37_004,
+      });
+      const boundArrow = newArrowElement({
+        type: "arrow",
+        x: 130,
+        y: 60,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(370, 0)],
+        seed: 37_005,
+      });
+      (boundArrow as Mutable<ExcalidrawArrowElement>).startBinding = {
+        elementId: childRect.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      (boundArrow as Mutable<ExcalidrawArrowElement>).endBinding = {
+        elementId: extTarget.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      const arrowLabel = newTextElement({
+        x: 250,
+        y: 45,
+        text: "edge",
+        originalText: "edge",
+        containerId: boundArrow.id,
+        seed: 37_006,
+      });
+      (childRect as Mutable<ExcalidrawElement>).boundElements = [
+        { id: childLabel.id, type: "text" },
+        { id: boundArrow.id, type: "arrow" },
+      ];
+      (extTarget as Mutable<ExcalidrawElement>).boundElements = [
+        { id: boundArrow.id, type: "arrow" },
+      ];
+      (boundArrow as Mutable<ExcalidrawElement>).boundElements = [
+        { id: arrowLabel.id, type: "text" },
+      ];
+      const unrelated = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 900,
+        width: 50,
+        height: 50,
+        seed: 37_007,
+      });
+      const statsScene = new Scene(
+        syncInvalidIndices([
+          frame,
+          childRect,
+          childLabel,
+          extTarget,
+          boundArrow,
+          arrowLabel,
+          unrelated,
+        ]),
+      );
+
+      // Single unrelated seed copies ONLY itself (not the other 6 elements)
+      const soloMap = buildStatsOriginalElementsMap([unrelated], statsScene);
+      expect(soloMap.size).toBe(1);
+      expect(soloMap.has(unrelated.id)).toBe(true);
+      expect(soloMap.get(unrelated.id)).not.toBe(unrelated);
+
+      // Seeding the frame pulls frame + childRect + childLabel(frameId:null) + boundArrow + extTarget + arrowLabel, NOT unrelated
+      const frameMap = buildStatsOriginalElementsMap([frame], statsScene);
+      expect(frameMap.has(frame.id)).toBe(true);
+      expect(frameMap.has(childRect.id)).toBe(true);
+      expect(frameMap.has(childLabel.id)).toBe(true);
+      expect(frameMap.has(boundArrow.id)).toBe(true);
+      expect(frameMap.has(extTarget.id)).toBe(true);
+      expect(frameMap.has(arrowLabel.id)).toBe(true);
+      expect(frameMap.has(unrelated.id)).toBe(false);
+      // Verify deep-copy isolation against live mutation
+      mutateElement(childRect, statsScene.getNonDeletedElementsMap(), {
+        x: 777,
+      });
+      expect(frameMap.get(childRect.id)!.x).toBe(30);
+
+      // 2. getAtomicUnits exact parity (nested groups, editingGroupId skip, empty group skip, ungrouped order)
+      const g1a = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["inner-g", "outer-g"],
+        seed: 37_010,
+      });
+      const g1b = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["outer-g"],
+        seed: 37_011,
+      });
+      const gEdit = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["edit-g"],
+        seed: 37_012,
+      });
+      const gFree = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 37_013,
+      });
+      const units = getAtomicUnits(
+        [gFree, g1a, gEdit, g1b],
+        createAppState({
+          editingGroupId: "edit-g",
+          selectedGroupIds: {
+            "empty-g": true,
+            "outer-g": true,
+            "edit-g": true,
+            "inner-g": true,
+          },
+        }),
+      );
+      expect(units).toEqual([
+        { [g1a.id]: true, [g1b.id]: true },
+        { [g1a.id]: true },
+        { [gFree.id]: true },
+        { [gEdit.id]: true },
+      ]);
+
+      // 3. moveElementsWithBindings batched multi-frame move
+      const mf1 = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 150,
+        height: 120,
+        seed: 37_020,
+      });
+      const mf1Child = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: mf1.id,
+        seed: 37_021,
+      });
+      const mf2 = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 150,
+        height: 120,
+        seed: 37_022,
+      });
+      const mf2Child = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: mf2.id,
+        seed: 37_023,
+      });
+      const mf2LockedChild = newElement({
+        type: "rectangle",
+        x: 380,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: mf2.id,
+        locked: true,
+        seed: 37_024,
+      });
+      const mfScene = new Scene(
+        syncInvalidIndices([mf1, mf1Child, mf2, mf2Child, mf2LockedChild]),
+      );
+      const mfOrigMap = buildStatsOriginalElementsMap([mf1, mf2], mfScene);
+      moveElementsWithBindings(
+        [
+          {
+            originalElement: mfOrigMap.get(
+              mf1.id,
+            ) as NonDeletedExcalidrawElement,
+            newTopLeftX: 50,
+            newTopLeftY: 10,
+          },
+          {
+            originalElement: mfOrigMap.get(
+              mf2.id,
+            ) as NonDeletedExcalidrawElement,
+            newTopLeftX: 350,
+            newTopLeftY: 10,
+          },
+        ],
+        mfScene,
+        createAppState(),
+        mfOrigMap,
+      );
+      expect(mfScene.getNonDeletedElementsMap().get(mf1Child.id)!.x).toBe(70);
+      expect(mfScene.getNonDeletedElementsMap().get(mf1Child.id)!.y).toBe(30);
+      // mf2 has a locked child so isStatsElementLocked blocks moving mf2 & its children
+      expect(mfScene.getNonDeletedElementsMap().get(mf2.id)!.x).toBe(300);
+      expect(mfScene.getNonDeletedElementsMap().get(mf2Child.id)!.x).toBe(320);
+
+      // 4. StatsDragInput lazy originalAppState snapshot on unmount + scrub #53 + viewMode #103a
+      const dragEl = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 20,
+        width: 80,
+        height: 50,
+        seed: 37_030,
+      });
+      const dragScene = new Scene(syncInvalidIndices([dragEl]));
+      const liveAppState = createAppState({
+        viewModeEnabled: false,
+        gridSize: 20,
+      });
+      let beginCount = 0;
+      let endCount = 0;
+      let receivedOrigAppStateGridSize: number | null = null;
+      let receivedMapSize = 0;
+      const dragApp = {
+        scene: dragScene,
+        state: liveAppState,
+        ownerDocument: document,
+        ownerWindow: window,
+        isInteractionEnabled: () => true,
+        syncActionResult: () => {},
+        focusContainer: () => {},
+        cancelStatsInputScrub: () => {},
+        beginStatsInputScrub: () => {
+          beginCount++;
+        },
+        endStatsInputScrub: () => {
+          endCount++;
+        },
+      } as unknown as AppClassProperties;
+      const useAppSpy = vi.spyOn(AppModule, "useApp").mockReturnValue(dragApp);
+      const useSetSpy = vi
+        .spyOn(AppModule, "useExcalidrawSetAppState")
+        .mockReturnValue(() => {});
+      try {
+        const { container, unmount } = rtlRender(
+          React.createElement(StatsDragInput, {
+            label: "X",
+            value: 10,
+            elements: [dragEl],
+            dragInputCallback: ({ originalElementsMap, originalAppState }) => {
+              receivedMapSize = originalElementsMap.size;
+              receivedOrigAppStateGridSize = originalAppState.gridSize;
+            },
+            property: "x",
+            scene: dragScene,
+            appState: liveAppState,
+          }),
+        );
+        const input = container.querySelector("input.drag-input")!;
+        const label = container.querySelector(".drag-input-label")!;
+        // Scrub triggers #53 begin/end scrub hooks & selective originalElementsMap
+        fireEvent.pointerDown(label, { button: 0, clientX: 50 });
+        fireEvent.pointerMove(window, { clientX: 60 });
+        fireEvent.pointerMove(window, { clientX: 70 });
+        fireEvent.pointerUp(window, { clientX: 70 });
+        expect(beginCount).toBe(1);
+        expect(endCount).toBe(1);
+        expect(receivedMapSize).toBe(1);
+        // Lazy originalAppState snapshot on edit stays isolated if live appState mutates before unmount
+        fireEvent.change(input, { target: { value: "99" } });
+        (liveAppState as Mutable<AppState>).gridSize = 999;
+        unmount();
+        expect(receivedOrigAppStateGridSize).toBe(20);
+
+        // Red-team [P1 #2] regressions:
+        // (a) focus -> blur without edit -> appState changes -> change without focus -> unmount gets FRESH appState
+        let session2GridSize: number | null = null;
+        let session2Calls = 0;
+        const appStateA = createAppState({
+          viewModeEnabled: false,
+          gridSize: 10,
+        });
+        const appStateB = createAppState({
+          viewModeEnabled: false,
+          gridSize: 42,
+        });
+        const r2 = rtlRender(
+          React.createElement(StatsDragInput, {
+            label: "X",
+            value: 10,
+            elements: [dragEl],
+            dragInputCallback: ({ originalAppState }) => {
+              session2Calls++;
+              session2GridSize = originalAppState.gridSize;
+            },
+            property: "x",
+            scene: dragScene,
+            appState: appStateA,
+          }),
+        );
+        const inp2 = r2.container.querySelector("input.drag-input")!;
+        fireEvent.focus(inp2);
+        fireEvent.blur(inp2); // no edit -> must clear hasAppStateSnapshot!
+        r2.rerender(
+          React.createElement(StatsDragInput, {
+            label: "X",
+            value: 10,
+            elements: [dragEl],
+            dragInputCallback: ({ originalAppState }) => {
+              session2Calls++;
+              session2GridSize = originalAppState.gridSize;
+            },
+            property: "x",
+            scene: dragScene,
+            appState: appStateB,
+          }),
+        );
+        fireEvent.change(inp2, { target: { value: "77" } });
+        r2.unmount();
+        expect(session2Calls).toBe(1);
+        expect(session2GridSize).toBe(42);
+
+        // (b) focus -> clear to "" -> blur -> unmount must NOT commit stale edit
+        let session3Calls = 0;
+        const r3 = rtlRender(
+          React.createElement(StatsDragInput, {
+            label: "X",
+            value: 10,
+            elements: [dragEl],
+            dragInputCallback: () => {
+              session3Calls++;
+            },
+            property: "x",
+            scene: dragScene,
+            appState: appStateA,
+          }),
+        );
+        const inp3 = r3.container.querySelector("input.drag-input")!;
+        fireEvent.focus(inp3);
+        fireEvent.change(inp3, { target: { value: "" } });
+        fireEvent.blur(inp3);
+        r3.unmount();
+        expect(session3Calls).toBe(0);
+      } finally {
+        cleanup();
+        useAppSpy.mockRestore();
+        useSetSpy.mockRestore();
+      }
+    });
+
+    it("37b: getLockedBoundContainerIdsForScene invalidation, stale boundElements parity across Delete/Duplicate/ZIndex/ShapeActionPredicates", () => {
+      const staleCont = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        backgroundColor: "#a5d8ff",
+        seed: 37_100,
+      });
+      // Stale container: boundElements is null, text points via containerId & is locked!
+      const lockedStaleText = newTextElement({
+        x: 10,
+        y: 20,
+        text: "locked",
+        originalText: "locked",
+        containerId: staleCont.id,
+        locked: true,
+        seed: 37_101,
+      });
+      const freeImg = newImageElement({
+        type: "image",
+        x: 200,
+        y: 0,
+        width: 100,
+        height: 80,
+        fileId: "s18-img" as FileId,
+        seed: 37_102,
+      });
+      const unlockedFrame = newFrameElement({
+        x: 400,
+        y: 0,
+        width: 200,
+        height: 150,
+        seed: 37_103,
+      });
+      const lockedChildInFrame = newElement({
+        type: "rectangle",
+        x: 420,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: true,
+        seed: 37_104,
+      });
+      const freeArrow = newArrowElement({
+        type: "arrow",
+        x: 700,
+        y: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        seed: 37_105,
+      });
+      const freeFd = newFreeDrawElement({
+        type: "freedraw",
+        x: 820,
+        y: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(20, 10)],
+        simulatePressure: true,
+        seed: 37_106,
+      });
+      const scene = new Scene(
+        syncInvalidIndices([
+          staleCont,
+          lockedStaleText,
+          freeImg,
+          unlockedFrame,
+          lockedChildInFrame,
+          freeArrow,
+          freeFd,
+        ]),
+      );
+
+      // 1. Cache hit on identical (nonDeletedElementsMap, sceneNonce) & invalidation on triggerUpdate()
+      const ids1 = getLockedBoundContainerIdsForScene(scene);
+      const ids2 = getLockedBoundContainerIdsForScene(scene);
+      expect(ids1).toBe(ids2);
+      expect(ids1.has(staleCont.id)).toBe(true);
+
+      // Unlocking in-place + triggerUpdate() must invalidate cache immediately!
+      (lockedStaleText as Mutable<ExcalidrawElement>).locked = false;
+      scene.triggerUpdate();
+      const ids3 = getLockedBoundContainerIdsForScene(scene);
+      expect(ids3).not.toBe(ids1);
+      expect(ids3.has(staleCont.id)).toBe(false);
+
+      // Re-lock and check sceneNonce === undefined never caches stale entries
+      (lockedStaleText as Mutable<ExcalidrawElement>).locked = true;
+      scene.triggerUpdate();
+      const unnoncedScene = {
+        getNonDeletedElementsMap: () => scene.getNonDeletedElementsMap(),
+        getSceneNonce: () => undefined,
+      } as unknown as Scene;
+      const un1 = getLockedBoundContainerIdsForScene(unnoncedScene);
+      const un2 = getLockedBoundContainerIdsForScene(unnoncedScene);
+      expect(un1).not.toBe(un2);
+      expect(un1.has(staleCont.id)).toBe(true);
+
+      // 2. Delete, Duplicate, Z-Index PanelComponents & ShapeActionPredicates parity
+      const staleSelState = createAppState({
+        selectedElementIds: { [staleCont.id]: true },
+      });
+      const frameSelState = createAppState({
+        selectedElementIds: { [unlockedFrame.id]: true },
+      });
+      const appMock = {
+        scene,
+        state: staleSelState,
+        props: {} as AppClassProperties["props"],
+      } as unknown as AppClassProperties;
+
+      const stylesSpy = vi
+        .spyOn(AppModule, "useStylesPanelMode")
+        .mockReturnValue("full");
+      try {
+        const els = scene.getElementsIncludingDeleted();
+        const delNode = actionDeleteSelected.PanelComponent!({
+          elements: els,
+          appState: staleSelState,
+          appProps: {} as AppClassProperties["props"],
+          updateData: () => {},
+          app: appMock,
+          renderAction: () => null,
+        }) as { props?: { disabled?: boolean } };
+        // Stale container with locked bound text MUST disable delete & all 4 z-index buttons!
+        expect(delNode.props?.disabled).toBe(true);
+
+        for (const zAct of [
+          actionSendToBack,
+          actionSendBackward,
+          actionBringForward,
+          actionBringToFront,
+        ]) {
+          const zStale = zAct.PanelComponent!({
+            elements: els,
+            appState: staleSelState,
+            appProps: {} as AppClassProperties["props"],
+            updateData: () => {},
+            app: appMock,
+            renderAction: () => null,
+          }) as { props?: { disabled?: boolean } };
+          expect(zStale.props?.disabled).toBe(true);
+
+          // Unlocked frame with locked child MUST also disable z-index!
+          const zFrame = zAct.PanelComponent!({
+            elements: els,
+            appState: frameSelState,
+            appProps: {} as AppClassProperties["props"],
+            updateData: () => {},
+            app: appMock,
+            renderAction: () => null,
+          }) as { props?: { disabled?: boolean } };
+          expect(zFrame.props?.disabled).toBe(true);
+        }
+
+        // Duplicate PanelComponent enabled on selection, disabled on empty selection (both live & detached array)
+        const dupEnabled = actionDuplicateSelection.PanelComponent!({
+          elements: els,
+          appState: staleSelState,
+          appProps: {} as AppClassProperties["props"],
+          updateData: () => {},
+          app: appMock,
+          renderAction: () => null,
+        }) as { props?: { disabled?: boolean } };
+        expect(dupEnabled.props?.disabled).toBe(false);
+        const dupDisabled = actionDuplicateSelection.PanelComponent!({
+          elements: [...els],
+          appState: createAppState(),
+          appProps: {} as AppClassProperties["props"],
+          updateData: () => {},
+          app: appMock,
+          renderAction: () => null,
+        }) as { props?: { disabled?: boolean } };
+        expect(dupDisabled.props?.disabled).toBe(true);
+      } finally {
+        stylesSpy.mockRestore();
+      }
+
+      // 3. getShapeActionPredicates: stale locked bound text disables layers; single image suppresses strokeColor; mixed early-exit matches all flags
+      const map = scene.getNonDeletedElementsMap();
+      const stalePred = getShapeActionPredicates(
+        staleSelState,
+        [staleCont],
+        map,
+        appMock,
+      );
+      expect(stalePred.layers).toBe(false);
+      expect(stalePred.strokeColor).toBe(true);
+      expect(stalePred.fill).toBe(true);
+
+      const imgState = createAppState({
+        selectedElementIds: { [freeImg.id]: true },
+        activeTool: {
+          type: "rectangle",
+          customType: null,
+          locked: false,
+          fromSelection: false,
+          lastActiveTool: null,
+        },
+      });
+      const imgPred = getShapeActionPredicates(
+        imgState,
+        [freeImg],
+        map,
+        appMock,
+      );
+      expect(imgPred.strokeColor).toBe(false);
+      expect(imgPred.cropEditor).toBe(true);
+      expect(imgPred.layers).toBe(true);
+
+      const mixedState = createAppState({
+        selectedElementIds: {
+          [freeImg.id]: true,
+          [freeArrow.id]: true,
+          [freeFd.id]: true,
+        },
+      });
+      const mixedPred = getShapeActionPredicates(
+        mixedState,
+        [freeImg, freeArrow, freeFd],
+        map,
+        appMock,
+      );
+      expect(mixedPred.strokeColor).toBe(true);
+      expect(mixedPred.arrowType).toBe(true);
+      expect(mixedPred.arrowheads).toBe(true);
+      expect(mixedPred.freedrawMode).toBe(true);
+      expect(mixedPred.layers).toBe(true);
+      expect(mixedPred.align).toBe(true);
+      expect(mixedPred.distribute).toBe(true);
+
+      // 4. Red-team [P1 #1] regression: actionZindex respects detached `elements` whose lock state diverges from `app.scene`
+      const unlockedCopyOfLocked = newElementWith(lockedStaleText, {
+        locked: false,
+      });
+      const detachedUnlockedEls = scene
+        .getElementsIncludingDeleted()
+        .map((e) => (e.id === lockedStaleText.id ? unlockedCopyOfLocked : e));
+      // Live scene has lockedStaleText.locked === true -> disabled, but detached array has it unlocked -> enabled!
+      const zDetachedUnlocked = actionBringToFront.PanelComponent!({
+        elements: detachedUnlockedEls,
+        appState: staleSelState,
+        appProps: {} as AppClassProperties["props"],
+        updateData: () => {},
+        app: appMock,
+        renderAction: () => null,
+      }) as { props?: { disabled?: boolean } };
+      expect(zDetachedUnlocked.props?.disabled).toBe(false);
+
+      // Conversely, live scene has freeImg unlocked, but detached array has freeImg locked -> blocked!
+      const lockedImg = newElementWith(freeImg, { locked: true });
+      const detachedLockedImgEls = syncInvalidIndices(
+        scene
+          .getElementsIncludingDeleted()
+          .map((e) => (e.id === freeImg.id ? lockedImg : e)),
+      );
+      const freeImgSelState = createAppState({
+        selectedElementIds: { [freeImg.id]: true },
+      });
+      const zDetachedLocked = actionSendToBack.PanelComponent!({
+        elements: detachedLockedImgEls,
+        appState: freeImgSelState,
+        appProps: {} as AppClassProperties["props"],
+        updateData: () => {},
+        app: appMock,
+        renderAction: () => null,
+      }) as { props?: { disabled?: boolean } };
+      expect(zDetachedLocked.props?.disabled).toBe(true);
+      expect(
+        actionSendToBack.perform(
+          detachedLockedImgEls,
+          freeImgSelState,
+          null,
+          appMock,
+        ),
+      ).toBe(false);
     });
   });
 });

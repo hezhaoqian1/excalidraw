@@ -1,16 +1,18 @@
 import { pointFrom, pointRotateRads } from "@excalidraw/math";
 
 import {
+  deepCopyElement,
   getBoundTextElement,
   getNonDeletedElements,
   isArrowElement,
   isBindingElement,
+  isBoundToContainer,
   unbindBindingElement,
   updateBoundElements,
 } from "@excalidraw/element";
 import { isFrameLikeElement } from "@excalidraw/element";
 
-import { getSelectedGroupIds, getElementsInGroup } from "@excalidraw/element";
+import { getSelectedGroupIds } from "@excalidraw/element";
 
 import { getFrameChildren } from "@excalidraw/element";
 
@@ -49,6 +51,77 @@ export type StatsInputProperty =
 
 export const SMALLEST_DELTA = 0.01;
 export const STEP_SIZE = 10;
+
+/**
+ * Builds a gesture-start deep-copy snapshot map containing only the relational
+ * closure of `seedElements` (the seeds themselves, their frames/frame children,
+ * containers, bound texts, and bound arrows + arrow endpoints/labels), avoiding
+ * deep-copying all 10k elements on every Stats input commit or scrub start.
+ */
+export const buildStatsOriginalElementsMap = (
+  seedElements: readonly ExcalidrawElement[],
+  scene: Scene,
+): ElementsMap => {
+  const liveMap = scene.getNonDeletedElementsMap();
+  const originalElementsMap: ElementsMap = new Map();
+  const queue: ExcalidrawElement[] = [];
+
+  const enqueueCopy = (el: ExcalidrawElement | undefined | null) => {
+    if (!el || originalElementsMap.has(el.id)) {
+      return;
+    }
+    originalElementsMap.set(el.id, deepCopyElement(el));
+    queue.push(el);
+  };
+
+  let seedFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+  for (let i = 0; i < seedElements.length; i++) {
+    const seed = seedElements[i];
+    const resolved = liveMap.get(seed.id) ?? seed;
+    enqueueCopy(resolved);
+    if (isFrameLikeElement(resolved)) {
+      if (seedFrameIds === null) {
+        seedFrameIds = new Set();
+      }
+      seedFrameIds.add(resolved.id);
+    }
+  }
+
+  // Only scan the scene for frame children when a frame is actually targeted.
+  if (seedFrameIds !== null) {
+    for (const el of liveMap.values()) {
+      if (el.frameId && seedFrameIds.has(el.frameId)) {
+        enqueueCopy(el);
+      }
+    }
+  }
+
+  for (let qi = 0; qi < queue.length; qi++) {
+    const el = queue[qi];
+    if (el.frameId) {
+      enqueueCopy(liveMap.get(el.frameId));
+    }
+    if (isBoundToContainer(el)) {
+      enqueueCopy(liveMap.get(el.containerId));
+    }
+    const boundElements = el.boundElements;
+    if (boundElements) {
+      for (let j = 0; j < boundElements.length; j++) {
+        enqueueCopy(liveMap.get(boundElements[j].id));
+      }
+    }
+    if (isArrowElement(el)) {
+      if (el.startBinding) {
+        enqueueCopy(liveMap.get(el.startBinding.elementId));
+      }
+      if (el.endBinding) {
+        enqueueCopy(liveMap.get(el.endBinding.elementId));
+      }
+    }
+  }
+
+  return originalElementsMap;
+};
 
 export const isStatsElementLocked = (
   element: ExcalidrawElement,
@@ -225,25 +298,74 @@ export const moveElementsWithBindings = (
     }
   >();
 
-  for (const item of validTargets) {
-    if (isFrameLikeElement(item.originalElement)) {
-      const originalChildren = getNonDeletedElements(
-        getFrameChildren(originalElementsMap, item.originalElement.id),
-      );
-      for (const child of originalChildren) {
-        const latestChild = elementsMap.get(child.id);
-        if (
-          !deltaById.has(child.id) &&
-          latestChild &&
-          !isElementOrBoundTextLocked(latestChild, elementsMap)
-        ) {
-          deltaById.set(child.id, { dx: item.changeInX, dy: item.changeInY });
+  const targetFrameIds: ExcalidrawElement["id"][] = [];
+  for (let i = 0; i < validTargets.length; i++) {
+    if (isFrameLikeElement(validTargets[i].originalElement)) {
+      targetFrameIds.push(validTargets[i].originalElement.id);
+    }
+  }
+
+  if (targetFrameIds.length === 1) {
+    const frameItem = validTargets.find(
+      (item) => item.originalElement.id === targetFrameIds[0],
+    )!;
+    const originalChildren = getNonDeletedElements(
+      getFrameChildren(originalElementsMap, frameItem.originalElement.id),
+    );
+    for (const child of originalChildren) {
+      const latestChild = elementsMap.get(child.id);
+      if (
+        !deltaById.has(child.id) &&
+        latestChild &&
+        !isElementOrBoundTextLocked(latestChild, elementsMap)
+      ) {
+        deltaById.set(child.id, {
+          dx: frameItem.changeInX,
+          dy: frameItem.changeInY,
+        });
+      }
+    }
+    frameChildrenByFrameId.set(frameItem.originalElement.id, {
+      originalChildren,
+      frameArrowIds: new Set(),
+    });
+  } else if (targetFrameIds.length > 1) {
+    const childrenByFrameId = new Map<
+      ExcalidrawElement["id"],
+      NonDeletedExcalidrawElement[]
+    >();
+    for (let i = 0; i < targetFrameIds.length; i++) {
+      childrenByFrameId.set(targetFrameIds[i], []);
+    }
+    for (const el of originalElementsMap.values()) {
+      if (!el.isDeleted && el.frameId) {
+        const bucket = childrenByFrameId.get(el.frameId);
+        if (bucket) {
+          bucket.push(el as NonDeletedExcalidrawElement);
         }
       }
-      frameChildrenByFrameId.set(item.originalElement.id, {
-        originalChildren,
-        frameArrowIds: new Set(),
-      });
+    }
+    for (const item of validTargets) {
+      const originalChildren = childrenByFrameId.get(item.originalElement.id);
+      if (originalChildren) {
+        for (const child of originalChildren) {
+          const latestChild = elementsMap.get(child.id);
+          if (
+            !deltaById.has(child.id) &&
+            latestChild &&
+            !isElementOrBoundTextLocked(latestChild, elementsMap)
+          ) {
+            deltaById.set(child.id, {
+              dx: item.changeInX,
+              dy: item.changeInY,
+            });
+          }
+        }
+        frameChildrenByFrameId.set(item.originalElement.id, {
+          originalChildren,
+          frameArrowIds: new Set(),
+        });
+      }
     }
   }
 
@@ -570,26 +692,55 @@ export const getAtomicUnits = (
   appState: AppState,
 ) => {
   const selectedGroupIds = getSelectedGroupIds(appState);
-  const groupedElementIds = new Set<ExcalidrawElement["id"]>();
-  const _atomicUnits: AtomicUnit[] = [];
-
-  for (const gid of selectedGroupIds) {
-    if (gid === appState.editingGroupId) {
-      continue;
+  if (selectedGroupIds.length === 0) {
+    const units = new Array<AtomicUnit>(targetElements.length);
+    for (let i = 0; i < targetElements.length; i++) {
+      units[i] = { [targetElements[i].id]: true };
     }
-    const elementsInGroup = getElementsInGroup(targetElements, gid);
-    if (elementsInGroup.length === 0) {
-      continue;
-    }
-    const unit: AtomicUnit = {};
-    for (const el of elementsInGroup) {
-      unit[el.id] = true;
-      groupedElementIds.add(el.id);
-    }
-    _atomicUnits.push(unit);
+    return units;
   }
 
-  for (const el of targetElements) {
+  const groupBuckets = new Map<string, AtomicUnit>();
+  for (let i = 0; i < selectedGroupIds.length; i++) {
+    const gid = selectedGroupIds[i];
+    if (gid !== appState.editingGroupId) {
+      groupBuckets.set(gid, {});
+    }
+  }
+
+  if (groupBuckets.size === 0) {
+    const units = new Array<AtomicUnit>(targetElements.length);
+    for (let i = 0; i < targetElements.length; i++) {
+      units[i] = { [targetElements[i].id]: true };
+    }
+    return units;
+  }
+
+  const groupedElementIds = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < targetElements.length; i++) {
+    const el = targetElements[i];
+    const gids = el.groupIds;
+    for (let g = 0; g < gids.length; g++) {
+      const unit = groupBuckets.get(gids[g]);
+      if (unit !== undefined) {
+        unit[el.id] = true;
+        groupedElementIds.add(el.id);
+      }
+    }
+  }
+
+  const _atomicUnits: AtomicUnit[] = [];
+  for (const unit of groupBuckets.values()) {
+    for (const id in unit) {
+      if (Object.prototype.hasOwnProperty.call(unit, id)) {
+        _atomicUnits.push(unit);
+        break;
+      }
+    }
+  }
+
+  for (let i = 0; i < targetElements.length; i++) {
+    const el = targetElements[i];
     if (!groupedElementIds.has(el.id)) {
       _atomicUnits.push({
         [el.id]: true,

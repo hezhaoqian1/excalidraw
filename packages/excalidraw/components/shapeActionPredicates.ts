@@ -6,6 +6,7 @@ import {
   getColorTargetElement,
   hasBoundTextElement,
   isElbowArrow,
+  isFrameLikeElement,
   isImageElement,
   isLinearElement,
   isTextElement,
@@ -22,7 +23,10 @@ import type {
 } from "@excalidraw/element/types";
 
 import { alignActionsPredicate } from "../actions/actionAlign";
-import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
+import {
+  getLockedBoundContainerIdsForScene,
+  isElementEffectivelyLocked,
+} from "../actions/actionDeleteSelected";
 import { distributeActionsPredicate } from "../actions/actionDistribute";
 import {
   canChangeRoundness,
@@ -35,8 +39,6 @@ import {
   hasStrokeStyle,
   hasStrokeWidth,
 } from "../scene";
-
-import type { ElementOrToolType } from "../types";
 
 import type { AppClassProperties, UIAppState } from "../types";
 
@@ -94,34 +96,56 @@ export const getShapeActionPredicates = (
   app: AppClassProperties,
 ) => {
   const activeToolType = appState.activeTool.type;
+  const isLiveSceneMap = elementsMap === app.scene.getNonDeletedElementsMap();
 
-  // A property is relevant when it applies to the active tool (so it can be
-  // preconfigured before drawing) or to any currently selected element.
-  const forToolOrSelection = (
-    predicate: (type: ElementOrToolType) => boolean,
-  ) =>
-    predicate(activeToolType) ||
-    targetElements.some((element) => predicate(element.type));
+  const rawSelectedElements = isLiveSceneMap
+    ? app.scene.getSelectedElements(appState)
+    : getSelectedElements(elementsMap, appState);
 
-  const rawSelectedElements =
-    elementsMap === app.scene.getNonDeletedElementsMap()
-      ? app.scene.getSelectedElements(appState)
-      : getSelectedElements(elementsMap, appState);
-
-  const expandedSelectedElements =
-    elementsMap === app.scene.getNonDeletedElementsMap()
-      ? app.scene.getSelectedElements({
-          selectedElementIds: appState.selectedElementIds,
-          includeBoundTextElement: true,
-          includeElementsInFrames: true,
-        })
-      : getSelectedElements(elementsMap, appState, {
-          includeBoundTextElement: true,
-          includeElementsInFrames: true,
-        });
-  const hasLockedInSelection = expandedSelectedElements.some((element) =>
-    isElementEffectivelyLocked(element, elementsMap),
-  );
+  let hasLockedInSelection = false;
+  if (rawSelectedElements.length > 0) {
+    let hasSelectedFrame = false;
+    for (let i = 0; i < rawSelectedElements.length; i++) {
+      if (isFrameLikeElement(rawSelectedElements[i])) {
+        hasSelectedFrame = true;
+        break;
+      }
+    }
+    if (!hasSelectedFrame && isLiveSceneMap) {
+      const lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
+        app.scene,
+      );
+      for (let i = 0; i < rawSelectedElements.length; i++) {
+        const el = rawSelectedElements[i];
+        if (
+          isElementEffectivelyLocked(el, elementsMap) ||
+          lockedBoundContainerIds.has(el.id)
+        ) {
+          hasLockedInSelection = true;
+          break;
+        }
+      }
+    } else {
+      const expandedSelectedElements = isLiveSceneMap
+        ? app.scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          })
+        : getSelectedElements(elementsMap, appState, {
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          });
+      for (let i = 0; i < expandedSelectedElements.length; i++) {
+        if (
+          isElementEffectivelyLocked(expandedSelectedElements[i], elementsMap)
+        ) {
+          hasLockedInSelection = true;
+          break;
+        }
+      }
+    }
+  }
 
   const singleSelected =
     rawSelectedElements.length === 1 &&
@@ -141,6 +165,123 @@ export const getShapeActionPredicates = (
   );
   const hasSelection = targetElements.length > 0;
 
+  // Fused single-pass capability scan over `targetElements` with early exit.
+  const activeToolHasStrokeColor = hasStrokeColor(activeToolType);
+  let commonSelectedType: ExcalidrawElementType | null =
+    targetElements[0]?.type || null;
+  let someHasStrokeColor = false;
+  let backgroundColor = hasBackground(activeToolType);
+  let fill =
+    // bucket fill never renders transparent (it falls back to a real
+    // color), so its fill style stays relevant either way
+    activeToolType === "bucketfill" ||
+    (hasFillStyle(activeToolType) &&
+      !isTransparent(appState.currentItemBackgroundColor));
+  let strokeWidth = hasStrokeWidth(activeToolType);
+  let freedrawMode = hasFreedrawMode(activeToolType);
+  let strokeStyle = hasStrokeStyle(activeToolType);
+  let sloppiness = hasRoughness(activeToolType);
+  let roundness = canChangeRoundness(activeToolType);
+  let arrowType = toolIsArrow(activeToolType);
+  let arrowheads = canHaveArrowheads(activeToolType);
+  let text = activeToolType === "text";
+  let someTargetIsFreedraw = false;
+
+  for (let i = 0; i < targetElements.length; i++) {
+    const element = targetElements[i];
+    const type = element.type;
+    if (commonSelectedType !== null && type !== commonSelectedType) {
+      commonSelectedType = null;
+    }
+    if (!someHasStrokeColor && hasStrokeColor(type)) {
+      someHasStrokeColor = true;
+    }
+    if (
+      !backgroundColor &&
+      hasBackground(
+        getColorTargetElement(element, "backgroundColor", elementsMap).type,
+      )
+    ) {
+      backgroundColor = true;
+    }
+    if (
+      !fill &&
+      hasFillStyle(type) &&
+      !isTransparent(element.backgroundColor)
+    ) {
+      fill = true;
+    }
+    if (!strokeWidth && hasStrokeWidth(type)) {
+      strokeWidth = true;
+    }
+    if (!freedrawMode && hasFreedrawMode(type)) {
+      freedrawMode = true;
+    }
+    if (!strokeStyle && hasStrokeStyle(type)) {
+      strokeStyle = true;
+    }
+    if (!sloppiness && hasRoughness(type)) {
+      sloppiness = true;
+    }
+    if (!roundness && canChangeRoundness(type)) {
+      roundness = true;
+    }
+    if (!arrowType && toolIsArrow(type)) {
+      arrowType = true;
+    }
+    if (!arrowheads && canHaveArrowheads(type)) {
+      arrowheads = true;
+    }
+    if (!text && isTextElement(element)) {
+      text = true;
+    }
+    if (!someTargetIsFreedraw && type === "freedraw") {
+      someTargetIsFreedraw = true;
+    }
+    if (
+      commonSelectedType === null &&
+      someHasStrokeColor &&
+      backgroundColor &&
+      fill &&
+      strokeWidth &&
+      freedrawMode &&
+      strokeStyle &&
+      sloppiness &&
+      roundness &&
+      arrowType &&
+      arrowheads &&
+      text &&
+      someTargetIsFreedraw
+    ) {
+      break;
+    }
+  }
+
+  const strokeColor =
+    (activeToolHasStrokeColor &&
+      commonSelectedType !== "image" &&
+      commonSelectedType !== "frame" &&
+      commonSelectedType !== "magicframe") ||
+    someHasStrokeColor;
+
+  let layers = false;
+  if (!hasLockedInSelection) {
+    if (
+      activeToolType !== "freedraw" &&
+      activeToolType !== "autoshape" &&
+      !someTargetIsFreedraw
+    ) {
+      layers = true;
+    } else {
+      for (let i = 0; i < rawSelectedElements.length; i++) {
+        if (rawSelectedElements[i].type === "freedraw") {
+          layers = true;
+          break;
+        }
+      }
+    }
+  }
+
   return {
     /** some element(s) selected */
     hasSelection,
@@ -148,34 +289,21 @@ export const getShapeActionPredicates = (
     showExtraActions: hasSelection && !isEditingTextOrNewElement,
 
     // color
-    strokeColor: canChangeStrokeColor(appState, targetElements),
-    backgroundColor: canChangeBackgroundColor(
-      appState,
-      targetElements,
-      elementsMap,
-    ),
-    fill:
-      // bucket fill never renders transparent (it falls back to a real
-      // color), so its fill style stays relevant either way
-      activeToolType === "bucketfill" ||
-      (hasFillStyle(activeToolType) &&
-        !isTransparent(appState.currentItemBackgroundColor)) ||
-      targetElements.some(
-        (element) =>
-          hasFillStyle(element.type) && !isTransparent(element.backgroundColor),
-      ),
+    strokeColor,
+    backgroundColor,
+    fill,
 
     // stroke / shape properties
-    strokeWidth: forToolOrSelection(hasStrokeWidth),
-    freedrawMode: forToolOrSelection(hasFreedrawMode),
-    strokeStyle: forToolOrSelection(hasStrokeStyle),
-    sloppiness: forToolOrSelection(hasRoughness),
-    roundness: forToolOrSelection(canChangeRoundness),
-    arrowType: forToolOrSelection(toolIsArrow),
-    arrowheads: forToolOrSelection(canHaveArrowheads),
+    strokeWidth,
+    freedrawMode,
+    strokeStyle,
+    sloppiness,
+    roundness,
+    arrowType,
+    arrowheads,
 
     // text
-    text: activeToolType === "text" || targetElements.some(isTextElement),
+    text,
     textAlign:
       activeToolType === "text" ||
       suppportsHorizontalAlign(targetElements, elementsMap),
@@ -186,12 +314,7 @@ export const getShapeActionPredicates = (
     // arrangement
     // z-order controls are hidden while the freedraw or drawShape tool is
     // active without an actual selection, or when any selected element is locked
-    layers:
-      !hasLockedInSelection &&
-      ((activeToolType !== "freedraw" &&
-        activeToolType !== "autoshape" &&
-        !targetElements.some((element) => element.type === "freedraw")) ||
-        rawSelectedElements.some((element) => element.type === "freedraw")),
+    layers,
     align:
       !isSingleElementBoundContainer && alignActionsPredicate(appState, app),
     distribute: distributeActionsPredicate(appState, app),

@@ -17,6 +17,8 @@ import { duplicateElements } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
+import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
+
 import { IconButton } from "../components/IconButton";
 import { DuplicateIcon } from "../components/icons";
 
@@ -75,15 +77,24 @@ export const actionDuplicateSelection = register({
       }
     }
 
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted() ||
+      elements === app.scene.getNonDeletedElements();
+    const selectedToDuplicate = isLiveSceneElements
+      ? app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        })
+      : getSelectedElements(elements, appState, {
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        });
+
     const duplication = duplicateElements({
       type: "in-place",
       elements,
-      idsOfElementsToDuplicate: arrayToMap(
-        getSelectedElements(elements, appState, {
-          includeBoundTextElement: true,
-          includeElementsInFrames: true,
-        }),
-      ),
+      idsOfElementsToDuplicate: arrayToMap(selectedToDuplicate),
       appState,
       randomizeSeed: true,
       overrides: ({ origElement, origIdToDuplicateId }) => {
@@ -115,6 +126,14 @@ export const actionDuplicateSelection = register({
 
     app.duplicate.advanceListMarkers(duplicatedElements);
 
+    const hasNoDeletedSource =
+      !app.props.onDuplicate &&
+      isLiveSceneElements &&
+      elements.length === app.scene.getNonDeletedElements().length;
+    const nonDeletedWithDuplicates = hasNoDeletedSource
+      ? (elementsWithDuplicates as readonly NonDeletedExcalidrawElement[])
+      : getNonDeletedElements(elementsWithDuplicates);
+
     return {
       elements: syncMovedIndices(
         elementsWithDuplicates,
@@ -124,7 +143,7 @@ export const actionDuplicateSelection = register({
         ...appState,
         ...getSelectionStateForElements(
           duplicatedElements,
-          getNonDeletedElements(elementsWithDuplicates),
+          nonDeletedWithDuplicates,
           appState,
         ),
       },
@@ -134,6 +153,11 @@ export const actionDuplicateSelection = register({
   keyTest: (event) => event[KEYS.CTRL_OR_CMD] && event.key === KEYS.D,
   PanelComponent: ({ elements, appState, updateData, app }) => {
     const isMobile = useStylesPanelMode() === "mobile";
+    const isDisabled =
+      elements === app.scene.getElementsIncludingDeleted() ||
+      elements === app.scene.getNonDeletedElements()
+        ? app.scene.getSelectedElements(appState).length === 0
+        : !isSomeElementSelected(getNonDeletedElements(elements), appState);
 
     return (
       <IconButton
@@ -144,9 +168,7 @@ export const actionDuplicateSelection = register({
         )}`}
         aria-label={t("labels.duplicateSelection")}
         onClick={() => updateData(null)}
-        disabled={
-          !isSomeElementSelected(getNonDeletedElements(elements), appState)
-        }
+        disabled={isDisabled}
         style={{
           ...(isMobile && appState.openPopup !== "compactOtherProperties"
             ? MOBILE_ACTION_BUTTON_BG

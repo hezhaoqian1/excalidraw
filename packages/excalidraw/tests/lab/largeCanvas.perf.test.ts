@@ -1,3 +1,5 @@
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import React from "react";
 import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
 
@@ -189,6 +191,7 @@ import {
   alignActionsPredicate,
 } from "../../actions/actionAlign";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
   distributeActionsPredicate,
   distributeHorizontally,
@@ -223,10 +226,20 @@ import {
   actionPasteStyles,
 } from "../../actions/actionStyles";
 import {
+  actionBringForward,
+  actionBringToFront,
+  actionSendBackward,
+  actionSendToBack,
+} from "../../actions/actionZindex";
+import * as AppModule from "../../components/App";
+import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
 import { executeSearch } from "../../components/SearchMenu";
+import StatsDragInput from "../../components/Stats/DragInput";
+import { getAtomicUnits } from "../../components/Stats/utils";
+import { getShapeActionPredicates } from "../../components/shapeActionPredicates";
 import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
@@ -14854,6 +14867,351 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #17 Baseline: 25a(frameHash=${frameHash25a}), 25b(lockHash=${lockHash25b}), 25c(searchHash=${searchHash25c}), 25d(histHash=${histHash25d})`,
+    );
+  }, 60_000);
+
+  it("26. Phase-3 Shot #18 Baseline (Stats DragInput/utils + Delete/Duplicate/ZIndex Panels + ShapeActionPredicates + Actions)", () => {
+    const hashStr26 = (h: number, s: string): number => {
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum26 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e4) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    const baseState26: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 26a. Stats/DragInput.tsx + Stats/utils.ts:
+    //      10k scene -> 10x typed Enter + 5x pointer scrub on 1 selected rect
+    //      + 40x getAtomicUnits(500 elements across 100 groups)
+    // -------------------------------------------------------------------------
+    const statsEls26a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const atomicGroupIds26a: Record<string, boolean> = {};
+    for (let i = 0; i < 10_000; i++) {
+      const gid = i < 500 ? `s18-ag-${Math.floor(i / 5)}` : null;
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        groupIds: gid ? [gid] : [],
+        seed: 610_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s18-st-${i}`;
+      statsEls26a.push(r);
+      if (gid) {
+        atomicGroupIds26a[gid] = true;
+      }
+    }
+    const syncedStats26a = syncInvalidIndices(statsEls26a);
+    const statsScene26a = new Scene(syncedStats26a, { skipValidation: true });
+    const atomicTarget500 = syncedStats26a.slice(0, 500);
+    const atomicState26a: AppState = {
+      ...baseState26,
+      selectedGroupIds: atomicGroupIds26a,
+    };
+    const statsTargetEl = syncedStats26a[0];
+    const statsApp26a = {
+      scene: statsScene26a,
+      state: baseState26,
+      ownerDocument: document,
+      ownerWindow: window,
+      isInteractionEnabled: () => true,
+      syncActionResult: () => {},
+      focusContainer: () => {},
+      cancelStatsInputScrub: () => {},
+      beginStatsInputScrub: () => {},
+      endStatsInputScrub: () => {},
+    } as unknown as AppClassProperties;
+
+    const useAppSpy = vi
+      .spyOn(AppModule, "useApp")
+      .mockReturnValue(statsApp26a);
+    const useSetAppStateSpy = vi
+      .spyOn(AppModule, "useExcalidrawSetAppState")
+      .mockReturnValue(() => {});
+    const useStylesPanelSpy = vi
+      .spyOn(AppModule, "useStylesPanelMode")
+      .mockReturnValue("full");
+
+    let statsHash26a = 0;
+    let panelsHash26b = 0;
+    let predHash26c = 0;
+    let actionsHash26d = 0;
+
+    let bench26a!: ReturnType<typeof measureBenchmark>;
+    let bench26b!: ReturnType<typeof measureBenchmark>;
+    let bench26c!: ReturnType<typeof measureBenchmark>;
+    let bench26d!: ReturnType<typeof measureBenchmark>;
+
+    try {
+      let cbHashAccum = 0;
+      const onStatsDragInput = ({
+        originalElements,
+        originalElementsMap,
+        nextValue,
+        accumulatedChange,
+      }: {
+        originalElements: readonly ExcalidrawElement[];
+        originalElementsMap: Map<string, ExcalidrawElement>;
+        nextValue?: number;
+        accumulatedChange: number;
+      }) => {
+        const orig = originalElementsMap.get(originalElements[0].id);
+        const val =
+          nextValue !== undefined
+            ? nextValue
+            : (orig?.x ?? 0) + accumulatedChange;
+        cbHashAccum = hashNum26(cbHashAccum, val);
+        cbHashAccum = hashNum26(cbHashAccum, orig?.width ?? 0);
+      };
+
+      const { container } = render(
+        React.createElement(StatsDragInput, {
+          label: "X",
+          value: statsTargetEl.x,
+          elements: [statsTargetEl],
+          dragInputCallback: onStatsDragInput,
+          property: "x",
+          scene: statsScene26a,
+          appState: baseState26,
+        }),
+      );
+      const inputEl = container.querySelector("input.drag-input")!;
+      const labelEl = container.querySelector(".drag-input-label")!;
+
+      bench26a = measureBenchmark(
+        "26a. Stats DragInput (10x Enter + 5x scrub on 10k) + getAtomicUnits (500 els x 100 grps x 40)",
+        1,
+        3,
+        () => {
+          let h = 2166136261;
+          cbHashAccum = 2166136261;
+          for (let r = 0; r < 10; r++) {
+            const nextStr = String(100 + r * 17);
+            fireEvent.change(inputEl, { target: { value: nextStr } });
+            fireEvent.keyDown(inputEl, { key: "Enter" });
+          }
+          for (let r = 0; r < 5; r++) {
+            fireEvent.pointerDown(labelEl, { button: 0, clientX: 100 });
+            fireEvent.pointerMove(window, { clientX: 112 });
+            fireEvent.pointerMove(window, { clientX: 125 });
+            fireEvent.pointerUp(window, { clientX: 125 });
+          }
+          h = hashNum26(h, cbHashAccum);
+          for (let r = 0; r < 40; r++) {
+            const units = getAtomicUnits(atomicTarget500, atomicState26a);
+            h = hashNum26(h, units.length);
+            h = hashStr26(h, Object.keys(units[0])[0]);
+          }
+          statsHash26a = h;
+        },
+      );
+      cleanup();
+
+      // -----------------------------------------------------------------------
+      // 26b. Delete + Duplicate + 4x Z-Index PanelComponents (10k scene, 500 sel x 40)
+      // -----------------------------------------------------------------------
+      const panelEls26b: Mutable<NonDeletedExcalidrawElement>[] = [];
+      const panelSelIds26b: Record<string, true> = {};
+      for (let i = 0; i < 10_000; i++) {
+        const r = newElement({
+          type: i % 5 === 0 ? "ellipse" : "rectangle",
+          x: (i % 100) * 100,
+          y: Math.floor(i / 100) * 70,
+          width: 60,
+          height: 40,
+          backgroundColor: i % 2 === 0 ? "#a5d8ff" : "transparent",
+          seed: 620_000 + i,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        r.id = `s18-p-${i}`;
+        panelEls26b.push(r);
+        if (i < 500) {
+          panelSelIds26b[r.id] = true;
+        }
+      }
+      const syncedPanels26b = syncInvalidIndices(panelEls26b);
+      const panelScene26b = new Scene(syncedPanels26b, {
+        skipValidation: true,
+      });
+      const panelState26b: AppState = {
+        ...baseState26,
+        selectedElementIds: panelSelIds26b,
+      };
+      const panelApp26b = {
+        scene: panelScene26b,
+        state: panelState26b,
+        props: {} as AppClassProperties["props"],
+      } as unknown as AppClassProperties;
+      const panelActions26b = [
+        actionDeleteSelected,
+        actionDuplicateSelection,
+        actionSendToBack,
+        actionSendBackward,
+        actionBringForward,
+        actionBringToFront,
+      ];
+      const noopUpdate26 = () => {};
+
+      bench26b = measureBenchmark(
+        "26b. Delete + Duplicate + 4x ZIndex PanelComponents (10k scene, 500 sel x 40)",
+        1,
+        5,
+        () => {
+          let h = 2166136261;
+          const els = panelScene26b.getElementsIncludingDeleted();
+          for (let r = 0; r < 40; r++) {
+            for (let a = 0; a < panelActions26b.length; a++) {
+              const Panel = panelActions26b[a].PanelComponent!;
+              const node = Panel({
+                elements: els,
+                appState: panelState26b,
+                appProps: {} as AppClassProperties["props"],
+                updateData: noopUpdate26,
+                app: panelApp26b,
+                renderAction: () => null,
+              }) as { props?: { disabled?: boolean } } | null;
+              h = hashNum26(h, node?.props?.disabled ? 1 : 2);
+            }
+          }
+          panelsHash26b = h;
+        },
+      );
+
+      // -----------------------------------------------------------------------
+      // 26c. shapeActionPredicates.ts getShapeActionPredicates:
+      //      10k scene -> 40x idle (0 sel) + 40x 500-sel mixed shapes
+      // -----------------------------------------------------------------------
+      const panelTarget500 = syncedPanels26b.slice(0, 500);
+      const panelMap26b = panelScene26b.getNonDeletedElementsMap();
+      bench26c = measureBenchmark(
+        "26c. shapeActionPredicates getShapeActionPredicates (10k scene: 40x idle + 40x 500-sel)",
+        1,
+        5,
+        () => {
+          let h = 2166136261;
+          for (let r = 0; r < 40; r++) {
+            const idleP = getShapeActionPredicates(
+              baseState26,
+              [],
+              panelMap26b,
+              panelApp26b,
+            );
+            h = hashNum26(
+              h,
+              (idleP.strokeColor ? 1 : 0) |
+                (idleP.layers ? 2 : 0) |
+                (idleP.align ? 4 : 0),
+            );
+            const selP = getShapeActionPredicates(
+              panelState26b,
+              panelTarget500,
+              panelMap26b,
+              panelApp26b,
+            );
+            h = hashNum26(
+              h,
+              (selP.strokeColor ? 1 : 0) |
+                (selP.backgroundColor ? 2 : 0) |
+                (selP.fill ? 4 : 0) |
+                (selP.strokeWidth ? 8 : 0) |
+                (selP.layers ? 16 : 0) |
+                (selP.align ? 32 : 0) |
+                (selP.distribute ? 64 : 0),
+            );
+          }
+          predHash26c = h;
+        },
+      );
+
+      // -----------------------------------------------------------------------
+      // 26d. actionDeleteSelected.perform + actionDuplicateSelection.perform (10k scene)
+      // -----------------------------------------------------------------------
+      const smallSelIds26d: Record<string, true> = {};
+      for (let i = 0; i < 10; i++) {
+        smallSelIds26d[syncedPanels26b[i].id] = true;
+      }
+      const smallSelState26d: AppState = {
+        ...baseState26,
+        selectedElementIds: smallSelIds26d,
+      };
+      const dupApp26d = {
+        scene: panelScene26b,
+        state: smallSelState26d,
+        props: {} as AppClassProperties["props"],
+        duplicate: {
+          advanceListMarkers: () => {},
+          runOnDuplicate: (
+            _d: unknown,
+            elements: ExcalidrawElement[],
+            duplicated: ExcalidrawElement[],
+          ) => ({ elements, duplicatedElements: duplicated }),
+        },
+      } as unknown as AppClassProperties;
+
+      bench26d = measureBenchmark(
+        "26d. actionDeleteSelected.perform (8x) + actionDuplicateSelection.perform (4x) on 10k scene",
+        1,
+        3,
+        () => {
+          let h = 2166136261;
+          const els = panelScene26b.getElementsIncludingDeleted();
+          for (let r = 0; r < 8; r++) {
+            const delRes = actionDeleteSelected.perform(
+              els,
+              smallSelState26d,
+              null,
+              dupApp26d,
+            );
+            if (delRes && !("then" in delRes) && delRes.elements) {
+              h = hashNum26(h, delRes.elements[0].isDeleted ? 1 : 0);
+              h = hashNum26(h, delRes.elements.length);
+            }
+          }
+          for (let r = 0; r < 4; r++) {
+            const dupRes = actionDuplicateSelection.perform(
+              els,
+              smallSelState26d,
+              null,
+              dupApp26d,
+            );
+            if (dupRes && !("then" in dupRes) && dupRes.elements) {
+              h = hashNum26(h, dupRes.elements.length);
+            }
+          }
+          actionsHash26d = h;
+        },
+      );
+    } finally {
+      cleanup();
+      useAppSpy.mockRestore();
+      useSetAppStateSpy.mockRestore();
+      useStylesPanelSpy.mockRestore();
+    }
+
+    expect(bench26a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench26b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench26c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench26d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(statsHash26a).not.toBe(0);
+    expect(panelsHash26b).not.toBe(0);
+    expect(predHash26c).not.toBe(0);
+    expect(actionsHash26d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #18 Baseline: 26a(statsHash=${statsHash26a}), 26b(panelsHash=${panelsHash26b}), 26c(predHash=${predHash26c}), 26d(actionsHash=${actionsHash26d})`,
     );
   }, 60_000);
 });

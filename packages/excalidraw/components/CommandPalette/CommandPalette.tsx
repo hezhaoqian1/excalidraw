@@ -6,10 +6,14 @@ import {
   DEFAULT_SIDEBAR,
   EVENT,
   KEYS,
+  arrayToMap,
   isWritableElement,
 } from "@excalidraw/common";
 
+import { isFrameLikeElement } from "@excalidraw/element";
+
 import type { MarkRequired } from "@excalidraw/common/utility-types";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { actionToggleShapeSwitch } from "../../actions/actionToggleShapeSwitch";
 import { getShortcutKey } from "../../shortcut";
@@ -22,6 +26,7 @@ import {
 } from "../../actions";
 import {
   getLockedBoundContainerIds,
+  getLockedBoundContainerIdsForScene,
   isElementDeletionBlocked,
   isElementEffectivelyLocked,
 } from "../../actions/actionDeleteSelected";
@@ -81,10 +86,26 @@ import "./CommandPalette.scss";
 
 import type { CommandPaletteItem } from "./types";
 import type { ToolbarToolType } from "../Tools";
-import type { AppProps, AppState, LibraryItem, UIAppState } from "../../types";
+import type {
+  AppClassProperties,
+  AppProps,
+  AppState,
+  LibraryItem,
+  UIAppState,
+} from "../../types";
 import type { ShortcutName } from "../../actions/shortcuts";
 import type { TranslationKeys } from "../../i18n";
 import type { Action, ActionName } from "../../actions/types";
+
+const getSelectedElementsForCommand = (
+  elements: readonly ExcalidrawElement[],
+  appState: AppState,
+  app: AppClassProperties,
+) =>
+  elements === app.scene.getElementsIncludingDeleted() ||
+  elements === app.scene.getNonDeletedElements()
+    ? app.scene.getSelectedElements(appState)
+    : getSelectedElements(elements, appState);
 
 const READ_ONLY_ELEMENT_COMMAND_NAMES = new Set<ActionName>([
   "copy",
@@ -378,10 +399,12 @@ function CommandPaletteInner({
               predicate: action.predicate
                 ? action.predicate
                 : (elements, appState, appProps, app) => {
-                    const selectedElements = getSelectedElements(
-                      elements,
-                      appState,
-                    );
+                    const isLiveScene =
+                      elements === app.scene.getElementsIncludingDeleted() ||
+                      elements === app.scene.getNonDeletedElements();
+                    const selectedElements = isLiveScene
+                      ? app.scene.getSelectedElements(appState)
+                      : getSelectedElements(elements, appState);
                     if (selectedElements.length === 0) {
                       return false;
                     }
@@ -391,13 +414,42 @@ function CommandPaletteInner({
                     if (appState.viewModeEnabled) {
                       return false;
                     }
-                    const elementsMap = app.scene.getNonDeletedElementsMap();
+                    const elementsMap = isLiveScene
+                      ? app.scene.getNonDeletedElementsMap()
+                      : arrayToMap(elements);
                     if (ATOMIC_LOCK_GUARDED_COMMAND_NAMES.has(action.name)) {
-                      const expandedSelected = app.scene.getSelectedElements({
-                        selectedElementIds: appState.selectedElementIds,
-                        includeBoundTextElement: true,
-                        includeElementsInFrames: true,
-                      });
+                      let hasSelectedFrame = false;
+                      for (let i = 0; i < selectedElements.length; i++) {
+                        if (isFrameLikeElement(selectedElements[i])) {
+                          hasSelectedFrame = true;
+                          break;
+                        }
+                      }
+                      if (!hasSelectedFrame) {
+                        const lockedBoundContainerIds = isLiveScene
+                          ? getLockedBoundContainerIdsForScene(app.scene)
+                          : getLockedBoundContainerIds(elementsMap);
+                        for (let i = 0; i < selectedElements.length; i++) {
+                          const el = selectedElements[i];
+                          if (
+                            isElementEffectivelyLocked(el, elementsMap) ||
+                            lockedBoundContainerIds.has(el.id)
+                          ) {
+                            return false;
+                          }
+                        }
+                        return true;
+                      }
+                      const expandedSelected = isLiveScene
+                        ? app.scene.getSelectedElements({
+                            selectedElementIds: appState.selectedElementIds,
+                            includeBoundTextElement: true,
+                            includeElementsInFrames: true,
+                          })
+                        : getSelectedElements(elements, appState, {
+                            includeBoundTextElement: true,
+                            includeElementsInFrames: true,
+                          });
                       return (
                         expandedSelected.length > 0 &&
                         !expandedSelected.some((el) =>
@@ -406,8 +458,9 @@ function CommandPaletteInner({
                       );
                     }
                     if (action.name === "deleteSelectedElements") {
-                      const lockedBoundContainerIds =
-                        getLockedBoundContainerIds(elementsMap);
+                      const lockedBoundContainerIds = isLiveScene
+                        ? getLockedBoundContainerIdsForScene(app.scene)
+                        : getLockedBoundContainerIds(elementsMap);
                       return selectedElements.some(
                         (el) =>
                           !isElementDeletionBlocked(
@@ -540,11 +593,18 @@ function CommandPaletteInner({
             if (appState.viewModeEnabled) {
               return false;
             }
-            const elementsMap = app.scene.getNonDeletedElementsMap();
-            const selectedElements = getSelectedElements(
+            const rawSelected = getSelectedElementsForCommand(
               elements,
               appState,
-            ).filter((el) => !isElementEffectivelyLocked(el, elementsMap));
+              app,
+            );
+            if (rawSelected.length === 0) {
+              return false;
+            }
+            const elementsMap = app.scene.getNonDeletedElementsMap();
+            const selectedElements = rawSelected.filter(
+              (el) => !isElementEffectivelyLocked(el, elementsMap),
+            );
             return (
               selectedElements.length > 0 &&
               canChangeStrokeColor(appState, selectedElements)
@@ -566,11 +626,18 @@ function CommandPaletteInner({
             if (appState.viewModeEnabled) {
               return false;
             }
-            const elementsMap = app.scene.getNonDeletedElementsMap();
-            const selectedElements = getSelectedElements(
+            const rawSelected = getSelectedElementsForCommand(
               elements,
               appState,
-            ).filter((el) => !isElementEffectivelyLocked(el, elementsMap));
+              app,
+            );
+            if (rawSelected.length === 0) {
+              return false;
+            }
+            const elementsMap = app.scene.getNonDeletedElementsMap();
+            const selectedElements = rawSelected.filter(
+              (el) => !isElementEffectivelyLocked(el, elementsMap),
+            );
             return (
               selectedElements.length > 0 &&
               canChangeBackgroundColor(appState, selectedElements, elementsMap)
