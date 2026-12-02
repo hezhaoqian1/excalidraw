@@ -23,6 +23,7 @@ import {
   isTextElement,
   relayoutStickyNotes,
   showSelectedShapeActions,
+  syncInvalidIndices,
   syncStickyNoteInk,
 } from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
@@ -6680,6 +6681,454 @@ describe("element locking", () => {
       }
       expect(freeArrowAfter.points[1][0]).toBeGreaterThan(prevPointX);
       expect(freeArrowAfter.points[1][1]).toBeGreaterThan(0);
+    });
+  });
+
+  describe("Wave 13 #118: actionSelectAll lock & viewMode hardening", () => {
+    it("excludes unlocked children (including arrows) inside a locked frame and does not attach LinearElementEditor", () => {
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "sa118-locked-frame",
+        x: 0,
+        y: 0,
+        width: 260,
+        height: 200,
+        locked: true,
+      });
+      const unlockedChild = API.createElement({
+        type: "rectangle",
+        id: "sa118-locked-frame-child",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 60,
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const unlockedChildArrow = API.createElement({
+        type: "arrow",
+        id: "sa118-locked-frame-arrow",
+        x: 20,
+        y: 120,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        frameId: lockedFrame.id,
+        locked: false,
+      });
+      const externalRect = API.createElement({
+        type: "rectangle",
+        id: "sa118-external-rect",
+        x: 340,
+        y: 20,
+        width: 80,
+        height: 60,
+        locked: false,
+      });
+
+      API.setElements([
+        unlockedChild,
+        unlockedChildArrow,
+        lockedFrame,
+        externalRect,
+      ]);
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({
+        [externalRect.id]: true,
+      });
+      expect(h.state.selectedLinearElement).toBeNull();
+
+      // Scene containing only a locked frame and an unlocked child arrow selects nothing
+      API.setElements([unlockedChildArrow, lockedFrame]);
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({});
+      expect(h.state.selectedGroupIds).toEqual({});
+      expect(h.state.selectedLinearElement).toBeNull();
+    });
+
+    it("never pulls locked elements or mixed-locked / nested-locked group siblings into selection", () => {
+      const unlockedInMixed = API.createElement({
+        type: "rectangle",
+        id: "sa118-mixed-u",
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-mixed"],
+        locked: false,
+      });
+      const lockedInMixed = API.createElement({
+        type: "rectangle",
+        id: "sa118-mixed-l",
+        x: 80,
+        y: 0,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-mixed"],
+        locked: true,
+      });
+
+      // Nested group where outer sibling is locked
+      const unlockedNestedInner = API.createElement({
+        type: "rectangle",
+        id: "sa118-nested-inner-u",
+        x: 0,
+        y: 100,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-inner1", "sa118-g-outer1"],
+        locked: false,
+      });
+      const lockedNestedOuter = API.createElement({
+        type: "rectangle",
+        id: "sa118-nested-outer-l",
+        x: 80,
+        y: 100,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-outer1"],
+        locked: true,
+      });
+
+      // Nested group where inner member is locked
+      const lockedNestedInner = API.createElement({
+        type: "rectangle",
+        id: "sa118-nested-inner-l",
+        x: 0,
+        y: 200,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-inner2", "sa118-g-outer2"],
+        locked: true,
+      });
+      const unlockedNestedOuter = API.createElement({
+        type: "rectangle",
+        id: "sa118-nested-outer-u",
+        x: 80,
+        y: 200,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-outer2"],
+        locked: false,
+      });
+
+      // Group containing an unlocked child of a locked frame
+      const lockedFrame = API.createElement({
+        type: "frame",
+        id: "sa118-lf-grp",
+        x: 200,
+        y: 0,
+        width: 140,
+        height: 140,
+        locked: true,
+      });
+      const childInLockedFrameGrouped = API.createElement({
+        type: "rectangle",
+        id: "sa118-lf-child-grp",
+        x: 220,
+        y: 20,
+        width: 60,
+        height: 60,
+        frameId: lockedFrame.id,
+        groupIds: ["sa118-g-lfchild"],
+        locked: false,
+      });
+      const siblingOfLfChild = API.createElement({
+        type: "rectangle",
+        id: "sa118-lf-sibling",
+        x: 380,
+        y: 20,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-lfchild"],
+        locked: false,
+      });
+
+      // Group containing a locked frame + an unlocked external sibling
+      const lockedFrameGrouped = API.createElement({
+        type: "frame",
+        id: "sa118-lf-grouped-frame",
+        x: 200,
+        y: 180,
+        width: 140,
+        height: 120,
+        groupIds: ["sa118-g-lframe"],
+        locked: true,
+      });
+      const siblingOfLockedFrame = API.createElement({
+        type: "rectangle",
+        id: "sa118-lf-grouped-sibling",
+        x: 380,
+        y: 180,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-lframe"],
+        locked: false,
+      });
+
+      // Clean unlocked group (with a deleted locked member that must NOT poison the group)
+      const deletedLockedInClean = API.createElement({
+        type: "rectangle",
+        id: "sa118-clean-del-l",
+        x: 460,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["sa118-g-clean"],
+        locked: true,
+        isDeleted: true,
+      });
+      const cleanG1 = API.createElement({
+        type: "rectangle",
+        id: "sa118-clean-1",
+        x: 460,
+        y: 100,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-clean"],
+        locked: false,
+      });
+      const cleanG2 = API.createElement({
+        type: "rectangle",
+        id: "sa118-clean-2",
+        x: 540,
+        y: 100,
+        width: 60,
+        height: 60,
+        groupIds: ["sa118-g-clean"],
+        locked: false,
+      });
+
+      API.setElements([
+        unlockedInMixed,
+        lockedInMixed,
+        unlockedNestedInner,
+        lockedNestedOuter,
+        lockedNestedInner,
+        unlockedNestedOuter,
+        childInLockedFrameGrouped,
+        lockedFrame,
+        siblingOfLfChild,
+        lockedFrameGrouped,
+        siblingOfLockedFrame,
+        deletedLockedInClean,
+        cleanG1,
+        cleanG2,
+      ]);
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({
+        [cleanG1.id]: true,
+        [cleanG2.id]: true,
+      });
+      expect(h.state.selectedGroupIds).toEqual({
+        "sa118-g-clean": true,
+      });
+    });
+
+    it("excludes unlocked containers with locked bound text (standalone and grouped)", () => {
+      const containerWithLockedText = API.createElement({
+        type: "rectangle",
+        id: "sa118-lbt-container",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        boundElements: [{ id: "sa118-lbt-text", type: "text" }],
+        locked: false,
+      });
+      const lockedBoundText = API.createElement({
+        type: "text",
+        id: "sa118-lbt-text",
+        x: 20,
+        y: 20,
+        text: "locked",
+        containerId: containerWithLockedText.id,
+        locked: true,
+      });
+
+      // Grouped container whose locked bound text lacks groupIds (asymmetric)
+      const groupedContainer = API.createElement({
+        type: "rectangle",
+        id: "sa118-glbt-container",
+        x: 160,
+        y: 0,
+        width: 100,
+        height: 60,
+        groupIds: ["sa118-g-lbt"],
+        locked: false,
+      });
+      const groupedLockedText = API.createElement({
+        type: "text",
+        id: "sa118-glbt-text",
+        x: 180,
+        y: 20,
+        text: "asym",
+        containerId: groupedContainer.id,
+        locked: true,
+      });
+      const groupedSibling = API.createElement({
+        type: "rectangle",
+        id: "sa118-glbt-sibling",
+        x: 280,
+        y: 0,
+        width: 80,
+        height: 60,
+        groupIds: ["sa118-g-lbt"],
+        locked: false,
+      });
+
+      const freeRect = API.createElement({
+        type: "rectangle",
+        id: "sa118-free-rect",
+        x: 420,
+        y: 0,
+        width: 80,
+        height: 60,
+        locked: false,
+      });
+
+      API.setElements([
+        containerWithLockedText,
+        lockedBoundText,
+        groupedContainer,
+        groupedLockedText,
+        groupedSibling,
+        freeRect,
+      ]);
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({
+        [freeRect.id]: true,
+      });
+      expect(h.state.selectedGroupIds).toEqual({});
+    });
+
+    it("keeps unlocked frames with locked children selectable, clears selection on locked-only scenes, blocks viewModeEnabled, and supports direct perform()", () => {
+      // 1. Unlocked frame containing a locked child remains selectable (frame wins over children; locked child never selected)
+      const unlockedFrame = API.createElement({
+        type: "frame",
+        id: "sa118-uf",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 180,
+        locked: false,
+      });
+      const lockedChild = API.createElement({
+        type: "rectangle",
+        id: "sa118-uf-locked-child",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: true,
+      });
+      const unlockedChild = API.createElement({
+        type: "rectangle",
+        id: "sa118-uf-unlocked-child",
+        x: 120,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: unlockedFrame.id,
+        locked: false,
+      });
+
+      API.setElements([lockedChild, unlockedChild, unlockedFrame]);
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({
+        [unlockedFrame.id]: true,
+      });
+
+      // 2. Scene with only locked elements clears prior selection & editingGroupId cleanly
+      const onlyLocked = API.createElement({
+        type: "rectangle",
+        id: "sa118-only-locked",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        locked: true,
+      });
+      API.setElements([onlyLocked]);
+      API.setAppState({
+        selectedElementIds: { [onlyLocked.id]: true },
+        editingGroupId: "stale-group",
+      });
+      API.executeAction(actionSelectAll);
+
+      expect(h.state.selectedElementIds).toEqual({});
+      expect(h.state.selectedGroupIds).toEqual({});
+      expect(h.state.editingGroupId).toBeNull();
+
+      // 3. viewModeEnabled blocks direct API execution without changing selection or Undo stack
+      const unlockedRect = API.createElement({
+        type: "rectangle",
+        id: "sa118-vm-rect",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        locked: false,
+      });
+      API.updateScene({
+        elements: [unlockedRect],
+        appState: { viewModeEnabled: true, selectedElementIds: {} },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const undoLenBefore = API.getUndoStack().length;
+      act(() => {
+        h.app.actionManager.executeAction(actionSelectAll, "api");
+      });
+      expect(h.state.selectedElementIds).toEqual({});
+      expect(API.getUndoStack().length).toBe(undoLenBefore);
+
+      // 4. Direct perform(customElements, appState) falls back to arrayToMap when customElements !== scene elements
+      const customLockedFrame = API.createElement({
+        type: "frame",
+        id: "sa118-direct-lf",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 150,
+        locked: true,
+      });
+      const customChild = API.createElement({
+        type: "rectangle",
+        id: "sa118-direct-child",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: customLockedFrame.id,
+        locked: false,
+      });
+      const customExternal = API.createElement({
+        type: "rectangle",
+        id: "sa118-direct-ext",
+        x: 260,
+        y: 20,
+        width: 60,
+        height: 40,
+        locked: false,
+      });
+      const directResult = actionSelectAll.perform(
+        syncInvalidIndices([customChild, customLockedFrame, customExternal]),
+        { ...h.state, viewModeEnabled: false },
+        null,
+        h.app,
+      );
+      expect(directResult).not.toBe(false);
+      if (directResult && !("then" in directResult)) {
+        expect(directResult.appState?.selectedElementIds).toEqual({
+          [customExternal.id]: true,
+        });
+      }
     });
   });
 });
