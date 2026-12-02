@@ -94,16 +94,43 @@ const solveQuadraticInOpenUnitInterval = (
   return roots;
 };
 
+const evalCubic = (
+  t: number,
+  v0: number,
+  v1: number,
+  v2: number,
+  v3: number,
+): number => {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  return mt2 * mt * v0 + 3 * mt2 * t * v1 + 3 * mt * t2 * v2 + t2 * t * v3;
+};
+
+const evalCubicDerivative = (
+  t: number,
+  v0: number,
+  v1: number,
+  v2: number,
+  v3: number,
+): number => {
+  const mt = 1 - t;
+  return 3 * (mt * mt * (v1 - v0) + 2 * mt * t * (v2 - v1) + t * t * (v3 - v2));
+};
+
 /**
- * Finds the unique root of a monotonic function on `[lo, hi]` with opposite
- * signs at the endpoints using safeguarded Newton-Bisection.
+ * Finds the unique root of a monotonic cubic polynomial `y(t)` on `[lo, hi]`
+ * with opposite signs at the endpoints using safeguarded Newton-Bisection
+ * without closure allocations.
  */
-const findMonotonicRoot = (
+const findMonotonicCubicRoot = (
   lo: number,
   hi: number,
   fLo: number,
-  evalY: (t: number) => number,
-  evalDY: (t: number) => number,
+  y0: number,
+  y1: number,
+  y2: number,
+  y3: number,
 ): number => {
   let a = lo;
   let b = hi;
@@ -111,7 +138,7 @@ const findMonotonicRoot = (
   let t = (a + b) / 2;
 
   for (let iter = 0; iter < 60; iter++) {
-    const ft = evalY(t);
+    const ft = evalCubic(t, y0, y1, y2, y3);
     if (ft === 0 || b - a <= 1e-15) {
       return t;
     }
@@ -123,7 +150,7 @@ const findMonotonicRoot = (
       b = t;
     }
 
-    const dft = evalDY(t);
+    const dft = evalCubicDerivative(t, y0, y1, y2, y3);
     if (dft !== 0 && isFiniteNumber(dft)) {
       const next = t - ft / dft;
       if (next > a && next < b) {
@@ -136,6 +163,16 @@ const findMonotonicRoot = (
 
   return (a + b) / 2;
 };
+
+// Reusable scratch buffers for synchronous leaf cubic Bezier computations.
+const CURVE_CLOSEST_MAX_STEPS = 30;
+const CURVE_CLOSEST_DISTS = new Float64Array(CURVE_CLOSEST_MAX_STEPS + 1);
+const INTERSECT_PART = new Float64Array(4);
+const INTERSECT_YS = new Float64Array(4);
+const INTERSECT_SIGN = new Uint8Array(3);
+const INTERSECT_CANDIDATES = new Float64Array(7);
+const INTERSECT_UNIQUE = new Float64Array(7);
+const NEWTON_GUESSES: readonly [number, number, number] = [0.5, 0.2, 0.8];
 
 /**
  * 2D analytical-Jacobian Newton pass used to preserve exact single-root
@@ -296,19 +333,18 @@ export function curveIntersectLineSegment<
 
   const ux = dx / L;
   const uy = dy / L;
+  const s0x = s0[0];
+  const s0y = s0[1];
 
-  const toLocalX = (p: Point) => (p[0] - s0[0]) * ux + (p[1] - s0[1]) * uy;
-  const toLocalY = (p: Point) => -(p[0] - s0[0]) * uy + (p[1] - s0[1]) * ux;
+  const x0 = (p0[0] - s0x) * ux + (p0[1] - s0y) * uy;
+  const x1 = (p1[0] - s0x) * ux + (p1[1] - s0y) * uy;
+  const x2 = (p2[0] - s0x) * ux + (p2[1] - s0y) * uy;
+  const x3 = (p3[0] - s0x) * ux + (p3[1] - s0y) * uy;
 
-  const x0 = toLocalX(p0);
-  const x1 = toLocalX(p1);
-  const x2 = toLocalX(p2);
-  const x3 = toLocalX(p3);
-
-  const y0 = toLocalY(p0);
-  const y1 = toLocalY(p1);
-  const y2 = toLocalY(p2);
-  const y3 = toLocalY(p3);
+  const y0 = -(p0[0] - s0x) * uy + (p0[1] - s0y) * ux;
+  const y1 = -(p1[0] - s0x) * uy + (p1[1] - s0y) * ux;
+  const y2 = -(p2[0] - s0x) * uy + (p2[1] - s0y) * ux;
+  const y3 = -(p3[0] - s0x) * uy + (p3[1] - s0y) * ux;
 
   const maxY = Math.max(Math.abs(y0), Math.abs(y1), Math.abs(y2), Math.abs(y3));
   const scale = Math.max(L, maxY);
@@ -344,89 +380,110 @@ export function curveIntersectLineSegment<
     return [];
   }
 
-  const evalX = (t: number) => {
-    const mt = 1 - t;
-    const mt2 = mt * mt;
-    const t2 = t * t;
-    return mt2 * mt * x0 + 3 * mt2 * t * x1 + 3 * mt * t2 * x2 + t2 * t * x3;
-  };
+  const yTol = 1e-10 * scale;
 
-  const evalY = (t: number) => {
-    const mt = 1 - t;
-    const mt2 = mt * mt;
-    const t2 = t * t;
-    return mt2 * mt * y0 + 3 * mt2 * t * y1 + 3 * mt * t2 * y2 + t2 * t * y3;
-  };
-
-  const evalDY = (t: number) => {
-    const mt = 1 - t;
-    return (
-      3 * (mt * mt * (y1 - y0) + 2 * mt * t * (y2 - y1) + t * t * (y3 - y2))
-    );
-  };
+  // Convex hull fast reject: a cubic Bezier lies strictly inside the convex
+  // hull of its 4 control points, so if all control points sit strictly outside
+  // the segment's X or Y tolerance band, no root can exist.
+  if (
+    (y0 > yTol && y1 > yTol && y2 > yTol && y3 > yTol) ||
+    (y0 < -yTol && y1 < -yTol && y2 < -yTol && y3 < -yTol) ||
+    (x0 < -xTol && x1 < -xTol && x2 < -xTol && x3 < -xTol) ||
+    (x0 > L + xTol && x1 > L + xTol && x2 > L + xTol && x3 > L + xTol)
+  ) {
+    return [];
+  }
 
   const qa = y3 - 3 * y2 + 3 * y1 - y0;
   const qb = 2 * (y2 - 2 * y1 + y0);
   const qc = y1 - y0;
   const criticalPoints = solveQuadraticInOpenUnitInterval(qa, qb, qc);
 
-  const partition = [0, ...criticalPoints, 1];
-  const ys = partition.map(evalY);
-  const yTol = 1e-10 * scale;
+  let partLen = 0;
+  INTERSECT_PART[partLen++] = 0;
+  for (let i = 0; i < criticalPoints.length; i++) {
+    INTERSECT_PART[partLen++] = criticalPoints[i];
+  }
+  INTERSECT_PART[partLen++] = 1;
 
-  const hasSignChange = new Array<boolean>(partition.length - 1);
-  for (let i = 0; i < partition.length - 1; i++) {
-    hasSignChange[i] =
-      (ys[i] < 0 && ys[i + 1] > 0) || (ys[i] > 0 && ys[i + 1] < 0);
+  for (let i = 0; i < partLen; i++) {
+    const t = INTERSECT_PART[i];
+    INTERSECT_YS[i] =
+      t === 0 ? y0 : t === 1 ? y3 : evalCubic(t, y0, y1, y2, y3);
   }
 
-  const candidateRoots: number[] = [];
+  const segCount = partLen - 1;
+  for (let i = 0; i < segCount; i++) {
+    const yi = INTERSECT_YS[i];
+    const yn = INTERSECT_YS[i + 1];
+    INTERSECT_SIGN[i] = (yi < 0 && yn > 0) || (yi > 0 && yn < 0) ? 1 : 0;
+  }
 
-  for (let i = 0; i < partition.length; i++) {
+  let candLen = 0;
+
+  for (let i = 0; i < partLen; i++) {
     const adjacentSignChange =
-      (i > 0 && hasSignChange[i - 1]) ||
-      (i < hasSignChange.length && hasSignChange[i]);
-    if (ys[i] === 0 || (Math.abs(ys[i]) <= yTol && !adjacentSignChange)) {
-      candidateRoots.push(partition[i]);
+      (i > 0 && INTERSECT_SIGN[i - 1] === 1) ||
+      (i < segCount && INTERSECT_SIGN[i] === 1);
+    const yi = INTERSECT_YS[i];
+    if (yi === 0 || (Math.abs(yi) <= yTol && !adjacentSignChange)) {
+      INTERSECT_CANDIDATES[candLen++] = INTERSECT_PART[i];
     }
   }
 
-  for (let i = 0; i < partition.length - 1; i++) {
-    if (hasSignChange[i]) {
-      candidateRoots.push(
-        findMonotonicRoot(partition[i], partition[i + 1], ys[i], evalY, evalDY),
+  for (let i = 0; i < segCount; i++) {
+    if (INTERSECT_SIGN[i] === 1) {
+      INTERSECT_CANDIDATES[candLen++] = findMonotonicCubicRoot(
+        INTERSECT_PART[i],
+        INTERSECT_PART[i + 1],
+        INTERSECT_YS[i],
+        y0,
+        y1,
+        y2,
+        y3,
       );
     }
   }
 
-  if (candidateRoots.length === 0) {
+  if (candLen === 0) {
     return [];
   }
 
-  candidateRoots.sort((u, v) => u - v);
+  // Insertion sort on <= 7 elements (zero allocations)
+  for (let i = 1; i < candLen; i++) {
+    const key = INTERSECT_CANDIDATES[i];
+    let j = i - 1;
+    while (j >= 0 && INTERSECT_CANDIDATES[j] > key) {
+      INTERSECT_CANDIDATES[j + 1] = INTERSECT_CANDIDATES[j];
+      j--;
+    }
+    INTERSECT_CANDIDATES[j + 1] = key;
+  }
 
   // Deduplicate close roots, preferring the candidate with smaller |y(t)|
-  const uniqueRoots: number[] = [];
+  let uniqueLen = 0;
   const tTol = 1e-6;
-  for (const t of candidateRoots) {
+  for (let i = 0; i < candLen; i++) {
+    const t = INTERSECT_CANDIDATES[i];
     if (
-      uniqueRoots.length > 0 &&
-      Math.abs(t - uniqueRoots[uniqueRoots.length - 1]) <= tTol
+      uniqueLen > 0 &&
+      Math.abs(t - INTERSECT_UNIQUE[uniqueLen - 1]) <= tTol
     ) {
       if (
-        Math.abs(evalY(t)) <
-        Math.abs(evalY(uniqueRoots[uniqueRoots.length - 1]))
+        Math.abs(evalCubic(t, y0, y1, y2, y3)) <
+        Math.abs(evalCubic(INTERSECT_UNIQUE[uniqueLen - 1], y0, y1, y2, y3))
       ) {
-        uniqueRoots[uniqueRoots.length - 1] = t;
+        INTERSECT_UNIQUE[uniqueLen - 1] = t;
       }
     } else {
-      uniqueRoots.push(t);
+      INTERSECT_UNIQUE[uniqueLen++] = t;
     }
   }
 
   const intersections: Point[] = [];
-  for (const t of uniqueRoots) {
-    const xt = evalX(t);
+  for (let i = 0; i < uniqueLen; i++) {
+    const t = INTERSECT_UNIQUE[i];
+    const xt = evalCubic(t, x0, x1, x2, x3);
     if (xt >= -xTol && xt <= L + xTol) {
       const pt = bezierEquation(c, t);
       if (isFiniteNumber(pt[0]) && isFiniteNumber(pt[1])) {
@@ -451,11 +508,11 @@ export function curveIntersectLineSegment<
         ? Math.min(Math.floor(opts.iterLimit), 20)
         : 4;
     const maxNewtonDrift = Math.min(newtonTol * 10, 1e-3 * scale);
-    for (const tGuess of [0.5, 0.2, 0.8]) {
+    for (let g = 0; g < 3; g++) {
       const newtonSol = solveSingleRootNewton(
         c,
         l,
-        tGuess,
+        NEWTON_GUESSES[g],
         0,
         newtonTol,
         newtonIterLimit,
@@ -478,6 +535,362 @@ export function curveIntersectLineSegment<
   return intersections;
 }
 
+const evalCubicDistSq = (
+  t: number,
+  c0x: number,
+  c0y: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  c3x: number,
+  c3y: number,
+  px: number,
+  py: number,
+): number => {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  const b0 = mt2 * mt;
+  const b1 = 3 * mt2 * t;
+  const b2 = 3 * mt * t2;
+  const b3 = t2 * t;
+  const dx = px - (b0 * c0x + b1 * c1x + b2 * c2x + b3 * c3x);
+  const dy = py - (b0 * c0y + b1 * c1y + b2 * c2y + b3 * c3y);
+  return dx * dx + dy * dy;
+};
+
+const evalCubicDistHypot = (
+  t: number,
+  c0x: number,
+  c0y: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  c3x: number,
+  c3y: number,
+  px: number,
+  py: number,
+): number => {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  const b0 = mt2 * mt;
+  const b1 = 3 * mt2 * t;
+  const b2 = 3 * mt * t2;
+  const b3 = t2 * t;
+  const dx = px - (b0 * c0x + b1 * c1x + b2 * c2x + b3 * c3x);
+  const dy = py - (b0 * c0y + b1 * c1y + b2 * c2y + b3 * c3y);
+  return Math.hypot(dx, dy);
+};
+
+const refineClosestWindowSq = (
+  step: number,
+  e: number,
+  c0x: number,
+  c0y: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  c3x: number,
+  c3y: number,
+  px: number,
+  py: number,
+): number => {
+  let m = step > 0 ? (step - 1) / CURVE_CLOSEST_MAX_STEPS : 0;
+  let n =
+    step < CURVE_CLOSEST_MAX_STEPS ? (step + 1) / CURVE_CLOSEST_MAX_STEPS : 1;
+  let k = step / CURVE_CLOSEST_MAX_STEPS;
+
+  for (let iter = 0; iter < 64 && n - m > e; iter++) {
+    k = (n + m) / 2;
+    const tL = k - e > 0 ? k - e : 0;
+    const tR = k + e < 1 ? k + e : 1;
+    if (
+      evalCubicDistSq(tL, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y, px, py) <
+      evalCubicDistSq(tR, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y, px, py)
+    ) {
+      n = k;
+    } else {
+      m = k;
+    }
+  }
+
+  return k;
+};
+
+const refineClosestWindowHypot = (
+  step: number,
+  e: number,
+  c0x: number,
+  c0y: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  c3x: number,
+  c3y: number,
+  px: number,
+  py: number,
+): number => {
+  let m = step > 0 ? (step - 1) / CURVE_CLOSEST_MAX_STEPS : 0;
+  let n =
+    step < CURVE_CLOSEST_MAX_STEPS ? (step + 1) / CURVE_CLOSEST_MAX_STEPS : 1;
+  let k = step / CURVE_CLOSEST_MAX_STEPS;
+
+  for (let iter = 0; iter < 64 && n - m > e; iter++) {
+    k = (n + m) / 2;
+    const tL = k - e > 0 ? k - e : 0;
+    const tR = k + e < 1 ? k + e : 1;
+    if (
+      evalCubicDistHypot(tL, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y, px, py) <
+      evalCubicDistHypot(tR, c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y, px, py)
+    ) {
+      n = k;
+    } else {
+      m = k;
+    }
+  }
+
+  return k;
+};
+
+const computeCurveClosestParameterUnpacked = (
+  c0x: number,
+  c0y: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  c3x: number,
+  c3y: number,
+  px: number,
+  py: number,
+  tolerance: number,
+): number => {
+  const e =
+    Number.isFinite(tolerance) && tolerance > 0
+      ? Math.max(tolerance, 1e-9)
+      : 1e-4;
+
+  const maxAbs = Math.max(
+    Math.abs(c0x),
+    Math.abs(c0y),
+    Math.abs(c1x),
+    Math.abs(c1y),
+    Math.abs(c2x),
+    Math.abs(c2y),
+    Math.abs(c3x),
+    Math.abs(c3y),
+    Math.abs(px),
+    Math.abs(py),
+  );
+  const useSq = maxAbs < 1e100 && (maxAbs === 0 || maxAbs > 1e-100);
+
+  let closestStep = 0;
+  let minMetric = Infinity;
+
+  if (useSq) {
+    for (let step = 0; step <= CURVE_CLOSEST_MAX_STEPS; step++) {
+      const d = evalCubicDistSq(
+        step / CURVE_CLOSEST_MAX_STEPS,
+        c0x,
+        c0y,
+        c1x,
+        c1y,
+        c2x,
+        c2y,
+        c3x,
+        c3y,
+        px,
+        py,
+      );
+      CURVE_CLOSEST_DISTS[step] = d;
+      if (d < minMetric) {
+        minMetric = d;
+        closestStep = step;
+      }
+    }
+
+    let bestT = refineClosestWindowSq(
+      closestStep,
+      e,
+      c0x,
+      c0y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      c3x,
+      c3y,
+      px,
+      py,
+    );
+    let bestDist = evalCubicDistSq(
+      bestT,
+      c0x,
+      c0y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      c3x,
+      c3y,
+      px,
+      py,
+    );
+
+    for (let step = 0; step <= CURVE_CLOSEST_MAX_STEPS; step++) {
+      if (step === closestStep) {
+        continue;
+      }
+      const isLocalMin =
+        step === 0 ||
+        step === CURVE_CLOSEST_MAX_STEPS ||
+        (CURVE_CLOSEST_DISTS[step] <= CURVE_CLOSEST_DISTS[step - 1] &&
+          CURVE_CLOSEST_DISTS[step] <= CURVE_CLOSEST_DISTS[step + 1] &&
+          (CURVE_CLOSEST_DISTS[step] < CURVE_CLOSEST_DISTS[step - 1] ||
+            CURVE_CLOSEST_DISTS[step] < CURVE_CLOSEST_DISTS[step + 1]));
+      if (!isLocalMin) {
+        continue;
+      }
+      const candidateT = refineClosestWindowSq(
+        step,
+        e,
+        c0x,
+        c0y,
+        c1x,
+        c1y,
+        c2x,
+        c2y,
+        c3x,
+        c3y,
+        px,
+        py,
+      );
+      const candidateDist = evalCubicDistSq(
+        candidateT,
+        c0x,
+        c0y,
+        c1x,
+        c1y,
+        c2x,
+        c2y,
+        c3x,
+        c3y,
+        px,
+        py,
+      );
+      if (candidateDist < bestDist) {
+        bestDist = candidateDist;
+        bestT = candidateT;
+      }
+    }
+
+    return bestT;
+  }
+
+  for (let step = 0; step <= CURVE_CLOSEST_MAX_STEPS; step++) {
+    const d = evalCubicDistHypot(
+      step / CURVE_CLOSEST_MAX_STEPS,
+      c0x,
+      c0y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      c3x,
+      c3y,
+      px,
+      py,
+    );
+    CURVE_CLOSEST_DISTS[step] = d;
+    if (d < minMetric) {
+      minMetric = d;
+      closestStep = step;
+    }
+  }
+
+  let bestT = refineClosestWindowHypot(
+    closestStep,
+    e,
+    c0x,
+    c0y,
+    c1x,
+    c1y,
+    c2x,
+    c2y,
+    c3x,
+    c3y,
+    px,
+    py,
+  );
+  let bestDist = evalCubicDistHypot(
+    bestT,
+    c0x,
+    c0y,
+    c1x,
+    c1y,
+    c2x,
+    c2y,
+    c3x,
+    c3y,
+    px,
+    py,
+  );
+
+  for (let step = 0; step <= CURVE_CLOSEST_MAX_STEPS; step++) {
+    if (step === closestStep) {
+      continue;
+    }
+    const isLocalMin =
+      step === 0 ||
+      step === CURVE_CLOSEST_MAX_STEPS ||
+      (CURVE_CLOSEST_DISTS[step] <= CURVE_CLOSEST_DISTS[step - 1] &&
+        CURVE_CLOSEST_DISTS[step] <= CURVE_CLOSEST_DISTS[step + 1] &&
+        (CURVE_CLOSEST_DISTS[step] < CURVE_CLOSEST_DISTS[step - 1] ||
+          CURVE_CLOSEST_DISTS[step] < CURVE_CLOSEST_DISTS[step + 1]));
+    if (!isLocalMin) {
+      continue;
+    }
+    const candidateT = refineClosestWindowHypot(
+      step,
+      e,
+      c0x,
+      c0y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      c3x,
+      c3y,
+      px,
+      py,
+    );
+    const candidateDist = evalCubicDistHypot(
+      candidateT,
+      c0x,
+      c0y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      c3x,
+      c3y,
+      px,
+      py,
+    );
+    if (candidateDist < bestDist) {
+      bestDist = candidateDist;
+      bestT = candidateT;
+    }
+  }
+
+  return bestT;
+};
+
 /**
  * Finds the parameter on the Bezier curve whose point is closest to another
  * point
@@ -492,76 +905,19 @@ export function curveClosestParameter<Point extends GlobalPoint | LocalPoint>(
   p: Point,
   tolerance: number = 1e-3,
 ): number {
-  const e =
-    Number.isFinite(tolerance) && tolerance > 0
-      ? Math.max(tolerance, 1e-9)
-      : 1e-4;
-
-  const distAt = (t: number) => pointDistance(p, bezierEquation(c, t));
-
-  const localMinimum = (min: number, max: number) => {
-    let m = min;
-    let n = max;
-    let k: number | undefined;
-    const maxIterations = 64;
-
-    for (let iter = 0; iter < maxIterations && n - m > e; iter++) {
-      k = (n + m) / 2;
-      if (distAt(Math.max(0, k - e)) < distAt(Math.min(1, k + e))) {
-        n = k;
-      } else {
-        m = k;
-      }
-    }
-
-    return k;
-  };
-
-  const maxSteps = 30;
-  const dists = new Array<number>(maxSteps + 1);
-  let closestStep = 0;
-  let minDist = Infinity;
-
-  for (let step = 0; step <= maxSteps; step++) {
-    const d = distAt(step / maxSteps);
-    dists[step] = d;
-    if (d < minDist) {
-      minDist = d;
-      closestStep = step;
-    }
-  }
-
-  const refineStep = (step: number): number => {
-    const t0 = Math.max((step - 1) / maxSteps, 0);
-    const t1 = Math.min((step + 1) / maxSteps, 1);
-    return localMinimum(t0, t1) ?? step / maxSteps;
-  };
-
-  let bestT = refineStep(closestStep);
-  let bestDist = distAt(bestT);
-
-  for (let step = 0; step <= maxSteps; step++) {
-    if (step === closestStep) {
-      continue;
-    }
-    const isLocalMin =
-      step === 0 ||
-      step === maxSteps ||
-      (dists[step] <= dists[step - 1] &&
-        dists[step] <= dists[step + 1] &&
-        (dists[step] < dists[step - 1] || dists[step] < dists[step + 1]));
-    if (!isLocalMin) {
-      continue;
-    }
-    const candidateT = refineStep(step);
-    const candidateDist = distAt(candidateT);
-    if (candidateDist < bestDist) {
-      bestDist = candidateDist;
-      bestT = candidateT;
-    }
-  }
-
-  return bestT;
+  return computeCurveClosestParameterUnpacked(
+    c[0][0],
+    c[0][1],
+    c[1][0],
+    c[1][1],
+    c[2][0],
+    c[2][1],
+    c[3][0],
+    c[3][1],
+    p[0],
+    p[1],
+    tolerance,
+  );
 }
 
 /**
@@ -592,7 +948,42 @@ export function curvePointDistance<Point extends GlobalPoint | LocalPoint>(
   p: Point,
   tolerance: number = 1e-3,
 ) {
-  return pointDistance(p, curveClosestPoint(c, p, tolerance));
+  const c0x = c[0][0];
+  const c0y = c[0][1];
+  const c1x = c[1][0];
+  const c1y = c[1][1];
+  const c2x = c[2][0];
+  const c2y = c[2][1];
+  const c3x = c[3][0];
+  const c3y = c[3][1];
+  const px = p[0];
+  const py = p[1];
+  const bestT = computeCurveClosestParameterUnpacked(
+    c0x,
+    c0y,
+    c1x,
+    c1y,
+    c2x,
+    c2y,
+    c3x,
+    c3y,
+    px,
+    py,
+    tolerance,
+  );
+  return evalCubicDistHypot(
+    bestT,
+    c0x,
+    c0y,
+    c1x,
+    c1y,
+    c2x,
+    c2y,
+    c3x,
+    c3y,
+    px,
+    py,
+  );
 }
 
 /**
@@ -748,17 +1139,25 @@ export function offsetPointsForQuadraticBezier(
 export function curveLength<P extends GlobalPoint | LocalPoint>(
   c: Curve<P>,
 ): number {
+  const d0x = 3 * (c[1][0] - c[0][0]);
+  const d0y = 3 * (c[1][1] - c[0][1]);
+  const d1x = 6 * (c[2][0] - c[1][0]);
+  const d1y = 6 * (c[2][1] - c[1][1]);
+  const d2x = 3 * (c[3][0] - c[2][0]);
+  const d2y = 3 * (c[3][1] - c[2][1]);
+
   const z2 = 0.5;
   let sum = 0;
 
   for (let i = 0; i < 24; i++) {
     const t = z2 * LegendreGaussN24TValues[i] + z2;
-    const derivativeVector = curveTangent(c, t);
-    const magnitude = Math.sqrt(
-      derivativeVector[0] * derivativeVector[0] +
-        derivativeVector[1] * derivativeVector[1],
-    );
-    sum += LegendreGaussN24CValues[i] * magnitude;
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const mtt = mt * t;
+    const t2 = t * t;
+    const tx = mt2 * d0x + mtt * d1x + t2 * d2x;
+    const ty = mt2 * d0y + mtt * d1y + t2 * d2y;
+    sum += LegendreGaussN24CValues[i] * Math.sqrt(tx * tx + ty * ty);
   }
 
   return z2 * sum;
@@ -783,6 +1182,13 @@ export function curveLengthAtParameter<P extends GlobalPoint | LocalPoint>(
     return curveLength(c);
   }
 
+  const d0x = 3 * (c[1][0] - c[0][0]);
+  const d0y = 3 * (c[1][1] - c[0][1]);
+  const d1x = 6 * (c[2][0] - c[1][0]);
+  const d1y = 6 * (c[2][1] - c[1][1]);
+  const d2x = 3 * (c[3][0] - c[2][0]);
+  const d2y = 3 * (c[3][1] - c[2][1]);
+
   // Scale and shift the integration interval from [0,t] to [-1,1]
   // which is what the Legendre-Gauss quadrature expects
   const z1 = t / 2;
@@ -792,12 +1198,13 @@ export function curveLengthAtParameter<P extends GlobalPoint | LocalPoint>(
 
   for (let i = 0; i < 24; i++) {
     const parameter = z1 * LegendreGaussN24TValues[i] + z2;
-    const derivativeVector = curveTangent(c, parameter);
-    const magnitude = Math.sqrt(
-      derivativeVector[0] * derivativeVector[0] +
-        derivativeVector[1] * derivativeVector[1],
-    );
-    sum += LegendreGaussN24CValues[i] * magnitude;
+    const mt = 1 - parameter;
+    const mt2 = mt * mt;
+    const mtt = mt * parameter;
+    const t2 = parameter * parameter;
+    const tx = mt2 * d0x + mtt * d1x + t2 * d2x;
+    const ty = mt2 * d0y + mtt * d1y + t2 * d2y;
+    sum += LegendreGaussN24CValues[i] * Math.sqrt(tx * tx + ty * ty);
   }
 
   return z1 * sum; // Scale the result back to the original interval

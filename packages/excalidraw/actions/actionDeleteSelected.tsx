@@ -18,16 +18,17 @@ import {
   isElbowArrow,
   isFrameLikeElement,
 } from "@excalidraw/element";
-import { getFrameChildren } from "@excalidraw/element";
 
 import { getElementsInGroup } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+} from "@excalidraw/element/types";
 
 import { t } from "../i18n";
-import { getSelectedElements, isSomeElementSelected } from "../scene";
 import { TrashIcon } from "../components/icons";
 import { IconButton } from "../components/IconButton";
 
@@ -125,21 +126,23 @@ const deleteSelectedElements = (
   const isDeletionBlocked = (el: ExcalidrawElement) =>
     isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds);
 
-  const framesToBeDeleted = new Set(
-    getSelectedElements(
-      elements.filter(
-        (el) =>
-          !el.isDeleted && isFrameLikeElement(el) && !isDeletionBlocked(el),
-      ),
-      appState,
-    ).map((el) => el.id),
-  );
+  const framesToBeDeleted = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (
+      !el.isDeleted &&
+      appState.selectedElementIds[el.id] &&
+      isFrameLikeElement(el) &&
+      !isDeletionBlocked(el)
+    ) {
+      framesToBeDeleted.add(el.id);
+    }
+  }
+  const hasFramesToDelete = framesToBeDeleted.size > 0;
   const isChildOfDeletedFrame = (el: ExcalidrawElement) =>
-    !!el.frameId && framesToBeDeleted.has(el.frameId);
+    hasFramesToDelete && !!el.frameId && framesToBeDeleted.has(el.frameId);
 
   const selectedElementIds: Record<ExcalidrawElement["id"], true> = {};
-
-  const processedElements = new Set<ExcalidrawElement["id"]>();
 
   const isNonBoundElementDeleted = (el: ExcalidrawElement) => {
     if (el.isDeleted || isDeletionBlocked(el)) {
@@ -151,10 +154,18 @@ const deleteSelectedElements = (
     return !!appState.selectedElementIds[el.id];
   };
 
-  for (const frameId of withFrameChildren ? [] : framesToBeDeleted) {
-    const frameChildren = getFrameChildren(elements, frameId);
-    for (const el of frameChildren) {
-      if (el.isDeleted || processedElements.has(el.id)) {
+  // Single O(N) pass collecting unframed children of all deleted frames
+  // (replaces O(F * N) per-frame `getFrameChildren(elements, frameId)` scans).
+  if (!withFrameChildren && hasFramesToDelete) {
+    const processedElements = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (
+        el.isDeleted ||
+        !el.frameId ||
+        !framesToBeDeleted.has(el.frameId) ||
+        processedElements.has(el.id)
+      ) {
         continue;
       }
 
@@ -176,10 +187,18 @@ const deleteSelectedElements = (
 
   let shouldSelectEditingGroup = true;
 
-  const nextElements = elements.map((el) => {
+  const nextElements = new Array<ExcalidrawElement>(elements.length);
+  const nonDeletedNextElements: NonDeletedExcalidrawElement[] = [];
+  const newlyDeletedElements: ExcalidrawElement[] = [];
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
     if (el.isDeleted) {
-      return el;
+      nextElements[i] = el;
+      continue;
     }
+
+    let nextEl: ExcalidrawElement = el;
 
     if (isBoundToContainer(el)) {
       const containerElement = getContainerElement(el, elementsMap);
@@ -189,10 +208,8 @@ const deleteSelectedElements = (
         containerElement &&
         isNonBoundElementDeleted(containerElement)
       ) {
-        return newElementWith(el, { isDeleted: true });
-      }
-
-      if (
+        nextEl = newElementWith(el, { isDeleted: true });
+      } else if (
         !withFrameChildren &&
         (isChildOfDeletedFrame(el) ||
           (containerElement && isChildOfDeletedFrame(containerElement)))
@@ -201,42 +218,37 @@ const deleteSelectedElements = (
         if (containerElement && !isDeletionBlocked(containerElement)) {
           selectedElementIds[containerElement.id] = true;
         }
-        return isChildOfDeletedFrame(el)
+        nextEl = isChildOfDeletedFrame(el)
           ? newElementWith(el, { frameId: null })
           : el;
-      }
-
-      if (isDeletionBlocked(el)) {
-        return isChildOfDeletedFrame(el)
+      } else if (isDeletionBlocked(el)) {
+        nextEl = isChildOfDeletedFrame(el)
           ? newElementWith(el, { frameId: null })
           : el;
-      }
-
-      if (
+      } else if (
         appState.selectedElementIds[el.id] ||
         (withFrameChildren && isChildOfDeletedFrame(el))
       ) {
-        return newElementWith(el, { isDeleted: true });
+        nextEl = newElementWith(el, { isDeleted: true });
       }
-
-      return el;
-    }
-
-    if (isNonBoundElementDeleted(el)) {
-      return newElementWith(el, { isDeleted: true });
-    }
-
-    // if deleting a frame without its children, remove the children from it and select them
-    if (isChildOfDeletedFrame(el)) {
+    } else if (isNonBoundElementDeleted(el)) {
+      nextEl = newElementWith(el, { isDeleted: true });
+    } else if (isChildOfDeletedFrame(el)) {
+      // if deleting a frame without its children, remove the children from it and select them
       shouldSelectEditingGroup = false;
       if (!isDeletionBlocked(el)) {
         selectedElementIds[el.id] = true;
       }
-      return newElementWith(el, { frameId: null });
+      nextEl = newElementWith(el, { frameId: null });
     }
 
-    return el;
-  });
+    nextElements[i] = nextEl;
+    if (nextEl.isDeleted) {
+      newlyDeletedElements.push(nextEl);
+    } else {
+      nonDeletedNextElements.push(nextEl as NonDeletedExcalidrawElement);
+    }
+  }
 
   let nextEditingGroupId = appState.editingGroupId;
 
@@ -285,13 +297,18 @@ const deleteSelectedElements = (
     }
   }
 
-  const nonDeletedNextElements = getNonDeletedElements(nextElements);
-  const nextSelectedElements = nonDeletedNextElements.filter(
-    (el) => selectedElementIds[el.id],
-  );
+  const nextSelectedElements: NonDeletedExcalidrawElement[] = [];
+  for (let i = 0; i < nonDeletedNextElements.length; i++) {
+    const el = nonDeletedNextElements[i];
+    if (selectedElementIds[el.id]) {
+      nextSelectedElements.push(el);
+    }
+  }
 
   return {
     elements: nextElements,
+    nonDeletedNextElements,
+    newlyDeletedElements,
     appState: {
       ...appState,
       ...getSelectionStateForElements(
@@ -310,9 +327,11 @@ const deleteSelectedElements = (
 const handleGroupEditingState = (
   appState: AppState,
   elements: readonly ExcalidrawElement[],
+  precomputedNonDeleted?: readonly NonDeletedExcalidrawElement[],
 ): AppState => {
   if (appState.editingGroupId) {
-    const nonDeletedElements = getNonDeletedElements(elements);
+    const nonDeletedElements =
+      precomputedNonDeleted ?? getNonDeletedElements(elements);
     const nonDeletedElementsMap = arrayToMap(nonDeletedElements);
     const lockedBoundContainerIds = getLockedBoundContainerIds(
       nonDeletedElementsMap,
@@ -510,32 +529,44 @@ export const actionDeleteSelected = register<{
       };
     }
 
-    const nonDeletedElements = getNonDeletedElements(elements);
-    const selectedElements = getSelectedElements(nonDeletedElements, appState);
-    if (
-      selectedElements.length > 0 &&
-      selectedElements.every((el) =>
-        isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds),
-      )
-    ) {
+    let hasSelected = false;
+    let hasUnblockedSelected = false;
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (!el.isDeleted && appState.selectedElementIds[el.id]) {
+        hasSelected = true;
+        if (
+          !isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds)
+        ) {
+          hasUnblockedSelected = true;
+          break;
+        }
+      }
+    }
+    if (hasSelected && !hasUnblockedSelected) {
       return false;
     }
 
-    let { elements: nextElements, appState: nextAppState } =
-      deleteSelectedElements(
-        elements,
-        appState,
-        app,
-        !!formData?.withFrameChildren,
-        lockedBoundContainerIds,
-      );
-
-    const newlyDeletedElements = nextElements.filter(
-      (el, idx) => !elements[idx].isDeleted && el.isDeleted,
+    let {
+      elements: nextElements,
+      nonDeletedNextElements,
+      newlyDeletedElements,
+      appState: nextAppState,
+    } = deleteSelectedElements(
+      elements,
+      appState,
+      app,
+      !!formData?.withFrameChildren,
+      lockedBoundContainerIds,
     );
+
     fixBindingsAfterDeletion(nextElements, newlyDeletedElements);
 
-    nextAppState = handleGroupEditingState(nextAppState, nextElements);
+    nextAppState = handleGroupEditingState(
+      nextAppState,
+      nextElements,
+      nonDeletedNextElements,
+    );
 
     return {
       elements: nextElements,
@@ -549,7 +580,7 @@ export const actionDeleteSelected = register<{
         activeEmbeddable: null,
         selectedLinearElement: nextAppState.selectedLinearElement,
       },
-      captureUpdate: isSomeElementSelected(nonDeletedElements, appState)
+      captureUpdate: hasSelected
         ? CaptureUpdateAction.IMMEDIATELY
         : CaptureUpdateAction.EVENTUALLY,
     };
@@ -567,10 +598,21 @@ export const actionDeleteSelected = register<{
     let isDisabled = appState.viewModeEnabled || selectedElements.length === 0;
     if (!isDisabled) {
       const elementsMap = app.scene.getNonDeletedElementsMap();
-      const lockedBoundContainerIds = getLockedBoundContainerIds(elementsMap);
-      isDisabled = selectedElements.every((el) =>
-        isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds),
-      );
+      let hasEffectivelyUnlocked = false;
+      for (let i = 0; i < selectedElements.length; i++) {
+        if (!isElementEffectivelyLocked(selectedElements[i], elementsMap)) {
+          hasEffectivelyUnlocked = true;
+          break;
+        }
+      }
+      if (!hasEffectivelyUnlocked) {
+        isDisabled = true;
+      } else {
+        const lockedBoundContainerIds = getLockedBoundContainerIds(elementsMap);
+        isDisabled = selectedElements.every((el) =>
+          isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds),
+        );
+      }
     }
 
     return (

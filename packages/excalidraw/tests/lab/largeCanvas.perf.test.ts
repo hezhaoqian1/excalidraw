@@ -14,11 +14,13 @@ import {
 import {
   CaptureUpdateAction,
   ElementsDelta,
+  FlowChartNavigator,
   LinearElementEditor,
   Scene,
   ShapeCache,
   StoreChange,
   StoreSnapshot,
+  addNewNodes,
   alignElements,
   bindBindingElement,
   boundsContainBounds,
@@ -62,6 +64,7 @@ import {
   isElementIntersectingFrame,
   isFrameClippable,
   isFrameLikeElement,
+  isNodeInFlowchart,
   isTextElement,
   measureText,
   moveAllLeft,
@@ -100,6 +103,14 @@ import {
 } from "@excalidraw/element";
 import {
   PRECISION,
+  curve,
+  curveClosestParameter,
+  curveIntersectLineSegment,
+  curveLength,
+  curveLengthAtParameter,
+  curvePointAtLength,
+  curvePointDistance,
+  lineSegment,
   pointFrom,
   rangeInclusive,
   rangeIntersection,
@@ -161,6 +172,12 @@ import { reconcileElements } from "../../data/reconcile";
 import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
+import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  getSelectionStateForElements,
+  selectGroupsForSelectedElements,
+} from "../../components/App.selection";
 
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
@@ -12921,6 +12938,450 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #13 Baseline: 21a1(cjkHash=${textHash21a}), 21a2(wrapHash=${wrapHash21a2}), 21b(distHash=${distHash21b}), 21c1(cleanHash=${cleanSortHash21c}), 21c2(fragHash=${fragSortHash21c})`,
+    );
+  }, 60_000);
+
+  it("22. Phase-3 Shot #14 Baseline (Bezier Kernel + Bulk Frame Delete/Group/Ungroup + Selection + Flowchart)", () => {
+    const hashStr22 = (h: number, s: string | null | undefined): number => {
+      if (!s) {
+        return Math.imul(h ^ 0x9e3779b1, 16777619) >>> 0;
+      }
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum22 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e5) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 22a. packages/math/src/curve.ts: distance, closest param, arc length & intersection
+    // -------------------------------------------------------------------------
+    const rand22 = createMulberry32(22_014);
+    const curves22a = Array.from({ length: 240 }, (_, i) => {
+      const bx = (i % 20) * 120;
+      const by = Math.floor(i / 20) * 90;
+      return curve<GlobalPoint>(
+        pointFrom<GlobalPoint>(bx, by),
+        pointFrom<GlobalPoint>(
+          bx + 20 + rand22() * 90,
+          by - 60 + rand22() * 120,
+        ),
+        pointFrom<GlobalPoint>(
+          bx + 40 + rand22() * 90,
+          by - 60 + rand22() * 120,
+        ),
+        pointFrom<GlobalPoint>(bx + 110, by + (rand22() - 0.5) * 60),
+      );
+    });
+    const probeOffsets22a: ReadonlyArray<readonly [number, number]> = [
+      [-10, 5],
+      [25, -20],
+      [55, 10],
+      [85, 35],
+      [120, -10],
+      [50, -45],
+      [60, 50],
+      [10, 20],
+    ];
+    const segOffsets22a: ReadonlyArray<
+      readonly [number, number, number, number]
+    > = [
+      [-10, 0, 120, 0],
+      [55, -80, 55, 80],
+      [10, -50, 100, 50],
+      [20, 40, 90, -40],
+      [0, -70, 110, -70],
+      [35, -60, 75, 60],
+    ];
+
+    let curveHash22a = 0;
+    const bench22a = measureBenchmark(
+      "22a. curve.ts (240 curves: 1,920 dist/closest + 720 length/pointAt + 1,440 intersect)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < curves22a.length; i++) {
+          const c = curves22a[i];
+          const ox = c[0][0];
+          const oy = c[0][1];
+          for (let p = 0; p < probeOffsets22a.length; p++) {
+            const pt = pointFrom<GlobalPoint>(
+              ox + probeOffsets22a[p][0],
+              oy + probeOffsets22a[p][1],
+            );
+            h = hashNum22(h, curvePointDistance(c, pt));
+            if ((p & 1) === 0) {
+              h = hashNum22(h, curveClosestParameter(c, pt));
+            }
+          }
+          const len = curveLength(c);
+          h = hashNum22(h, len);
+          h = hashNum22(h, curveLengthAtParameter(c, 0.37));
+          const midPt = curvePointAtLength(c, 0.5, len);
+          h = hashNum22(h, midPt[0]);
+          h = hashNum22(h, midPt[1]);
+
+          for (let s = 0; s < segOffsets22a.length; s++) {
+            const so = segOffsets22a[s];
+            const seg = lineSegment<GlobalPoint>(
+              pointFrom<GlobalPoint>(ox + so[0], oy + so[1]),
+              pointFrom<GlobalPoint>(ox + so[2], oy + so[3]),
+            );
+            const hits = curveIntersectLineSegment(c, seg);
+            h = hashNum22(h, hits.length);
+            for (let k = 0; k < hits.length; k++) {
+              h = hashNum22(h, hits[k][0]);
+              h = hashNum22(h, hits[k][1]);
+            }
+          }
+        }
+        curveHash22a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 22b1 & 22b2. actionDeleteSelected.tsx & actionGroup.tsx on 10,000-el framed/grouped scene
+    // -------------------------------------------------------------------------
+    const actionEls22b: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const frames22b: Mutable<NonDeleted<ExcalidrawFrameElement>>[] = [];
+    for (let f = 0; f < 100; f++) {
+      const frame = newFrameElement({
+        x: (f % 10) * 600,
+        y: Math.floor(f / 10) * 450,
+        width: 520,
+        height: 380,
+        name: `F${f}`,
+        seed: 290_000 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `s14-frame-${f}`;
+      frames22b.push(frame);
+      actionEls22b.push(frame);
+    }
+
+    // 2,000 framed children (20 per frame; first 60 frames hold nested groups)
+    const nestedOuterGroupIds22b: Record<GroupId, true> = {};
+    const nestedSelectedIds22b: Record<string, true> = {};
+    for (let f = 0; f < 100; f++) {
+      const frame = frames22b[f];
+      for (let c = 0; c < 20; c++) {
+        const outerG = `s14-outer-${f}` as GroupId;
+        const innerG = `s14-inner-${f}-${c >> 2}` as GroupId;
+        const groupIds = f < 60 && c < 12 ? [innerG, outerG] : [];
+        const child = newElement({
+          type: "rectangle",
+          x: frame.x + 20 + (c % 5) * 90,
+          y: frame.y + 20 + Math.floor(c / 5) * 80,
+          width: 65,
+          height: 50,
+          frameId: frame.id,
+          groupIds,
+          seed: 291_000 + f * 20 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        child.id = `s14-fc-${f}-${c}`;
+        actionEls22b.push(child);
+        if (groupIds.length > 0) {
+          nestedOuterGroupIds22b[outerG] = true;
+          nestedSelectedIds22b[child.id] = true;
+        }
+      }
+    }
+
+    // 7,900 plain elements (total = 10,000)
+    for (let i = 0; i < 7_900; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: (i % 100) * 120,
+        y: 5_000 + Math.floor(i / 100) * 80,
+        width: 70,
+        height: 40,
+        seed: 295_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s14-plain-${i}`;
+      actionEls22b.push(el);
+    }
+
+    const syncedActionEls22b = syncInvalidIndices(actionEls22b);
+    const actionScene22b = new Scene(syncedActionEls22b, {
+      skipValidation: true,
+    });
+    const allFramesSelectedIds: Record<string, true> = {};
+    for (let f = 0; f < 100; f++) {
+      allFramesSelectedIds[frames22b[f].id] = true;
+    }
+
+    const baseAppState22b: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+    const mockApp22b = {
+      scene: actionScene22b,
+      state: baseAppState22b,
+    } as unknown as AppClassProperties;
+
+    const delAppState22b: AppState = {
+      ...baseAppState22b,
+      selectedElementIds: allFramesSelectedIds,
+    };
+
+    let delHash22b1 = 0;
+    const bench22b1 = measureBenchmark(
+      "22b1. actionDeleteSelected.tsx bulk delete 100 frames (unframing 2k children in 10k scene x 3)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 3; r++) {
+          const res = actionDeleteSelected.perform(
+            syncedActionEls22b,
+            delAppState22b,
+            { withFrameChildren: false },
+            mockApp22b,
+          );
+          if (res && !("then" in res) && res.elements) {
+            let delCount = 0;
+            let unframedCount = 0;
+            for (let i = 0; i < res.elements.length; i++) {
+              const el = res.elements[i];
+              if (el.isDeleted) {
+                delCount++;
+              } else if (
+                syncedActionEls22b[i].frameId !== null &&
+                el.frameId === null
+              ) {
+                unframedCount++;
+              }
+            }
+            h = hashNum22(h, delCount);
+            h = hashNum22(h, unframedCount);
+            h = hashNum22(
+              h,
+              Object.keys(res.appState?.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        delHash22b1 = h;
+      },
+    );
+
+    const ungroupAppState22b: AppState = {
+      ...baseAppState22b,
+      selectedElementIds: nestedSelectedIds22b,
+      selectedGroupIds: nestedOuterGroupIds22b,
+    };
+
+    let groupHash22b2 = 0;
+    const bench22b2 = measureBenchmark(
+      "22b2. actionGroup.tsx (6x enableActionGroup 100 frames + 20x canUngroup + 2x ungroup 60 nested groups in 10k)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 6; r++) {
+          const canGrp = actionGroup.predicate!(
+            syncedActionEls22b,
+            delAppState22b,
+            mockApp22b.props ?? ({} as never),
+            mockApp22b,
+          );
+          h = hashNum22(h, canGrp ? 1 : 0);
+        }
+        for (let r = 0; r < 20; r++) {
+          const canUngrp = actionUngroup.predicate!(
+            syncedActionEls22b,
+            ungroupAppState22b,
+            mockApp22b.props ?? ({} as never),
+            mockApp22b,
+          );
+          h = hashNum22(h, canUngrp ? 1 : 0);
+        }
+        for (let r = 0; r < 2; r++) {
+          const res = actionUngroup.perform(
+            syncedActionEls22b,
+            ungroupAppState22b,
+            null,
+            mockApp22b,
+          );
+          if (res && !("then" in res) && res.elements) {
+            let groupLenSum = 0;
+            for (let i = 0; i < 2_100; i += 5) {
+              groupLenSum += res.elements[i].groupIds.length;
+            }
+            h = hashNum22(h, groupLenSum);
+            h = hashNum22(
+              h,
+              Object.keys(res.appState?.selectedGroupIds ?? {}).length,
+            );
+          }
+        }
+        groupHash22b2 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 22c1 & 22c2. App.selection.ts & flowchart.ts on 10,000-element scene
+    // -------------------------------------------------------------------------
+    const selFlowEls22c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const flowNodes22c: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] = [];
+    for (let i = 0; i < 40; i++) {
+      const node = newElement({
+        type: "rectangle",
+        x: (i % 8) * 260,
+        y: Math.floor(i / 8) * 220,
+        width: 120,
+        height: 60,
+        seed: 300_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      node.id = `s14-fn-${i}`;
+      flowNodes22c.push(node);
+      selFlowEls22c.push(node);
+    }
+    const flowArrows22c: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+    for (let i = 0; i < 39; i++) {
+      const src = flowNodes22c[i];
+      const dst = flowNodes22c[i + 1];
+      const arr = newArrowElement({
+        type: "arrow",
+        x: src.x + 120,
+        y: src.y + 30,
+        width: dst.x - (src.x + 120),
+        height: dst.y - src.y,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(dst.x - (src.x + 120), dst.y - src.y),
+        ],
+        elbowed: true,
+        seed: 301_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s14-fa-${i}`;
+      arr.startBinding = {
+        elementId: src.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      arr.endBinding = {
+        elementId: dst.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      src.boundElements = [
+        ...(src.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      dst.boundElements = [
+        ...(dst.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      flowArrows22c.push(arr);
+      selFlowEls22c.push(arr);
+    }
+    for (let i = 0; i < 9_921; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: (i % 100) * 140,
+        y: 2_000 + Math.floor(i / 100) * 90,
+        width: 80,
+        height: 50,
+        seed: 302_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s14-bg-${i}`;
+      selFlowEls22c.push(el);
+    }
+    const syncedFlow22c = syncInvalidIndices(selFlowEls22c);
+    const flowScene22c = new Scene(syncedFlow22c, { skipValidation: true });
+    const flowMap22c = flowScene22c.getNonDeletedElementsMap();
+    const nonDeletedFlow22c = flowScene22c.getNonDeletedElements();
+
+    let selHash22c1 = 0;
+    const bench22c1 = measureBenchmark(
+      "22c1. App.selection.ts 10k ungrouped selection + lone arrow LinearElementEditor x 40",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 40; i++) {
+          selectGroupsForSelectedElements.clearCache();
+          const target =
+            i % 2 === 0
+              ? flowArrows22c[i % flowArrows22c.length]
+              : flowNodes22c[i % flowNodes22c.length];
+          const nextSel = getSelectionStateForElements(
+            [target],
+            nonDeletedFlow22c,
+            baseAppState22b,
+          );
+          h = hashStr22(h, nextSel.selectedLinearElement?.elementId ?? null);
+          h = hashNum22(h, Object.keys(nextSel.selectedElementIds).length);
+          h = hashNum22(h, Object.keys(nextSel.selectedGroupIds).length);
+        }
+        selHash22c1 = h;
+      },
+    );
+
+    const navigator22c = new FlowChartNavigator();
+    let flowHash22c2 = 0;
+    const bench22c2 = measureBenchmark(
+      "22c2. flowchart.ts 10k scene (5x addNewNodes(8) + 20x exploreByDirection + 40x isNodeInFlowchart)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const startNode = flowNodes22c[7];
+        for (let r = 0; r < 5; r++) {
+          const { nodes, crossStart } = addNewNodes(
+            startNode,
+            baseAppState22b,
+            "right",
+            flowScene22c,
+            8,
+          );
+          h = hashNum22(h, nodes.length);
+          h = hashNum22(h, crossStart);
+          for (let k = 0; k < nodes.length; k++) {
+            h = hashNum22(h, nodes[k].x);
+            h = hashNum22(h, nodes[k].y);
+          }
+        }
+        for (let i = 0; i < 20; i++) {
+          const dir = (["right", "down", "left", "up"] as const)[i % 4];
+          const nextId = navigator22c.exploreByDirection(
+            flowNodes22c[i % flowNodes22c.length],
+            flowMap22c,
+            dir,
+          );
+          h = hashStr22(h, nextId);
+        }
+        for (let i = 0; i < 40; i++) {
+          const inChart = isNodeInFlowchart(
+            flowNodes22c[i % flowNodes22c.length],
+            flowMap22c,
+          );
+          h = hashNum22(h, inChart ? 1 : 0);
+        }
+        flowHash22c2 = h;
+      },
+    );
+
+    expect(bench22a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench22b1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench22b2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench22c1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench22c2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(curveHash22a).not.toBe(0);
+    expect(delHash22b1).not.toBe(0);
+    expect(groupHash22b2).not.toBe(0);
+    expect(selHash22c1).not.toBe(0);
+    expect(flowHash22c2).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #14 Baseline: 22a(curveHash=${curveHash22a}), 22b1(delHash=${delHash22b1}), 22b2(groupHash=${groupHash22b2}), 22c1(selHash=${selHash22c1}), 22c2(flowHash=${flowHash22c2})`,
     );
   }, 60_000);
 });

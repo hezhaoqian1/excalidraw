@@ -17,8 +17,11 @@ import {
 } from "@excalidraw/element";
 
 import type {
+  ElementsMap,
   ExcalidrawElement,
+  ExcalidrawLinearElement,
   GroupId,
+  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -59,54 +62,80 @@ export const selectGroupsForSelectedElements = (function () {
     }
 
     const selectedGroupIds: Record<GroupId, boolean> = {};
-    // Gather all the groups withing selected elements
-    for (const selectedElement of selectedElements) {
-      let groupIds = selectedElement.groupIds;
+    let hasSelectedGroup = false;
+    // Gather all the groups within selected elements
+    for (let i = 0; i < selectedElements.length; i++) {
+      const selectedElement = selectedElements[i];
+      const groupIds = selectedElement.groupIds;
+      if (groupIds.length === 0) {
+        continue;
+      }
+      let targetIdx = groupIds.length - 1;
       if (appState.editingGroupId) {
         // handle the case where a group is nested within a group
         const indexOfEditingGroup = groupIds.indexOf(appState.editingGroupId);
         if (indexOfEditingGroup > -1) {
-          groupIds = groupIds.slice(0, indexOfEditingGroup);
+          targetIdx = indexOfEditingGroup - 1;
         }
       }
-      if (groupIds.length > 0) {
-        const lastSelectedGroup = groupIds[groupIds.length - 1];
-        selectedGroupIds[lastSelectedGroup] = true;
+      if (targetIdx >= 0) {
+        selectedGroupIds[groupIds[targetIdx]] = true;
+        hasSelectedGroup = true;
       }
     }
 
-    // Gather all the elements within selected groups
-    const groupElementsIndex: Record<GroupId, string[]> = {};
-    const selectedElementIdsInGroups = elements.reduce(
-      (acc: Record<string, true>, element) => {
+    let nextSelectedElementIds: Record<string, true>;
+    if (!hasSelectedGroup) {
+      // Fast path: when no selected element belongs to any selectable group,
+      // skip scanning all scene elements and cloning selectedElementIds.
+      nextSelectedElementIds = makeNextSelectedElementIds(
+        appState.selectedElementIds,
+        prevAppState,
+      );
+    } else {
+      // Gather all the elements within selected groups
+      const groupElementsCount = new Map<GroupId, number>();
+      const selectedElementIdsInGroups: Record<string, true> = {};
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
         if (element.isDeleted) {
-          return acc;
+          continue;
         }
-
-        const groupId = element.groupIds.find((id) => selectedGroupIds[id]);
-
-        if (groupId) {
-          acc[element.id] = true;
-
-          // Populate the index
-          if (!Array.isArray(groupElementsIndex[groupId])) {
-            groupElementsIndex[groupId] = [element.id];
-          } else {
-            groupElementsIndex[groupId].push(element.id);
+        const gids = element.groupIds;
+        if (gids.length === 0) {
+          continue;
+        }
+        let matchedGroupId: GroupId | null = null;
+        for (let j = 0; j < gids.length; j++) {
+          const gid = gids[j];
+          if (selectedGroupIds[gid] === true) {
+            matchedGroupId = gid;
+            break;
           }
         }
-        return acc;
-      },
-      {},
-    );
+        if (matchedGroupId !== null) {
+          selectedElementIdsInGroups[element.id] = true;
+          groupElementsCount.set(
+            matchedGroupId,
+            (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
+          );
+        }
+      }
 
-    for (const groupId of Object.keys(groupElementsIndex)) {
-      // If there is one element in the group, and the group is selected or it's being edited, it's not a group
-      if (groupElementsIndex[groupId].length < 2) {
-        if (selectedGroupIds[groupId]) {
+      for (const [groupId, count] of groupElementsCount) {
+        // If there is one element in the group, and the group is selected or it's being edited, it's not a group
+        if (count < 2 && selectedGroupIds[groupId]) {
           selectedGroupIds[groupId] = false;
         }
       }
+
+      nextSelectedElementIds = makeNextSelectedElementIds(
+        {
+          ...appState.selectedElementIds,
+          ...selectedElementIdsInGroups,
+        },
+        prevAppState,
+      );
     }
 
     lastElements = elements;
@@ -115,13 +144,7 @@ export const selectGroupsForSelectedElements = (function () {
     lastReturnValue = {
       editingGroupId: appState.editingGroupId,
       selectedGroupIds,
-      selectedElementIds: makeNextSelectedElementIds(
-        {
-          ...appState.selectedElementIds,
-          ...selectedElementIdsInGroups,
-        },
-        prevAppState,
-      ),
+      selectedElementIds: nextSelectedElementIds,
     };
 
     return lastReturnValue;
@@ -177,6 +200,45 @@ export const selectGroupsForSelectedElements = (function () {
   return selectGroupsForSelectedElements;
 })();
 
+const EMPTY_ELEMENTS_MAP: ElementsMap = new Map();
+
+const createLinearElementEditor = (
+  linear: NonDeleted<ExcalidrawLinearElement>,
+  allElements: readonly NonDeletedExcalidrawElement[],
+  appState: Pick<AppState, "selectedLinearElement">,
+) => {
+  // keep the current one, e.g. not to reset its `hoverPointIndex`
+  if (appState.selectedLinearElement?.elementId === linear.id) {
+    return appState.selectedLinearElement;
+  }
+  // `new LinearElementEditor(linear, elementsMap)` only reads `elementsMap`
+  // when `!pointsEqual(linear.points[0], [0, 0])` (unnormalized error recovery).
+  // Skip building a 10k-entry Map for normal normalized linear elements.
+  const firstPoint = linear.points[0];
+  const isAlreadyOriginNormalized =
+    firstPoint !== undefined && firstPoint[0] === 0 && firstPoint[1] === 0;
+  return new LinearElementEditor(
+    linear,
+    isAlreadyOriginNormalized ? EMPTY_ELEMENTS_MAP : arrayToMap(allElements),
+  );
+};
+
+const isElementBoundToLinear = (
+  linear: ExcalidrawLinearElement,
+  id: string,
+): boolean => {
+  const bound = linear.boundElements;
+  if (!bound) {
+    return false;
+  }
+  for (let i = 0; i < bound.length; i++) {
+    if (bound[i].id === id) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * The line editor of a lone selected line or arrow (with its labels) —
  * the current one if it's already that element's.
@@ -186,24 +248,52 @@ const getLinearElementEditor = (
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: Pick<AppState, "selectedLinearElement">,
 ) => {
-  const linears = targetElements.filter(isLinearElement);
-  if (linears.length === 1) {
-    const linear = linears[0];
-    const boundElements = linear.boundElements?.map((def) => def.id) ?? [];
-    const onlySingleLinearSelected = targetElements.every(
-      (el) => el.id === linear.id || boundElements.includes(el.id),
-    );
-
-    if (onlySingleLinearSelected) {
-      // keep the current one, e.g. not to reset its `hoverPointIndex`
-      if (appState.selectedLinearElement?.elementId === linear.id) {
-        return appState.selectedLinearElement;
+  let linear: NonDeleted<ExcalidrawLinearElement> | null = null;
+  for (let i = 0; i < targetElements.length; i++) {
+    const el = targetElements[i];
+    if (isLinearElement(el)) {
+      if (linear !== null) {
+        return null;
       }
-      return new LinearElementEditor(linear, arrayToMap(allElements));
+      linear = el;
     }
   }
+  if (linear === null) {
+    return null;
+  }
+  for (let i = 0; i < targetElements.length; i++) {
+    const el = targetElements[i];
+    if (el.id !== linear.id && !isElementBoundToLinear(linear, el.id)) {
+      return null;
+    }
+  }
+  return createLinearElementEditor(linear, allElements, appState);
+};
 
-  return null;
+const getSoleSelectedId = (
+  selectedElementIds: Readonly<Record<string, boolean>>,
+): string | null => {
+  let soleId: string | null = null;
+  for (const id in selectedElementIds) {
+    if (selectedElementIds[id]) {
+      if (soleId !== null) {
+        return null;
+      }
+      soleId = id;
+    }
+  }
+  return soleId;
+};
+
+const hasAnySelectedId = (
+  selectedElementIds: Readonly<Record<string, boolean>>,
+): boolean => {
+  for (const id in selectedElementIds) {
+    if (selectedElementIds[id]) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /**
@@ -216,14 +306,22 @@ const withLinearElementEditor = <
   selectionState: T,
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: Pick<AppState, "selectedLinearElement">,
-) => ({
-  ...selectionState,
-  selectedLinearElement: getLinearElementEditor(
-    getSelectedElements(allElements, selectionState),
-    allElements,
-    appState,
-  ),
-});
+) => {
+  if (!hasAnySelectedId(selectionState.selectedElementIds)) {
+    return {
+      ...selectionState,
+      selectedLinearElement: null,
+    };
+  }
+  return {
+    ...selectionState,
+    selectedLinearElement: getLinearElementEditor(
+      getSelectedElements(allElements, selectionState),
+      allElements,
+      appState,
+    ),
+  };
+};
 
 /**
  * The frames that selecting the elements selects through their groups (those
@@ -681,22 +779,20 @@ export class AppSelection {
         ? prevState.activeEmbeddable
         : null;
 
-    const ids = Object.keys(nextState.selectedElementIds);
+    const soleId = getSoleSelectedId(nextState.selectedElementIds);
     const element =
-      ids.length === 1
-        ? this.app.scene.getNonDeletedElementsMap().get(ids[0])
+      soleId !== null
+        ? this.app.scene.getNonDeletedElementsMap().get(soleId)
         : undefined;
     if (!element || !(element.link || isEmbeddableElement(element))) {
       return { ...nextState, activeEmbeddable, showHyperlinkPopup: false };
     }
-    const prevIds = Object.keys(prevState.selectedElementIds);
+    const prevSoleId = getSoleSelectedId(prevState.selectedElementIds);
     return {
       ...nextState,
       activeEmbeddable,
       showHyperlinkPopup:
-        prevState.showHyperlinkPopup === "editor" &&
-        prevIds.length === 1 &&
-        prevIds[0] === element.id
+        prevState.showHyperlinkPopup === "editor" && prevSoleId === element.id
           ? "editor"
           : "info",
     };

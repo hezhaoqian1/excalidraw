@@ -96,10 +96,13 @@ const findNearestFreeSlot = (
 
 // Walk the arrow bindings to collect every node that belongs to the same
 // flowchart as `node` — the whole connected component acts as the obstacle
-// set during placement (#8518).
+// set during placement (#8518). Optionally populates `successors` and
+// `predecessors` for `node` in the same single pass over `elementsMap`.
 const getConnectedFlowchartNodes = (
   node: ExcalidrawBindableElement,
   elementsMap: ElementsMap,
+  successors?: Set<string>,
+  predecessors?: Set<string>,
 ): ExcalidrawBindableElement[] => {
   // one pass over the scene, so the walk below costs the size of the chart,
   // not chart nodes × all arrows in the scene
@@ -112,10 +115,19 @@ const getConnectedFlowchartNodes = (
       neighbors.set(from, [to]);
     }
   };
+  const nodeId = node.id;
   for (const element of elementsMap.values()) {
     if (isArrowElement(element) && element.startBinding && element.endBinding) {
-      addNeighbor(element.startBinding.elementId, element.endBinding.elementId);
-      addNeighbor(element.endBinding.elementId, element.startBinding.elementId);
+      const startId = element.startBinding.elementId;
+      const endId = element.endBinding.elementId;
+      addNeighbor(startId, endId);
+      addNeighbor(endId, startId);
+      if (successors && startId === nodeId) {
+        successors.add(endId);
+      }
+      if (predecessors && endId === nodeId) {
+        predecessors.add(startId);
+      }
     }
   }
 
@@ -386,14 +398,43 @@ const createBindingArrow = (
     elbowed: true,
   });
 
+  // Build a minimal O(1) synthetic map instead of cloning the entire scene's
+  // elementsMap per preview node: `calculateFixedPointForElbowArrowBinding`,
+  // `mutateElement`, and non-dragging `updateElbowArrowPoints` only call
+  // `.get(...)` for the two endpoint nodes, the new arrow, and any referenced
+  // frame/bound text on `startBindingElement`.
   const elementsMap = scene.getNonDeletedElementsMap();
+  const syntheticEntries: [string, Ordered<NonDeletedExcalidrawElement>][] = [
+    [
+      startBindingElement.id,
+      startBindingElement as Ordered<NonDeletedExcalidrawElement>,
+    ],
+    [
+      endBindingElement.id,
+      endBindingElement as Ordered<NonDeletedExcalidrawElement>,
+    ],
+    [bindingArrow.id, bindingArrow as Ordered<NonDeletedExcalidrawElement>],
+  ];
+  if (startBindingElement.frameId) {
+    const frame = elementsMap.get(startBindingElement.frameId);
+    if (frame) {
+      syntheticEntries.push([frame.id, frame]);
+    }
+  }
+  const startBound = startBindingElement.boundElements;
+  if (startBound) {
+    for (let i = 0; i < startBound.length; i++) {
+      if (startBound[i].type === "text") {
+        const boundText = elementsMap.get(startBound[i].id);
+        if (boundText) {
+          syntheticEntries.push([boundText.id, boundText]);
+        }
+        break;
+      }
+    }
+  }
   const syntheticElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
-    new Map([
-      ...elementsMap.entries(),
-      [startBindingElement.id, startBindingElement],
-      [endBindingElement.id, endBindingElement],
-      [bindingArrow.id, bindingArrow],
-    ] as [string, Ordered<NonDeletedExcalidrawElement>][]),
+    new Map(syntheticEntries),
   );
 
   // Compute bindings purely without mutating live scene elements during preview;
@@ -528,68 +569,66 @@ export class FlowChartNavigator {
 
     const successors = new Set<string>();
     const predecessors = new Set<string>();
-    for (const element of elementsMap.values()) {
-      if (
-        isArrowElement(element) &&
-        element.startBinding &&
-        element.endBinding
-      ) {
-        if (element.startBinding.elementId === node.id) {
-          successors.add(element.endBinding.elementId);
-        }
-        if (element.endBinding.elementId === node.id) {
-          predecessors.add(element.startBinding.elementId);
-        }
-      }
-    }
+    const connectedNodes = getConnectedFlowchartNodes(
+      node,
+      elementsMap,
+      successors,
+      predecessors,
+    );
     const linkRank = (id: string) =>
       successors.has(id) ? 0 : predecessors.has(id) ? 1 : 2;
 
-    const candidates = getConnectedFlowchartNodes(node, elementsMap).flatMap(
-      (candidate) => {
-        const bounds = aabbForElement(candidate, elementsMap);
-        const [mainStart, mainEnd, crossStart, crossEnd] = horizontal
-          ? [bounds[0], bounds[2], bounds[1], bounds[3]]
-          : [bounds[1], bounds[3], bounds[0], bounds[2]];
-        const mainSize = mainEnd - mainStart;
-        const crossSize = crossEnd - crossStart;
-        const mainCenter = (mainStart + mainEnd) / 2;
-        const crossCenter = (crossStart + crossEnd) / 2;
+    const candidates: Array<{
+      node: ExcalidrawBindableElement;
+      distance: number;
+      crossCenter: number;
+    }> = [];
+    let nearest = Infinity;
 
-        // offsets between the centers, less the room the bigger node has to
-        // slide toward the other within itself
-        const forward =
-          (mainCenter - nodeMainCenter) * sign -
-          Math.abs(mainSize - nodeMainSize) / 2;
-        const sideways = Math.max(
-          Math.abs(crossCenter - nodeCrossCenter) -
-            Math.abs(crossSize - nodeCrossSize) / 2,
-          0,
-        );
+    for (let i = 0; i < connectedNodes.length; i++) {
+      const candidate = connectedNodes[i];
+      const bounds = aabbForElement(candidate, elementsMap);
+      const mainStart = horizontal ? bounds[0] : bounds[1];
+      const mainEnd = horizontal ? bounds[2] : bounds[3];
+      const crossStart = horizontal ? bounds[1] : bounds[0];
+      const crossEnd = horizontal ? bounds[3] : bounds[2];
+      const mainSize = mainEnd - mainStart;
+      const crossSize = crossEnd - crossStart;
+      const mainCenter = (mainStart + mainEnd) / 2;
+      const crossCenter = (crossStart + crossEnd) / 2;
 
-        // the center has to lie past the current node's edge
-        if (forward <= Math.min(mainSize, nodeMainSize) / 2) {
-          return [];
-        }
+      // offsets between the centers, less the room the bigger node has to
+      // slide toward the other within itself
+      const forward =
+        (mainCenter - nodeMainCenter) * sign -
+        Math.abs(mainSize - nodeMainSize) / 2;
+      const sideways = Math.max(
+        Math.abs(crossCenter - nodeCrossCenter) -
+          Math.abs(crossSize - nodeCrossSize) / 2,
+        0,
+      );
 
-        return [
-          {
-            node: candidate,
-            distance:
-              forward + (NAVIGATION_SIDEWAYS_WEIGHT * sideways) ** 2 / forward,
-            crossCenter,
-          },
-        ];
-      },
-    );
+      // the center has to lie past the current node's edge
+      if (forward <= Math.min(mainSize, nodeMainSize) / 2) {
+        continue;
+      }
+
+      const distance =
+        forward + (NAVIGATION_SIDEWAYS_WEIGHT * sideways) ** 2 / forward;
+      if (distance < nearest) {
+        nearest = distance;
+      }
+      candidates.push({
+        node: candidate,
+        distance,
+        crossCenter,
+      });
+    }
 
     if (!candidates.length) {
       return null;
     }
 
-    const nearest = Math.min(
-      ...candidates.map((candidate) => candidate.distance),
-    );
     const tolerance = Math.max(nearest * NAVIGATION_TIE_TOLERANCE, 1);
     // how far a candidate's center is off the current node's center line;
     // within a pixel it's a tie (symmetric layouts), left to reading order
@@ -686,7 +725,27 @@ export const isNodeInFlowchart = (
   element: ExcalidrawFlowchartNodeElement,
   elementsMap: ElementsMap,
 ) => {
-  for (const [, el] of elementsMap) {
+  // O(deg) fast path via `element.boundElements` (falls back to full scan below
+  // if `boundElements` is stale/unpopulated).
+  const boundElements = element.boundElements;
+  if (boundElements) {
+    for (let i = 0; i < boundElements.length; i++) {
+      const bound = boundElements[i];
+      if (bound.type === "arrow") {
+        const arrow = elementsMap.get(bound.id);
+        if (
+          arrow &&
+          arrow.type === "arrow" &&
+          (arrow.startBinding?.elementId === element.id ||
+            arrow.endBinding?.elementId === element.id)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  for (const el of elementsMap.values()) {
     if (
       el.type === "arrow" &&
       (el.startBinding?.elementId === element.id ||
