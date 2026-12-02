@@ -5,7 +5,6 @@ import {
   CaptureUpdateAction,
   FlowChartCreator,
   FlowChartNavigator,
-  getSelectedElements,
   isArrowElement,
   isBindableElement,
   isFlowchartNodeElement,
@@ -201,7 +200,7 @@ export class AppFlowchart {
           return { type: "none" };
         }
         const elementsMap = app.scene.getNonDeletedElementsMap();
-        const selectedElements = getSelectedElements(elementsMap, app.state);
+        const selectedElements = app.scene.getSelectedElements(app.state);
 
         if (
           selectedElements.length === 1 &&
@@ -222,7 +221,7 @@ export class AppFlowchart {
 
       if (event.altKey) {
         const elementsMap = app.scene.getNonDeletedElementsMap();
-        const selectedElements = getSelectedElements(elementsMap, app.state);
+        const selectedElements = app.scene.getSelectedElements(app.state);
 
         if (selectedElements.length === 1) {
           return {

@@ -37,17 +37,20 @@ import type { AppClassProperties, AppState } from "../types";
 const getSelectedFreeTexts = (
   elements: readonly ExcalidrawElement[],
   appState: Readonly<AppState>,
-  elementsMap: ReadonlyMap<
-    ExcalidrawElement["id"],
-    ExcalidrawElement
-  > = arrayToMap(elements),
-) =>
-  getSelectedElements(elements, appState).filter(
-    (element) =>
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  app?: AppClassProperties,
+) => {
+  const selectedElements =
+    app && elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+  return selectedElements.filter(
+    (element): element is ExcalidrawTextElement & typeof element =>
       isTextElement(element) &&
       !isBoundToContainer(element) &&
       !isElementEffectivelyLocked(element, elementsMap),
   );
+};
 
 /**
  * Room past its text for a text made to keep its width (px). One exactly as
@@ -134,11 +137,15 @@ export const actionTextAutoResize = register({
   label: "labels.autoResize",
   icon: null,
   trackEvent: { category: "element" },
-  predicate: (elements, appState, _: unknown) => {
+  predicate: (elements, appState, _: unknown, app) => {
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements = getSelectedElements(elements, appState);
+    const isLiveScene =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const selectedElements = isLiveScene
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
     if (
       selectedElements.length !== 1 ||
       !isTextElement(selectedElements[0]) ||
@@ -147,7 +154,9 @@ export const actionTextAutoResize = register({
     ) {
       return false;
     }
-    const elementsMap = arrayToMap(elements);
+    const elementsMap = isLiveScene
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
     return !isElementEffectivelyLocked(selectedElements[0], elementsMap);
   },
   /**
@@ -158,103 +167,138 @@ export const actionTextAutoResize = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const elementsMap = arrayToMap(elements);
-    const targetIds = new Set(
-      (isExcalidrawElement(targetElement) &&
+    const isLiveScene =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement> =
+      isLiveScene
+        ? app.scene.getElementsMapIncludingDeleted()
+        : arrayToMap(elements);
+
+    const targets: (OrderedExcalidrawElement & ExcalidrawTextElement)[] = [];
+    if (
+      isExcalidrawElement(targetElement) &&
       isTextElement(targetElement) &&
       !isBoundToContainer(targetElement)
-        ? [targetElement]
-        : getSelectedFreeTexts(elements, appState, elementsMap)
-      )
-        .filter((element) => !isElementEffectivelyLocked(element, elementsMap))
-        .map((element) => element.id),
-    );
-    const targets = elements.filter(
-      (element): element is OrderedExcalidrawElement & ExcalidrawTextElement =>
-        targetIds.has(element.id) &&
-        isTextElement(element) &&
-        !element.isDeleted &&
-        !isElementEffectivelyLocked(element, elementsMap),
-    );
+    ) {
+      if (!isElementEffectivelyLocked(targetElement, elementsMap)) {
+        const liveEl = elementsMap.get(targetElement.id);
+        if (
+          liveEl &&
+          isTextElement(liveEl) &&
+          !liveEl.isDeleted &&
+          !isElementEffectivelyLocked(liveEl, elementsMap)
+        ) {
+          targets.push(
+            liveEl as OrderedExcalidrawElement & ExcalidrawTextElement,
+          );
+        }
+      }
+    } else {
+      const selectedFreeTexts = getSelectedFreeTexts(
+        elements,
+        appState,
+        elementsMap,
+        app,
+      );
+      for (let i = 0; i < selectedFreeTexts.length; i++) {
+        const el = selectedFreeTexts[i];
+        if (!el.isDeleted) {
+          targets.push(el as OrderedExcalidrawElement & ExcalidrawTextElement);
+        }
+      }
+    }
 
     if (!targets.length) {
       return false;
     }
 
     const autoResize = targets.some((text) => !text.autoResize);
-    const toggled = new Map(
-      targets
-        .filter((text) => text.autoResize !== autoResize)
-        .map((text) => [text.id, toggleTextAutoResize(text, autoResize, app)]),
-    );
+    const toggled = new Map<ExcalidrawElement["id"], ExcalidrawTextElement>();
+    let hasAnyBoundArrow = false;
+    for (let i = 0; i < targets.length; i++) {
+      const text = targets[i];
+      if (text.autoResize !== autoResize) {
+        const nextText = toggleTextAutoResize(text, autoResize, app);
+        toggled.set(text.id, nextText);
+        if (
+          !hasAnyBoundArrow &&
+          isNonDeletedElement(nextText) &&
+          nextText.boundElements?.some((b) => b.type === "arrow")
+        ) {
+          hasAnyBoundArrow = true;
+        }
+      }
+    }
 
-    const prevElementsMap = arrayToMap(elements);
     const nextElements = elements.map(
       (element) => toggled.get(element.id) ?? element,
     );
-    const nextElementsById = new Map<
-      ExcalidrawElement["id"],
-      ExcalidrawElement
-    >();
-    const nextIndexById = new Map<ExcalidrawElement["id"], number>();
-    for (let i = 0; i < nextElements.length; i++) {
-      const el = nextElements[i];
-      nextElementsById.set(el.id, el);
-      nextIndexById.set(el.id, i);
-    }
 
-    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-
-    // The anchor only pins one point of the box, so every arrow bound to any
-    // toggled text must be re-routed once against all settled text geometries
-    // without mutating live pre-action scene arrows or labels in place.
-    for (const text of toggled.values()) {
-      if (!isNonDeletedElement(text)) {
-        continue;
+    if (hasAnyBoundArrow) {
+      const nextElementsById = new Map<
+        ExcalidrawElement["id"],
+        ExcalidrawElement
+      >();
+      const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+      for (let i = 0; i < nextElements.length; i++) {
+        const el = nextElements[i];
+        nextElementsById.set(el.id, el);
+        nextIndexById.set(el.id, i);
       }
 
-      for (const binding of text.boundElements ?? []) {
-        if (binding.type !== "arrow" || updatedArrowIds.has(binding.id)) {
+      const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+
+      // The anchor only pins one point of the box, so every arrow bound to any
+      // toggled text must be re-routed once against all settled text geometries
+      // without mutating live pre-action scene arrows or labels in place.
+      for (const text of toggled.values()) {
+        if (!isNonDeletedElement(text)) {
           continue;
         }
-        const arrowIdx = nextIndexById.get(binding.id);
-        if (arrowIdx === undefined) {
-          continue;
-        }
-        const existingArrow = nextElements[arrowIdx];
-        if (!isNonDeletedElement(existingArrow)) {
-          continue;
-        }
-        let arrow = existingArrow;
-        if (existingArrow === prevElementsMap.get(existingArrow.id)) {
-          const clonedArrow = { ...existingArrow };
-          nextElements[arrowIdx] = clonedArrow;
-          nextElementsById.set(clonedArrow.id, clonedArrow);
-          arrow = clonedArrow;
-        }
-        const boundTextId = getBoundTextElementId(arrow);
-        if (boundTextId) {
-          const labelIdx = nextIndexById.get(boundTextId);
-          if (labelIdx !== undefined) {
-            const existingLabel = nextElements[labelIdx];
-            if (
-              existingLabel === prevElementsMap.get(existingLabel.id) &&
-              isNonDeletedElement(existingLabel)
-            ) {
-              const clonedLabel = { ...existingLabel };
-              nextElements[labelIdx] = clonedLabel;
-              nextElementsById.set(clonedLabel.id, clonedLabel);
+
+        for (const binding of text.boundElements ?? []) {
+          if (binding.type !== "arrow" || updatedArrowIds.has(binding.id)) {
+            continue;
+          }
+          const arrowIdx = nextIndexById.get(binding.id);
+          if (arrowIdx === undefined) {
+            continue;
+          }
+          const existingArrow = nextElements[arrowIdx];
+          if (!isNonDeletedElement(existingArrow)) {
+            continue;
+          }
+          let arrow = existingArrow;
+          if (existingArrow === elementsMap.get(existingArrow.id)) {
+            const clonedArrow = { ...existingArrow };
+            nextElements[arrowIdx] = clonedArrow;
+            nextElementsById.set(clonedArrow.id, clonedArrow);
+            arrow = clonedArrow;
+          }
+          const boundTextId = getBoundTextElementId(arrow);
+          if (boundTextId) {
+            const labelIdx = nextIndexById.get(boundTextId);
+            if (labelIdx !== undefined) {
+              const existingLabel = nextElements[labelIdx];
+              if (
+                existingLabel === elementsMap.get(existingLabel.id) &&
+                isNonDeletedElement(existingLabel)
+              ) {
+                const clonedLabel = { ...existingLabel };
+                nextElements[labelIdx] = clonedLabel;
+                nextElementsById.set(clonedLabel.id, clonedLabel);
+              }
             }
           }
         }
-      }
 
-      updateBoundElements(text, app.scene, {
-        changedElements: nextElementsById,
-        updatedArrowIds,
-        renderEnvironment: app.renderEnvironment,
-        informMutation: false,
-      });
+        updateBoundElements(text, app.scene, {
+          changedElements: nextElementsById,
+          updatedArrowIds,
+          renderEnvironment: app.renderEnvironment,
+          informMutation: false,
+        });
+      }
     }
 
     return {
@@ -263,8 +307,26 @@ export const actionTextAutoResize = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event, appState, elements) =>
-    !appState.viewModeEnabled &&
-    isTextAutoResizeShortcut(event) &&
-    getSelectedFreeTexts(elements, appState).length > 0,
+  keyTest: (event, appState, elements, app) => {
+    if (appState.viewModeEnabled || !isTextAutoResizeShortcut(event)) {
+      return false;
+    }
+    const isLiveScene =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const selectedElements = isLiveScene
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+    if (!selectedElements.length) {
+      return false;
+    }
+    const elementsMap = isLiveScene
+      ? app.scene.getNonDeletedElementsMap()
+      : arrayToMap(elements);
+    return selectedElements.some(
+      (element) =>
+        isTextElement(element) &&
+        !isBoundToContainer(element) &&
+        !isElementEffectivelyLocked(element, elementsMap),
+    );
+  },
 });

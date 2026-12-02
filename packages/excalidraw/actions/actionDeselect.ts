@@ -1,6 +1,5 @@
 import {
   getElementsInGroup,
-  isSomeElementSelected,
   makeNextSelectedElementIds,
 } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/element";
@@ -40,22 +39,20 @@ const getNextActiveTool = (
 const getParentEditingGroupId = (
   appState: Readonly<AppState>,
   app: AppClassProperties,
-  selectedElementIds: AppState["selectedElementIds"],
+  candidateElements: readonly NonDeletedExcalidrawElement[],
 ): GroupId | null => {
   if (!appState.editingGroupId) {
     return null;
   }
 
-  const nonDeletedElements = app.scene.getNonDeletedElements();
-  const selectedElements = app.scene.getSelectedElements({
-    selectedElementIds,
-    elements: nonDeletedElements,
-  });
-  const candidateElements = selectedElements.length
-    ? selectedElements
-    : getElementsInGroup(nonDeletedElements, appState.editingGroupId);
+  const elementsToCheck = candidateElements.length
+    ? candidateElements
+    : getElementsInGroup(
+        app.scene.getNonDeletedElements(),
+        appState.editingGroupId,
+      );
 
-  for (const element of candidateElements) {
+  for (const element of elementsToCheck) {
     const editingGroupIndex = element.groupIds.indexOf(appState.editingGroupId);
     if (editingGroupIndex !== -1 && element.groupIds[editingGroupIndex + 1]) {
       return element.groupIds[editingGroupIndex + 1] as GroupId;
@@ -76,32 +73,37 @@ export const actionDeselect = register({
     if (appState.editingGroupId) {
       const nonDeletedElements = app.scene.getNonDeletedElements();
       const nonDeletedElementsMap = app.scene.getNonDeletedElementsMap();
-      const hasSelectedElementIds = Object.keys(
-        appState.selectedElementIds,
-      ).some((id) => appState.selectedElementIds[id]);
-      const selectedElementIds = hasSelectedElementIds
-        ? appState.selectedElementIds
-        : getElementsInGroup(
-            nonDeletedElements,
-            appState.editingGroupId,
-          ).reduce((acc, element) => {
-            acc[element.id] = true;
-            return acc;
-          }, {} as Record<string, true>);
       const targetElements: NonDeletedExcalidrawElement[] = [];
-      for (const id of Object.keys(selectedElementIds)) {
-        if (!selectedElementIds[id]) {
-          continue;
+      for (const id in appState.selectedElementIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            appState.selectedElementIds,
+            id,
+          ) &&
+          appState.selectedElementIds[id]
+        ) {
+          const element = nonDeletedElementsMap.get(id);
+          if (element) {
+            targetElements.push(element);
+          }
         }
-        const element = nonDeletedElementsMap.get(id);
-        if (element) {
-          targetElements.push(element);
+      }
+      if (targetElements.length === 0) {
+        const groupElements = getElementsInGroup(
+          nonDeletedElements,
+          appState.editingGroupId,
+        );
+        for (let i = 0; i < groupElements.length; i++) {
+          const element = nonDeletedElementsMap.get(groupElements[i].id);
+          if (element) {
+            targetElements.push(element);
+          }
         }
       }
       const parentEditingGroupId = getParentEditingGroupId(
         appState,
         app,
-        selectedElementIds,
+        targetElements,
       );
 
       return {
@@ -139,7 +141,7 @@ export const actionDeselect = register({
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
   },
-  keyTest: (event, appState, _, app) => {
+  keyTest: (event, appState, elements, app) => {
     if (event.key !== KEYS.ESCAPE) {
       return false;
     }
@@ -171,7 +173,19 @@ export const actionDeselect = register({
         appState.activeTool.type !== app.state.preferredSelectionTool.type ||
         !!appState.editingGroupId ||
         !!appState.selectedLinearElement ||
-        isSomeElementSelected(app.scene.getNonDeletedElements(), appState))
+        (Boolean(app.scene) &&
+        (elements === app.scene.getElementsIncludingDeleted() ||
+          elements === app.scene.getNonDeletedElements())
+          ? app.scene.getSelectedElements(appState).length > 0
+          : elements.some(
+              (el) =>
+                !el.isDeleted &&
+                Object.prototype.hasOwnProperty.call(
+                  appState.selectedElementIds,
+                  el.id,
+                ) &&
+                Boolean(appState.selectedElementIds[el.id]),
+            )))
     );
   },
 });

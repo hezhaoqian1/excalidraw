@@ -200,6 +200,7 @@ import {
   actionZoomToFitSelectionInViewport,
 } from "../../actions/actionCanvas";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import { actionDeselect } from "../../actions/actionDeselect";
 import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
   distributeActionsPredicate,
@@ -243,6 +244,7 @@ import {
   actionCopyStyles,
   actionPasteStyles,
 } from "../../actions/actionStyles";
+import { actionTextAutoResize } from "../../actions/actionTextAutoResize";
 import {
   actionBringForward,
   actionBringToFront,
@@ -250,12 +252,18 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import * as AppModule from "../../components/App";
+import { AppFlowchart } from "../../components/App.flowchart";
 import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
+import { AppSelectionTool } from "../../components/App.selectionTool";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
+import {
+  MinimapRecord,
+  createMinimapEndpoint,
+} from "../../components/Minimap/minimap-shared.chunk";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
 import { getAtomicUnits } from "../../components/Stats/utils";
@@ -16043,6 +16051,428 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #20 Baseline: 28a(finHash=${finHash28a}), 28b(zMoveHash=${zMoveHash28b}), 28c(canvasArrowHash=${canvasArrowHash28c}), 28d(linkHash=${linkHash28d})`,
+    );
+  }, 60_000);
+
+  it("29. Phase-3 Shot #21 Baseline (MinimapRenderer 10k draw calls + actionTextAutoResize + AppSelectionTool box-select + AppFlowchart/actionDeselect)", () => {
+    const hashNum29 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr29 = (h: number, s: string) => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState29: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      viewModeEnabled: false,
+    };
+
+    // -------------------------------------------------------------------------
+    // 29a. MinimapRenderer (minimap-shared.chunk.ts): 10k records (7k boxes + 500 frames + 2.5k paths)
+    //      5x setElements + renderLayer (measures wall time + Canvas2D draw-call count)
+    // -------------------------------------------------------------------------
+    // Build flat Float32Array records (7,000 BOX + 500 FRAME + 2,500 4-pt PATH)
+    const mmBuf: number[] = [];
+    for (let i = 0; i < 7_000; i++) {
+      mmBuf.push(
+        MinimapRecord.BOX,
+        (i % 100) * 120,
+        Math.floor(i / 100) * 80,
+        70,
+        45,
+        i % 25 === 0 ? 0.35 : 0,
+      );
+    }
+    for (let i = 0; i < 500; i++) {
+      mmBuf.push(
+        MinimapRecord.FRAME,
+        (i % 25) * 480,
+        Math.floor(i / 25) * 320,
+        440,
+        280,
+        0,
+      );
+    }
+    for (let i = 0; i < 2_500; i++) {
+      mmBuf.push(
+        MinimapRecord.PATH,
+        (i % 50) * 240,
+        Math.floor(i / 50) * 160,
+        i % 20 === 0 ? 0.25 : 0,
+        4,
+        0,
+        0,
+        40,
+        15,
+        80,
+        -10,
+        120,
+        25,
+      );
+    }
+    const mmRecords29 = new Float32Array(mmBuf);
+
+    let minimapDrawCalls29a = 0;
+    let minimapHash29a = 0;
+    const bench29a = measureBenchmark(
+      "29a. MinimapRenderer (10k records: 7k boxes + 500 frames + 2.5k paths x 5 redraws)",
+      1,
+      5,
+      () => {
+        let drawCalls = 0;
+        const makeMockCtx = () => ({
+          setTransform: () => {},
+          clearRect: () => {},
+          translate: () => {},
+          rotate: () => {},
+          beginPath: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          rect: () => {},
+          roundRect: () => {},
+          drawImage: () => {},
+          fillRect: () => {
+            drawCalls++;
+          },
+          strokeRect: () => {
+            drawCalls++;
+          },
+          fill: () => {
+            drawCalls++;
+          },
+          stroke: () => {
+            drawCalls++;
+          },
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 1,
+          lineJoin: "round",
+          lineCap: "round",
+          globalAlpha: 1,
+        });
+        const mockCanvas = {
+          width: 400,
+          height: 280,
+          ownerDocument: {
+            createElement: () => ({
+              width: 1,
+              height: 1,
+              getContext: () => makeMockCtx(),
+            }),
+          },
+          getContext: () => makeMockCtx(),
+        } as unknown as HTMLCanvasElement;
+
+        let h = 2166136261;
+        let pendingFrame: (() => void) | null = null;
+        const flushFrame = () => {
+          const cb = pendingFrame;
+          pendingFrame = null;
+          cb?.();
+        };
+        const endpoint = createMinimapEndpoint(
+          (msg) => {
+            h = hashNum29(h, msg.transform.scale);
+            h = hashNum29(h, msg.transform.translateX);
+            h = hashNum29(h, msg.transform.translateY);
+            if (msg.contentBounds) {
+              h = hashNum29(h, msg.contentBounds[0]);
+              h = hashNum29(h, msg.contentBounds[1]);
+              h = hashNum29(h, msg.contentBounds[2]);
+              h = hashNum29(h, msg.contentBounds[3]);
+            }
+          },
+          {
+            requestFrame: (cb) => {
+              pendingFrame = cb;
+              return 1;
+            },
+            cancelFrame: () => {
+              pendingFrame = null;
+            },
+          },
+        );
+        endpoint.handle({
+          type: "init",
+          canvas: mockCanvas,
+          config: {
+            width: 200,
+            height: 140,
+            devicePixelRatio: 2,
+            colors: { element: "#ced4da", viewport: "#6965db" },
+          },
+        });
+        flushFrame();
+        endpoint.handle({
+          type: "viewport",
+          viewport: { x: 0, y: 0, width: 1400, height: 900 },
+        });
+        flushFrame();
+        for (let r = 1; r <= 5; r++) {
+          endpoint.handle({
+            type: "elements",
+            seq: r,
+            records: mmRecords29,
+          });
+          flushFrame();
+        }
+        endpoint.destroy();
+        minimapDrawCalls29a = drawCalls;
+        minimapHash29a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 29b. actionTextAutoResize.ts (10k scene: 100x predicate + 100x keyTest + 15x Alt+W perform)
+    // -------------------------------------------------------------------------
+    const arEls29: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const arSelTexts29: Record<string, true> = {};
+    let arFirstTextId29 = "";
+    for (let i = 0; i < 10_000; i++) {
+      if (i < 5) {
+        const t = newTextElement({
+          x: i * 180,
+          y: 0,
+          width: 120,
+          height: 25,
+          text: `Wrapped text sample number ${i}`,
+          originalText: `Wrapped text sample number ${i}`,
+          autoResize: false,
+          seed: 840_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        t.id = `s21-ar-t-${i}`;
+        arEls29.push(t);
+        arSelTexts29[t.id] = true;
+        if (i === 0) {
+          arFirstTextId29 = t.id;
+        }
+      } else {
+        const r = newElement({
+          type: "rectangle",
+          x: (i % 100) * 100,
+          y: 120 + Math.floor(i / 100) * 70,
+          width: 60,
+          height: 40,
+          seed: 840_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s21-ar-r-${i}`;
+        arEls29.push(r);
+      }
+    }
+    const arScene29 = new Scene(syncInvalidIndices(arEls29), {
+      skipValidation: true,
+    });
+    const arSingleState29: AppState = {
+      ...baseState29,
+      selectedElementIds: { [arFirstTextId29]: true },
+    };
+    const arMultiState29: AppState = {
+      ...baseState29,
+      selectedElementIds: arSelTexts29,
+    };
+    const arApp29 = {
+      scene: arScene29,
+      state: arMultiState29,
+      text: {
+        getTextViewportOffsets: () => ({
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: 0,
+        }),
+        getMaxTextWidth: () => 800,
+      },
+    } as unknown as AppClassProperties;
+    const altWEvent29 = {
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      key: "w",
+      code: "KeyW",
+    } as unknown as KeyboardEvent;
+
+    let autoResizeHash29b = 0;
+    const bench29b = measureBenchmark(
+      "29b. actionTextAutoResize.ts (10k scene: 100x predicate + 100x keyTest + 15x perform)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = arScene29.getElementsIncludingDeleted();
+        for (let r = 0; r < 100; r++) {
+          const canShow = actionTextAutoResize.predicate!(
+            els,
+            arSingleState29,
+            {} as AppClassProperties["props"],
+            arApp29,
+          );
+          const keyOk = actionTextAutoResize.keyTest!(
+            altWEvent29,
+            arSingleState29,
+            els,
+            arApp29,
+          );
+          h = hashNum29(h, canShow ? 1 : 0);
+          h = hashNum29(h, keyOk ? 1 : 0);
+        }
+        for (let r = 0; r < 15; r++) {
+          const res = actionTextAutoResize.perform(
+            els,
+            arMultiState29,
+            undefined,
+            arApp29,
+          );
+          if (res && !("then" in res) && res.elements) {
+            const t0 = res.elements[0] as ExcalidrawTextElement;
+            h = hashNum29(h, t0.autoResize ? 1 : 0);
+            h = hashNum29(h, t0.width);
+            h = hashNum29(h, t0.height);
+          }
+        }
+        autoResizeHash29b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 29c. AppSelectionTool.handleBoxSelectionOnPointerMove (30x 60Hz box-select moves on 10k)
+    // -------------------------------------------------------------------------
+    const boxSelEl29 = newElement({
+      type: "selection",
+      x: 0,
+      y: 0,
+      width: 350,
+      height: 220,
+      seed: 850_000,
+    });
+    const boxState29: AppState = {
+      ...baseState29,
+      activeTool: {
+        type: "selection",
+        customType: null,
+        locked: false,
+        fromSelection: false,
+        lastActiveTool: null,
+      },
+      selectionElement: boxSelEl29,
+    };
+    let lastBoxNextSelCount29 = 0;
+    let lastBoxHyperlink29: AppState["showHyperlinkPopup"] = false;
+    const boxApp29 = {
+      scene: arScene29,
+      state: boxState29,
+      setState: (
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) => {
+        const patch =
+          typeof updater === "function" ? updater(boxState29) : updater;
+        if (patch && patch.selectedElementIds) {
+          lastBoxNextSelCount29 = Object.keys(patch.selectedElementIds).length;
+        }
+        if (patch && "showHyperlinkPopup" in patch) {
+          lastBoxHyperlink29 = patch.showHyperlinkPopup ?? false;
+        }
+      },
+    } as unknown as App;
+    const selTool29 = new AppSelectionTool(boxApp29);
+    const boxPointerEvent29 = { shiftKey: false } as unknown as PointerEvent;
+    const boxPointerDown29 = {
+      boxSelection: { hasOccurred: false },
+      withCmdOrCtrl: false,
+      hit: { element: null },
+    } as unknown as PointerDownState;
+
+    let boxSelHash29c = 0;
+    const bench29c = measureBenchmark(
+      "29c. AppSelectionTool.handleBoxSelectionOnPointerMove (30x 60Hz box-select moves on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 30; r++) {
+          selTool29.handleBoxSelectionOnPointerMove(
+            boxPointerEvent29,
+            boxPointerDown29,
+          );
+          h = hashNum29(h, lastBoxNextSelCount29);
+          h = hashStr29(h, String(lastBoxHyperlink29));
+        }
+        boxSelHash29c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 29d. AppFlowchart keydown (100x Alt/Ctrl+Arrow) + actionDeselect (100x Escape keyTest + 10x editingGroup)
+    // -------------------------------------------------------------------------
+    const fcState29: AppState = {
+      ...baseState29,
+      selectedElementIds: { [arEls29[10].id]: true },
+    };
+    const fcApp29 = {
+      scene: arScene29,
+      state: fcState29,
+      setState: () => {},
+      cursor: { applyForTool: () => {} },
+    } as unknown as App;
+    const flowchart29 = new AppFlowchart(fcApp29);
+    const altArrowEv29 = {
+      type: "keydown",
+      key: "ArrowRight",
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    } as unknown as KeyboardEvent;
+    const escEv29 = {
+      key: "Escape",
+      target: null,
+    } as unknown as KeyboardEvent;
+
+    let fcDeselectHash29d = 0;
+    const bench29d = measureBenchmark(
+      "29d. AppFlowchart (100x Alt+Arrow) + actionDeselect.keyTest (100x Escape) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = arScene29.getElementsIncludingDeleted();
+        for (let r = 0; r < 100; r++) {
+          const nav = flowchart29.handleKeyEvent(altArrowEv29);
+          const esc = actionDeselect.keyTest!(
+            escEv29,
+            fcState29,
+            els,
+            fcApp29 as unknown as AppClassProperties,
+          );
+          h = hashNum29(h, nav ? 1 : 0);
+          h = hashNum29(h, esc ? 1 : 0);
+        }
+        fcDeselectHash29d = h;
+      },
+    );
+
+    expect(bench29a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench29b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench29c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench29d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(minimapHash29a).not.toBe(0);
+    expect(autoResizeHash29b).not.toBe(0);
+    expect(boxSelHash29c).not.toBe(0);
+    expect(fcDeselectHash29d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #21 Baseline: 29a(minimapHash=${minimapHash29a}, drawCalls=${minimapDrawCalls29a}), 29b(autoResizeHash=${autoResizeHash29b}), 29c(boxSelHash=${boxSelHash29c}), 29d(fcDeselectHash=${fcDeselectHash29d})`,
     );
   }, 60_000);
 });
