@@ -265,20 +265,20 @@ class Library {
   /**
    * @returns latest cloned libraryItems. Awaits all in-progress updates first.
    */
-  getLatestLibrary = (): Promise<LibraryItems> => {
-    return new Promise(async (resolve) => {
-      try {
-        const libraryItems = await (this.getLastUpdateTask() ||
-          this.currLibraryItems);
-        if (this.updateQueue.length > 0) {
-          resolve(this.getLatestLibrary());
-        } else {
-          resolve(cloneLibraryItems(libraryItems));
-        }
-      } catch (error) {
-        return resolve(this.currLibraryItems);
+  getLatestLibrary = async (): Promise<LibraryItems> => {
+    while (this.updateQueue.length > 0) {
+      const lastTask = this.getLastUpdateTask();
+      if (!lastTask) {
+        break;
       }
-    });
+      try {
+        await lastTask;
+      } catch {
+        // Wait for any subsequent queued tasks to settle even if an earlier
+        // task rejected.
+      }
+    }
+    return cloneLibraryItems(this.currLibraryItems);
   };
 
   // NOTE this is a high-level public API (exposed on ExcalidrawAPI) with
@@ -303,12 +303,19 @@ class Library {
       });
     }
 
-    return this.setLibrary(() => {
+    // Attach a no-op rejection handler upfront so a pre-rejected Promise
+    // queued behind an earlier task never triggers an unhandled rejection
+    // before `setLibrary` runs this callback.
+    if (libraryItems instanceof Promise) {
+      libraryItems.catch(() => {});
+    }
+
+    return this.setLibrary((latestLibraryItems) => {
       return new Promise<LibraryItems>(async (resolve, reject) => {
         try {
           const source = await (typeof libraryItems === "function" &&
           !(libraryItems instanceof Blob)
-            ? libraryItems(this.currLibraryItems)
+            ? libraryItems(latestLibraryItems)
             : libraryItems);
 
           let nextItems;
@@ -320,7 +327,7 @@ class Library {
           }
           if (
             !prompt ||
-            window.confirm(
+            this.app.ownerWindow.confirm(
               t("alerts.confirmAddLibrary", {
                 numShapes: nextItems.length,
               }),
@@ -366,25 +373,34 @@ class Library {
           latestLibraryItems: LibraryItems,
         ) => LibraryItems | Promise<LibraryItems>),
   ): Promise<LibraryItems> => {
+    const prevTask = this.getLastUpdateTask();
+    // Attach a no-op rejection handler upfront so a pre-rejected Promise
+    // waiting behind an earlier queued task never triggers an unhandled
+    // rejection before `await libraryItems` observes it.
+    if (libraryItems instanceof Promise) {
+      libraryItems.catch(() => {});
+    }
     const task = new Promise<LibraryItems>(async (resolve, reject) => {
       try {
-        await this.getLastUpdateTask();
+        if (prevTask) {
+          await prevTask.catch(() => {});
+        }
 
         if (typeof libraryItems === "function") {
-          libraryItems = libraryItems(this.currLibraryItems);
+          libraryItems = libraryItems(cloneLibraryItems(this.currLibraryItems));
         }
 
         this.currLibraryItems = cloneLibraryItems(await libraryItems);
 
-        resolve(this.currLibraryItems);
+        resolve(cloneLibraryItems(this.currLibraryItems));
       } catch (error: any) {
         reject(error);
       }
     })
       .catch((error) => {
-        if (error.name === "AbortError") {
+        if (error?.name === "AbortError") {
           console.warn("Library update aborted by user");
-          return this.currLibraryItems;
+          return cloneLibraryItems(this.currLibraryItems);
         }
         throw error;
       })
@@ -503,23 +519,104 @@ export const validateLibraryUrl = (
     | ((libraryUrl: string) => boolean)
     | string[] = ALLOWED_LIBRARY_URLS,
 ): true => {
+  if (typeof validator === "function") {
+    if (validator(libraryUrl)) {
+      return true;
+    }
+    throw new Error(`Invalid or disallowed library URL: "${libraryUrl}"`);
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(libraryUrl);
+  } catch {
+    throw new Error(`Invalid or disallowed library URL: "${libraryUrl}"`);
+  }
+
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new Error(`Invalid or disallowed library URL: "${libraryUrl}"`);
+  }
+
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error(`Invalid or disallowed library URL: "${libraryUrl}"`);
+  }
+
+  const hasEncodedDotDot = parsedUrl.pathname.split("/").some((segment) => {
+    try {
+      return decodeURIComponent(segment)
+        .split(/[\\/]/)
+        .some((part) => part === "..");
+    } catch {
+      return true;
+    }
+  });
+  if (hasEncodedDotDot) {
+    throw new Error(`Invalid or disallowed library URL: "${libraryUrl}"`);
+  }
+
+  const getEffectivePort = (url: URL) =>
+    url.port || (url.protocol === "https:" ? "443" : "80");
+
   if (
-    typeof validator === "function"
-      ? validator(libraryUrl)
-      : validator.some((allowedUrlDef) => {
-          const allowedUrl = new URL(
-            `https://${allowedUrlDef.replace(/^https?:\/\//, "")}`,
-          );
+    validator.some((allowedUrlDef) => {
+      if (
+        /^[a-z][a-z0-9+.-]*:\/\//i.test(allowedUrlDef) &&
+        !/^https?:\/\//i.test(allowedUrlDef)
+      ) {
+        return false;
+      }
 
-          const { hostname, pathname } = new URL(libraryUrl);
+      const hasExplicitHttp = /^http:\/\//i.test(allowedUrlDef);
+      let allowedUrl: URL;
+      try {
+        allowedUrl = new URL(
+          hasExplicitHttp
+            ? allowedUrlDef
+            : `https://${allowedUrlDef.replace(/^https?:\/\//i, "")}`,
+        );
+      } catch {
+        return false;
+      }
 
-          return (
-            new RegExp(`(^|\\.)${allowedUrl.hostname}$`).test(hostname) &&
-            new RegExp(
-              `^${allowedUrl.pathname.replace(/\/+$/, "")}(/+|$)`,
-            ).test(pathname)
-          );
-        })
+      const isLocalhost =
+        allowedUrl.hostname === "localhost" ||
+        allowedUrl.hostname === "127.0.0.1";
+      const protocolMatches =
+        parsedUrl.protocol === allowedUrl.protocol ||
+        (isLocalhost && parsedUrl.protocol === "http:");
+      if (!protocolMatches) {
+        return false;
+      }
+
+      if (allowedUrl.port) {
+        if (getEffectivePort(parsedUrl) !== allowedUrl.port) {
+          return false;
+        }
+      } else if (parsedUrl.port !== "") {
+        return false;
+      }
+
+      const allowedHost = allowedUrl.hostname;
+      if (!allowedHost) {
+        return false;
+      }
+      const isIpLiteral =
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(allowedHost) ||
+        allowedHost.startsWith("[");
+      const hostMatches =
+        parsedUrl.hostname === allowedHost ||
+        (!isIpLiteral && parsedUrl.hostname.endsWith(`.${allowedHost}`));
+      if (!hostMatches) {
+        return false;
+      }
+
+      const allowedPath = allowedUrl.pathname.replace(/\/+$/, "");
+      return (
+        allowedPath === "" ||
+        parsedUrl.pathname === allowedPath ||
+        parsedUrl.pathname.startsWith(`${allowedPath}/`)
+      );
+    })
   ) {
     return true;
   }
@@ -731,12 +828,18 @@ export const useHandleLibrary = (
           validateLibraryUrl(libraryUrl, optsRef.current.validateLibraryUrl);
 
           const request = await fetch(libraryUrl);
+          if (!request.ok) {
+            throw new Error(t("alerts.couldNotLoadInvalidFile"));
+          }
           const blob = await request.blob();
           resolve(blob);
         } catch (error: any) {
           reject(error);
         }
       });
+      // Prevent unhandled rejection if `libraryPromise` rejects while waiting
+      // for a hidden tab to regain focus before `updateLibrary` consumes it.
+      libraryPromise.catch(() => {});
 
       const shouldPrompt = idToken !== excalidrawAPI.id;
 
@@ -761,7 +864,7 @@ export const useHandleLibrary = (
       } catch (error: any) {
         excalidrawAPI.updateScene({
           appState: {
-            errorMessage: error.message,
+            errorMessage: error?.message || t("alerts.couldNotLoadInvalidFile"),
           },
         });
         throw error;
@@ -788,7 +891,9 @@ export const useHandleLibrary = (
         // Using history API won't trigger another hashchange.
         window.history.replaceState({}, "", event.oldURL);
 
-        importLibraryFromURL(libraryUrlTokens);
+        importLibraryFromURL(libraryUrlTokens).catch((error) => {
+          console.error(error);
+        });
       }
     };
 
@@ -799,7 +904,9 @@ export const useHandleLibrary = (
     const libraryUrlTokens = parseLibraryTokensFromUrl();
 
     if (libraryUrlTokens) {
-      importLibraryFromURL(libraryUrlTokens);
+      importLibraryFromURL(libraryUrlTokens).catch((error) => {
+        console.error(error);
+      });
     }
 
     // ------ (A) init load (legacy) -------------------------------------------
