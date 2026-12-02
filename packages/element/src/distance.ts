@@ -1,21 +1,31 @@
 import {
   curvePointDistance,
   distanceToLineSegment,
+  pointFrom,
   pointRotateRads,
   polygonIncludesPointNonZero,
 } from "@excalidraw/math";
 
 import { ellipse, ellipseDistanceFromPoint } from "@excalidraw/math/ellipse";
 
-import type { GlobalPoint, Radians } from "@excalidraw/math";
+import type {
+  Curve,
+  GlobalPoint,
+  LineSegment,
+  Radians,
+} from "@excalidraw/math";
 
 import {
   deconstructDiamondElement,
   deconstructLinearOrFreeDrawElement,
   deconstructRectanguloidElement,
+  getLocalDeconstructedDiamondElement,
+  getLocalDeconstructedRectanguloidElement,
 } from "./utils";
 
 import { elementCenterPoint } from "./bounds";
+
+import type { LocalDeconstructedElementShape } from "./utils";
 
 import type {
   ElementsMap,
@@ -55,6 +65,139 @@ export const distanceToElement = (
   }
 };
 
+const distanceToLocalShape = (
+  localEntry: LocalDeconstructedElementShape,
+  localP: GlobalPoint,
+): number => {
+  const [sides, curves] = localEntry.shape;
+  const curveBounds = localEntry.curveBounds;
+  let minDist = Infinity;
+
+  for (let i = 0; i < sides.length; i++) {
+    const d = distanceToLineSegment(localP, sides[i]);
+    if (Number.isNaN(d)) {
+      return NaN;
+    }
+    if (d < minDist) {
+      minDist = d;
+    }
+  }
+
+  const px = localP[0];
+  const py = localP[1];
+  const finitePoint = Number.isFinite(px) && Number.isFinite(py);
+  let minDistSq = minDist * minDist;
+  let canPruneCurves = finitePoint && Number.isFinite(minDistSq);
+
+  for (let i = 0; i < curves.length; i++) {
+    if (canPruneCurves) {
+      const cb = curveBounds[i];
+      if (
+        Number.isFinite(cb[0]) &&
+        Number.isFinite(cb[1]) &&
+        Number.isFinite(cb[2]) &&
+        Number.isFinite(cb[3])
+      ) {
+        const dx = px < cb[0] ? cb[0] - px : px > cb[2] ? px - cb[2] : 0;
+        const dy = py < cb[1] ? cb[1] - py : py > cb[3] ? py - cb[3] : 0;
+        if (dx >= minDist || dy >= minDist || dx * dx + dy * dy >= minDistSq) {
+          continue;
+        }
+      }
+    }
+    const d = curvePointDistance(curves[i], localP);
+    if (Number.isNaN(d)) {
+      return NaN;
+    }
+    if (d < minDist) {
+      minDist = d;
+      minDistSq = d * d;
+      canPruneCurves = finitePoint && Number.isFinite(minDistSq);
+    }
+  }
+
+  return minDist;
+};
+
+const distanceToSegmentsAndCurves = (
+  sides: readonly LineSegment<GlobalPoint>[],
+  curves: readonly Curve<GlobalPoint>[],
+  p: GlobalPoint,
+): number => {
+  let minDist = Infinity;
+  const px = p[0];
+  const py = p[1];
+  const finitePoint = Number.isFinite(px) && Number.isFinite(py);
+
+  for (let i = 0; i < sides.length; i++) {
+    const s = sides[i];
+    const ax = s[0][0];
+    const ay = s[0][1];
+    const bx = s[1][0];
+    const by = s[1][1];
+    if (
+      finitePoint &&
+      ((px - ax > minDist && px - bx > minDist) ||
+        (ax - px > minDist && bx - px > minDist) ||
+        (py - ay > minDist && py - by > minDist) ||
+        (ay - py > minDist && by - py > minDist)) &&
+      Number.isFinite(ax) &&
+      Number.isFinite(ay) &&
+      Number.isFinite(bx) &&
+      Number.isFinite(by)
+    ) {
+      continue;
+    }
+    const d = distanceToLineSegment(p, s);
+    if (Number.isNaN(d)) {
+      return NaN;
+    }
+    if (d < minDist) {
+      minDist = d;
+    }
+  }
+
+  let minDistSq = minDist * minDist;
+  let canPruneCurves = finitePoint && Number.isFinite(minDistSq);
+
+  for (let i = 0; i < curves.length; i++) {
+    const c = curves[i];
+    if (canPruneCurves) {
+      const p0 = c[0];
+      const p1 = c[1];
+      const p2 = c[2];
+      const p3 = c[3];
+      const minX = Math.min(p0[0], p1[0], p2[0], p3[0]);
+      const maxX = Math.max(p0[0], p1[0], p2[0], p3[0]);
+      const minY = Math.min(p0[1], p1[1], p2[1], p3[1]);
+      const maxY = Math.max(p0[1], p1[1], p2[1], p3[1]);
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(maxX) &&
+        Number.isFinite(minY) &&
+        Number.isFinite(maxY)
+      ) {
+        const dx = px < minX ? minX - px : px > maxX ? px - maxX : 0;
+        const dy = py < minY ? minY - py : py > maxY ? py - maxY : 0;
+        if (dx >= minDist || dy >= minDist || dx * dx + dy * dy >= minDistSq) {
+          continue;
+        }
+      }
+    }
+    const d = curvePointDistance(c, p);
+    if (Number.isNaN(d)) {
+      return NaN;
+    }
+    if (d < minDist) {
+      minDist = d;
+      minDistSq = d * d;
+      canPruneCurves = finitePoint && Number.isFinite(minDistSq);
+    }
+  }
+
+  return minDist;
+};
+
 /**
  * Returns the distance of a point and the provided rectangular-shaped element,
  * accounting for roundness and rotation
@@ -68,18 +211,48 @@ const distanceToRectanguloidElement = (
   elementsMap: ElementsMap,
   p: GlobalPoint,
 ) => {
-  const center = elementCenterPoint(element, elementsMap);
-  // To emulate a rotated rectangle we rotate the point in the inverse angle
-  // instead. It's all the same distance-wise.
-  const rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+  const canUseDirectCenter =
+    (element.type !== "text" || element.containerId == null) &&
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y) &&
+    Number.isFinite(element.width) &&
+    Number.isFinite(element.height) &&
+    Number.isFinite(element.angle);
+
+  let rotatedPoint: GlobalPoint;
+  if (canUseDirectCenter) {
+    if (element.angle === 0) {
+      rotatedPoint = p;
+    } else {
+      const center = pointFrom<GlobalPoint>(
+        element.x + element.width / 2,
+        element.y + element.height / 2,
+      );
+      rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+    }
+  } else {
+    const center = elementCenterPoint(element, elementsMap);
+    // To emulate a rotated rectangle we rotate the point in the inverse angle
+    // instead. It's all the same distance-wise.
+    rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+  }
+
+  // Reuse origin-local cached shape + precomputed curve AABBs when possible
+  const localEntry = getLocalDeconstructedRectanguloidElement(element, 0);
+  if (localEntry) {
+    return distanceToLocalShape(
+      localEntry,
+      pointFrom<GlobalPoint>(
+        rotatedPoint[0] - element.x,
+        rotatedPoint[1] - element.y,
+      ),
+    );
+  }
 
   // Get the element's building components we can test against
   const [sides, corners] = deconstructRectanguloidElement(element);
 
-  return Math.min(
-    ...sides.map((s) => distanceToLineSegment(rotatedPoint, s)),
-    ...corners.map((a) => curvePointDistance(a, rotatedPoint)),
-  );
+  return distanceToSegmentsAndCurves(sides, corners, rotatedPoint);
 };
 
 /**
@@ -95,18 +268,45 @@ const distanceToDiamondElement = (
   elementsMap: ElementsMap,
   p: GlobalPoint,
 ): number => {
-  const center = elementCenterPoint(element, elementsMap);
+  const canUseDirectCenter =
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y) &&
+    Number.isFinite(element.width) &&
+    Number.isFinite(element.height) &&
+    Number.isFinite(element.angle);
 
-  // Rotate the point to the inverse direction to simulate the rotated diamond
-  // points. It's all the same distance-wise.
-  const rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+  let rotatedPoint: GlobalPoint;
+  if (canUseDirectCenter) {
+    if (element.angle === 0) {
+      rotatedPoint = p;
+    } else {
+      const center = pointFrom<GlobalPoint>(
+        element.x + element.width / 2,
+        element.y + element.height / 2,
+      );
+      rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+    }
+  } else {
+    const center = elementCenterPoint(element, elementsMap);
+    // Rotate the point to the inverse direction to simulate the rotated diamond
+    // points. It's all the same distance-wise.
+    rotatedPoint = pointRotateRads(p, center, -element.angle as Radians);
+  }
+
+  const localEntry = getLocalDeconstructedDiamondElement(element, 0);
+  if (localEntry) {
+    return distanceToLocalShape(
+      localEntry,
+      pointFrom<GlobalPoint>(
+        rotatedPoint[0] - element.x,
+        rotatedPoint[1] - element.y,
+      ),
+    );
+  }
 
   const [sides, curves] = deconstructDiamondElement(element);
 
-  return Math.min(
-    ...sides.map((s) => distanceToLineSegment(rotatedPoint, s)),
-    ...curves.map((a) => curvePointDistance(a, rotatedPoint)),
-  );
+  return distanceToSegmentsAndCurves(sides, curves, rotatedPoint);
 };
 
 /**
@@ -122,10 +322,25 @@ const distanceToEllipseElement = (
   elementsMap: ElementsMap,
   p: GlobalPoint,
 ): number => {
-  const center = elementCenterPoint(element, elementsMap);
+  const canUseDirectCenter =
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y) &&
+    Number.isFinite(element.width) &&
+    Number.isFinite(element.height) &&
+    Number.isFinite(element.angle);
+
+  const center = canUseDirectCenter
+    ? pointFrom<GlobalPoint>(
+        element.x + element.width / 2,
+        element.y + element.height / 2,
+      )
+    : elementCenterPoint(element, elementsMap);
+  const rotatedPoint =
+    canUseDirectCenter && element.angle === 0
+      ? p
+      : pointRotateRads(p, center, -element.angle as Radians);
   return ellipseDistanceFromPoint(
-    // Instead of rotating the ellipse, rotate the point to the inverse angle
-    pointRotateRads(p, center, -element.angle as Radians),
+    rotatedPoint,
     ellipse(center, element.width / 2, element.height / 2),
   );
 };
@@ -139,10 +354,7 @@ const distanceToLinearOrFreeDraElement = (
     element,
     elementsMap,
   );
-  return Math.min(
-    ...lines.map((s) => distanceToLineSegment(p, s)),
-    ...curves.map((a) => curvePointDistance(a, p)),
-  );
+  return distanceToSegmentsAndCurves(lines, curves, p);
 };
 
 /**
@@ -159,15 +371,86 @@ const distanceToFreeDrawElement = (
   p: GlobalPoint,
 ) => {
   const [lines] = deconstructLinearOrFreeDrawElement(element, elementsMap);
+  const len = lines.length;
 
-  if (lines.length === 0) {
+  if (len === 0) {
     return Infinity;
   }
 
-  const polygon = lines.map((line) => line[0]);
-  if (polygonIncludesPointNonZero(p, polygon)) {
-    return 0;
+  const px = p[0];
+  const py = p[1];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let hasNonFiniteVertex = false;
+
+  for (let i = 0; i < len; i++) {
+    const v = lines[i][0];
+    const vx = v[0];
+    const vy = v[1];
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) {
+      hasNonFiniteVertex = true;
+      break;
+    }
+    if (vx < minX) {
+      minX = vx;
+    }
+    if (vx > maxX) {
+      maxX = vx;
+    }
+    if (vy < minY) {
+      minY = vy;
+    }
+    if (vy > maxY) {
+      maxY = vy;
+    }
   }
 
-  return Math.min(...lines.map((s) => distanceToLineSegment(p, s)));
+  if (
+    hasNonFiniteVertex ||
+    !Number.isFinite(px) ||
+    !Number.isFinite(py) ||
+    (px >= minX && px <= maxX && py >= minY && py <= maxY)
+  ) {
+    const polygon = new Array<GlobalPoint>(len);
+    for (let i = 0; i < len; i++) {
+      polygon[i] = lines[i][0];
+    }
+    if (polygonIncludesPointNonZero(p, polygon)) {
+      return 0;
+    }
+  }
+
+  const finitePoint = Number.isFinite(px) && Number.isFinite(py);
+  let minDist = Infinity;
+  for (let i = 0; i < len; i++) {
+    const s = lines[i];
+    const ax = s[0][0];
+    const ay = s[0][1];
+    const bx = s[1][0];
+    const by = s[1][1];
+    if (
+      finitePoint &&
+      ((px - ax > minDist && px - bx > minDist) ||
+        (ax - px > minDist && bx - px > minDist) ||
+        (py - ay > minDist && py - by > minDist) ||
+        (ay - py > minDist && by - py > minDist)) &&
+      Number.isFinite(ax) &&
+      Number.isFinite(ay) &&
+      Number.isFinite(bx) &&
+      Number.isFinite(by)
+    ) {
+      continue;
+    }
+    const d = distanceToLineSegment(p, s);
+    if (Number.isNaN(d)) {
+      return NaN;
+    }
+    if (d < minDist) {
+      minDist = d;
+    }
+  }
+
+  return minDist;
 };

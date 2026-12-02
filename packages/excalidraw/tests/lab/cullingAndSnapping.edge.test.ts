@@ -14,6 +14,7 @@ import {
   applyDarkModeFilter,
   arrayToMap,
   distance,
+  getFontString,
   getGlobalCSSVariable,
   toBrandedType,
 } from "@excalidraw/common";
@@ -30,18 +31,24 @@ import {
   StoreSnapshot,
   alignElements,
   bindBindingElement,
+  charWidth,
   clearElementCanvasCache,
   deconstructDiamondElement,
   deconstructRectanguloidElement,
+  detectLineHeight,
+  distanceToElement,
   distributeElements,
   dragSelectedElements,
   duplicateElements,
+  elementCenterPoint,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
   getAllHoveredElementAtPoint,
+  getApproxMinLineWidth,
   getBoundTextElement,
+  getBoundTextElementId,
   getBoundsFromPoints,
   getCommonBounds,
   getContainerElement,
@@ -51,13 +58,21 @@ import {
   getElementsInNewFrame,
   getElementsInResizingFrame,
   getHoveredElementForBinding,
+  getLineWidth,
   getLockedLinearCursorAlignSize,
+  getMaxCharWidth,
+  getMinCharWidth,
   getMinMaxXYFromCurvePathOps,
   getPerfectElementSize,
+  getRenderEnvironment,
   getSelectedElements,
   getSelectedElementsByGroup,
   getSelectedGroupForElement,
   getSelectedGroupIds,
+  getTextHeight,
+  getTextWidth,
+  getWrappedTextLines,
+  handleBindTextResize,
   hasBoundingBox,
   hitElementBoundText,
   hitElementBoundingBox,
@@ -72,6 +87,7 @@ import {
   isPointInElement,
   isSelectedViaGroup,
   isTextElement,
+  measureText,
   moveAllLeft,
   moveAllRight,
   moveOneLeft,
@@ -88,8 +104,12 @@ import {
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
+  normalizeBoundElementsOrder,
+  normalizeElementOrder,
   normalizeFixedPoint,
+  normalizeText,
   orderByFractionalIndex,
+  parseTokens,
   redrawTextBoundingBox,
   renderElement,
   replaceAllElementsInFrame,
@@ -109,8 +129,11 @@ import {
   updateElbowArrowPoints,
   validateElbowPoints,
   validateFractionalIndices,
+  wrapText,
 } from "@excalidraw/element";
 import {
+  curvePointDistance,
+  distanceToLineSegment,
   isRightAngleRads,
   lineSegment,
   pointFrom,
@@ -24689,6 +24712,615 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       const tieB = { ...sorted[1], id: "a-id", index: sorted[0].index };
       const orderedTie = orderByFractionalIndex([tieA, tieB]);
       expect(orderedTie.map((e) => e.id)).toEqual(["a-id", "b-id"]);
+    });
+  });
+
+  // =========================================================================
+  // Suite 32: Phase-3 Shot #13 — Text Measurements (CJK Sparse Cliff + Patch),
+  //           ASCII/CJK/Emoji Wrapping Oracle, Geometry Distance & Sort Order
+  // =========================================================================
+  describe("Suite 32: Shot #13 Text Wrapping/Metrics, Distance & Sort Order Edge Cases", () => {
+    it("32a. textMeasurements.ts CJK O(1) min/max, getContext monkey-patch, measureText CRLF/tab & ASCII parseTokens oracle", () => {
+      const font = getFontString({
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY,
+      });
+      const lineHeight = 1.25 as ExcalidrawTextElement["lineHeight"];
+
+      // 1. charWidth O(1) min/max parity: empty -> 0, "" -> Infinity/-Infinity, CJK high codepoints, NaN propagation, env isolation
+      const baseEnv = getRenderEnvironment();
+      const customEnv1: RenderEnvironment = {
+        ...baseEnv,
+        textMetrics: {
+          getLineWidth: (text: string) => {
+            if (text === "NaN") {
+              return NaN;
+            }
+            if (text === "中") {
+              return 24;
+            }
+            if (text === "i") {
+              return 6;
+            }
+            return text.length * 10;
+          },
+        },
+      };
+      const customEnv2: RenderEnvironment = {
+        ...baseEnv,
+        textMetrics: {
+          getLineWidth: (text: string) => text.length * 17,
+        },
+      };
+
+      charWidth.clearCache(font);
+      expect(getMinCharWidth(font, customEnv1)).toBe(0);
+      expect(getMaxCharWidth(font, customEnv1)).toBe(0);
+
+      // Empty string charCodeAt(0) is NaN -> cache entry exists with no integer index -> Infinity / -Infinity
+      charWidth.calculate("", font, customEnv1);
+      expect(getMinCharWidth(font, customEnv1)).toBe(Infinity);
+      expect(getMaxCharWidth(font, customEnv1)).toBe(-Infinity);
+
+      // Populate ASCII + high CJK codepoint
+      expect(charWidth.calculate("i", font, customEnv1)).toBe(6);
+      expect(charWidth.calculate("中", font, customEnv1)).toBe(24);
+      expect(getMinCharWidth(font, customEnv1)).toBe(6);
+      expect(getMaxCharWidth(font, customEnv1)).toBe(24);
+      expect(getApproxMinLineWidth(font, lineHeight, customEnv1)).toBe(
+        24 + BOUND_TEXT_PADDING * 2,
+      );
+      // getCache() remains compatible sparse array indexed by charCodeAt(0)
+      expect(charWidth.getCache(font, customEnv1)?.["中".charCodeAt(0)]).toBe(
+        24,
+      );
+
+      // Switching render environment drops prior cache
+      expect(getMinCharWidth(font, customEnv2)).toBe(0);
+      expect(getMaxCharWidth(font, customEnv2)).toBe(0);
+      charWidth.calculate("龙", font, customEnv2);
+      expect(getMinCharWidth(font, customEnv2)).toBe(17);
+      expect(getMaxCharWidth(font, customEnv2)).toBe(17);
+
+      // NaN char width propagates identically to Math.min/Math.max
+      const nanEnv: RenderEnvironment = {
+        ...baseEnv,
+        textMetrics: {
+          getLineWidth: (text: string) => (text === "!" ? NaN : 12),
+        },
+      };
+      charWidth.calculate("A", font, nanEnv);
+      charWidth.calculate("!", font, nanEnv);
+      expect(Number.isNaN(getMinCharWidth(font, nanEnv))).toBe(true);
+      expect(Number.isNaN(getMaxCharWidth(font, nanEnv))).toBe(true);
+
+      // 2. CanvasTextMetricsProvider auto-invalidates when HTMLCanvasElement.prototype.getContext is monkey-patched (App.test.tsx:29 pattern)
+      const defaultEnv: RenderEnvironment = {
+        ...baseEnv,
+        document,
+      };
+      const origWidth = getLineWidth("Hello", font, defaultEnv);
+      expect(origWidth).toBeGreaterThan(0);
+
+      const originalProtoGetContext = HTMLCanvasElement.prototype.getContext;
+      try {
+        HTMLCanvasElement.prototype.getContext = (() => ({
+          font: "",
+          measureText: () => ({ width: 0 }),
+        })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+        expect(getLineWidth("Hello", font, defaultEnv)).toBe(0);
+      } finally {
+        HTMLCanvasElement.prototype.getContext = originalProtoGetContext;
+      }
+      expect(getLineWidth("Hello", font, defaultEnv)).toBe(origWidth);
+
+      // 3. measureText / getTextWidth / getTextHeight / detectLineHeight / normalizeText CRLF & tab edge cases
+      const measureInputs = [
+        "",
+        "Hello",
+        "\n",
+        "\n\n",
+        "a\n\nb",
+        "a\r\n\r\nb",
+        "a\rb\rc",
+        "col1\tcol2\n\tindented",
+        "leading\n\ntrailing\n",
+      ];
+      for (const sample of measureInputs) {
+        const refNormalized = sample
+          .split("\n")
+          .map((x) => x || " ")
+          .join("\n")
+          .replace(/\r?\n|\r/g, "\n")
+          .replace(/\t/g, "        ");
+        const refLines = refNormalized.split("\n");
+        let refWidth = 0;
+        for (const l of refLines) {
+          refWidth = Math.max(refWidth, getLineWidth(l, font, customEnv1));
+        }
+        const refHeight = 20 * lineHeight * refLines.length;
+        expect(measureText(sample, font, lineHeight, customEnv1)).toEqual({
+          width: refWidth,
+          height: refHeight,
+        });
+        expect(normalizeText(sample)).toBe(
+          sample.replace(/\r?\n|\r/g, "\n").replace(/\t/g, "        "),
+        );
+        expect(getTextHeight(sample, 20, lineHeight)).toBe(
+          20 * lineHeight * normalizeText(sample).split("\n").length,
+        );
+        const refPlainWidth = normalizeText(sample)
+          .split("\n")
+          .reduce(
+            (acc, l) => Math.max(acc, getLineWidth(l, font, customEnv1)),
+            0,
+          );
+        expect(getTextWidth(sample, font, customEnv1)).toBe(refPlainWidth);
+      }
+
+      const detectEl = newTextElement({
+        x: 0,
+        y: 0,
+        text: "l1\nl2\nl3",
+        height: 75,
+        fontSize: 20,
+      });
+      expect(detectLineHeight(detectEl)).toBeCloseTo(1.25, 6);
+
+      // 4. Exhaustive ASCII parseTokens oracle parity against the exact full
+      //    ASCII projection of getLineBreakRegexAdvanced() (including
+      //    Break.AfterMany(COMMON.CLOSING).FollowedBy(COMMON.OPENING))
+      const refAsciiSplitRegex =
+        /(?=[\s])|(?<=[\s-])|(?<=[>)\]}.,:;!?/])(?![>)\]}.,:;!?/])(?=[<([{])/u;
+      const refAsciiTokens = (s: string) =>
+        s.normalize("NFC").split(refAsciiSplitRegex).filter(Boolean);
+
+      // Every single ASCII char 0x00..0x7F
+      for (let c = 0; c <= 127; c++) {
+        const ch = String.fromCharCode(c);
+        expect(parseTokens(ch)).toEqual(refAsciiTokens(ch));
+      }
+      // Tricky boundary combinations (including CLOSING followed by OPENING)
+      const trickyAscii = [
+        "",
+        " ",
+        "  ",
+        "-",
+        "--",
+        " - ",
+        "-a-",
+        "a- b",
+        "a -b",
+        "(a)(b)",
+        "foo.(bar)",
+        "foo...(bar)",
+        ")-(",
+        "()()",
+        "Hello-world foo  bar\tbaz\r\nqux",
+        "(#0*9)[foo/bar]:;!?...<tag>-end-",
+      ];
+      for (const s of trickyAscii) {
+        expect(parseTokens(s)).toEqual(refAsciiTokens(s));
+      }
+      expect(parseTokens("(a)(b)")).toEqual(["(a)", "(b)"]);
+      expect(parseTokens("foo.(bar)")).toEqual(["foo.", "(bar)"]);
+      expect(parseTokens("(#0*9)[foo/bar]:;!?...<tag>-end-")).toEqual([
+        "(#0*9)",
+        "[foo/bar]:;!?...",
+        "<tag>-",
+        "end-",
+      ]);
+      // Seeded fuzz of 120 random ASCII strings
+      let seed = 32_1337;
+      const nextRand = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      const alphabet = "abcXYZ09#*- \t\r\f\v()[]{}/.,:;!?<>";
+      for (let iter = 0; iter < 120; iter++) {
+        const len = 1 + (nextRand() % 40);
+        let str = "";
+        for (let i = 0; i < len; i++) {
+          str += alphabet[nextRand() % alphabet.length];
+        }
+        expect(parseTokens(str)).toEqual(refAsciiTokens(str));
+      }
+
+      // 5. Non-ASCII NFC, CJK, emoji, trailing whitespace & non-finite maxWidth wrapText parity
+      expect(parseTokens("Hello 「世界。」")).toEqual([
+        "Hello",
+        " ",
+        "「世",
+        "界。」",
+      ]);
+      expect(parseTokens("Price￥100")).toEqual(["Price", "￥100"]);
+      expect(parseTokens("👨‍👩‍👧‍👦🇨🇿1️⃣")).toEqual(["👨‍👩‍👧‍👦", "🇨🇿", "1️⃣"]);
+      expect(parseTokens("e\u0301-x")).toEqual(["é-", "x"]);
+
+      const wrapSamples = [
+        "Short",
+        "Hello world   ",
+        "Line one with trailing spaces   \nLine two superlongwordwithoutbreaks123456",
+        "中文混合English-hyphenated 🚀👨‍👩‍👧‍👦 测试文本",
+      ];
+      for (const s of wrapSamples) {
+        for (const maxW of [NaN, Infinity, -10, 0, 50, 120, 500]) {
+          const lines = getWrappedTextLines(s, font, maxW);
+          expect(wrapText(s, font, maxW)).toBe(
+            lines.map((l) => l.text).join("\n"),
+          );
+        }
+      }
+
+      // 6. textElement.ts getBoundTextElementId + redrawTextBoundingBox + handleBindTextResize
+      const rect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 20,
+        width: 120,
+        height: 60,
+        boundElements: [
+          { id: "arr-first", type: "arrow" },
+          { id: "txt-second", type: "text" },
+        ],
+        seed: 32_001,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boundTxt = newTextElement({
+        x: 15,
+        y: 25,
+        text: "Hello wrapped bound text content",
+        originalText: "Hello wrapped bound text content",
+        containerId: rect.id,
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY,
+        seed: 32_002,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      boundTxt.id = "txt-second";
+      expect(getBoundTextElementId(rect)).toBe("txt-second");
+      expect(getBoundTextElementId(null)).toBeNull();
+
+      const txtScene = new Scene(syncInvalidIndices([rect, boundTxt]));
+      redrawTextBoundingBox(boundTxt, rect, txtScene);
+      expect(boundTxt.text.includes("\n")).toBe(true);
+      expect(rect.height).toBeGreaterThanOrEqual(boundTxt.height);
+
+      handleBindTextResize(rect, txtScene, "se");
+      expect(boundTxt.width).toBeGreaterThan(0);
+    });
+
+    it("32b. distance.ts oracle parity, NaN/bound-text/30k-freedraw safety & sortElements.ts adversarial order parity", () => {
+      // 1. distance.ts oracle parity on rotated & rounded rects/diamonds/ellipses/arrows/bound-text
+      const shapes: Mutable<ExcalidrawElement>[] = [
+        newElement({
+          type: "rectangle",
+          x: 100,
+          y: 200,
+          width: 140,
+          height: 80,
+          angle: 0.45 as Radians,
+          roundness: { type: ROUNDNESS.ADAPTIVE_RADIUS },
+          seed: 32_101,
+        }),
+        newElement({
+          type: "rectangle",
+          x: -50,
+          y: 30,
+          width: 90,
+          height: 50,
+          angle: 0 as Radians,
+          roundness: null,
+          seed: 32_102,
+        }),
+        newElement({
+          type: "diamond",
+          x: 400,
+          y: -80,
+          width: 120,
+          height: 90,
+          angle: 0.7 as Radians,
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          seed: 32_103,
+        }),
+        newElement({
+          type: "diamond",
+          x: 600,
+          y: 100,
+          width: 100,
+          height: 70,
+          angle: 0 as Radians,
+          roundness: null,
+          seed: 32_104,
+        }),
+      ];
+      const map = arrayToMap(shapes) as ElementsMap;
+
+      for (const el of shapes) {
+        const center = elementCenterPoint(el, map);
+        const [sides, curves] =
+          el.type === "diamond"
+            ? deconstructDiamondElement(el)
+            : deconstructRectanguloidElement(el as ExcalidrawRectangleElement);
+        for (let px = -30; px <= 180; px += 35) {
+          for (let py = -25; py <= 120; py += 35) {
+            const p = pointFrom<GlobalPoint>(el.x + px, el.y + py);
+            const rotP = pointRotateRads(p, center, -el.angle as Radians);
+            const refDist = Math.min(
+              ...sides.map((s) => distanceToLineSegment(rotP, s)),
+              ...curves.map((c) => curvePointDistance(c, rotP)),
+            );
+            const actualDist = distanceToElement(el, map, p);
+            expect(actualDist).toBeCloseTo(refDist, 7);
+          }
+        }
+      }
+
+      // NaN probe & NaN element coordinates must NEVER be pruned into a finite distance
+      expect(
+        Number.isNaN(
+          distanceToElement(shapes[0], map, pointFrom<GlobalPoint>(NaN, 220)),
+        ),
+      ).toBe(true);
+      const nanRect = {
+        ...shapes[0],
+        x: NaN,
+      } as ExcalidrawRectangleElement;
+      expect(
+        Number.isNaN(
+          distanceToElement(nanRect, map, pointFrom<GlobalPoint>(10, 10)),
+        ),
+      ).toBe(true);
+
+      // [P1 #2] Regression: 1D segment pruning must NOT hide NaN on a far-away
+      // second segment (finite far-away x, NaN y) for linear or freedraw elements!
+      const partialNanLine = newLinearElement({
+        type: "line",
+        x: 0,
+        y: 0,
+        width: 110,
+        height: 10,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(10, 0),
+          pointFrom<LocalPoint>(100, NaN),
+          pointFrom<LocalPoint>(110, NaN),
+        ],
+        roundness: null,
+        seed: 32_108,
+      });
+      expect(
+        Number.isNaN(
+          distanceToElement(
+            partialNanLine,
+            arrayToMap([partialNanLine]) as ElementsMap,
+            pointFrom<GlobalPoint>(5, 1),
+          ),
+        ),
+      ).toBe(true);
+      const partialNanFreeDraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 0,
+        y: 0,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(10, 0),
+          pointFrom<LocalPoint>(100, NaN),
+          pointFrom<LocalPoint>(110, NaN),
+        ],
+        simulatePressure: true,
+        seed: 32_109,
+      });
+      expect(
+        Number.isNaN(
+          distanceToElement(
+            partialNanFreeDraw,
+            arrayToMap([partialNanFreeDraw]) as ElementsMap,
+            pointFrom<GlobalPoint>(5, 10),
+          ),
+        ),
+      ).toBe(true);
+
+      // Bound text on arrow must still use arrow-derived elementCenterPoint when rotated
+      const hostArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        seed: 32_110,
+      }) as Mutable<ExcalidrawArrowElement>;
+      const arrowLabel = newTextElement({
+        x: 500, // intentionally stale x/y
+        y: 500,
+        width: 40,
+        height: 20,
+        text: "Mid",
+        containerId: hostArrow.id,
+        angle: 0.3 as Radians,
+        seed: 32_111,
+      }) as Mutable<ExcalidrawTextElement>;
+      hostArrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+      const arrowMap = arrayToMap([hostArrow, arrowLabel]) as ElementsMap;
+      const expectedArrowLabelDist = (() => {
+        const c = elementCenterPoint(arrowLabel, arrowMap);
+        const rp = pointRotateRads(
+          pointFrom<GlobalPoint>(100, 0),
+          c,
+          -arrowLabel.angle as Radians,
+        );
+        const [s, cv] = deconstructRectanguloidElement(arrowLabel);
+        return Math.min(
+          ...s.map((seg) => distanceToLineSegment(rp, seg)),
+          ...cv.map((crv) => curvePointDistance(crv, rp)),
+        );
+      })();
+      expect(
+        distanceToElement(arrowLabel, arrowMap, pointFrom<GlobalPoint>(100, 0)),
+      ).toBeCloseTo(expectedArrowLabelDist, 7);
+
+      // Huge freedraw stroke (2,500 points -> ~5,000+ outline segments): zero stack overflow, exact inside=0 / outside>0
+      const bigPts: LocalPoint[] = [];
+      for (let i = 0; i < 2_500; i++) {
+        bigPts.push(pointFrom<LocalPoint>(i * 0.5, Math.sin(i * 0.1) * 12));
+      }
+      const bigFreeDraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 0,
+        y: 0,
+        points: bigPts,
+        simulatePressure: true,
+        seed: 32_120,
+      });
+      const fdMap = arrayToMap([bigFreeDraw]) as ElementsMap;
+      expect(
+        distanceToElement(bigFreeDraw, fdMap, pointFrom<GlobalPoint>(0, 0)),
+      ).toBe(0);
+      expect(
+        distanceToElement(bigFreeDraw, fdMap, pointFrom<GlobalPoint>(500, 200)),
+      ).toBeGreaterThan(150);
+
+      // 2. sortElements.ts adversarial & reference oracle parity
+      const refNormalizeBound = <T extends ExcalidrawElement>(
+        els: readonly T[],
+      ): readonly T[] => {
+        const m = arrayToMap(els);
+        const set = new Set<T>();
+        for (const el of els) {
+          if (set.has(el)) {
+            continue;
+          }
+          if (el.boundElements?.length) {
+            set.add(el);
+            for (const b of el.boundElements) {
+              const ch = m.get(b.id);
+              if (ch && b.type === "text") {
+                set.add(ch);
+              }
+            }
+            continue;
+          }
+          if (
+            el.type === "text" &&
+            el.containerId &&
+            m.get(el.containerId)?.boundElements?.some((b) => b.id === el.id)
+          ) {
+            continue;
+          }
+          set.add(el);
+        }
+        return set.size !== els.length ? els : [...set];
+      };
+
+      const c1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+        groupIds: ["g-inner" as GroupId, "g-outer" as GroupId],
+        seed: 32_201,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      c1.id = "c1";
+      const t1 = newTextElement({
+        x: 10,
+        y: 10,
+        text: "T1",
+        containerId: "c1",
+        groupIds: ["g-inner" as GroupId, "g-outer" as GroupId],
+        seed: 32_202,
+      }) as Mutable<ExcalidrawTextElement>;
+      t1.id = "t1";
+      c1.boundElements = [
+        { id: "t1", type: "text" },
+        { id: "missing-t", type: "text" },
+      ];
+
+      const loose = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 50,
+        height: 50,
+        seed: 32_203,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      loose.id = "loose";
+
+      const gPeer = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: ["g-outer" as GroupId],
+        seed: 32_204,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      gPeer.id = "g-peer";
+
+      // Self-bound container & orphan bound text & duplicate text ID after pair
+      const selfBound = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 50,
+        height: 50,
+        seed: 32_205,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      selfBound.id = "self-c";
+      selfBound.boundElements = [{ id: "self-c", type: "text" }];
+
+      const orphanTxt = newTextElement({
+        x: 310,
+        y: 10,
+        text: "Orphan",
+        containerId: "non-existent",
+        seed: 32_206,
+      }) as Mutable<ExcalidrawTextElement>;
+      orphanTxt.id = "orphan-t";
+
+      const dupAfterT1 = {
+        ...loose,
+        id: "t1",
+      } as Mutable<ExcalidrawRectangleElement>;
+
+      const chainedTxt = newTextElement({
+        x: 400,
+        y: 10,
+        text: "Chained",
+        containerId: "chain-c",
+        seed: 32_207,
+      }) as Mutable<ExcalidrawTextElement>;
+      chainedTxt.id = "chain-t";
+      chainedTxt.boundElements = [{ id: "orphan-t", type: "text" }];
+      const chainC = newElement({
+        type: "rectangle",
+        x: 390,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 32_208,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      chainC.id = "chain-c";
+      chainC.boundElements = [{ id: "chain-t", type: "text" }];
+
+      const cases: ExcalidrawElement[][] = [
+        [c1, t1],
+        [t1, loose, c1, gPeer],
+        [c1, t1, dupAfterT1],
+        [dupAfterT1, c1, t1],
+        [selfBound, orphanTxt, loose],
+        [chainC, chainedTxt, orphanTxt],
+        [loose, loose],
+      ];
+      for (const sample of cases) {
+        expect(normalizeBoundElementsOrder(sample).map((e) => e.id)).toEqual(
+          refNormalizeBound(sample).map((e) => e.id),
+        );
+      }
+
+      // Fragmented nested groups + interleaved bound text
+      const norm = normalizeElementOrder([t1, loose, gPeer, c1]);
+      expect(norm.map((e) => e.id)).toEqual(["c1", "t1", "g-peer", "loose"]);
     });
   });
 });

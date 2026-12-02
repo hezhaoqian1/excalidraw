@@ -1,51 +1,99 @@
-import { arrayToMap } from "@excalidraw/common";
-
 import type { ExcalidrawElement } from "./types";
 
 const defragmentGroups = (elements: readonly ExcalidrawElement[]) => {
-  const groupIdAtLevel = (element: ExcalidrawElement, level: number) => {
-    return element.groupIds[element.groupIds.length - level - 1];
-  };
+  const len = elements.length;
+  if (len <= 1) {
+    return elements;
+  }
 
-  const orderLevel = (
+  // Fast exit: ungrouped scenes need zero buckets, slots, or flatMap copies.
+  let hasAnyGroup = false;
+  for (let i = 0; i < len; i++) {
+    if (elements[i].groupIds.length > 0) {
+      hasAnyGroup = true;
+      break;
+    }
+  }
+  if (!hasAnyGroup) {
+    return elements;
+  }
+
+  const appendOrderedLevel = (
     levelElements: readonly ExcalidrawElement[],
     level: number,
-  ): ExcalidrawElement[] => {
+    out: ExcalidrawElement[],
+  ): void => {
+    const levelLen = levelElements.length;
+    if (levelLen <= 1) {
+      if (levelLen === 1) {
+        out.push(levelElements[0]);
+      }
+      return;
+    }
+
+    if (level > 0) {
+      let hasGroupAtLevel = false;
+      for (let i = 0; i < levelLen; i++) {
+        const gids = levelElements[i].groupIds;
+        if (
+          gids.length > level &&
+          gids[gids.length - level - 1] !== undefined
+        ) {
+          hasGroupAtLevel = true;
+          break;
+        }
+      }
+      if (!hasGroupAtLevel) {
+        for (let i = 0; i < levelLen; i++) {
+          out.push(levelElements[i]);
+        }
+        return;
+      }
+    }
+
     const buckets = new Map<string, ExcalidrawElement[]>();
     // Slots preserve first-occurrence order: a groupId reserves its slot
     // the first time one of its members is seen; loose elements occupy
     // their own slot. Groups are then expanded (and recursed into) in place.
     const slots: (ExcalidrawElement | string)[] = [];
 
-    for (const element of levelElements) {
-      const groupId = groupIdAtLevel(element, level);
+    for (let i = 0; i < levelLen; i++) {
+      const element = levelElements[i];
+      const gids = element.groupIds;
+      const idx = gids.length - level - 1;
+      const groupId = idx >= 0 ? gids[idx] : undefined;
       if (groupId === undefined) {
         slots.push(element);
         continue;
       }
       let bucket = buckets.get(groupId);
       if (!bucket) {
-        bucket = [];
+        bucket = [element];
         buckets.set(groupId, bucket);
         slots.push(groupId);
+      } else {
+        bucket.push(element);
       }
-      bucket.push(element);
     }
 
-    return slots.flatMap((slot) =>
-      typeof slot === "string"
-        ? orderLevel(buckets.get(slot)!, level + 1)
-        : [slot],
-    );
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      if (typeof slot === "string") {
+        appendOrderedLevel(buckets.get(slot)!, level + 1, out);
+      } else {
+        out.push(slot);
+      }
+    }
   };
 
   // `groupIds` is stored innermost-first, so the outermost group is the
   // last entry. We recurse from level 0 (outermost) inward.
-  const sortedElements = orderLevel(elements, 0);
+  const sortedElements: ExcalidrawElement[] = [];
+  appendOrderedLevel(elements, 0, sortedElements);
 
   // if there's a bug which resulted in losing some of the elements, return
   // original instead as that's better than losing data
-  if (sortedElements.length !== elements.length) {
+  if (sortedElements.length !== len) {
     console.error("defragmentGroups: lost some elements... bailing!");
     return elements;
   }
@@ -65,21 +113,101 @@ const defragmentGroups = (elements: readonly ExcalidrawElement[]) => {
 export const normalizeBoundElementsOrder = <T extends ExcalidrawElement>(
   elements: readonly T[],
 ) => {
-  const elementsMap = arrayToMap(elements);
+  const len = elements.length;
+  if (len <= 1) {
+    return elements;
+  }
 
-  const sortedElements = new Set<T>();
+  // O(N) zero-Map fast-verify pass: confirm that every container's bound text
+  // elements are already immediately adjacent with no unpaired bound texts or
+  // duplicate bound-text IDs. Falls through to the full slow path on any mismatch.
+  let alreadyOrdered = true;
+  let seenBoundTextIds: Set<string> | null = null;
+  for (let i = 0; i < len; i++) {
+    const element = elements[i];
+    if (seenBoundTextIds !== null && seenBoundTextIds.has(element.id)) {
+      alreadyOrdered = false;
+      break;
+    }
 
-  for (const element of elements) {
-    if (sortedElements.has(element)) {
+    const boundElements = element.boundElements;
+    if (boundElements && boundElements.length > 0) {
+      for (let j = 0; j < boundElements.length; j++) {
+        const bound = boundElements[j];
+        if (bound.type !== "text") {
+          continue;
+        }
+        if (bound.id === element.id) {
+          alreadyOrdered = false;
+          break;
+        }
+        const nextIdx = i + 1;
+        if (nextIdx >= len) {
+          alreadyOrdered = false;
+          break;
+        }
+        const next = elements[nextIdx];
+        if (
+          next.id !== bound.id ||
+          next === element ||
+          (next.boundElements && next.boundElements.length > 0) ||
+          (seenBoundTextIds !== null && seenBoundTextIds.has(next.id))
+        ) {
+          alreadyOrdered = false;
+          break;
+        }
+        if (seenBoundTextIds === null) {
+          seenBoundTextIds = new Set();
+        }
+        seenBoundTextIds.add(next.id);
+        i = nextIdx;
+      }
+      if (!alreadyOrdered) {
+        break;
+      }
       continue;
     }
 
-    if (element.boundElements?.length) {
-      sortedElements.add(element);
-      for (const boundElement of element.boundElements) {
-        const child = elementsMap.get(boundElement.id);
-        if (child && boundElement.type === "text") {
-          sortedElements.add(child);
+    if (element.type === "text" && element.containerId) {
+      alreadyOrdered = false;
+      break;
+    }
+  }
+
+  if (alreadyOrdered) {
+    return elements;
+  }
+
+  // Slow path: preserve exact last-wins `arrayToMap` semantics and bailout
+  // guarantees using an index map + Uint8Array placement bitmap (zero Set<T>
+  // hashing / spread overhead).
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < len; i++) {
+    indexById.set(elements[i].id, i);
+  }
+
+  const placed = new Uint8Array(len);
+  const out = new Array<T>(len);
+  let outLen = 0;
+
+  for (let i = 0; i < len; i++) {
+    if (placed[i]) {
+      continue;
+    }
+
+    const element = elements[i];
+    const boundElements = element.boundElements;
+    if (boundElements && boundElements.length > 0) {
+      placed[i] = 1;
+      out[outLen++] = element;
+      for (let j = 0; j < boundElements.length; j++) {
+        const boundElement = boundElements[j];
+        if (boundElement.type === "text") {
+          const childIdx = indexById.get(boundElement.id);
+          if (childIdx !== undefined && !placed[childIdx]) {
+            placed[childIdx] = 1;
+            out[outLen++] = elements[childIdx];
+          }
         }
       }
       continue;
@@ -87,29 +215,40 @@ export const normalizeBoundElementsOrder = <T extends ExcalidrawElement>(
 
     // if element has a container and container lists it, skip this element
     // as it'll be taken care of by the container
-    if (
-      element.type === "text" &&
-      element.containerId &&
-      elementsMap
-        .get(element.containerId)
-        ?.boundElements?.some((el) => el.id === element.id)
-    ) {
-      continue;
+    if (element.type === "text" && element.containerId) {
+      const containerIdx = indexById.get(element.containerId);
+      const containerBound =
+        containerIdx !== undefined
+          ? elements[containerIdx].boundElements
+          : null;
+      if (containerBound && containerBound.length > 0) {
+        let containerListsText = false;
+        for (let j = 0; j < containerBound.length; j++) {
+          if (containerBound[j].id === element.id) {
+            containerListsText = true;
+            break;
+          }
+        }
+        if (containerListsText) {
+          continue;
+        }
+      }
     }
 
-    sortedElements.add(element);
+    placed[i] = 1;
+    out[outLen++] = element;
   }
 
   // if there's a bug which resulted in losing some of the elements, return
   // original instead as that's better than losing data
-  if (sortedElements.size !== elements.length) {
+  if (outLen !== len) {
     console.error(
       "normalizeBoundElementsOrder: lost some elements... bailing!",
     );
     return elements;
   }
 
-  return [...sortedElements];
+  return out;
 };
 
 export const normalizeElementOrder = (
