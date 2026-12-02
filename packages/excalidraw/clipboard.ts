@@ -15,19 +15,17 @@ import {
   isInitializedImageElement,
 } from "@excalidraw/element";
 
-import { getContainingFrame } from "@excalidraw/element";
-
 import type { ValueOf } from "@excalidraw/common/utility-types";
 
 import type { IMAGE_MIME_TYPES, STRING_MIME_TYPES } from "@excalidraw/common";
 import type {
   ExcalidrawElement,
-  ExcalidrawFrameLikeElement,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
 import { ExcalidrawError } from "./errors";
 import {
+  blobToArrayBuffer,
   createFile,
   getFileHandle,
   isSupportedImageFileType,
@@ -60,29 +58,49 @@ type ParsedClipboardEventTextData =
   | { type: "mixedContent"; value: PastedMixedContent };
 
 export const probablySupportsClipboardReadText =
-  "clipboard" in navigator && "readText" in navigator.clipboard;
+  typeof navigator !== "undefined" &&
+  typeof navigator.clipboard?.readText === "function";
 
 export const probablySupportsClipboardWriteText =
-  "clipboard" in navigator && "writeText" in navigator.clipboard;
+  typeof navigator !== "undefined" &&
+  typeof navigator.clipboard?.writeText === "function";
 
 export const probablySupportsClipboardBlob =
-  "clipboard" in navigator &&
-  "write" in navigator.clipboard &&
+  typeof navigator !== "undefined" &&
+  typeof navigator.clipboard?.write === "function" &&
+  typeof window !== "undefined" &&
   "ClipboardItem" in window &&
+  typeof HTMLCanvasElement !== "undefined" &&
   "toBlob" in HTMLCanvasElement.prototype;
 
 const clipboardContainsElements = (
-  contents: any,
-): contents is { elements: ExcalidrawElement[]; files?: BinaryFiles } => {
+  contents: unknown,
+): contents is {
+  type: string;
+  elements: ExcalidrawElement[];
+  files?: BinaryFiles | null;
+} => {
   if (
-    [
-      EXPORT_DATA_TYPES.excalidraw,
-      EXPORT_DATA_TYPES.excalidrawClipboard,
-      EXPORT_DATA_TYPES.excalidrawClipboardWithAPI,
-    ].includes(contents?.type) &&
-    Array.isArray(contents.elements)
+    typeof contents === "object" &&
+    contents !== null &&
+    !Array.isArray(contents)
   ) {
-    return true;
+    const record = contents as Record<string, unknown>;
+    if (
+      typeof record.type === "string" &&
+      (
+        [
+          EXPORT_DATA_TYPES.excalidraw,
+          EXPORT_DATA_TYPES.excalidrawClipboard,
+          EXPORT_DATA_TYPES.excalidrawClipboardWithAPI,
+        ] as readonly string[]
+      ).includes(record.type) &&
+      Array.isArray(record.elements) &&
+      (record.files == null ||
+        (typeof record.files === "object" && !Array.isArray(record.files)))
+    ) {
+      return true;
+    }
   }
   return false;
 };
@@ -102,11 +120,15 @@ export const createPasteEvent = ({
     clipboardData: new DataTransfer(),
   });
 
+  const filesList: File[] = files ? [...files] : [];
+
   if (types) {
     for (const [type, value] of Object.entries(types)) {
+      if (value == null) {
+        continue;
+      }
       if (typeof value !== "string") {
-        files = files || [];
-        files.push(value);
+        filesList.push(value);
         continue;
       }
       try {
@@ -114,15 +136,15 @@ export const createPasteEvent = ({
         if (event.clipboardData?.getData(type) !== value) {
           throw new Error(`Failed to set "${type}" as clipboardData item`);
         }
-      } catch (error: any) {
-        throw new Error(error.message);
+      } catch (error: unknown) {
+        throw new Error(error instanceof Error ? error.message : String(error));
       }
     }
   }
 
-  if (files) {
+  if (filesList.length > 0) {
     let idx = -1;
-    for (const file of files) {
+    for (const file of filesList) {
       idx++;
       try {
         event.clipboardData?.items.add(file);
@@ -131,8 +153,8 @@ export const createPasteEvent = ({
             `Failed to set file "${file.name}" as clipboardData item`,
           );
         }
-      } catch (error: any) {
-        throw new Error(error.message);
+      } catch (error: unknown) {
+        throw new Error(error instanceof Error ? error.message : String(error));
       }
     }
   }
@@ -148,20 +170,26 @@ export const serializeAsClipboardJSON = ({
   files: BinaryFiles | null;
 }) => {
   const elementsMap = arrayToMap(elements);
-  const framesToCopy = new Set<ExcalidrawFrameLikeElement>(
-    elements.filter((element) => isFrameLikeElement(element)),
+  const frameIdsToCopy = new Set<string>(
+    elements
+      .filter((element) => !element.isDeleted && isFrameLikeElement(element))
+      .map((element) => element.id),
   );
   let foundFile = false;
 
   const _files = elements.reduce((acc, element) => {
     if (isInitializedImageElement(element)) {
       foundFile = true;
-      if (files && files[element.fileId]) {
+      if (
+        files &&
+        Object.prototype.hasOwnProperty.call(files, element.fileId) &&
+        files[element.fileId]
+      ) {
         acc[element.fileId] = files[element.fileId];
       }
     }
     return acc;
-  }, {} as BinaryFiles);
+  }, Object.create(null) as BinaryFiles);
 
   if (foundFile && !files) {
     console.warn(
@@ -173,10 +201,7 @@ export const serializeAsClipboardJSON = ({
   const contents: ElementsClipboard = {
     type: EXPORT_DATA_TYPES.excalidrawClipboard,
     elements: elements.map((element) => {
-      if (
-        getContainingFrame(element, elementsMap) &&
-        !framesToCopy.has(getContainingFrame(element, elementsMap)!)
-      ) {
+      if (element.frameId && !frameIdsToCopy.has(element.frameId)) {
         const copiedElement = deepCopyElement(element);
         mutateElement(copiedElement, elementsMap, {
           frameId: null,
@@ -209,6 +234,15 @@ export const copyToClipboard = async (
   );
 };
 
+const IGNORED_HTML_PASTE_TAGS = new Set([
+  "style",
+  "script",
+  "noscript",
+  "template",
+  "head",
+  "title",
+]);
+
 /** internal, specific to parsing paste events. Do not reuse. */
 function parseHTMLTree(el: ChildNode) {
   let result: PastedMixedContent = [];
@@ -218,13 +252,20 @@ function parseHTMLTree(el: ChildNode) {
       if (text) {
         result.push({ type: "text", value: text });
       }
-    } else if (node instanceof HTMLImageElement) {
-      const url = node.getAttribute("src");
-      if (url && url.startsWith("http")) {
-        result.push({ type: "imageUrl", value: url });
+    } else if (node.nodeType === 1) {
+      const element = node as Element;
+      const tagName = element.tagName.toLowerCase();
+      if (IGNORED_HTML_PASTE_TAGS.has(tagName)) {
+        continue;
       }
-    } else {
-      result = result.concat(parseHTMLTree(node));
+      if (tagName === "img") {
+        const url = element.getAttribute("src")?.trim();
+        if (url && /^https?:\/\//i.test(url)) {
+          result.push({ type: "imageUrl", value: url });
+        }
+      } else {
+        result = result.concat(parseHTMLTree(element));
+      }
     }
   }
   return result;
@@ -237,17 +278,49 @@ const maybeParseHTMLDataItem = (
 
   try {
     const doc = new DOMParser().parseFromString(html, MIME_TYPES.html);
+    if (!doc.body) {
+      return null;
+    }
 
     const content = parseHTMLTree(doc.body);
 
     if (content.length) {
       return { type: "mixedContent", value: content };
     }
-  } catch (error: any) {
-    console.error(`error in parseHTMLFromPaste: ${error.message}`);
+  } catch (error: unknown) {
+    console.error(
+      `error in parseHTMLFromPaste: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
   }
 
   return null;
+};
+
+const readBlobAsText = async (blob: Blob): Promise<string> => {
+  if (typeof blob.text === "function") {
+    return blob.text();
+  }
+  return new TextDecoder().decode(await blobToArrayBuffer(blob));
+};
+
+const getErrorName = (error: unknown): string | undefined => {
+  if (typeof error === "object" && error !== null && "name" in error) {
+    const name = (error as { name?: unknown }).name;
+    return typeof name === "string" ? name : undefined;
+  }
+  return undefined;
+};
+
+const getErrorMessage = (error: unknown): string => {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "object" && error !== null && "message" in error) {
+    return String((error as { message?: unknown }).message);
+  }
+  return String(error);
 };
 
 /**
@@ -256,62 +329,115 @@ const maybeParseHTMLDataItem = (
  */
 export const readSystemClipboard = async () => {
   const types: { [key in AllowedPasteMimeTypes]?: string | File } = {};
+  const clipboard =
+    typeof navigator !== "undefined" ? navigator.clipboard : undefined;
 
-  let clipboardItems: ClipboardItems;
+  const hasRead = typeof clipboard?.read === "function";
+  const hasReadText = typeof clipboard?.readText === "function";
 
-  try {
-    clipboardItems = await navigator.clipboard?.read();
-  } catch (error: any) {
+  if (!hasRead && !hasReadText) {
+    throw new ExcalidrawError("Clipboard API is not supported");
+  }
+
+  let clipboardItems: ClipboardItems | undefined;
+
+  if (hasRead) {
     try {
-      if (navigator.clipboard?.readText) {
-        console.warn(
-          `navigator.clipboard.readText() failed (${error.message}). Failling back to navigator.clipboard.read()`,
-        );
-        const readText = await navigator.clipboard?.readText();
-        if (readText) {
-          return { [MIME_TYPES.text]: readText };
-        }
-      }
-    } catch (error: any) {
-      // @ts-ignore
-      if (navigator.clipboard?.read) {
-        console.warn(
-          `navigator.clipboard.readText() failed (${error.message}). Failling back to navigator.clipboard.read()`,
-        );
-      } else {
-        if (error.name === "DataError") {
-          console.warn(
-            `navigator.clipboard.read() error, clipboard is probably empty: ${error.message}`,
-          );
-          return types;
-        }
+      clipboardItems = await clipboard.read();
+    } catch (readError: unknown) {
+      const readErrorName = getErrorName(readError);
+      const readErrorMessage = getErrorMessage(readError);
 
-        throw error;
+      if (hasReadText) {
+        console.warn(
+          `navigator.clipboard.read() failed (${readErrorMessage}). Falling back to navigator.clipboard.readText()`,
+        );
+        try {
+          const readText = await clipboard.readText();
+          if (readText) {
+            return { [MIME_TYPES.text]: readText };
+          }
+        } catch (readTextError: unknown) {
+          if (readErrorName === "DataError") {
+            console.warn(
+              `navigator.clipboard.read() error, clipboard is probably empty: ${readErrorMessage}`,
+            );
+            return types;
+          }
+          if (getErrorName(readTextError) !== "DataError") {
+            throw readTextError;
+          }
+        }
       }
+
+      if (readErrorName === "DataError") {
+        console.warn(
+          `navigator.clipboard.read() error, clipboard is probably empty: ${readErrorMessage}`,
+        );
+        return types;
+      }
+
+      throw readError;
     }
-    throw error;
+  } else if (hasReadText) {
+    try {
+      const readText = await clipboard.readText();
+      if (readText) {
+        return { [MIME_TYPES.text]: readText };
+      }
+      return types;
+    } catch (readTextError: unknown) {
+      if (getErrorName(readTextError) === "DataError") {
+        console.warn(
+          `navigator.clipboard.readText() error, clipboard is probably empty: ${getErrorMessage(
+            readTextError,
+          )}`,
+        );
+        return types;
+      }
+      throw readTextError;
+    }
+  }
+
+  if (
+    !clipboardItems ||
+    typeof clipboardItems[Symbol.iterator] !== "function"
+  ) {
+    console.warn("No clipboard data found from clipboard.read().");
+    return types;
   }
 
   for (const item of clipboardItems) {
-    for (const type of item.types) {
-      if (!isMemberOf(ALLOWED_PASTE_MIME_TYPES, type)) {
+    if (!item || !Array.isArray(item.types)) {
+      continue;
+    }
+    for (const rawType of item.types) {
+      const normalizedType = rawType.split(";")[0].trim().toLowerCase();
+      if (!isMemberOf(ALLOWED_PASTE_MIME_TYPES, normalizedType)) {
         continue;
       }
       try {
-        if (type === MIME_TYPES.text || type === MIME_TYPES.html) {
-          types[type] = await (await item.getType(type)).text();
-        } else if (isSupportedImageFileType(type)) {
-          const imageBlob = await item.getType(type);
-          const file = createFile(imageBlob, type, undefined);
-          types[type] = file;
+        if (
+          normalizedType === MIME_TYPES.text ||
+          normalizedType === MIME_TYPES.html
+        ) {
+          types[normalizedType] = await readBlobAsText(
+            await item.getType(rawType),
+          );
+        } else if (isSupportedImageFileType(normalizedType)) {
+          const imageBlob = await item.getType(rawType);
+          const file = createFile(imageBlob, normalizedType, undefined);
+          types[normalizedType] = file;
         } else {
-          throw new ExcalidrawError(`Unsupported clipboard type: ${type}`);
+          throw new ExcalidrawError(`Unsupported clipboard type: ${rawType}`);
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
         console.warn(
           error instanceof ExcalidrawError
             ? error.message
-            : `Cannot retrieve ${type} from clipboardItem: ${error.message}`,
+            : `Cannot retrieve ${rawType} from clipboardItem: ${getErrorMessage(
+                error,
+              )}`,
         );
       }
     }
@@ -536,13 +662,14 @@ export const parseClipboard = async (
   }
 
   try {
-    const systemClipboardData = JSON.parse(parsedEventData.value);
-    const programmaticAPI =
-      systemClipboardData.type === EXPORT_DATA_TYPES.excalidrawClipboardWithAPI;
+    const systemClipboardData: unknown = JSON.parse(parsedEventData.value);
     if (clipboardContainsElements(systemClipboardData)) {
+      const programmaticAPI =
+        systemClipboardData.type ===
+        EXPORT_DATA_TYPES.excalidrawClipboardWithAPI;
       return {
         elements: systemClipboardData.elements,
-        files: systemClipboardData.files,
+        files: systemClipboardData.files ?? undefined,
         text: isPlainPaste
           ? JSON.stringify(systemClipboardData.elements, null, 2)
           : undefined,
@@ -555,6 +682,17 @@ export const parseClipboard = async (
 };
 
 export const copyBlobToClipboardAsPng = async (blob: Blob | Promise<Blob>) => {
+  if (
+    typeof navigator === "undefined" ||
+    typeof navigator.clipboard?.write !== "function" ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    if (isPromiseLike(blob)) {
+      blob.catch(() => {});
+    }
+    throw new ExcalidrawError("Clipboard API is not supported");
+  }
+
   try {
     // in Safari so far we need to construct the ClipboardItem synchronously
     // (i.e. in the same tick) otherwise browser will complain for lack of
@@ -569,7 +707,7 @@ export const copyBlobToClipboardAsPng = async (blob: Blob | Promise<Blob>) => {
         [MIME_TYPES.png]: blob,
       }),
     ]);
-  } catch (error: any) {
+  } catch (error: unknown) {
     // if we're using a Promise ClipboardItem, let's try constructing
     // with resolution value instead
     if (isPromiseLike(blob)) {
@@ -608,7 +746,7 @@ export const copyTextToSystemClipboard = async <
       }
       return;
     }
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(error);
   }
 
@@ -616,16 +754,20 @@ export const copyTextToSystemClipboard = async <
     ([mimeType]) => mimeType === MIME_TYPES.text,
   );
 
+  const canWriteText =
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.writeText === "function";
+
   // (2) if we don't have access to clipboardEvent, or that fails,
   // at least try setting text/plain via navigator.clipboard.writeText
   // (navigator.clipboard.write doesn't work with non-standard mime types)
-  if (probablySupportsClipboardWriteText && plainTextEntry) {
+  if (canWriteText && plainTextEntry) {
     try {
       // NOTE: doesn't work on FF on non-HTTPS domains, or when document
       // not focused
       await navigator.clipboard.writeText(plainTextEntry[1]);
       return;
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error(error);
     }
   }
