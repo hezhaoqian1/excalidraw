@@ -279,21 +279,14 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     window.removeEventListener("online", this.onOfflineStatusChange);
     window.removeEventListener("offline", this.onOfflineStatusChange);
     this.onOfflineStatusChange.cancel();
+    this.queueBroadcastAllElements.cancel();
+    this.queueSaveToFirebase.cancel();
+    this.loadImageFiles.cancel();
+    this.onPointerUpdate.cancel();
     window.removeEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
     window.removeEventListener(EVENT.UNLOAD, this.onUnload);
-    window.removeEventListener(EVENT.POINTER_MOVE, this.onPointerMove);
-    window.removeEventListener(
-      EVENT.VISIBILITY_CHANGE,
-      this.onVisibilityChange,
-    );
-    if (this.activeIntervalId) {
-      window.clearInterval(this.activeIntervalId);
-      this.activeIntervalId = null;
-    }
-    if (this.idleTimeoutId) {
-      window.clearTimeout(this.idleTimeoutId);
-      this.idleTimeoutId = null;
-    }
+    this.cleanupIdleDetector();
+    this.clearSocketInitializationTimer();
     this.onUmmount?.();
   }
 
@@ -374,6 +367,13 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   stopCollaboration = (keepRemoteState = true) => {
+    if (
+      keepRemoteState &&
+      !window.confirm(t("alerts.collabStopOverridePrompt"))
+    ) {
+      return;
+    }
+
     this.queueBroadcastAllElements.cancel();
     this.queueSaveToFirebase.cancel();
     this.loadImageFiles.cancel();
@@ -395,7 +395,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     if (!keepRemoteState) {
       LocalData.fileStorage.reset();
       this.destroySocketClient();
-    } else if (window.confirm(t("alerts.collabStopOverridePrompt"))) {
+    } else {
       // hack to ensure that we prefer we disregard any new browser state
       // that could have been saved in other tabs while we were collaborating
       resetBrowserStateVersions();
@@ -424,6 +424,15 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private destroySocketClient = (opts?: { isUnload: boolean }) => {
     this.lastBroadcastedOrReceivedSceneVersion = -1;
     this.lastBroadcastedOrReceivedSceneFingerprint = null;
+    this.clearSocketInitializationTimer();
+    this.cleanupIdleDetector();
+    if (this.portal.socket && this.fallbackInitializationHandler) {
+      this.portal.socket.off(
+        "connect_error",
+        this.fallbackInitializationHandler,
+      );
+    }
+    this.fallbackInitializationHandler = null;
     this.portal.close();
     this.fileManager.reset();
     this.followedBy = new Set();
@@ -511,11 +520,6 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       ({ roomId, roomKey } = existingRoomLinkData);
     } else {
       ({ roomId, roomKey } = await generateCollaborationLinkData());
-      window.history.pushState(
-        {},
-        APP_NAME,
-        getCollaborationLink({ roomId, roomKey }),
-      );
     }
 
     // TODO: `ImportedDataState` type here seems abused
@@ -527,10 +531,6 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     this.setIsCollaborating(true);
     LocalData.pauseSave("collaboration");
 
-    const { default: socketIOClient } = await import(
-      /* webpackChunkName: "socketIoClient" */ "socket.io-client"
-    );
-
     const fallbackInitializationHandler = () => {
       this.initializeRoom({
         roomLinkData: existingRoomLinkData,
@@ -539,9 +539,14 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         scenePromise.resolve(scene);
       });
     };
-    this.fallbackInitializationHandler = fallbackInitializationHandler;
 
     try {
+      const { default: socketIOClient } = await import(
+        /* webpackChunkName: "socketIoClient" */ "socket.io-client"
+      );
+
+      this.fallbackInitializationHandler = fallbackInitializationHandler;
+
       this.portal.socket = this.portal.open(
         socketIOClient(import.meta.env.VITE_APP_WS_SERVER_URL, {
           transports: ["websocket", "polling"],
@@ -551,9 +556,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       );
 
       this.portal.socket.once("connect_error", fallbackInitializationHandler);
-    } catch (error: any) {
+    } catch (error) {
       console.error(error);
-      this.setErrorDialog(error.message);
+      this.destroySocketClient();
+      this.setErrorDialog(
+        error instanceof Error ? error.message : String(error),
+      );
       return null;
     }
 
@@ -561,6 +569,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       // when joining existing room, don't merge it with current scene data
       this.excalidrawAPI.resetScene();
     } else {
+      window.history.pushState(
+        {},
+        APP_NAME,
+        getCollaborationLink({ roomId, roomKey }),
+      );
+
       const elements = this.excalidrawAPI.getSceneElements().map((element) => {
         if (isImageElement(element) && element.status === "saved") {
           return newElementWith(element, { status: "pending" });
@@ -732,7 +746,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         roomLinkData: { roomId: string; roomKey: string } | null;
       }
     | { fetchScene: false; roomLinkData?: null }) => {
-    clearTimeout(this.socketInitializationTimer!);
+    this.clearSocketInitializationTimer();
     if (this.portal.socket && this.fallbackInitializationHandler) {
       this.portal.socket.off(
         "connect_error",
@@ -841,15 +855,15 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private onVisibilityChange = () => {
+    if (this.idleTimeoutId) {
+      window.clearTimeout(this.idleTimeoutId);
+      this.idleTimeoutId = null;
+    }
+    if (this.activeIntervalId) {
+      window.clearInterval(this.activeIntervalId);
+      this.activeIntervalId = null;
+    }
     if (document.hidden) {
-      if (this.idleTimeoutId) {
-        window.clearTimeout(this.idleTimeoutId);
-        this.idleTimeoutId = null;
-      }
-      if (this.activeIntervalId) {
-        window.clearInterval(this.activeIntervalId);
-        this.activeIntervalId = null;
-      }
       this.onIdleStateChange(UserIdleState.AWAY);
     } else {
       this.idleTimeoutId = window.setTimeout(this.reportIdle, IDLE_THRESHOLD);
@@ -871,6 +885,29 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   private reportActive = () => {
     this.onIdleStateChange(UserIdleState.ACTIVE);
+  };
+
+  private clearSocketInitializationTimer = () => {
+    if (this.socketInitializationTimer) {
+      window.clearTimeout(this.socketInitializationTimer);
+      this.socketInitializationTimer = undefined;
+    }
+  };
+
+  private cleanupIdleDetector = () => {
+    document.removeEventListener(EVENT.POINTER_MOVE, this.onPointerMove);
+    document.removeEventListener(
+      EVENT.VISIBILITY_CHANGE,
+      this.onVisibilityChange,
+    );
+    if (this.activeIntervalId) {
+      window.clearInterval(this.activeIntervalId);
+      this.activeIntervalId = null;
+    }
+    if (this.idleTimeoutId) {
+      window.clearTimeout(this.idleTimeoutId);
+      this.idleTimeoutId = null;
+    }
   };
 
   private initializeIdleDetector = () => {

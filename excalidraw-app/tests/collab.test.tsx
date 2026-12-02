@@ -3,6 +3,7 @@ import {
   createRedoAction,
   createUndoAction,
 } from "@excalidraw/excalidraw/actions/actionHistory";
+import * as encryptionModule from "@excalidraw/excalidraw/data/encryption";
 import { syncInvalidIndices } from "@excalidraw/element";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { act, render, waitFor } from "@excalidraw/excalidraw/tests/test-utils";
@@ -16,14 +17,20 @@ import type {
   FractionalIndex,
   OrderedExcalidrawElement,
 } from "@excalidraw/element/types";
+
 import type {
   ReconciledExcalidrawElement,
   RemoteExcalidrawElement,
 } from "@excalidraw/excalidraw/data/reconcile";
 
-import { WS_SUBTYPES } from "../app_constants";
+import { WS_EVENTS, WS_SUBTYPES } from "../app_constants";
+import Portal from "../collab/Portal";
+import { LocalData } from "../data/LocalData";
 
 import ExcalidrawApp from "../App";
+
+import type { SocketUpdateData } from "../data";
+import type { Socket } from "socket.io-client";
 
 const { h } = window;
 
@@ -353,6 +360,7 @@ describe("collaboration", () => {
     const ownerWindow = container.ownerDocument.defaultView! as unknown as {
       collab: {
         portal: {
+          isOpen: () => boolean;
           broadcastScene: (
             updateType: typeof WS_SUBTYPES.INIT | typeof WS_SUBTYPES.UPDATE,
             elements: readonly OrderedExcalidrawElement[],
@@ -364,7 +372,7 @@ describe("collaboration", () => {
               payload: { elements: readonly ExcalidrawElement[] };
             },
             volatile?: boolean,
-          ) => Promise<void>;
+          ) => Promise<boolean>;
         };
         _reconcileElements: (
           remoteElements: readonly RemoteExcalidrawElement[],
@@ -378,12 +386,14 @@ describe("collaboration", () => {
 
     const { collab } = ownerWindow;
     const broadcastedPayloads: (readonly ExcalidrawElement[])[] = [];
+    const isOpenSpy = vi.spyOn(collab.portal, "isOpen").mockReturnValue(true);
     const socketSpy = vi
       .spyOn(collab.portal, "_broadcastSocketData")
       .mockImplementation(async (data) => {
         if (data.type === WS_SUBTYPES.UPDATE) {
           broadcastedPayloads.push(data.payload.elements);
         }
+        return true;
       });
 
     try {
@@ -514,6 +524,404 @@ describe("collaboration", () => {
     } finally {
       collab.queueBroadcastAllElements.cancel?.();
       socketSpy.mockRestore();
+      isOpenSpy.mockRestore();
     }
+  });
+
+  describe("Portal & Collab lifecycle hardening (#108)", () => {
+    let restoreDefaultEncryptSpy: (() => void) | null = null;
+
+    beforeEach(() => {
+      // Clear any leftover `#room=...` hash or active session from earlier tests
+      // so `<ExcalidrawApp />` does not auto-join a stale room on mount.
+      window.history.replaceState({}, "", window.location.origin);
+      if (window.collab?.isCollaborating?.()) {
+        act(() => {
+          window.collab.stopCollaboration(false);
+        });
+      }
+      LocalData.resumeSave("collaboration");
+      const spy = vi.spyOn(encryptionModule, "encryptData").mockResolvedValue({
+        encryptedBuffer: new ArrayBuffer(4),
+        iv: new Uint8Array(new ArrayBuffer(12)),
+      });
+      restoreDefaultEncryptSpy = () => spy.mockRestore();
+    });
+
+    afterEach(() => {
+      if (window.collab?.isCollaborating?.()) {
+        act(() => {
+          window.collab.stopCollaboration(false);
+        });
+      }
+      window.history.replaceState({}, "", window.location.origin);
+      LocalData.resumeSave("collaboration");
+      restoreDefaultEncryptSpy?.();
+      restoreDefaultEncryptSpy = null;
+    });
+
+    const createMockSocket = () =>
+      ({
+        id: `sock-${Math.random().toString(36).slice(2)}`,
+        on: vi.fn(),
+        once: vi.fn(),
+        off: vi.fn(),
+        emit: vi.fn(),
+        close: vi.fn(),
+      } as unknown as Socket & {
+        emit: ReturnType<typeof vi.fn>;
+        close: ReturnType<typeof vi.fn>;
+      });
+
+    it("drops stale cross-room encrypted broadcast if Portal closes and reopens mid-encryption", async () => {
+      await render(<ExcalidrawApp />);
+      const portal = new Portal(window.collab);
+      const socketA = createMockSocket();
+      const socketB = createMockSocket();
+
+      let resolveEncryptA!: (val: {
+        encryptedBuffer: ArrayBuffer;
+        iv: Uint8Array<ArrayBuffer>;
+      }) => void;
+      const encryptA = new Promise<{
+        encryptedBuffer: ArrayBuffer;
+        iv: Uint8Array<ArrayBuffer>;
+      }>((resolve) => {
+        resolveEncryptA = resolve;
+      });
+
+      const encryptSpy = vi
+        .spyOn(encryptionModule, "encryptData")
+        .mockImplementationOnce(() => encryptA)
+        .mockResolvedValue({
+          encryptedBuffer: new ArrayBuffer(4),
+          iv: new Uint8Array(new ArrayBuffer(12)),
+        });
+
+      try {
+        portal.open(socketA, "room-A", "key-A");
+        portal.socketInitialized = true;
+
+        const staleBroadcast = portal._broadcastSocketData({
+          type: WS_SUBTYPES.UPDATE,
+          payload: { elements: [] },
+        } as unknown as SocketUpdateData);
+
+        // Switch rooms while Room A encryption is still in flight
+        portal.close();
+        portal.open(socketB, "room-B", "key-B");
+        portal.socketInitialized = true;
+
+        resolveEncryptA({
+          encryptedBuffer: new ArrayBuffer(8),
+          iv: new Uint8Array(new ArrayBuffer(12)),
+        });
+        const emitted = await staleBroadcast;
+
+        expect(socketB.emit).not.toHaveBeenCalled();
+        expect(socketA.emit).not.toHaveBeenCalled();
+        expect(emitted).toBe(false);
+
+        // Real broadcast in Room B succeeds normally
+        const emittedB = await portal._broadcastSocketData({
+          type: WS_SUBTYPES.UPDATE,
+          payload: { elements: [] },
+        } as unknown as SocketUpdateData);
+        expect(emittedB).toBe(true);
+        expect(socketB.emit).toHaveBeenCalledTimes(1);
+        expect(socketB.emit).toHaveBeenCalledWith(
+          WS_EVENTS.SERVER,
+          "room-B",
+          expect.any(ArrayBuffer),
+          expect.any(Uint8Array),
+        );
+      } finally {
+        portal.close();
+        encryptSpy.mockRestore();
+      }
+    });
+
+    it("does not poison broadcastedElementSignatures when Portal is not open or when encryption fails", async () => {
+      await render(<ExcalidrawApp />);
+      const portal = new Portal(window.collab);
+      const socket = createMockSocket();
+      const queueUploadSpy = vi
+        .spyOn(portal, "queueFileUpload")
+        .mockImplementation(() => undefined);
+      const encryptedPayloads: string[] = [];
+      const encryptSpy = vi
+        .spyOn(encryptionModule, "encryptData")
+        .mockImplementation(async (_key, data) => {
+          encryptedPayloads.push(new TextDecoder().decode(data as Uint8Array));
+          return {
+            encryptedBuffer: new ArrayBuffer(4),
+            iv: new Uint8Array(new ArrayBuffer(12)),
+          };
+        });
+
+      const rect = {
+        ...API.createElement({
+          type: "rectangle",
+          id: "collab108-rect",
+          x: 10,
+          y: 20,
+        }),
+        index: "a0" as FractionalIndex,
+      } as OrderedExcalidrawElement;
+
+      try {
+        portal.open(socket, "room-uninit", "key-uninit");
+        // socketInitialized is still false -> portal.isOpen() === false
+        await portal.broadcastScene(WS_SUBTYPES.UPDATE, [rect], false);
+
+        expect(socket.emit).not.toHaveBeenCalled();
+        expect(portal.broadcastedElementSignatures.size).toBe(0);
+        expect(queueUploadSpy).not.toHaveBeenCalled();
+
+        // Once socketInitialized becomes true, broadcasting the same element must send it
+        portal.socketInitialized = true;
+        await portal.broadcastScene(WS_SUBTYPES.UPDATE, [rect], false);
+
+        expect(socket.emit).toHaveBeenCalledTimes(1);
+        expect(encryptedPayloads).toHaveLength(1);
+        expect(
+          JSON.parse(encryptedPayloads[0]).payload.elements.map(
+            (el: ExcalidrawElement) => el.id,
+          ),
+        ).toEqual(["collab108-rect"]);
+
+        // If encryptData rejects on a new element, its signature must be rolled back so retries send it
+        const rect2 = {
+          ...API.createElement({
+            type: "ellipse",
+            id: "collab108-rect-2",
+            x: 50,
+            y: 60,
+          }),
+          index: "a1" as FractionalIndex,
+        } as OrderedExcalidrawElement;
+        encryptSpy.mockRejectedValueOnce(new Error("encrypt failed"));
+        await expect(
+          portal.broadcastScene(WS_SUBTYPES.UPDATE, [rect, rect2], false),
+        ).rejects.toThrow("encrypt failed");
+        expect(
+          portal.broadcastedElementSignatures.has("collab108-rect-2"),
+        ).toBe(false);
+
+        await portal.broadcastScene(WS_SUBTYPES.UPDATE, [rect, rect2], false);
+        expect(
+          JSON.parse(encryptedPayloads[1]).payload.elements.map(
+            (el: ExcalidrawElement) => el.id,
+          ),
+        ).toEqual(["collab108-rect-2"]);
+      } finally {
+        queueUploadSpy.mockRestore();
+        portal.close();
+        encryptSpy.mockRestore();
+      }
+    });
+
+    it("removes idle listeners from document and clears idle/socket timers on destroySocketClient and unmount", async () => {
+      const addDocSpy = vi.spyOn(document, "addEventListener");
+      const removeDocSpy = vi.spyOn(document, "removeEventListener");
+      const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+      const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+
+      const { unmount } = await render(<ExcalidrawApp />);
+      try {
+        await act(async () => {
+          window.collab.setUsername("tester");
+          window.collab.startCollaboration({
+            roomId: "room-idle",
+            roomKey: "key-idle",
+          });
+        });
+
+        await waitFor(() => {
+          expect(window.collab.isCollaborating()).toBe(true);
+          expect(window.collab.portal.socket).not.toBeNull();
+        });
+
+        expect(addDocSpy).toHaveBeenCalledWith(
+          "pointermove",
+          expect.any(Function),
+        );
+        expect(addDocSpy).toHaveBeenCalledWith(
+          "visibilitychange",
+          expect.any(Function),
+        );
+
+        // Trigger pointermove on document so both idleTimeoutId and activeIntervalId are scheduled
+        document.dispatchEvent(new Event("pointermove"));
+        expect(window.collab.idleTimeoutId).not.toBeNull();
+        expect(window.collab.activeIntervalId).not.toBeNull();
+        const scheduledIdleTimer = window.collab.idleTimeoutId;
+        const scheduledActiveInterval = window.collab.activeIntervalId;
+
+        removeDocSpy.mockClear();
+        clearTimeoutSpy.mockClear();
+        clearIntervalSpy.mockClear();
+
+        // stopCollaboration(false) invokes destroySocketClient()
+        act(() => {
+          window.collab.stopCollaboration(false);
+        });
+
+        expect(removeDocSpy).toHaveBeenCalledWith(
+          "pointermove",
+          expect.any(Function),
+        );
+        expect(removeDocSpy).toHaveBeenCalledWith(
+          "visibilitychange",
+          expect.any(Function),
+        );
+        expect(window.collab.idleTimeoutId).toBeNull();
+        expect(window.collab.activeIntervalId).toBeNull();
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(scheduledIdleTimer);
+        expect(clearIntervalSpy).toHaveBeenCalledWith(scheduledActiveInterval);
+        // socketInitializationTimer must also have been cleared (>= 2 clearTimeout calls)
+        expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+        // Start a second session and verify unmount also removes document listeners & clears timers
+        await act(async () => {
+          window.collab.startCollaboration({
+            roomId: "room-unmount",
+            roomKey: "key-unmount",
+          });
+        });
+        await waitFor(() => {
+          expect(window.collab.portal.socket).not.toBeNull();
+        });
+        document.dispatchEvent(new Event("pointermove"));
+        expect(window.collab.idleTimeoutId).not.toBeNull();
+        expect(window.collab.activeIntervalId).not.toBeNull();
+
+        removeDocSpy.mockClear();
+        clearTimeoutSpy.mockClear();
+        clearIntervalSpy.mockClear();
+
+        const collabRef = window.collab;
+        unmount();
+
+        expect(removeDocSpy).toHaveBeenCalledWith(
+          "pointermove",
+          expect.any(Function),
+        );
+        expect(removeDocSpy).toHaveBeenCalledWith(
+          "visibilitychange",
+          expect.any(Function),
+        );
+        expect(collabRef.idleTimeoutId).toBeNull();
+        expect(collabRef.activeIntervalId).toBeNull();
+        expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+        expect(clearIntervalSpy).toHaveBeenCalled();
+      } finally {
+        if (window.collab.isCollaborating()) {
+          act(() => {
+            window.collab.stopCollaboration(false);
+          });
+        }
+        addDocSpy.mockRestore();
+        removeDocSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+        clearIntervalSpy.mockRestore();
+      }
+    });
+
+    it("leaves active collaboration queues and connect_error listener intact when stopCollaboration confirm is cancelled", async () => {
+      await render(<ExcalidrawApp />);
+      await act(async () => {
+        window.collab.setUsername("tester");
+        window.collab.startCollaboration({
+          roomId: "room-cancel",
+          roomKey: "key-cancel",
+        });
+      });
+      await waitFor(() => {
+        expect(window.collab.isCollaborating()).toBe(true);
+        expect(window.collab.portal.socket).not.toBeNull();
+      });
+
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+      const cancelBroadcastSpy = vi.spyOn(
+        window.collab.queueBroadcastAllElements,
+        "cancel",
+      );
+      const cancelSaveSpy = vi.spyOn(
+        window.collab.queueSaveToFirebase,
+        "cancel",
+      );
+      const saveSpy = vi.spyOn(window.collab, "saveCollabRoomToFirebase");
+      const socketOffSpy = vi.spyOn(window.collab.portal.socket!, "off");
+
+      try {
+        act(() => {
+          window.collab.stopCollaboration(true);
+        });
+
+        expect(confirmSpy).toHaveBeenCalledTimes(1);
+        expect(cancelBroadcastSpy).not.toHaveBeenCalled();
+        expect(cancelSaveSpy).not.toHaveBeenCalled();
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(socketOffSpy).not.toHaveBeenCalled();
+        expect(window.collab.isCollaborating()).toBe(true);
+        expect(window.collab.portal.socket).not.toBeNull();
+      } finally {
+        confirmSpy.mockRestore();
+        cancelBroadcastSpy.mockRestore();
+        cancelSaveSpy.mockRestore();
+        saveSpy.mockRestore();
+        socketOffSpy.mockRestore();
+        act(() => {
+          window.collab.stopCollaboration(false);
+        });
+      }
+    });
+
+    it("rolls back isCollaborating and LocalData save lock when startCollaboration portal.open throws", async () => {
+      await render(<ExcalidrawApp />);
+      expect(window.collab.isCollaborating()).toBe(false);
+      expect(LocalData.isSavePaused()).toBe(false);
+
+      const openSpy = vi
+        .spyOn(window.collab.portal, "open")
+        .mockImplementation(() => {
+          throw new Error("socket init boom");
+        });
+      const consoleErrSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      try {
+        const result = await act(async () => {
+          window.collab.setUsername("tester");
+          return window.collab.startCollaboration({
+            roomId: "room-boom",
+            roomKey: "key-boom",
+          });
+        });
+
+        expect(result).toBeNull();
+        expect(window.collab.isCollaborating()).toBe(false);
+        expect(LocalData.isSavePaused()).toBe(false);
+        expect(window.collab.getActiveRoomLink()).toBeNull();
+        expect(window.collab.state.errorMessage).toBe("socket init boom");
+
+        // Creating a new room (null) must NOT leak a dead #room=... hash on throw
+        expect(window.location.hash).toBe("");
+        const newRoomResult = await act(async () =>
+          window.collab.startCollaboration(null),
+        );
+        expect(newRoomResult).toBeNull();
+        expect(window.location.hash).toBe("");
+        expect(window.collab.isCollaborating()).toBe(false);
+        expect(LocalData.isSavePaused()).toBe(false);
+        expect(window.collab.getActiveRoomLink()).toBeNull();
+      } finally {
+        openSpy.mockRestore();
+        consoleErrSpy.mockRestore();
+        LocalData.resumeSave("collaboration");
+      }
+    });
   });
 });

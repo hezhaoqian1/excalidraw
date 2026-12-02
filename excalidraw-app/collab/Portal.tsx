@@ -61,12 +61,11 @@ class Portal {
   }
 
   close() {
-    if (!this.socket) {
-      return;
+    if (this.socket) {
+      this.queueFileUpload.flush();
+      this.socket.close();
+      this.socket = null;
     }
-    this.queueFileUpload.flush();
-    this.socket.close();
-    this.socket = null;
     this.roomId = null;
     this.roomKey = null;
     this.socketInitialized = false;
@@ -86,19 +85,36 @@ class Portal {
     data: SocketUpdateData,
     volatile: boolean = false,
     roomId?: string,
-  ) {
-    if (this.isOpen()) {
-      const json = JSON.stringify(data);
-      const encoded = new TextEncoder().encode(json);
-      const { encryptedBuffer, iv } = await encryptData(this.roomKey!, encoded);
-
-      this.socket?.emit(
-        volatile ? WS_EVENTS.SERVER_VOLATILE : WS_EVENTS.SERVER,
-        roomId ?? this.roomId,
-        encryptedBuffer,
-        iv,
-      );
+  ): Promise<boolean> {
+    if (!this.isOpen()) {
+      return false;
     }
+
+    const socket = this.socket!;
+    const activeRoomId = this.roomId!;
+    const roomKey = this.roomKey!;
+    const targetRoomId = roomId ?? activeRoomId;
+
+    const json = JSON.stringify(data);
+    const encoded = new TextEncoder().encode(json);
+    const { encryptedBuffer, iv } = await encryptData(roomKey, encoded);
+
+    if (
+      !this.isOpen() ||
+      this.socket !== socket ||
+      this.roomId !== activeRoomId ||
+      this.roomKey !== roomKey
+    ) {
+      return false;
+    }
+
+    socket.emit(
+      volatile ? WS_EVENTS.SERVER_VOLATILE : WS_EVENTS.SERVER,
+      targetRoomId,
+      encryptedBuffer,
+      iv,
+    );
+    return true;
   }
 
   queueFileUpload = throttle(async () => {
@@ -148,23 +164,26 @@ class Portal {
       throw new Error("syncAll must be true when sending SCENE.INIT");
     }
 
+    if (!this.isOpen()) {
+      return;
+    }
+
     // sync out only the elements whose sync signature changed to save bandwidth.
     // periodically we'll resync the whole thing to make sure no one diverges
     // due to a dropped message (server goes down etc).
+    const signaturesMap = this.broadcastedElementSignatures;
     const syncableElements: SyncableExcalidrawElement[] = [];
-    const nextSignatures: [string, string][] = [];
+    const nextSignatures: [string, string, string | undefined][] = [];
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i];
       if (!isSyncableElement(element)) {
         continue;
       }
       const signature = getElementSyncSignature(element);
-      if (
-        syncAll ||
-        this.broadcastedElementSignatures.get(element.id) !== signature
-      ) {
+      const prevSignature = signaturesMap.get(element.id);
+      if (syncAll || prevSignature !== signature) {
         syncableElements.push(element);
-        nextSignatures.push([element.id, signature]);
+        nextSignatures.push([element.id, signature, prevSignature]);
       }
     }
 
@@ -177,12 +196,38 @@ class Portal {
 
     for (let i = 0; i < nextSignatures.length; i++) {
       const [id, signature] = nextSignatures[i];
-      this.broadcastedElementSignatures.set(id, signature);
+      signaturesMap.set(id, signature);
     }
 
     this.queueFileUpload();
 
-    await this._broadcastSocketData(data as SocketUpdateData);
+    const rollbackSignatures = () => {
+      if (this.broadcastedElementSignatures !== signaturesMap) {
+        return;
+      }
+      for (let i = 0; i < nextSignatures.length; i++) {
+        const [id, signature, prevSignature] = nextSignatures[i];
+        if (signaturesMap.get(id) === signature) {
+          if (prevSignature === undefined) {
+            signaturesMap.delete(id);
+          } else {
+            signaturesMap.set(id, prevSignature);
+          }
+        }
+      }
+    };
+
+    try {
+      const broadcasted = await this._broadcastSocketData(
+        data as SocketUpdateData,
+      );
+      if (!broadcasted) {
+        rollbackSignatures();
+      }
+    } catch (error) {
+      rollbackSignatures();
+      throw error;
+    }
   };
 
   broadcastIdleChange = (userState: UserIdleState) => {
