@@ -1181,44 +1181,114 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
   public static calculate<T extends OrderedExcalidrawElement>(
     prevElements: Map<string, T>,
     nextElements: Map<string, T>,
+    changedIds?: readonly string[],
   ): ElementsDelta {
     if (prevElements === nextElements) {
       return ElementsDelta.empty();
     }
 
     const added: Record<string, Delta<ElementPartial>> = {};
-    const removed: Record<string, Delta<ElementPartial>> = {};
-    const updated: Record<string, Delta<ElementPartial>> = {};
+    let removed: Record<string, Delta<ElementPartial>> = {};
+    let updated: Record<string, Delta<ElementPartial>> = {};
 
-    // this might be needed only in same edge cases, like during collab, when `isDeleted` elements get removed or when we (un)intentionally remove the elements
-    for (const prevElement of prevElements.values()) {
-      const nextElement = nextElements.get(prevElement.id);
+    if (changedIds !== undefined) {
+      for (let i = 0, len = changedIds.length; i < len; i++) {
+        const id = changedIds[i];
+        const prevElement = prevElements.get(id);
+        const nextElement = nextElements.get(id);
 
-      if (!nextElement) {
-        const deleted = { ...prevElement } as ElementPartial;
+        if (!nextElement) {
+          if (!prevElement) {
+            continue;
+          }
+          const deleted = { ...prevElement } as ElementPartial;
 
-        const inserted = {
-          isDeleted: true,
-          version: prevElement.version + 1,
-          versionNonce: randomInteger(),
-        } as ElementPartial;
+          const inserted = {
+            isDeleted: true,
+            version: prevElement.version + 1,
+            versionNonce: randomInteger(),
+          } as ElementPartial;
 
-        const delta = Delta.create(
-          deleted,
-          inserted,
-          ElementsDelta.stripIrrelevantProps,
-        );
+          const delta = Delta.create(
+            deleted,
+            inserted,
+            ElementsDelta.stripIrrelevantProps,
+          );
 
-        if (!prevElement.isDeleted) {
-          removed[prevElement.id] = delta;
-        } else {
-          updated[prevElement.id] = delta;
+          if (!prevElement.isDeleted) {
+            removed[id] = delta;
+          } else {
+            updated[id] = delta;
+          }
+          continue;
+        }
+
+        if (!prevElement) {
+          const deleted = {
+            isDeleted: true,
+            version: Math.max(0, nextElement.version - 1),
+            versionNonce: randomInteger(),
+          } as ElementPartial;
+
+          const inserted = {
+            ...nextElement,
+          } as ElementPartial;
+
+          const delta = Delta.create(
+            deleted,
+            inserted,
+            ElementsDelta.stripIrrelevantProps,
+          );
+
+          // ignore updates which would "delete" already deleted element
+          if (!nextElement.isDeleted) {
+            added[id] = delta;
+          } else {
+            updated[id] = delta;
+          }
+          continue;
+        }
+
+        if (prevElement === nextElement) {
+          continue;
+        }
+
+        if (prevElement.versionNonce !== nextElement.versionNonce) {
+          const delta = Delta.calculate<ElementPartial>(
+            prevElement,
+            nextElement,
+            ElementsDelta.stripIrrelevantProps,
+            ElementsDelta.postProcess,
+          );
+
+          if (
+            // making sure we don't get here some non-boolean values (i.e. undefined, null, etc.)
+            typeof prevElement.isDeleted === "boolean" &&
+            typeof nextElement.isDeleted === "boolean" &&
+            prevElement.isDeleted !== nextElement.isDeleted
+          ) {
+            // notice that other props could have been updated as well
+            if (prevElement.isDeleted && !nextElement.isDeleted) {
+              added[id] = delta;
+            } else {
+              removed[id] = delta;
+            }
+
+            continue;
+          }
+
+          updated[id] = delta;
         }
       }
+
+      return ElementsDelta.create(added, removed, updated);
     }
 
+    let matchedPrevCount = 0;
+
     for (const nextElement of nextElements.values()) {
-      const prevElement = prevElements.get(nextElement.id);
+      const id = nextElement.id;
+      const prevElement = prevElements.get(id);
 
       if (!prevElement) {
         const deleted = {
@@ -1239,11 +1309,16 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
 
         // ignore updates which would "delete" already deleted element
         if (!nextElement.isDeleted) {
-          added[nextElement.id] = delta;
+          added[id] = delta;
         } else {
-          updated[nextElement.id] = delta;
+          updated[id] = delta;
         }
 
+        continue;
+      }
+
+      matchedPrevCount++;
+      if (prevElement === nextElement) {
         continue;
       }
 
@@ -1263,15 +1338,59 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
         ) {
           // notice that other props could have been updated as well
           if (prevElement.isDeleted && !nextElement.isDeleted) {
-            added[nextElement.id] = delta;
+            added[id] = delta;
           } else {
-            removed[nextElement.id] = delta;
+            removed[id] = delta;
           }
 
           continue;
         }
 
-        updated[nextElement.id] = delta;
+        updated[id] = delta;
+      }
+    }
+
+    // Only scan `prevElements` for hard-deleted entries when pigeonhole count
+    // proves at least one key from `prevElements` is absent from `nextElements`.
+    if (matchedPrevCount < prevElements.size) {
+      const missingRemoved: Record<string, Delta<ElementPartial>> = {};
+      const missingUpdated: Record<string, Delta<ElementPartial>> = {};
+      let hasMissingRemoved = false;
+      let hasMissingUpdated = false;
+
+      // this might be needed only in some edge cases, like during collab, when `isDeleted` elements get removed or when we (un)intentionally remove the elements
+      for (const prevElement of prevElements.values()) {
+        const id = prevElement.id;
+        if (!nextElements.has(id)) {
+          const deleted = { ...prevElement } as ElementPartial;
+
+          const inserted = {
+            isDeleted: true,
+            version: prevElement.version + 1,
+            versionNonce: randomInteger(),
+          } as ElementPartial;
+
+          const delta = Delta.create(
+            deleted,
+            inserted,
+            ElementsDelta.stripIrrelevantProps,
+          );
+
+          if (!prevElement.isDeleted) {
+            missingRemoved[id] = delta;
+            hasMissingRemoved = true;
+          } else {
+            missingUpdated[id] = delta;
+            hasMissingUpdated = true;
+          }
+        }
+      }
+
+      if (hasMissingRemoved) {
+        removed = { ...missingRemoved, ...removed };
+      }
+      if (hasMissingUpdated) {
+        updated = { ...missingUpdated, ...updated };
       }
     }
 
@@ -1536,15 +1655,14 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       // never collected is a layout dependency the expansion above does not
       // know about — and a visible change that undo would silently skip.
       // Fail loudly instead (dev and tests only; this is a scene-wide pass).
-      const versionsBeforeRedraw =
-        isTestEnv() || isDevEnv()
-          ? new Map(
-              Array.from(nextElements, ([id, element]) => [
-                id,
-                element.version,
-              ]),
-            )
-          : undefined;
+      let versionsBeforeRedraw: number[] | undefined;
+      if (isTestEnv() || isDevEnv()) {
+        versionsBeforeRedraw = new Array<number>(nextElements.size);
+        let idx = 0;
+        for (const element of nextElements.values()) {
+          versionsBeforeRedraw[idx++] = element.version;
+        }
+      }
 
       ElementsDelta.redrawElements(
         nextElements,
@@ -1559,13 +1677,14 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       );
 
       if (versionsBeforeRedraw) {
-        for (const [id, element] of nextElements) {
+        let idx = 0;
+        for (const element of nextElements.values()) {
           if (
-            versionsBeforeRedraw.get(id) !== element.version &&
-            !idsToCheck.has(id)
+            versionsBeforeRedraw[idx++] !== element.version &&
+            !idsToCheck.has(element.id)
           ) {
             throw new Error(
-              `Redrawn element "${id}" is missing from idsToCheck`,
+              `Redrawn element "${element.id}" is missing from idsToCheck`,
             );
           }
         }
@@ -2021,12 +2140,26 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     }
 
     // updated delta is affecting the binding only in case it contains changed binding or bindable property
-    for (const [id] of Array.from(Object.entries(this.updated)).filter(
-      ([_, delta]) =>
-        Object.keys({ ...delta.deleted, ...delta.inserted }).find((prop) =>
-          bindingProperties.has(prop as BindingProp | BindableProp),
-        ),
-    )) {
+    for (const [id, delta] of Object.entries(this.updated)) {
+      let hasBindingProp = false;
+      for (const prop in delta.deleted) {
+        if (bindingProperties.has(prop as BindingProp | BindableProp)) {
+          hasBindingProp = true;
+          break;
+        }
+      }
+      if (!hasBindingProp) {
+        for (const prop in delta.inserted) {
+          if (bindingProperties.has(prop as BindingProp | BindableProp)) {
+            hasBindingProp = true;
+            break;
+          }
+        }
+      }
+      if (!hasBindingProp) {
+        continue;
+      }
+
       const updatedElement = nextElements.get(id);
       if (!updatedElement || updatedElement.isDeleted) {
         // skip fixing bindings for updates on deleted elements
@@ -2036,10 +2169,18 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
       ElementsDelta.rebindAffected(prevElements, nextElements, id, updater);
     }
 
-    // filter only previous elements, which were now affected
-    const prevAffectedElements = new Map(
-      Array.from(prevElements).filter(([id]) => nextAffectedElements.has(id)),
-    );
+    if (nextAffectedElements.size === 0) {
+      return nextAffectedElements;
+    }
+
+    // Collect only previous elements that were affected in O(A) instead of scanning all N prevElements
+    const prevAffectedElements = new Map<string, OrderedExcalidrawElement>();
+    for (const id of nextAffectedElements.keys()) {
+      const prev = prevElements.get(id);
+      if (prev) {
+        prevAffectedElements.set(id, prev);
+      }
+    }
 
     // calculate complete deltas for affected elements and squash them back to the current deltas
     this.squash(
@@ -2107,6 +2248,102 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     BindableElement.rebindAffected(nextElements, nextElement(), updater);
   }
 
+  private static needsRedrawScene(
+    nextElements: SceneElementsMap,
+    changedElements: Map<string, OrderedExcalidrawElement>,
+  ): boolean {
+    for (const [id, changedEl] of changedElements) {
+      if (!changedEl.isDeleted) {
+        if (isBoundToContainer(changedEl)) {
+          const container = nextElements.get(changedEl.containerId);
+          if (container && !container.isDeleted) {
+            return true;
+          }
+        }
+        if (hasBoundTextElement(changedEl)) {
+          const boundTextId = getBoundTextElementId(changedEl);
+          const boundText = boundTextId
+            ? nextElements.get(boundTextId)
+            : undefined;
+          if (boundText && !boundText.isDeleted) {
+            return true;
+          }
+        }
+      }
+
+      const liveEl = nextElements.get(id);
+      if (
+        liveEl &&
+        !liveEl.isDeleted &&
+        isBindableElement(liveEl) &&
+        liveEl.boundElements &&
+        liveEl.boundElements.length > 0
+      ) {
+        for (let i = 0; i < liveEl.boundElements.length; i++) {
+          const boundEl = nextElements.get(liveEl.boundElements[i].id);
+          if (boundEl && !boundEl.isDeleted && isArrowElement(boundEl)) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private static collectRedrawClosure(
+    nextElements: SceneElementsMap,
+    changedElements: Map<string, OrderedExcalidrawElement>,
+  ): OrderedExcalidrawElement[] {
+    const closureIds = new Set<string>();
+    for (const [id, changedEl] of changedElements) {
+      closureIds.add(id);
+      if (isTextElement(changedEl) && changedEl.containerId) {
+        closureIds.add(changedEl.containerId);
+      }
+      if (changedEl.boundElements) {
+        for (let i = 0; i < changedEl.boundElements.length; i++) {
+          closureIds.add(changedEl.boundElements[i].id);
+        }
+      }
+    }
+
+    for (const id of closureIds) {
+      const el = nextElements.get(id);
+      if (!el) {
+        continue;
+      }
+      if (isTextElement(el) && el.containerId) {
+        closureIds.add(el.containerId);
+      }
+      if (el.boundElements) {
+        for (let i = 0; i < el.boundElements.length; i++) {
+          closureIds.add(el.boundElements[i].id);
+        }
+      }
+      if (isArrowElement(el)) {
+        if (el.startBinding?.elementId) {
+          closureIds.add(el.startBinding.elementId);
+        }
+        if (el.endBinding?.elementId) {
+          closureIds.add(el.endBinding.elementId);
+        }
+      }
+      if (el.frameId) {
+        closureIds.add(el.frameId);
+      }
+    }
+
+    const closureElements: OrderedExcalidrawElement[] = [];
+    for (const id of closureIds) {
+      const el = nextElements.get(id);
+      if (el) {
+        closureElements.push(el);
+      }
+    }
+    return closureElements;
+  }
+
   public static redrawElements(
     nextElements: SceneElementsMap,
     changedElements: Map<string, OrderedExcalidrawElement>,
@@ -2119,10 +2356,20 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
     },
   ) {
     try {
-      // we don't have an up-to-date scene, as we can be just in the middle of applying history entry
-      // we also don't have a scene on the server
-      // so we are creating a temp scene just to query and mutate elements
-      const tempScene = new Scene(nextElements, { skipValidation: true });
+      // Tier 1 (O(K)): skip constructing any temporary `Scene` when no changed
+      // element participates in bound-text layout or has a live bound arrow.
+      if (!ElementsDelta.needsRedrawScene(nextElements, changedElements)) {
+        return nextElements;
+      }
+
+      // Tier 2 (O(closure)): build a lightweight redraw Scene over only the
+      // transitive binding/container closure of `changedElements`, preserving
+      // live object references from `nextElements`.
+      const closureElements = ElementsDelta.collectRedrawClosure(
+        nextElements,
+        changedElements,
+      );
+      const tempScene = Scene.createForRedraw(closureElements);
 
       const textResizedContainerIds = ElementsDelta.redrawTextBoundingBoxes(
         tempScene,
@@ -2545,17 +2792,15 @@ export class ElementsDelta implements DeltaContainer<SceneElementsMap> {
 
     const unordered = Array.from(elements.values());
     const ordered = orderByFractionalIndex([...unordered]);
-    const moved = Delta.getRightDifferences(unordered, ordered, true).reduce(
-      (acc, arrayIndex) => {
-        const candidate = unordered[Number(arrayIndex)];
+    const moved = new Map<string, OrderedExcalidrawElement>();
+    for (let i = 0, len = ordered.length; i < len; i++) {
+      if (unordered[i] !== ordered[i]) {
+        const candidate = unordered[i];
         if (candidate && changed.has(candidate.id)) {
-          acc.set(candidate.id, candidate);
+          moved.set(candidate.id, candidate);
         }
-
-        return acc;
-      },
-      new Map<string, OrderedExcalidrawElement>(),
-    );
+      }
+    }
 
     if (!flags.containsVisibleDifference && moved.size) {
       // we found a difference in order!
