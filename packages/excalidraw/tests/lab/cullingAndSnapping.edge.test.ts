@@ -17,11 +17,16 @@ import {
   toBrandedType,
 } from "@excalidraw/common";
 import {
+  CaptureUpdateAction,
   DEFAULT_ELEMENT_CANVAS_CACHE_MAX_PIXELS,
   ElementBounds,
+  ElementsDelta,
   LinearElementEditor,
   Scene,
   ShapeCache,
+  Store,
+  StoreChange,
+  StoreSnapshot,
   bindBindingElement,
   clearElementCanvasCache,
   distributeElements,
@@ -68,6 +73,7 @@ import {
   mutateElement,
   newArrowElement,
   newElement,
+  newElementWith,
   newEmbeddableElement,
   newFrameElement,
   newFreeDrawElement,
@@ -76,13 +82,19 @@ import {
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
+  orderByFractionalIndex,
+  redrawTextBoundingBox,
   renderElement,
   replaceAllElementsInFrame,
   selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
   shouldIgnoreElementFromSelection,
   syncInvalidIndices,
+  syncInvalidIndicesDeterministic,
+  syncInvalidIndicesImmutable,
+  syncMovedIndices,
   updateBoundArrow,
+  validateFractionalIndices,
 } from "@excalidraw/element";
 import {
   isRightAngleRads,
@@ -117,10 +129,13 @@ import type {
   FileId,
   FixedPointBinding,
   FontFamilyValues,
+  FractionalIndex,
   GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
+  OrderedExcalidrawElement,
+  SceneElementsMap,
 } from "@excalidraw/element/types";
 
 import type {
@@ -192,6 +207,7 @@ import type {
   Snaps,
 } from "../../snapping";
 import type { Action } from "../../actions/types";
+import type App from "../../components/App";
 import type {
   AppClassProperties,
   AppState,
@@ -21839,6 +21855,1260 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(fc1.y).toBe(120 + 203 + 50);
       expect(fc2.x).toBe(fc2XBeforeDetach);
       expect(fc2.y).toBe(fc2YBeforeDetach);
+    });
+  });
+
+  describe("Suite 28: Perf Shot #9 — ElementsDelta, Scene/StoreSnapshot & FractionalIndex parity", () => {
+    it("(a) delta.ts: #93 bound-text/arrow redraw, preserved/co-transformed arrows, resolveConflicts & reorderElements parity", () => {
+      let nonce = 920_000;
+      const zoom1 = { value: 1 as NormalizedZoomValue };
+
+      const rect1 = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 120,
+        height: 60,
+        seed: 920_001,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect1.id = "s28a-rect-1";
+
+      const text1 = newTextElement({
+        x: 110,
+        y: 116,
+        text: "Hi",
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        containerId: rect1.id,
+        seed: 920_002,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      text1.id = "s28a-text-1";
+
+      const arrow1 = newArrowElement({
+        type: "arrow",
+        x: 160,
+        y: 160,
+        width: 0,
+        height: 160,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 160)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 920_003,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow1.id = "s28a-arrow-1";
+
+      rect1.boundElements = [{ id: text1.id, type: "text" }];
+
+      // 27 unrelated background rectangles to verify untouched reference identity
+      const bgRects: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] = [];
+      for (let i = 0; i < 27; i++) {
+        const bg = newElement({
+          type: "rectangle",
+          x: 600 + (i % 9) * 90,
+          y: 100 + Math.floor(i / 9) * 80,
+          width: 60,
+          height: 40,
+          seed: 920_100 + i,
+          version: 1,
+          versionNonce: ++nonce,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        bg.id = `s28a-bg-${i}`;
+        bgRects.push(bg);
+      }
+
+      const orderedSetup = syncInvalidIndices([
+        rect1,
+        text1,
+        arrow1,
+        ...bgRects,
+      ]);
+      const setupScene = new Scene(orderedSetup, { skipValidation: true });
+      redrawTextBoundingBox(
+        text1 as ExcalidrawTextElementWithContainer,
+        rect1,
+        setupScene,
+      );
+      bindBindingElement(arrow1, rect1, "orbit", "start", setupScene, zoom1);
+
+      const baseMap = arrayToMap(
+        setupScene.getElementsIncludingDeleted(),
+      ) as SceneElementsMap;
+      const baseRect1 = baseMap.get(rect1.id)!;
+      const baseText1 = baseMap.get(text1.id)! as OrderedExcalidrawElement &
+        ExcalidrawTextElement;
+      const baseArrow1 = baseMap.get(arrow1.id)! as OrderedExcalidrawElement &
+        ExcalidrawArrowElement;
+
+      // 1. #93: Updating ONLY bound text resizes container & redraws its bound arrow
+      //    via `changed.keys() U textResizedContainerIds` (passing `idsToCheck` guard).
+      const expandedText =
+        "Line 1 expanded\nLine 2 expanded\nLine 3 expanded\nLine 4 expanded\nLine 5 expanded\nLine 6 expanded";
+      const mapTextEdited = new Map(baseMap) as SceneElementsMap;
+      mapTextEdited.set(
+        text1.id,
+        newElementWith(baseText1, {
+          text: expandedText,
+          originalText: expandedText,
+        }),
+      );
+      const textResizeDelta = ElementsDelta.calculate(baseMap, mapTextEdited);
+      expect(Object.keys(textResizeDelta.updated)).toEqual([text1.id]);
+
+      const [afterTextApply, textApplyVisible] =
+        textResizeDelta.applyTo(baseMap);
+      expect(textApplyVisible).toBe(true);
+      const resizedRect1 = afterTextApply.get(rect1.id)!;
+      const redrawnArrow1 = afterTextApply.get(
+        arrow1.id,
+      )! as ExcalidrawArrowElement;
+      expect(resizedRect1.height).toBeGreaterThan(baseRect1.height);
+      expect(redrawnArrow1.version).toBeGreaterThan(baseArrow1.version);
+      expect(
+        Math.abs(redrawnArrow1.y - baseArrow1.y) > 5 ||
+          Math.abs(redrawnArrow1.points[0][1] - baseArrow1.points[0][1]) > 5 ||
+          Math.abs(redrawnArrow1.points[1][1] - baseArrow1.points[1][1]) > 5,
+      ).toBe(true);
+
+      // Undo back to baseMap restores both container height and arrow geometry
+      const undoTextDelta = ElementsDelta.calculate(afterTextApply, baseMap);
+      const [afterTextUndo, undoTextVisible] =
+        undoTextDelta.applyTo(afterTextApply);
+      expect(undoTextVisible).toBe(true);
+      expect(afterTextUndo.get(rect1.id)!.height).toBeCloseTo(
+        baseRect1.height,
+        3,
+      );
+      expect(afterTextUndo.get(arrow1.id)!.y).toBeCloseTo(baseArrow1.y, 3);
+
+      // 2. Preserved bound arrow + `clonedBeforeRedraw` exact reference restoration:
+      //    Changing non-outline property (`backgroundColor`) MUST NOT mutate bound arrow
+      //    and MUST restore exact `===` reference identity from `baseMap`.
+      const mapColorOnly = new Map(baseMap) as SceneElementsMap;
+      mapColorOnly.set(
+        rect1.id,
+        newElementWith(baseRect1, { backgroundColor: "#a5d8ff" }),
+      );
+      const colorDelta = ElementsDelta.calculate(baseMap, mapColorOnly);
+      const [afterColorApply, colorVisible] = colorDelta.applyTo(baseMap);
+      expect(colorVisible).toBe(true);
+      expect(afterColorApply.get(rect1.id)!.backgroundColor).toBe("#a5d8ff");
+      expect(afterColorApply.get(arrow1.id)).toBe(baseArrow1);
+
+      // 3. Co-transformed container + bound arrow (`directlyChangedIds`):
+      //    Moving both together by (+80, +50) preserves exact relative geometry cleanly.
+      const mapCoMoved = new Map(baseMap) as SceneElementsMap;
+      mapCoMoved.set(
+        rect1.id,
+        newElementWith(baseRect1, {
+          x: baseRect1.x + 80,
+          y: baseRect1.y + 50,
+        }),
+      );
+      mapCoMoved.set(
+        arrow1.id,
+        newElementWith(baseArrow1, {
+          x: baseArrow1.x + 80,
+          y: baseArrow1.y + 50,
+        }),
+      );
+      const coMoveDelta = ElementsDelta.calculate(baseMap, mapCoMoved);
+      const [afterCoMove, coMoveVisible] = coMoveDelta.applyTo(baseMap);
+      expect(coMoveVisible).toBe(true);
+      const coRectAfter = afterCoMove.get(rect1.id)!;
+      const coArrowAfter = afterCoMove.get(arrow1.id)!;
+      expect(coRectAfter.x).toBeCloseTo(baseRect1.x + 80, 5);
+      expect(coRectAfter.y).toBeCloseTo(baseRect1.y + 50, 5);
+      expect(coArrowAfter.x).toBeCloseTo(baseArrow1.x + 80, 5);
+      expect(coArrowAfter.y).toBeCloseTo(baseArrow1.y + 50, 5);
+
+      // 4. resolveConflicts parity — empty vs non-empty `nextAffectedElements`:
+      //    4a) Empty affected set (unbound bg rect move): every other element keeps `===` ref.
+      const soloId = "s28a-bg-5";
+      const soloBase = baseMap.get(soloId)!;
+      const mapSoloMove = new Map(baseMap) as SceneElementsMap;
+      mapSoloMove.set(
+        soloId,
+        newElementWith(soloBase, { x: soloBase.x + 33, y: soloBase.y - 19 }),
+      );
+      const soloDelta = ElementsDelta.calculate(baseMap, mapSoloMove);
+      const [afterSoloMove, soloVisible] = soloDelta.applyTo(baseMap);
+      expect(soloVisible).toBe(true);
+      expect(afterSoloMove.get(soloId)!.x).toBe(soloBase.x + 33);
+      for (const [id, prevEl] of baseMap) {
+        if (id !== soloId) {
+          expect(afterSoloMove.get(id)).toBe(prevEl);
+        }
+      }
+
+      //    4b) Non-empty affected set (delete container -> unbind arrow; inverse -> rebind arrow).
+      const mapDeleteContainer = new Map(baseMap) as SceneElementsMap;
+      mapDeleteContainer.set(
+        rect1.id,
+        newElementWith(baseRect1, { isDeleted: true }),
+      );
+      const deleteContainerDelta = ElementsDelta.calculate(
+        baseMap,
+        mapDeleteContainer,
+      );
+      const [afterDelContainer, delVisible] =
+        deleteContainerDelta.applyTo(baseMap);
+      expect(delVisible).toBe(true);
+      expect(afterDelContainer.get(rect1.id)!.isDeleted).toBe(true);
+      const unboundArrow = afterDelContainer.get(
+        arrow1.id,
+      )! as ExcalidrawArrowElement;
+      expect(unboundArrow.startBinding).toBeNull();
+      expect(unboundArrow.version).toBeGreaterThan(baseArrow1.version);
+
+      // Inverse restores container and rebinds arrow cleanly
+      const [afterRestoreContainer, restoreVisible] = deleteContainerDelta
+        .inverse()
+        .applyTo(afterDelContainer);
+      expect(restoreVisible).toBe(true);
+      expect(afterRestoreContainer.get(rect1.id)!.isDeleted).toBe(false);
+      const reboundArrow = afterRestoreContainer.get(
+        arrow1.id,
+      )! as ExcalidrawArrowElement;
+      expect(reboundArrow.startBinding?.elementId).toBe(rect1.id);
+
+      // 5. reorderElements duplicate-index conflict resolution rank:
+      //    live unchanged (rank 2) > live changed (rank 1) > deleted (rank 0).
+      const elUnchanged = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 50,
+        seed: 920_501,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      elUnchanged.id = "s28a-rank-unchanged";
+      elUnchanged.index = "a0" as FractionalIndex;
+
+      const elChanged = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 0,
+        width: 50,
+        height: 50,
+        seed: 920_502,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      elChanged.id = "s28a-rank-changed";
+      elChanged.index = "a1" as FractionalIndex;
+
+      const elDeleted = newElement({
+        type: "rectangle",
+        x: 160,
+        y: 0,
+        width: 50,
+        height: 50,
+        seed: 920_503,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      elDeleted.id = "s28a-rank-deleted";
+      elDeleted.index = "a2" as FractionalIndex;
+
+      const rankBaseMap = arrayToMap([
+        elUnchanged,
+        elChanged,
+        elDeleted,
+      ]) as SceneElementsMap;
+      const rankNextMap = new Map(rankBaseMap) as SceneElementsMap;
+      // Collide both elChanged (live changed) and elDeleted (deleted) onto elUnchanged's "a0"
+      rankNextMap.set(
+        elChanged.id,
+        newElementWith(elChanged, { index: "a0" as FractionalIndex }),
+      );
+      rankNextMap.set(
+        elDeleted.id,
+        newElementWith(elDeleted, {
+          isDeleted: true,
+          index: "a0" as FractionalIndex,
+        }),
+      );
+      const rankDelta = ElementsDelta.calculate(rankBaseMap, rankNextMap);
+      const [afterRankApply] = rankDelta.applyTo(rankBaseMap);
+      const orderedAfterRank = Array.from(afterRankApply.values());
+      expect(() =>
+        validateFractionalIndices(orderedAfterRank, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+      // Live unchanged element (rank 2) MUST preserve its exact "a0" index
+      expect(afterRankApply.get(elUnchanged.id)!.index).toBe("a0");
+      expect(afterRankApply.get(elChanged.id)!.index).not.toBe("a0");
+      expect(afterRankApply.get(elDeleted.id)!.index).not.toBe("a0");
+      expect(afterRankApply.get(elChanged.id)!.index).not.toBe(
+        afterRankApply.get(elDeleted.id)!.index,
+      );
+    });
+
+    it("(b) Scene.ts + store.ts: nonDeletedElementsMap identity, 4-slot selection cache, #54 same-version fields, deletion traps & inPlaceRefIndices", () => {
+      let nonce = 921_000;
+
+      // 1. Scene.replaceAllElements identity contract + collection accuracy + 4-slot selection cache + destroy()
+      const frameLive = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+        name: "LiveFrame",
+        seed: 921_001,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frameLive.id = "s28b-frame-live";
+
+      const frameDead = newFrameElement({
+        x: 500,
+        y: 0,
+        width: 400,
+        height: 300,
+        name: "DeadFrame",
+        seed: 921_002,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frameDead.id = "s28b-frame-dead";
+      frameDead.isDeleted = true;
+
+      const iframeLive = newIframeElement({
+        type: "iframe",
+        x: 50,
+        y: 400,
+        width: 200,
+        height: 150,
+        seed: 921_003,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      iframeLive.id = "s28b-iframe-live";
+
+      const iframeDead = newIframeElement({
+        type: "iframe",
+        x: 300,
+        y: 400,
+        width: 200,
+        height: 150,
+        seed: 921_004,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      iframeDead.id = "s28b-iframe-dead";
+      iframeDead.isDeleted = true;
+
+      const framedBox = newElement({
+        type: "rectangle",
+        x: 40,
+        y: 40,
+        width: 120,
+        height: 70,
+        frameId: frameLive.id,
+        seed: 921_005,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      framedBox.id = "s28b-box";
+
+      const framedText = newTextElement({
+        x: 55,
+        y: 60,
+        text: "Inside",
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        containerId: framedBox.id,
+        frameId: frameLive.id,
+        seed: 921_006,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      framedText.id = "s28b-text";
+      framedBox.boundElements = [{ id: framedText.id, type: "text" }];
+
+      const deletedRect = newElement({
+        type: "rectangle",
+        x: 700,
+        y: 400,
+        width: 50,
+        height: 50,
+        seed: 921_007,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      deletedRect.id = "s28b-dead-rect";
+      deletedRect.isDeleted = true;
+
+      const sceneEls = syncInvalidIndices([
+        frameLive,
+        frameDead,
+        iframeLive,
+        iframeDead,
+        framedBox,
+        framedText,
+        deletedRect,
+      ]);
+
+      const scene = new Scene(sceneEls, { skipValidation: true });
+      const nonDeletedMap1 = scene.getNonDeletedElementsMap();
+      expect(scene.getFramesIncludingDeleted().length).toBe(2);
+      expect(scene.getNonDeletedFramesLikes().map((f) => f.id)).toEqual([
+        frameLive.id,
+      ]);
+      expect(scene.getNonDeletedIframeLikes().map((f) => f.id)).toEqual([
+        iframeLive.id,
+      ]);
+      expect(scene.getNonDeletedElements().length).toBe(4);
+      expect(nonDeletedMap1.size).toBe(4);
+      expect(scene.getElement(deletedRect.id)?.id).toBe(deletedRect.id);
+      expect(scene.getNonDeletedElement(deletedRect.id)).toBeNull();
+      expect(scene.getNonDeletedElement(framedBox.id)?.id).toBe(framedBox.id);
+
+      // CRITICAL IDENTITY CONTRACT: replaceAllElements MUST allocate a brand-new
+      // nonDeletedElementsMap reference even when passed the exact same elements array!
+      scene.replaceAllElements(sceneEls, { skipValidation: true });
+      const nonDeletedMap2 = scene.getNonDeletedElementsMap();
+      expect(nonDeletedMap2).not.toBe(nonDeletedMap1);
+      expect(nonDeletedMap2.size).toBe(4);
+
+      // 4-slot bitmask selectedElementsCache isolation & invalidation
+      const selIds: AppState["selectedElementIds"] = {
+        [frameLive.id]: true,
+        [framedBox.id]: true,
+      };
+      const slot0 = scene.getSelectedElements({
+        selectedElementIds: selIds,
+        includeBoundTextElement: false,
+        includeElementsInFrames: false,
+      });
+      const slot1 = scene.getSelectedElements({
+        selectedElementIds: selIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: false,
+      });
+      const slot2 = scene.getSelectedElements({
+        selectedElementIds: selIds,
+        includeBoundTextElement: false,
+        includeElementsInFrames: true,
+      });
+      const slot3 = scene.getSelectedElements({
+        selectedElementIds: selIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      });
+      // Repeat queries return cached identical array references
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: false,
+          includeElementsInFrames: false,
+        }),
+      ).toBe(slot0);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: false,
+        }),
+      ).toBe(slot1);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: false,
+          includeElementsInFrames: true,
+        }),
+      ).toBe(slot2);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        }),
+      ).toBe(slot3);
+      expect(slot0.map((e) => e.id).sort()).toEqual(
+        [frameLive.id, framedBox.id].sort(),
+      );
+      expect(slot1.map((e) => e.id).sort()).toEqual(
+        [frameLive.id, framedBox.id, framedText.id].sort(),
+      );
+      expect(slot3.map((e) => e.id).sort()).toEqual(
+        [frameLive.id, framedBox.id, framedText.id].sort(),
+      );
+
+      // replaceAllElements invalidates all 4 cache slots
+      scene.replaceAllElements(sceneEls, { skipValidation: true });
+      const nonDeletedMap3 = scene.getNonDeletedElementsMap();
+      expect(nonDeletedMap3).not.toBe(nonDeletedMap2);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: false,
+          includeElementsInFrames: false,
+        }),
+      ).not.toBe(slot0);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        }),
+      ).not.toBe(slot3);
+
+      // destroy() resets collections, allocates brand-new empty nonDeletedElementsMap, clears selection cache
+      scene.destroy();
+      const destroyedMap = scene.getNonDeletedElementsMap();
+      expect(destroyedMap).not.toBe(nonDeletedMap3);
+      expect(destroyedMap.size).toBe(0);
+      expect(scene.getNonDeletedElements().length).toBe(0);
+      expect(scene.getNonDeletedFramesLikes().length).toBe(0);
+      expect(scene.getNonDeletedIframeLikes().length).toBe(0);
+      expect(
+        scene.getSelectedElements({
+          selectedElementIds: selIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        }),
+      ).toEqual([]);
+
+      // 2. StoreSnapshot.maybeClone & StoreChange.create adversarial deletion traps
+      const appState = createAppState();
+      const basePool = syncInvalidIndices(
+        Array.from({ length: 5 }, (_, i) => {
+          const el = newElement({
+            type: "rectangle",
+            x: i * 100,
+            y: 0,
+            width: 80,
+            height: 50,
+            seed: 921_100 + i,
+            version: 2,
+            versionNonce: ++nonce,
+            created: 1,
+          }) as Mutable<OrderedExcalidrawElement>;
+          el.id = `s28b-st-${i}`;
+          return el;
+        }),
+      );
+      const map0 = arrayToMap(basePool) as SceneElementsMap;
+      const snap0 = StoreSnapshot.create(map0, appState);
+
+      // Trap 1: Simultaneous 1 hard-delete + 1 brand-new insert => SAME Map.size (5 === 5)!
+      const elInserted = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 921_200,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      elInserted.id = "s28b-st-new";
+      elInserted.index = "a9" as FractionalIndex;
+
+      const mapSameSizeSwap = new Map(map0) as SceneElementsMap;
+      mapSameSizeSwap.delete("s28b-st-2");
+      mapSameSizeSwap.set(elInserted.id, elInserted);
+      expect(mapSameSizeSwap.size).toBe(snap0.elements.size);
+
+      const snap1 = snap0.maybeClone(
+        CaptureUpdateAction.IMMEDIATELY,
+        mapSameSizeSwap,
+        appState,
+      );
+      expect(snap1).not.toBe(snap0);
+      const change1 = StoreChange.create(snap0, snap1);
+      expect(Object.keys(change1.elements).sort()).toEqual([
+        "s28b-st-2",
+        "s28b-st-new",
+      ]);
+      expect(change1.elements["s28b-st-2"].isDeleted).toBe(true);
+      expect(change1.elements["s28b-st-new"].isDeleted).toBe(false);
+      // Structural clone invariant: untouched keys keep exact `===` reference; changed key is deep-cloned
+      expect(snap1.elements.get("s28b-st-0")).toBe(
+        snap0.elements.get("s28b-st-0"),
+      );
+      expect(snap1.elements.get("s28b-st-new")).not.toBe(elInserted);
+
+      // Trap 2: Simultaneous 1 hard-delete + 1 uninitialized pending image => SAME Map.size!
+      const pendingImage = newImageElement({
+        type: "image",
+        x: 1_000,
+        y: 0,
+        width: 100,
+        height: 100,
+        fileId: null,
+        status: "pending",
+        seed: 921_201,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      pendingImage.id = "s28b-pending-img";
+      pendingImage.index = "aA" as FractionalIndex;
+
+      const mapDelPlusPending = new Map(snap1.elements) as SceneElementsMap;
+      mapDelPlusPending.delete("s28b-st-3");
+      mapDelPlusPending.set(pendingImage.id, pendingImage);
+      expect(mapDelPlusPending.size).toBe(snap1.elements.size);
+
+      const snap2 = snap1.maybeClone(
+        CaptureUpdateAction.IMMEDIATELY,
+        mapDelPlusPending,
+        appState,
+      );
+      expect(snap2).not.toBe(snap1);
+      const change2 = StoreChange.create(snap1, snap2);
+      expect(Object.keys(change2.elements)).toEqual(["s28b-st-3"]);
+      expect(change2.elements["s28b-st-3"].isDeleted).toBe(true);
+      expect(pendingImage.id in change2.elements).toBe(false);
+
+      // Trap 3: No-deletion 1-element version bump detects strictly that 1 element
+      const mapSingleBump = new Map(snap2.elements) as SceneElementsMap;
+      const el0Prev = mapSingleBump.get("s28b-st-0")!;
+      mapSingleBump.set(
+        "s28b-st-0",
+        newElementWith(el0Prev, { x: el0Prev.x + 25 }),
+      );
+      const snap3 = snap2.maybeClone(
+        CaptureUpdateAction.IMMEDIATELY,
+        mapSingleBump,
+        appState,
+      );
+      const change3 = StoreChange.create(snap2, snap3);
+      expect(Object.keys(change3.elements)).toEqual(["s28b-st-0"]);
+      expect(snap3.elements.get("s28b-st-1")).toBe(
+        snap2.elements.get("s28b-st-1"),
+      );
+
+      // 3. #54 `hasSameVersionElementChange` exhaustive field matrix
+      const svRect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 60,
+        seed: 921_301,
+        version: 5,
+        versionNonce: 500_001,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement & ExcalidrawRectangleElement>;
+      svRect.id = "s28b-sv-rect";
+      svRect.index = "a0" as FractionalIndex;
+      svRect.boundElements = [{ id: "s28b-sv-text", type: "text" }];
+
+      const svText = newTextElement({
+        x: 20,
+        y: 20,
+        text: "Label",
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        containerId: svRect.id,
+        seed: 921_302,
+        version: 5,
+        versionNonce: 500_002,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement & ExcalidrawTextElement>;
+      svText.id = "s28b-sv-text";
+      svText.index = "a1" as FractionalIndex;
+      svText.baseFontSize = 20;
+
+      const svArrow = newArrowElement({
+        type: "arrow",
+        x: 110,
+        y: 40,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 921_303,
+        version: 5,
+        versionNonce: 500_003,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement & ExcalidrawArrowElement>;
+      svArrow.id = "s28b-sv-arrow";
+      svArrow.index = "a2" as FractionalIndex;
+      svArrow.startBinding = {
+        elementId: svRect.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      svArrow.endBinding = null;
+
+      const svBaseMap = arrayToMap([
+        svRect,
+        svText,
+        svArrow,
+      ]) as SceneElementsMap;
+      const svSnapBase = StoreSnapshot.create(svBaseMap, appState);
+
+      // Identical references under NEVER -> no change (fast short-circuit)
+      const svSameRefMap = new Map(svBaseMap) as SceneElementsMap;
+      expect(
+        svSnapBase.maybeClone(
+          CaptureUpdateAction.NEVER,
+          svSameRefMap,
+          appState,
+        ),
+      ).toBe(svSnapBase);
+
+      const sameVersionMutations: ReadonlyArray<{
+        label: string;
+        targetId: string;
+        mutate: () => OrderedExcalidrawElement;
+      }> = [
+        {
+          label: "versionNonce",
+          targetId: svRect.id,
+          mutate: () => ({ ...svRect, versionNonce: 500_999 }),
+        },
+        {
+          label: "index",
+          targetId: svRect.id,
+          mutate: () => ({ ...svRect, index: "a0V" as FractionalIndex }),
+        },
+        {
+          label: "frameId",
+          targetId: svRect.id,
+          mutate: () => ({ ...svRect, frameId: "frame-x" }),
+        },
+        {
+          label: "angle",
+          targetId: svRect.id,
+          mutate: () => ({ ...svRect, angle: 0.25 as Radians }),
+        },
+        {
+          label: "boundElements-add",
+          targetId: svRect.id,
+          mutate: () => ({
+            ...svRect,
+            boundElements: [
+              { id: "s28b-sv-text", type: "text" },
+              { id: "s28b-sv-arrow", type: "arrow" },
+            ],
+          }),
+        },
+        {
+          label: "boundElements-type-change",
+          targetId: svRect.id,
+          mutate: () => ({
+            ...svRect,
+            boundElements: [{ id: "s28b-sv-text", type: "arrow" }],
+          }),
+        },
+        {
+          label: "containerId",
+          targetId: svText.id,
+          mutate: () => ({ ...svText, containerId: null }),
+        },
+        {
+          label: "baseFontSize",
+          targetId: svText.id,
+          mutate: () => ({ ...svText, baseFontSize: 16 }),
+        },
+        {
+          label: "startBinding.elementId",
+          targetId: svArrow.id,
+          mutate: () => ({
+            ...svArrow,
+            startBinding: {
+              elementId: "other-rect",
+              mode: "orbit",
+              fixedPoint: [1, 0.5],
+            },
+          }),
+        },
+        {
+          label: "endBinding.elementId",
+          targetId: svArrow.id,
+          mutate: () => ({
+            ...svArrow,
+            endBinding: {
+              elementId: "target-rect",
+              mode: "orbit",
+              fixedPoint: [0, 0.5],
+            },
+          }),
+        },
+      ];
+
+      for (const tc of sameVersionMutations) {
+        const nextMap = new Map(svBaseMap) as SceneElementsMap;
+        nextMap.set(tc.targetId, tc.mutate());
+
+        // CaptureUpdateAction.NEVER MUST detect same-version change
+        const nextNever = svSnapBase.maybeClone(
+          CaptureUpdateAction.NEVER,
+          nextMap,
+          appState,
+        );
+        expect(nextNever).not.toBe(svSnapBase);
+        const neverChange = StoreChange.create(svSnapBase, nextNever);
+        expect(Object.keys(neverChange.elements)).toEqual([tc.targetId]);
+
+        // CaptureUpdateAction.IMMEDIATELY MUST ignore same-version change
+        const nextImm = svSnapBase.maybeClone(
+          CaptureUpdateAction.IMMEDIATELY,
+          nextMap,
+          appState,
+        );
+        expect(nextImm).toBe(svSnapBase);
+      }
+
+      // 4. Store.scheduleMicroAction(NEVER) `inPlaceRefIndices` syncs reconciled in-place
+      //    index onto `store.snapshot` WITHOUT swallowing uncommitted local draft edits!
+      const draftEl = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 80,
+        height: 50,
+        seed: 921_401,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      draftEl.id = "s28b-draft";
+      draftEl.index = "a0" as FractionalIndex;
+
+      const peerEl = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 100,
+        width: 80,
+        height: 50,
+        seed: 921_402,
+        version: 1,
+        versionNonce: ++nonce,
+        created: 1,
+      }) as Mutable<OrderedExcalidrawElement>;
+      peerEl.id = "s28b-peer";
+      peerEl.index = "a1" as FractionalIndex;
+
+      const microScene = new Scene([draftEl, peerEl], { skipValidation: true });
+      const mockAppForStore = {
+        scene: microScene,
+        state: appState,
+      } as unknown as App;
+      const store = new Store(mockAppForStore);
+
+      // Initial snapshot captures draftEl at (x=100, index="a0")
+      store.snapshot = StoreSnapshot.create(
+        arrayToMap([{ ...draftEl }, { ...peerEl }]) as SceneElementsMap,
+        appState,
+      );
+
+      // Simulate reconciliation mutating live draftEl's `index` IN PLACE to "a2" (after peerEl "a1")
+      // while user also has an uncommitted local edit `x = 555` on the same live object ref!
+      draftEl.index = "a2" as FractionalIndex;
+      draftEl.x = 555;
+
+      store.scheduleMicroAction({
+        action: CaptureUpdateAction.NEVER,
+        elements: [peerEl, draftEl],
+        appState,
+      });
+      store.commit(undefined, undefined);
+
+      const syncedDraftInSnap = store.snapshot.elements.get(draftEl.id)!;
+      expect(syncedDraftInSnap.index).toBe("a2");
+      // Uncommitted local edit `x = 555` MUST NOT be swallowed into the snapshot!
+      expect(syncedDraftInSnap.x).toBe(100);
+    });
+
+    it("(c) fractionalIndex.ts: validateOrderKey boundary matrix, endpoint dirty detection, immutable/deterministic & syncMovedIndices fallback traps", () => {
+      let nonce = 922_000;
+      const makeRawEl = (id: string, index: unknown): ExcalidrawElement => {
+        const el = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 40,
+          height: 40,
+          seed: ++nonce,
+          version: 1,
+          versionNonce: nonce,
+          created: 1,
+        }) as Mutable<ExcalidrawElement>;
+        el.id = id;
+        (el as { index: unknown }).index = index;
+        return el;
+      };
+
+      // 1. Exact validateOrderKey boundary matrix (guards any fast-path ASCII validator!)
+      const validBoundaryKeys = [
+        "a0",
+        "a1",
+        "a01",
+        "a001",
+        "b00",
+        "b001",
+        "Y00",
+        "Z0",
+        "Zz",
+        `z${"z".repeat(26)}`,
+        `A${"0".repeat(26)}1`,
+      ] as const;
+
+      for (let i = 0; i < validBoundaryKeys.length; i++) {
+        const key = validBoundaryKeys[i];
+        const elMut = makeRawEl(`s28c-v-mut-${i}`, key);
+        const elImm = makeRawEl(`s28c-v-imm-${i}`, key);
+        const elDet = makeRawEl(`s28c-v-det-${i}`, key);
+
+        const resMut = syncInvalidIndices([elMut]);
+        expect(resMut[0].index).toBe(key);
+        expect(resMut[0].version).toBe(1);
+
+        const resImm = syncInvalidIndicesImmutable([elImm]);
+        expect(resImm).toBeDefined();
+        expect(resImm!.get(elImm.id)).toBe(elImm);
+        expect(resImm!.get(elImm.id)!.index).toBe(key);
+
+        const resDet = syncInvalidIndicesDeterministic([elDet]);
+        expect(resDet[0]).toBe(elDet);
+        expect(resDet[0].index).toBe(key);
+      }
+
+      const invalidBoundaryKeys: readonly unknown[] = [
+        "",
+        "a",
+        "Z",
+        "b0",
+        "Y0",
+        "a00", // trailing zero in fractional part (intLen=2, frac="0")
+        "a010", // trailing zero in fractional part (intLen=2, frac="10")
+        "b000", // trailing zero in fractional part (intLen=3, frac="0")
+        `A${"0".repeat(26)}`, // smallest forbidden integer key
+        "0a", // digit head
+        "9z", // digit head
+        "a0!", // non-base62 char
+        "a0_", // non-base62 char
+        "a0 ", // trailing space
+        "zd0032", // intLen=27, too short
+        123, // non-string
+        null,
+        undefined,
+      ];
+
+      for (let i = 0; i < invalidBoundaryKeys.length; i++) {
+        const badKey = invalidBoundaryKeys[i];
+        const elMut = makeRawEl(`s28c-inv-mut-${i}`, badKey);
+        const elImm = makeRawEl(`s28c-inv-imm-${i}`, badKey);
+        const elDet = makeRawEl(`s28c-inv-det-${i}`, badKey);
+
+        const resMut = syncInvalidIndices([elMut]);
+        expect(resMut[0].version).toBe(2);
+        expect(() =>
+          validateFractionalIndices(resMut, {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+
+        const resImm = syncInvalidIndicesImmutable([elImm]);
+        expect(resImm).toBeDefined();
+        const immEl = resImm!.get(elImm.id)!;
+        expect(immEl).not.toBe(elImm);
+        expect(elImm.version).toBe(1); // input NEVER mutated
+        expect(immEl.version).toBe(2);
+        expect(() =>
+          validateFractionalIndices(Array.from(resImm!.values()), {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+
+        const resDet = syncInvalidIndicesDeterministic([elDet]);
+        expect(resDet[0]).not.toBe(elDet);
+        expect(resDet[0].version).toBe(1); // deterministic NEVER bumps version
+        expect(resDet[0].versionNonce).toBe(elDet.versionNonce);
+        expect(() =>
+          validateFractionalIndices(resDet, {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+      }
+
+      // 2. Single hidden duplicate or inverted pair at start (0/1), middle (50/51), and end (98/99)
+      //    of a 100-element array MUST be caught by all 3 sync functions.
+      const baseValid100 = syncInvalidIndices(
+        Array.from({ length: 100 }, (_, i) => makeRawEl(`s28c-100-${i}`, null)),
+      );
+
+      const faultPositions: ReadonlyArray<{
+        kind: "duplicate" | "inverted";
+        idx: number;
+      }> = [
+        { kind: "duplicate", idx: 0 },
+        { kind: "duplicate", idx: 50 },
+        { kind: "duplicate", idx: 98 },
+        { kind: "inverted", idx: 0 },
+        { kind: "inverted", idx: 50 },
+        { kind: "inverted", idx: 98 },
+      ];
+
+      for (const fault of faultPositions) {
+        const makeFaulty100 = () => {
+          const arr = baseValid100.map((el) => ({ ...el }));
+          if (fault.kind === "duplicate") {
+            arr[fault.idx + 1] = {
+              ...arr[fault.idx + 1],
+              index: arr[fault.idx].index,
+            };
+          } else {
+            const tmp = arr[fault.idx].index;
+            arr[fault.idx] = {
+              ...arr[fault.idx],
+              index: arr[fault.idx + 1].index,
+            };
+            arr[fault.idx + 1] = { ...arr[fault.idx + 1], index: tmp };
+          }
+          return arr;
+        };
+
+        const mutOut = syncInvalidIndices(makeFaulty100());
+        expect(() =>
+          validateFractionalIndices(mutOut, {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+
+        const immIn = makeFaulty100();
+        const immOut = syncInvalidIndicesImmutable(immIn);
+        expect(immOut).toBeDefined();
+        expect(() =>
+          validateFractionalIndices(Array.from(immOut!.values()), {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+        // Distant valid element preserves exact `===` ref in Immutable mode
+        const farIdx = fault.idx < 50 ? 90 : 10;
+        expect(immOut!.get(immIn[farIdx].id)).toBe(immIn[farIdx]);
+
+        const detIn = makeFaulty100();
+        const detOut = syncInvalidIndicesDeterministic(detIn);
+        expect(() =>
+          validateFractionalIndices(detOut, {
+            shouldThrow: true,
+            includeBoundTextValidation: true,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+        expect(detOut[farIdx]).toBe(detIn[farIdx]);
+        expect(detOut[fault.idx + 1].version).toBe(
+          detIn[fault.idx + 1].version,
+        );
+      }
+
+      // 3. `syncInvalidIndicesDeterministic` with `inPlaceIds` honors writable in-place mutation
+      //    and safely clones `Object.freeze` elements without throwing.
+      const detValidPrev = makeRawEl("s28c-ip-0", "a1");
+      const detWritableDirty = makeRawEl("s28c-ip-1", "a00"); // invalid trailing zero
+      const detFrozenDirty = Object.freeze(makeRawEl("s28c-ip-2", "b0")); // invalid short key + frozen
+      const detValidNext = makeRawEl("s28c-ip-3", "a9");
+
+      const detInPlaceOut = syncInvalidIndicesDeterministic(
+        [detValidPrev, detWritableDirty, detFrozenDirty, detValidNext],
+        {
+          inPlaceIds: new Set([detWritableDirty.id, detFrozenDirty.id]),
+        },
+      );
+      expect(detInPlaceOut[0]).toBe(detValidPrev);
+      expect(detInPlaceOut[1]).toBe(detWritableDirty); // mutated in place!
+      expect(detInPlaceOut[2]).not.toBe(detFrozenDirty); // frozen -> safely cloned!
+      expect(detInPlaceOut[3]).toBe(detValidNext);
+      expect(detInPlaceOut[1].version).toBe(1);
+      expect(detInPlaceOut[2].version).toBe(1);
+      expect(() =>
+        validateFractionalIndices(detInPlaceOut, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+
+      // 4. `syncMovedIndices` valid batch move + adversarial hidden unmoved fault fallback traps
+      const baseValid200 = syncInvalidIndices(
+        Array.from({ length: 200 }, (_, i) => makeRawEl(`s28c-200-${i}`, null)),
+      );
+      const batchIn = baseValid200.map((el) => ({ ...el }));
+      // Move 10 elements (5 contiguous + 5 scattered) to new slots
+      const movedIds200 = new Set<string>();
+      const movedEls200: ExcalidrawElement[] = [];
+      for (const idx of [10, 11, 12, 13, 14, 40, 75, 110, 145, 180]) {
+        movedIds200.add(batchIn[idx].id);
+        movedEls200.push(batchIn[idx]);
+      }
+      const unmoved200 = batchIn.filter((el) => !movedIds200.has(el.id));
+      const reordered200 = [
+        ...unmoved200.slice(0, 60),
+        ...movedEls200.slice(0, 5),
+        ...unmoved200.slice(60, 130),
+        ...movedEls200.slice(5),
+        ...unmoved200.slice(130),
+      ];
+      const movedMap200 = arrayToMap(movedEls200) as ElementsMap;
+      const origById200 = arrayToMap(baseValid200);
+      const batchOut = syncMovedIndices(reordered200, movedMap200);
+      expect(() =>
+        validateFractionalIndices(batchOut, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+      for (const el of batchOut) {
+        const orig = origById200.get(el.id)!;
+        if (movedIds200.has(el.id)) {
+          expect(el.version).toBe(orig.version + 1);
+        } else {
+          expect(el.index).toBe(orig.index);
+          expect(el.version).toBe(orig.version);
+        }
+      }
+
+      // Trap A: Moving 1 valid element while a hidden UNMOVED duplicate exists elsewhere
+      // MUST trigger full fallback and repair the hidden fault!
+      const trapAIn = baseValid100.slice(0, 50).map((el) => ({ ...el }));
+      // Plant hidden duplicate at [5, 6] (NOT in movedElements!)
+      trapAIn[6] = { ...trapAIn[6], index: trapAIn[5].index };
+      // Move element 35 validly to slot 30
+      const [moved35] = trapAIn.splice(35, 1);
+      trapAIn.splice(30, 0, moved35);
+      const trapAOut = syncMovedIndices(
+        trapAIn,
+        new Map([[moved35.id, moved35]]) as ElementsMap,
+      );
+      expect(() =>
+        validateFractionalIndices(trapAOut, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+
+      // Trap B: Empty movedElements — fast no-op on valid array vs fallback on dirty array
+      const emptyValidIn = baseValid100.slice(0, 50).map((el) => ({ ...el }));
+      const emptyValidOut = syncMovedIndices(
+        emptyValidIn,
+        new Map() as ElementsMap,
+      );
+      for (let i = 0; i < emptyValidOut.length; i++) {
+        expect(emptyValidOut[i].index).toBe(baseValid100[i].index);
+        expect(emptyValidOut[i].version).toBe(baseValid100[i].version);
+      }
+
+      const emptyDirtyIn = baseValid100.slice(0, 50).map((el) => ({ ...el }));
+      emptyDirtyIn[25] = { ...emptyDirtyIn[25], index: emptyDirtyIn[24].index };
+      const emptyDirtyOut = syncMovedIndices(
+        emptyDirtyIn,
+        new Map() as ElementsMap,
+      );
+      expect(() =>
+        validateFractionalIndices(emptyDirtyOut, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+
+      // 5. orderByFractionalIndex strict weak order oracle across 60 mixed elements & 5 Mulberry32 shuffles
+      const mixed60: OrderedExcalidrawElement[] = [];
+      for (let i = 0; i < 36; i++) {
+        mixed60.push(
+          makeRawEl(
+            `v-${String(i).padStart(2, "0")}`,
+            baseValid100[i].index,
+          ) as OrderedExcalidrawElement,
+        );
+      }
+      // 6 duplicate valid keys with distinct IDs
+      for (let i = 0; i < 6; i++) {
+        mixed60.push(
+          makeRawEl(
+            `vdup-${i}`,
+            baseValid100[i * 4].index,
+          ) as OrderedExcalidrawElement,
+        );
+      }
+      // 18 invalid / boundary / missing keys
+      for (let i = 0; i < invalidBoundaryKeys.length; i++) {
+        mixed60.push(
+          makeRawEl(
+            `inv-${String(i).padStart(2, "0")}`,
+            invalidBoundaryKeys[i],
+          ) as OrderedExcalidrawElement,
+        );
+      }
+      expect(mixed60.length).toBe(60);
+
+      const expectedSortedIds = orderByFractionalIndex(mixed60).map(
+        (el) => el.id,
+      );
+      // All 42 valid elements MUST appear before all 18 invalid elements; invalid bucket sorted by `id`
+      const validSlice = expectedSortedIds.slice(0, 42);
+      const invalidSlice = expectedSortedIds.slice(42);
+      expect(validSlice.every((id) => !id.startsWith("inv-"))).toBe(true);
+      expect(invalidSlice.every((id) => id.startsWith("inv-"))).toBe(true);
+      expect(invalidSlice).toEqual([...invalidSlice].sort());
+
+      // Permutation invariance across 5 deterministic Mulberry32 shuffles
+      let shuffleState = 922_777 | 0;
+      const nextShuffleRand = () => {
+        shuffleState = (shuffleState + 0x6d2b79f5) | 0;
+        let t = Math.imul(
+          shuffleState ^ (shuffleState >>> 15),
+          1 | shuffleState,
+        );
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      for (let s = 0; s < 5; s++) {
+        const shuffled = mixed60.slice();
+        for (let i = shuffled.length - 1; i > 0; i--) {
+          const j = Math.floor(nextShuffleRand() * (i + 1));
+          const tmp = shuffled[i];
+          shuffled[i] = shuffled[j];
+          shuffled[j] = tmp;
+        }
+        expect(orderByFractionalIndex(shuffled).map((el) => el.id)).toEqual(
+          expectedSortedIds,
+        );
+      }
     });
   });
 });

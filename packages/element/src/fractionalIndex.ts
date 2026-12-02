@@ -1,9 +1,6 @@
 import { arrayToMap } from "@excalidraw/common";
 
-import {
-  validateOrderKey,
-  generateNKeysBetween,
-} from "@excalidraw/fractional-indexing";
+import { generateNKeysBetween } from "@excalidraw/fractional-indexing";
 
 import type { Mutable } from "@excalidraw/common/utility-types";
 
@@ -69,18 +66,19 @@ export const validateFractionalIndices = (
   const stringifyElement = (element: ExcalidrawElement | void) =>
     `${element?.index}:${element?.id}:${element?.type}:${element?.isDeleted}:${element?.version}:${element?.versionNonce}`;
 
-  const elementsMap = includeBoundTextValidation ? arrayToMap(elements) : null;
+  let elementsMap: Map<string, ExcalidrawElement> | null = null;
 
-  const indices = elements.map((x) => x.index);
-  for (const [i, index] of indices.entries()) {
-    const predecessorIndex = indices[i - 1];
-    const successorIndex = indices[i + 1];
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    const index = element.index;
+    const predecessorIndex = i > 0 ? elements[i - 1].index : undefined;
+    const successorIndex = i + 1 < len ? elements[i + 1].index : undefined;
 
     if (!isValidFractionalIndex(index, predecessorIndex, successorIndex)) {
       errorMessages.push(
         `Fractional indices invariant has been compromised: "${stringifyElement(
           elements[i - 1],
-        )}", "${stringifyElement(elements[i])}", "${stringifyElement(
+        )}", "${stringifyElement(element)}", "${stringifyElement(
           elements[i + 1],
         )}"`,
       );
@@ -89,25 +87,22 @@ export const validateFractionalIndices = (
     // disabled by default, as we don't fix it
     if (
       includeBoundTextValidation &&
-      elementsMap &&
-      hasBoundTextElement(elements[i]) &&
-      isNonDeletedElement(elements[i])
+      hasBoundTextElement(element) &&
+      isNonDeletedElement(element)
     ) {
-      const container = elements[i];
-      const boundTextElementId = getBoundTextElementId(container);
+      if (elementsMap === null) {
+        elementsMap = arrayToMap(elements);
+      }
+      const boundTextElementId = getBoundTextElementId(element);
       const text = boundTextElementId
         ? elementsMap.get(boundTextElementId)
         : null;
 
-      if (
-        text &&
-        isNonDeletedElement(text) &&
-        text.index! <= container.index!
-      ) {
+      if (text && isNonDeletedElement(text) && text.index! <= element.index!) {
         errorMessages.push(
           `Fractional indices invariant for bound elements has been compromised: "${stringifyElement(
             text,
-          )}", "${stringifyElement(container)}"`,
+          )}", "${stringifyElement(element)}"`,
         );
       }
     }
@@ -187,6 +182,8 @@ export const orderByFractionalIndex = (
   });
 };
 
+const EMPTY_ELEMENTS_MAP: ElementsMap = new Map();
+
 /**
  * Synchronizes invalid fractional indices of moved elements with the array order by mutating passed elements.
  * If the synchronization fails or the result is invalid, it fallbacks to `syncInvalidIndices`.
@@ -196,35 +193,53 @@ export const syncMovedIndices = (
   movedElements: ElementsMap,
 ): OrderedExcalidrawElement[] => {
   try {
-    const elementsMap = arrayToMap(elements);
     const indicesGroups = getMovedIndicesGroups(elements, movedElements);
 
-    // try generatating indices, throws on invalid movedElements
+    // try generating indices, throws on invalid movedElements
     const elementsUpdates = generateIndices(elements, indicesGroups);
-    const elementsCandidates = elements.map((x) => {
-      const elementUpdates = elementsUpdates.get(x);
+    const hasUpdates = elementsUpdates.size > 0;
 
-      if (elementUpdates) {
-        return { ...x, index: elementUpdates.index };
+    // Validate all 0..N-1 candidate indices in place without cloning `elements`,
+    // so hidden unmoved duplicates, inversions, or malformed keys anywhere in
+    // the array still trigger the fallback to `syncInvalidIndices`.
+    let groupIdx = 0;
+    let inGroupIdx = 0;
+    let nextUpdatedPos =
+      hasUpdates && indicesGroups.length > 0 ? indicesGroups[0][0] : -1;
+
+    let prevIndex: FractionalIndex | undefined;
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      let candidateIndex: ExcalidrawElement["index"];
+      if (i === nextUpdatedPos) {
+        candidateIndex = elementsUpdates.get(element)!.index;
+        inGroupIdx++;
+        if (inGroupIdx >= indicesGroups[groupIdx].length) {
+          groupIdx++;
+          inGroupIdx = 0;
+        }
+        nextUpdatedPos =
+          groupIdx < indicesGroups.length
+            ? indicesGroups[groupIdx][inGroupIdx]
+            : -1;
+      } else {
+        candidateIndex = element.index;
       }
 
-      return x;
-    });
+      if (
+        !isValidOrderKey(candidateIndex) ||
+        (prevIndex !== undefined && !(prevIndex < candidateIndex))
+      ) {
+        throw new InvalidFractionalIndexError();
+      }
+      prevIndex = candidateIndex;
+    }
 
-    // ensure next indices are valid before mutation, throws on invalid ones
-    validateFractionalIndices(
-      elementsCandidates,
-      // we don't autofix invalid bound text indices, hence don't include it in the validation
-      {
-        includeBoundTextValidation: false,
-        shouldThrow: true,
-        ignoreLogs: true,
-      },
-    );
-
-    // split mutation so we don't end up in an incosistent state
-    for (const [element, { index }] of elementsUpdates) {
-      mutateElement(element, elementsMap, { index });
+    // split mutation so we don't end up in an inconsistent state
+    if (hasUpdates) {
+      for (const [element, { index }] of elementsUpdates) {
+        mutateElement(element, EMPTY_ELEMENTS_MAP, { index });
+      }
     }
   } catch (e) {
     // fallback to default sync
@@ -242,10 +257,21 @@ export const syncMovedIndices = (
 export const syncInvalidIndices = <T extends ExcalidrawElement>(
   elements: readonly T[],
 ): Ordered<T>[] => {
-  const elementsMap = arrayToMap(elements);
-  const indicesGroups = getInvalidIndicesGroups(elements);
-  const elementsUpdates = generateIndices(elements, indicesGroups);
+  if (hasOnlyValidSortedIndices(elements)) {
+    return elements as Ordered<T>[];
+  }
 
+  const indicesGroups = getInvalidIndicesGroups(elements);
+  if (indicesGroups.length === 0) {
+    return elements as Ordered<T>[];
+  }
+
+  const elementsUpdates = generateIndices(elements, indicesGroups);
+  if (elementsUpdates.size === 0) {
+    return elements as Ordered<T>[];
+  }
+
+  const elementsMap = arrayToMap(elements);
   for (const [element, { index }] of elementsUpdates) {
     mutateElement(element, elementsMap, { index });
   }
@@ -261,7 +287,30 @@ export const syncInvalidIndices = <T extends ExcalidrawElement>(
 export const syncInvalidIndicesImmutable = (
   elements: readonly ExcalidrawElement[],
 ): SceneElementsMap | undefined => {
-  const syncedElements = arrayToMap(elements);
+  const syncedElements = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+  let allValidSorted = true;
+  let prevIndex: FractionalIndex | undefined;
+
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    syncedElements.set(element.id, element);
+    if (allValidSorted) {
+      const index = element.index;
+      if (
+        !isValidOrderKey(index) ||
+        (prevIndex !== undefined && !(prevIndex < index))
+      ) {
+        allValidSorted = false;
+      } else {
+        prevIndex = index;
+      }
+    }
+  }
+
+  if (allValidSorted) {
+    return syncedElements as SceneElementsMap;
+  }
+
   const indicesGroups = getInvalidIndicesGroups(elements);
   const elementsUpdates = generateIndices(elements, indicesGroups);
 
@@ -299,6 +348,10 @@ export const syncInvalidIndicesDeterministic = <T extends ExcalidrawElement>(
     inPlaceIds?: ReadonlySet<string>;
   },
 ): Ordered<T>[] => {
+  if (hasOnlyValidSortedIndices(elements)) {
+    return elements as Ordered<T>[];
+  }
+
   const indicesGroups = getInvalidIndicesGroups(elements);
   if (indicesGroups.length === 0) {
     return elements as Ordered<T>[];
@@ -381,90 +434,96 @@ const getMovedIndicesGroups = (
  */
 const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
   const indicesGroups: number[][] = [];
+  const len = elements.length;
   // Validate format once in O(N) so malformed/non-string keys can never poison
   // lowerBound/upperBound or cascade re-indexing onto valid neighbors.
-  const validIndices: (FractionalIndex | undefined)[] = elements.map((el) =>
-    isValidOrderKey(el.index) ? el.index : undefined,
-  );
+  const validIndices: (FractionalIndex | undefined)[] = new Array(len);
+  for (let idx = 0; idx < len; idx++) {
+    const raw = elements[idx].index;
+    validIndices[idx] = isValidOrderKey(raw) ? raw : undefined;
+  }
 
   // once we find lowerBound / upperBound, it cannot be lower than that, so we cache it for better perf.
-  let lowerBound: FractionalIndex | undefined = undefined;
-  let upperBound: FractionalIndex | undefined = undefined;
   let lowerBoundIndex: number = -1;
   let upperBoundIndex: number = 0;
 
-  /** @returns always format-valid lowerBound (or undefined) */
-  const getLowerBound = (
-    index: number,
-  ): [FractionalIndex | undefined, number] => {
-    const lowerBound = validIndices[lowerBoundIndex];
+  /** @returns index of always format-valid lowerBound (or -1) */
+  const getNextLowerBoundIndex = (index: number): number => {
+    const curLower =
+      lowerBoundIndex >= 0 ? validIndices[lowerBoundIndex] : undefined;
 
     // we are already iterating left to right, therefore there is no need for additional looping
-    const candidate = validIndices[index - 1];
+    const candidate = index > 0 ? validIndices[index - 1] : undefined;
 
     if (
-      (!lowerBound && candidate) || // first lowerBound
-      (lowerBound && candidate && candidate > lowerBound) // next lowerBound
+      (!curLower && candidate) || // first lowerBound
+      (curLower && candidate && candidate > curLower) // next lowerBound
     ) {
       // WARN: candidate's index could be higher or same as the current element's index
-      return [candidate, index - 1];
+      return index - 1;
     }
 
     // cache hit! take the last lower bound
-    return [lowerBound, lowerBoundIndex];
+    return lowerBoundIndex;
   };
 
-  /** @returns always format-valid upperBound (or undefined) */
-  const getUpperBound = (
-    index: number,
-  ): [FractionalIndex | undefined, number] => {
-    const upperBound = validIndices[upperBoundIndex];
+  /** @returns index of always format-valid upperBound (or len) */
+  const getNextUpperBoundIndex = (index: number): number => {
+    const curUpper = validIndices[upperBoundIndex];
 
     // cache hit! don't let it find the upper bound again
-    if (upperBound && index < upperBoundIndex) {
-      return [upperBound, upperBoundIndex];
+    if (curUpper && index < upperBoundIndex) {
+      return upperBoundIndex;
     }
 
     // set the current upperBoundIndex as the starting point
-    let i = upperBoundIndex;
-    while (++i < elements.length) {
-      const candidate = validIndices[i];
+    let j = upperBoundIndex;
+    while (++j < len) {
+      const candidate = validIndices[j];
 
       if (
-        (!upperBound && candidate) || // first upperBound
-        (upperBound && candidate && candidate > upperBound) // next upperBound
+        (!curUpper && candidate) || // first upperBound
+        (curUpper && candidate && candidate > curUpper) // next upperBound
       ) {
-        return [candidate, i];
+        return j;
       }
     }
 
     // we reached the end, sky is the limit
-    return [undefined, i];
+    return j;
   };
 
   let i = 0;
 
-  while (i < elements.length) {
+  while (i < len) {
     const current = validIndices[i];
-    [lowerBound, lowerBoundIndex] = getLowerBound(i);
-    [upperBound, upperBoundIndex] = getUpperBound(i);
+    lowerBoundIndex = getNextLowerBoundIndex(i);
+    upperBoundIndex = getNextUpperBoundIndex(i);
+    const lowerBound =
+      lowerBoundIndex >= 0 ? validIndices[lowerBoundIndex] : undefined;
+    const upperBound = validIndices[upperBoundIndex];
 
     if (!isWithinValidBounds(current, lowerBound, upperBound)) {
       // push the lower bound index as the first item
       const indicesGroup = [lowerBoundIndex, i];
 
-      while (++i < elements.length) {
-        const current = validIndices[i];
-        const [nextLowerBound, nextLowerBoundIndex] = getLowerBound(i);
-        const [nextUpperBound, nextUpperBoundIndex] = getUpperBound(i);
+      while (++i < len) {
+        const nextCurrent = validIndices[i];
+        const nextLowerBoundIndex = getNextLowerBoundIndex(i);
+        const nextUpperBoundIndex = getNextUpperBoundIndex(i);
+        const nextLowerBound =
+          nextLowerBoundIndex >= 0
+            ? validIndices[nextLowerBoundIndex]
+            : undefined;
+        const nextUpperBound = validIndices[nextUpperBoundIndex];
 
-        if (isWithinValidBounds(current, nextLowerBound, nextUpperBound)) {
+        if (isWithinValidBounds(nextCurrent, nextLowerBound, nextUpperBound)) {
           break;
         }
 
         // assign bounds only for the moved elements
-        [lowerBound, lowerBoundIndex] = [nextLowerBound, nextLowerBoundIndex];
-        [upperBound, upperBoundIndex] = [nextUpperBound, nextUpperBoundIndex];
+        lowerBoundIndex = nextLowerBoundIndex;
+        upperBoundIndex = nextUpperBoundIndex;
 
         indicesGroup.push(i);
       }
@@ -480,17 +539,75 @@ const getInvalidIndicesGroups = (elements: readonly ExcalidrawElement[]) => {
   return indicesGroups;
 };
 
+const SMALLEST_INTEGER_ORDER_KEY = `A${"0".repeat(26)}`;
+
 const isValidOrderKey = (index: unknown): index is FractionalIndex => {
-  if (typeof index !== "string" || !index) {
+  if (typeof index !== "string") {
+    return false;
+  }
+  const len = index.length;
+  if (len < 2) {
     return false;
   }
 
-  try {
-    validateOrderKey(index);
-    return true;
-  } catch {
+  const c0 = index.charCodeAt(0);
+  let intLen: number;
+  if (c0 >= 97 && c0 <= 122) {
+    // 'a'..'z' -> integer length 2..27
+    intLen = c0 - 97 + 2;
+  } else if (c0 >= 65 && c0 <= 90) {
+    // 'A'..'Z' -> integer length 27..2
+    intLen = 90 - c0 + 2;
+  } else {
     return false;
   }
+
+  if (len < intLen) {
+    return false;
+  }
+
+  // Trailing '0' in fractional part (only invalid when fractional part is non-empty)
+  if (len > intLen && index.charCodeAt(len - 1) === 48) {
+    return false;
+  }
+
+  for (let i = 1; i < len; i++) {
+    const c = index.charCodeAt(i);
+    if (
+      !(
+        (
+          (c >= 48 && c <= 57) || // '0'..'9'
+          (c >= 65 && c <= 90) || // 'A'..'Z'
+          (c >= 97 && c <= 122)
+        ) // 'a'..'z'
+      )
+    ) {
+      return false;
+    }
+  }
+
+  if (len === 27 && c0 === 65 && index === SMALLEST_INTEGER_ORDER_KEY) {
+    return false;
+  }
+
+  return true;
+};
+
+const hasOnlyValidSortedIndices = (
+  elements: readonly ExcalidrawElement[],
+): boolean => {
+  let prevIndex: FractionalIndex | undefined;
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const index = elements[i].index;
+    if (!isValidOrderKey(index)) {
+      return false;
+    }
+    if (prevIndex !== undefined && !(prevIndex < index)) {
+      return false;
+    }
+    prevIndex = index;
+  }
+  return true;
 };
 
 const isWithinValidBounds = (

@@ -23,8 +23,6 @@ import {
   syncInvalidIndicesImmutable,
   hashElementsVersion,
   hashString,
-  isInitializedImageElement,
-  isImageElement,
 } from "./index";
 
 import type { ApplyToOptions } from "./delta";
@@ -573,7 +571,11 @@ export class StoreDelta {
     nextSnapshot: StoreSnapshot,
   ) {
     const elementsDelta = nextSnapshot.metadata.didElementsChange
-      ? ElementsDelta.calculate(prevSnapshot.elements, nextSnapshot.elements)
+      ? ElementsDelta.calculate(
+          prevSnapshot.elements,
+          nextSnapshot.elements,
+          nextSnapshot.getLineageChangedElementIds(prevSnapshot),
+        )
       : ElementsDelta.empty();
 
     const appStateDelta = nextSnapshot.metadata.didAppStateChange
@@ -757,6 +759,14 @@ const hasSameVersionElementChange = (
 export class StoreSnapshot {
   private _lastChangedElementsHash: number = 0;
   private _lastChangedAppStateHash: number = 0;
+  private _parentLineage:
+    | {
+        parentRef: WeakRef<StoreSnapshot>;
+        changedIds: readonly string[];
+        parentSize: number;
+        ownSize: number;
+      }
+    | undefined;
 
   private constructor(
     public readonly elements: SceneElementsMap,
@@ -770,7 +780,15 @@ export class StoreSnapshot {
       didAppStateChange: false,
       isEmpty: false,
     },
-  ) {}
+    parentLineage?: {
+      parentRef: WeakRef<StoreSnapshot>;
+      changedIds: readonly string[];
+      parentSize: number;
+      ownSize: number;
+    },
+  ) {
+    this._parentLineage = parentLineage;
+  }
 
   public static create(
     elements: SceneElementsMap,
@@ -802,23 +820,98 @@ export class StoreSnapshot {
     );
   }
 
+  /**
+   * Returns the exact changed element IDs when `this` was derived directly from
+   * `prevSnapshot` via `maybeClone`/`applyChange` and both Map sizes match the
+   * recorded lineage (zero-scan O(K) fast path for `StoreChange.create` and
+   * `StoreDelta.calculate`).
+   */
+  public getLineageChangedElementIds(
+    prevSnapshot: StoreSnapshot,
+  ): readonly string[] | undefined {
+    const lineage = this._parentLineage;
+    if (
+      lineage !== undefined &&
+      lineage.parentRef.deref() === prevSnapshot &&
+      prevSnapshot.elements.size === lineage.parentSize &&
+      this.elements.size === lineage.ownSize
+    ) {
+      return lineage.changedIds;
+    }
+    return undefined;
+  }
+
   public getChangedElements(prevSnapshot: StoreSnapshot) {
+    const prevElements = prevSnapshot.elements;
+    const nextElements = this.elements;
+
+    if (prevElements === nextElements) {
+      return {};
+    }
+
     const changedElements: Record<string, OrderedExcalidrawElement> = {};
 
-    for (const prevElement of toIterable(prevSnapshot.elements)) {
-      const nextElement = this.elements.get(prevElement.id);
+    const lineageChangedIds = this.getLineageChangedElementIds(prevSnapshot);
+    if (lineageChangedIds !== undefined) {
+      for (let i = 0, len = lineageChangedIds.length; i < len; i++) {
+        const id = lineageChangedIds[i];
+        const nextElement = nextElements.get(id);
+        if (nextElement !== undefined) {
+          if (prevElements.get(id) !== nextElement) {
+            changedElements[id] = nextElement;
+          }
+        } else {
+          const prevElement = prevElements.get(id);
+          if (prevElement !== undefined) {
+            changedElements[id] = newElementWith(prevElement, {
+              isDeleted: true,
+            });
+          }
+        }
+      }
+      return changedElements;
+    }
 
-      if (!nextElement) {
-        changedElements[prevElement.id] = newElementWith(prevElement, {
-          isDeleted: true,
-        });
+    let matchedPrevCount = 0;
+
+    for (const nextElement of nextElements.values()) {
+      const id = nextElement.id;
+      const prevElement = prevElements.get(id);
+      if (prevElement !== undefined) {
+        matchedPrevCount++;
+        // Due to the structural clone inside `maybeClone`, we can perform just these reference checks
+        if (prevElement !== nextElement) {
+          changedElements[id] = nextElement;
+        }
+      } else {
+        changedElements[id] = nextElement;
       }
     }
 
-    for (const nextElement of toIterable(this.elements)) {
-      // Due to the structural clone inside `maybeClone`, we can perform just these reference checks
-      if (prevSnapshot.elements.get(nextElement.id) !== nextElement) {
-        changedElements[nextElement.id] = nextElement;
+    if (matchedPrevCount < prevElements.size) {
+      if (Object.keys(changedElements).length === 0) {
+        for (const prevElement of prevElements.values()) {
+          const id = prevElement.id;
+          if (!nextElements.has(id)) {
+            changedElements[id] = newElementWith(prevElement, {
+              isDeleted: true,
+            });
+          }
+        }
+      } else {
+        const orderedChanged: Record<string, OrderedExcalidrawElement> = {};
+        for (const prevElement of prevElements.values()) {
+          const id = prevElement.id;
+          if (!nextElements.has(id)) {
+            orderedChanged[id] = newElementWith(prevElement, {
+              isDeleted: true,
+            });
+          }
+        }
+        for (const id in changedElements) {
+          orderedChanged[id] = changedElements[id];
+        }
+        return orderedChanged;
       }
     }
 
@@ -849,9 +942,11 @@ export class StoreSnapshot {
    */
   public applyChange(change: StoreChange): StoreSnapshot {
     const nextElements = new Map(this.elements) as SceneElementsMap;
+    const changedElementIds = Object.keys(change.elements);
 
-    for (const [id, changedElement] of Object.entries(change.elements)) {
-      nextElements.set(id, changedElement);
+    for (let i = 0, len = changedElementIds.length; i < len; i++) {
+      const id = changedElementIds[i];
+      nextElements.set(id, change.elements[id]);
     }
 
     const nextAppState = getObservedAppState({
@@ -859,12 +954,24 @@ export class StoreSnapshot {
       ...change.appState,
     });
 
-    return StoreSnapshot.create(nextElements, nextAppState, {
-      // by default we assume that change is different from what we have in the snapshot
-      // so that we trigger the delta calculation and if it isn't different, delta will be empty
-      didElementsChange: Object.keys(change.elements).length > 0,
-      didAppStateChange: Object.keys(change.appState).length > 0,
-    });
+    const didElementsChange = changedElementIds.length > 0;
+
+    return new StoreSnapshot(
+      nextElements,
+      nextAppState,
+      {
+        // by default we assume that change is different from what we have in the snapshot
+        // so that we trigger the delta calculation and if it isn't different, delta will be empty
+        didElementsChange,
+        didAppStateChange: Object.keys(change.appState).length > 0,
+      },
+      {
+        parentRef: new WeakRef(this),
+        changedIds: changedElementIds,
+        parentSize: this.elements.size,
+        ownSize: nextElements.size,
+      },
+    );
   }
 
   /**
@@ -885,25 +992,19 @@ export class StoreSnapshot {
       detectSameVersionChanges: action === CaptureUpdateAction.NEVER,
     };
 
-    const nextElementsSnapshot = this.maybeCreateElementsSnapshot(
+    const nextElementsResult = this.maybeCreateElementsSnapshot(
       elements,
       options,
     );
+    const nextElementsSnapshot =
+      nextElementsResult !== null ? nextElementsResult.elements : this.elements;
     const nextAppStateSnapshot = this.maybeCreateAppStateSnapshot(
       appState,
       options,
     );
 
-    let didElementsChange = false;
-    let didAppStateChange = false;
-
-    if (this.elements !== nextElementsSnapshot) {
-      didElementsChange = true;
-    }
-
-    if (this.appState !== nextAppStateSnapshot) {
-      didAppStateChange = true;
-    }
+    const didElementsChange = nextElementsResult !== null;
+    const didAppStateChange = this.appState !== nextAppStateSnapshot;
 
     if (!didElementsChange && !didAppStateChange) {
       return this;
@@ -916,6 +1017,14 @@ export class StoreSnapshot {
         didElementsChange,
         didAppStateChange,
       },
+      nextElementsResult !== null
+        ? {
+            parentRef: new WeakRef(this),
+            changedIds: nextElementsResult.changedIds,
+            parentSize: this.elements.size,
+            ownSize: nextElementsSnapshot.size,
+          }
+        : undefined,
     );
 
     return snapshot;
@@ -959,19 +1068,18 @@ export class StoreSnapshot {
       shouldCompareHashes: false,
       detectSameVersionChanges: false,
     },
-  ): SceneElementsMap {
+  ): { elements: SceneElementsMap; changedIds: readonly string[] } | null {
     if (!elements) {
-      return this.elements;
+      return null;
     }
 
     const changedElements = this.detectChangedElements(elements, options);
 
     if (!changedElements?.size) {
-      return this.elements;
+      return null;
     }
 
-    const elementsSnapshot = this.createElementsSnapshot(changedElements);
-    return elementsSnapshot;
+    return this.createElementsSnapshot(changedElements);
   }
 
   private detectChangedAppState(
@@ -1024,43 +1132,76 @@ export class StoreSnapshot {
       detectSameVersionChanges: false,
     },
   ): SceneElementsMap | undefined {
-    if (this.elements === nextElements) {
+    const prevElements = this.elements;
+    if (prevElements === nextElements) {
       return;
     }
 
-    const changedElements: SceneElementsMap = new Map() as SceneElementsMap;
+    let changedElements = new Map() as SceneElementsMap;
+    let matchedPrevCount = 0;
 
-    for (const prevElement of toIterable(this.elements)) {
-      const nextElement = nextElements.get(prevElement.id);
+    for (const nextElement of nextElements.values()) {
+      const id = nextElement.id;
+      const prevElement = prevElements.get(id);
 
-      if (!nextElement) {
-        // element was deleted
-        changedElements.set(
-          prevElement.id,
-          newElementWith(prevElement, { isDeleted: true }),
-        );
-      }
-    }
-
-    for (const nextElement of toIterable(nextElements)) {
-      const prevElement = this.elements.get(nextElement.id);
-
-      if (
-        !prevElement || // element was added
-        prevElement.version < nextElement.version || // element was updated
-        (options.detectSameVersionChanges &&
-          prevElement.version === nextElement.version &&
-          hasSameVersionElementChange(prevElement, nextElement))
-      ) {
-        if (
-          isImageElement(nextElement) &&
-          !isInitializedImageElement(nextElement)
-        ) {
-          // ignore any updates on uninitialized image elements
+      if (prevElement !== undefined) {
+        // Count match BEFORE uninitialized-image skip so the pigeonhole
+        // invariant (`matchedPrevCount === prevElements.size` iff zero
+        // hard-deletions) holds even with simultaneous delete + insert or
+        // pending uninitialized images.
+        matchedPrevCount++;
+        if (prevElement === nextElement) {
           continue;
         }
+        if (
+          !(
+            prevElement.version < nextElement.version || // element was updated
+            (options.detectSameVersionChanges &&
+              prevElement.version === nextElement.version &&
+              hasSameVersionElementChange(prevElement, nextElement))
+          )
+        ) {
+          continue;
+        }
+      }
 
-        changedElements.set(nextElement.id, nextElement);
+      if (nextElement.type === "image" && !nextElement.fileId) {
+        // ignore any updates on uninitialized image elements
+        continue;
+      }
+
+      changedElements.set(id, nextElement);
+    }
+
+    if (matchedPrevCount < prevElements.size) {
+      if (changedElements.size === 0) {
+        for (const prevElement of prevElements.values()) {
+          const id = prevElement.id;
+          if (!nextElements.has(id)) {
+            // element was deleted
+            changedElements.set(
+              id,
+              newElementWith(prevElement, { isDeleted: true }),
+            );
+          }
+        }
+      } else {
+        // Preserve exact hard-deleted-first Map insertion order for
+        // `hashElementsVersion` and snapshot parity.
+        const orderedChanged = new Map() as SceneElementsMap;
+        for (const prevElement of prevElements.values()) {
+          const id = prevElement.id;
+          if (!nextElements.has(id)) {
+            orderedChanged.set(
+              id,
+              newElementWith(prevElement, { isDeleted: true }),
+            );
+          }
+        }
+        for (const changedElement of changedElements.values()) {
+          orderedChanged.set(changedElement.id, changedElement);
+        }
+        changedElements = orderedChanged;
       }
     }
 
@@ -1085,22 +1226,24 @@ export class StoreSnapshot {
   /**
    * Perform structural clone, deep cloning only elements that changed.
    */
-  private createElementsSnapshot(changedElements: SceneElementsMap) {
-    const clonedElements = new Map() as SceneElementsMap;
+  private createElementsSnapshot(changedElements: SceneElementsMap): {
+    elements: SceneElementsMap;
+    changedIds: readonly string[];
+  } {
+    // Clone previous elements, never delete, in case nextElements would be just a subset of previous elements
+    // i.e. during collab, persist or whenever isDeleted elements get cleared
+    const clonedElements = new Map(this.elements) as SceneElementsMap;
+    const changedIds: string[] = [];
 
-    for (const prevElement of toIterable(this.elements)) {
-      // Clone previous elements, never delete, in case nextElements would be just a subset of previous elements
-      // i.e. during collab, persist or whenenever isDeleted elements get cleared
-      clonedElements.set(prevElement.id, prevElement);
-    }
-
-    for (const changedElement of toIterable(changedElements)) {
+    for (const changedElement of changedElements.values()) {
+      const id = changedElement.id;
       // TODO: consider just creating new instance, once we can ensure that all reference properties on every element are immutable
       // TODO: consider creating a lazy deep clone, having a one-time-usage proxy over the snapshotted element and deep cloning only if it gets mutated
-      clonedElements.set(changedElement.id, deepCopyElement(changedElement));
+      clonedElements.set(id, deepCopyElement(changedElement));
+      changedIds.push(id);
     }
 
-    return clonedElements;
+    return { elements: clonedElements, changedIds };
   }
 }
 

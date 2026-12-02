@@ -10,10 +10,13 @@ import {
   toBrandedType,
 } from "@excalidraw/common";
 import {
+  CaptureUpdateAction,
   ElementsDelta,
   LinearElementEditor,
   Scene,
   ShapeCache,
+  StoreChange,
+  StoreSnapshot,
   bindBindingElement,
   boundsContainBounds,
   clearElementCanvasCache,
@@ -54,6 +57,7 @@ import {
   moveOneRight,
   newArrowElement,
   newElement,
+  newElementWith,
   newEmbeddableElement,
   newFrameElement,
   newFreeDrawElement,
@@ -63,9 +67,13 @@ import {
   newStickyNoteElement,
   newTextElement,
   omitGroupsContainingFrameLikes,
+  redrawTextBoundingBox,
   renderElement,
   selectGroupsFromGivenElements,
   syncInvalidIndices,
+  syncInvalidIndicesDeterministic,
+  syncMovedIndices,
+  validateFractionalIndices,
 } from "@excalidraw/element";
 import {
   PRECISION,
@@ -9985,6 +9993,686 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] Perf Shot #8 Baseline: 16a(hoverHits=${hoverHits16a}, bindingHits=${bindingHits16a}, hitHash=${hitHash16a}), 16b(matches=${marqueeMatches16b}, marqueeHash=${marqueeHash16b}), 16c(triggerUpdates=${dragTriggerUpdates16c}, coordChecksum=${dragCoordChecksum16c.toFixed(
         2,
       )})`,
+    );
+  }, 30_000);
+
+  it("Bench #17: Undo/Redo ElementsDelta, Scene/StoreSnapshot 10k Commits & FractionalIndex Fast Paths (10,000 els)", () => {
+    const N_ELEMENTS = 10_000;
+    const rand17 = createMulberry32(90_901);
+    const hashStrStep = (h: number, s: string): number => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = (Math.imul(acc, 31) + s.charCodeAt(i)) >>> 0;
+      }
+      return acc;
+    };
+
+    const rawElements17: ExcalidrawElement[] = [];
+    let nonce17 = 900_000;
+
+    // 40 Frames (4 deleted tombstones)
+    for (let i = 0; i < 40; i++) {
+      const frame = newFrameElement({
+        x: (i % 8) * 900,
+        y: Math.floor(i / 8) * 700,
+        width: 800,
+        height: 600,
+        name: `Frame-${i}`,
+        seed: 901_000 + i,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frame.id = `b17-frame-${i}`;
+      if (i >= 36) {
+        frame.isDeleted = true;
+      }
+      rawElements17.push(frame);
+    }
+
+    // 10 Iframes (2 deleted tombstones)
+    for (let i = 0; i < 10; i++) {
+      const iframe = newIframeElement({
+        type: "iframe",
+        x: 50 + i * 320,
+        y: 3_800,
+        width: 280,
+        height: 180,
+        seed: 901_200 + i,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      iframe.id = `b17-iframe-${i}`;
+      if (i >= 8) {
+        iframe.isDeleted = true;
+      }
+      rawElements17.push(iframe);
+    }
+
+    // 10 Container + BoundText + BoundArrow triplets (30 elements) for realistic Undo/Redo & #93
+    const cboxes17: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] = [];
+    const ctexts17: Mutable<NonDeleted<ExcalidrawTextElement>>[] = [];
+    const carrows17: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+    for (let k = 0; k < 10; k++) {
+      const bx = 200 + k * 340;
+      const by = 200;
+      const box = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 120,
+        height: 60,
+        seed: 902_000 + k,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = `b17-cbox-${k}`;
+
+      const txt = newTextElement({
+        x: bx + 10,
+        y: by + 16,
+        text: `Node ${k}`,
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        containerId: box.id,
+        seed: 902_100 + k,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `b17-ctext-${k}`;
+
+      const arr = newArrowElement({
+        type: "arrow",
+        x: bx + 60,
+        y: by + 60,
+        width: 0,
+        height: 160,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 160)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 902_200 + k,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `b17-carr-${k}`;
+
+      box.boundElements = [{ id: txt.id, type: "text" }];
+
+      cboxes17.push(box);
+      ctexts17.push(txt);
+      carrows17.push(arr);
+      rawElements17.push(box, txt, arr);
+    }
+
+    // Fill remaining elements to exact 10,000 (with ~5% deleted tombstones)
+    const remaining17 = N_ELEMENTS - rawElements17.length;
+    for (let i = 0; i < remaining17; i++) {
+      const col = i % 100;
+      const row = Math.floor(i / 100);
+      const rect = newElement({
+        type: "rectangle",
+        x: col * 130 + Math.floor(rand17() * 20),
+        y: 600 + row * 95 + Math.floor(rand17() * 15),
+        width: 90,
+        height: 55,
+        strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+        backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+        seed: 910_000 + i,
+        version: 1,
+        versionNonce: ++nonce17,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      rect.id = `b17-rect-${i}`;
+      if (i % 20 === 19) {
+        rect.isDeleted = true;
+      }
+      rawElements17.push(rect);
+    }
+
+    expect(rawElements17.length).toBe(N_ELEMENTS);
+
+    // Wire bindings & bound-text layout on a setup scene before freezing base snapshot
+    const setupOrdered17 = syncInvalidIndices(rawElements17);
+    const setupScene17 = new Scene(setupOrdered17, { skipValidation: true });
+    const zoom17 = { value: 1 as NormalizedZoomValue };
+    for (let k = 0; k < 10; k++) {
+      redrawTextBoundingBox(
+        ctexts17[k] as ExcalidrawTextElementWithContainer,
+        cboxes17[k],
+        setupScene17,
+      );
+      bindBindingElement(
+        carrows17[k],
+        cboxes17[k],
+        "orbit",
+        "start",
+        setupScene17,
+        zoom17,
+      );
+    }
+
+    const baseElements17 = setupScene17.getElementsIncludingDeleted();
+    expect(() =>
+      validateFractionalIndices(baseElements17, {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+        ignoreLogs: true,
+      }),
+    ).not.toThrow();
+    const baseMap17 = arrayToMap(baseElements17) as SceneElementsMap;
+
+    // -------------------------------------------------------------------------
+    // 17a. delta.ts — 10k-el 1-el Undo/Redo applyTo (plain move, #93 bound-text/arrow, conflict delete/restore)
+    // -------------------------------------------------------------------------
+    const plainTargetId17 = "b17-rect-500";
+    const plainTargetBase17 = baseMap17.get(plainTargetId17)!;
+    const mapAfterPlainMove17 = new Map(baseMap17) as SceneElementsMap;
+    mapAfterPlainMove17.set(
+      plainTargetId17,
+      newElementWith(plainTargetBase17, {
+        x: plainTargetBase17.x + 45,
+        y: plainTargetBase17.y - 30,
+      }),
+    );
+    const fwdPlainDelta17 = ElementsDelta.calculate(
+      baseMap17,
+      mapAfterPlainMove17,
+    );
+    const invPlainDelta17 = fwdPlainDelta17.inverse();
+
+    const textTargetId17 = "b17-ctext-0";
+    const boxTargetId17 = "b17-cbox-0";
+    const arrTargetId17 = "b17-carr-0";
+    const textTargetBase17 = baseMap17.get(
+      textTargetId17,
+    )! as OrderedExcalidrawElement & ExcalidrawTextElement;
+    const expandedLabel17 =
+      "Node 0 expanded\nSecond line of label\nThird line of label\nFourth line of label\nFifth line of label";
+    const mapAfterTextEdit17 = new Map(baseMap17) as SceneElementsMap;
+    mapAfterTextEdit17.set(
+      textTargetId17,
+      newElementWith(textTargetBase17, {
+        text: expandedLabel17,
+        originalText: expandedLabel17,
+      }),
+    );
+    const fwdTextDelta17 = ElementsDelta.calculate(
+      baseMap17,
+      mapAfterTextEdit17,
+    );
+    const [afterTextApplyRef17] = fwdTextDelta17.applyTo(baseMap17);
+    const invTextDelta17 = ElementsDelta.calculate(
+      afterTextApplyRef17,
+      baseMap17,
+    );
+
+    const delBoxId17 = "b17-cbox-1";
+    const delArrId17 = "b17-carr-1";
+    const delBoxBase17 = baseMap17.get(delBoxId17)!;
+    const mapAfterDeleteBox17 = new Map(baseMap17) as SceneElementsMap;
+    mapAfterDeleteBox17.set(
+      delBoxId17,
+      newElementWith(delBoxBase17, { isDeleted: true }),
+    );
+    // Keep an immutable inverse template so each cycle clones a fresh un-squashed forward delta
+    // (resolveConflicts squashes affected unbindings into `this` on applyTo, just like History).
+    const deleteInvTemplate17 = ElementsDelta.calculate(
+      baseMap17,
+      mapAfterDeleteBox17,
+    ).inverse();
+
+    let visibleCount17a = 0;
+    let deltaChecksum17a = 0;
+    let textResizedHeight17a = 0;
+    let arrowShifted17a = false;
+    let unboundOnDelete17a = false;
+    let reboundOnRestore17a = false;
+
+    const trackedIds17a = [
+      plainTargetId17,
+      textTargetId17,
+      boxTargetId17,
+      arrTargetId17,
+      delBoxId17,
+      delArrId17,
+    ] as const;
+
+    const bench17a = measureBenchmark(
+      "17a. delta.ts ElementsDelta.applyTo 10k-el 1-el Undo/Redo (plain + #93 text/arrow + conflict x 18)",
+      1,
+      3,
+      () => {
+        let visCount = 0;
+        let checksum = 2166136261;
+        let lastResizedHeight = 0;
+        let lastArrowShifted = false;
+        let lastUnbound = false;
+        let lastRebound = false;
+
+        const baseArr0 = baseMap17.get(
+          arrTargetId17,
+        )! as ExcalidrawArrowElement;
+
+        for (let cycle = 0; cycle < 3; cycle++) {
+          // Op 0: plain 1-el move forward + undo
+          const [m1, v1] = fwdPlainDelta17.applyTo(baseMap17);
+          const [m2, v2] = invPlainDelta17.applyTo(m1);
+          if (v1) {
+            visCount++;
+          }
+          if (v2) {
+            visCount++;
+          }
+
+          // Op 1: #93 bound-text edit resizing container & redrawing bound arrow + undo
+          const [t1, v3] = fwdTextDelta17.applyTo(m2);
+          const resizedBox = t1.get(boxTargetId17)!;
+          const redrawnArr = t1.get(arrTargetId17)! as ExcalidrawArrowElement;
+          lastResizedHeight = resizedBox.height;
+          lastArrowShifted =
+            Math.abs(redrawnArr.y - baseArr0.y) > 1 ||
+            Math.abs(redrawnArr.points[0][1] - baseArr0.points[0][1]) > 1 ||
+            Math.abs(redrawnArr.points[1][1] - baseArr0.points[1][1]) > 1;
+          const [t2, v4] = invTextDelta17.applyTo(t1);
+          if (v3) {
+            visCount++;
+          }
+          if (v4) {
+            visCount++;
+          }
+
+          // Op 2: container delete + restore triggering fresh resolveConflicts unbind/rebind
+          const freshFwdDeleteDelta = deleteInvTemplate17.inverse();
+          const [d1, v5] = freshFwdDeleteDelta.applyTo(t2);
+          const delArrAfter = d1.get(delArrId17)! as ExcalidrawArrowElement;
+          lastUnbound = delArrAfter.startBinding === null;
+          const [d2, v6] = freshFwdDeleteDelta.inverse().applyTo(d1);
+          const restArrAfter = d2.get(delArrId17)! as ExcalidrawArrowElement;
+          lastRebound = restArrAfter.startBinding?.elementId === delBoxId17;
+          if (v5) {
+            visCount++;
+          }
+          if (v6) {
+            visCount++;
+          }
+
+          for (const stateMap of [m1, m2, t1, t2, d1, d2]) {
+            for (let j = 0; j < trackedIds17a.length; j++) {
+              const el = stateMap.get(trackedIds17a[j])!;
+              checksum = hashStrStep(checksum, el.id);
+              checksum =
+                (Math.imul(checksum, 31) +
+                  (el.isDeleted ? 1 : 0) +
+                  Math.round(el.x * 10) +
+                  Math.round(el.y * 10) +
+                  Math.round(el.width * 10) +
+                  Math.round(el.height * 10) +
+                  (el.boundElements?.length ?? 0)) >>>
+                0;
+              if (el.type === "arrow") {
+                const pEnd = el.points[el.points.length - 1];
+                checksum =
+                  (Math.imul(checksum, 31) +
+                    Math.round(pEnd[0] * 10) +
+                    Math.round(pEnd[1] * 10) +
+                    (el.startBinding ? 1 : 0)) >>>
+                  0;
+              }
+            }
+          }
+        }
+
+        visibleCount17a = visCount;
+        deltaChecksum17a = checksum;
+        textResizedHeight17a = lastResizedHeight;
+        arrowShifted17a = lastArrowShifted;
+        unboundOnDelete17a = lastUnbound;
+        reboundOnRestore17a = lastRebound;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 17b1. Scene.ts — 10k-el replaceAllElements x 20 ticks (valid indices, fresh nonDeletedElementsMap identity)
+    // -------------------------------------------------------------------------
+    const scene17b = new Scene();
+    let uniqueMapRefs17b1 = 0;
+    let sceneCountsHash17b1 = 0;
+
+    const bench17b1 = measureBenchmark(
+      "17b1. Scene.ts replaceAllElements (10,000 els valid indices x 20 ticks)",
+      1,
+      3,
+      () => {
+        let prevNonDeletedMap = scene17b.getNonDeletedElementsMap();
+        let freshCount = 0;
+        let h = 5381;
+        for (let tick = 0; tick < 20; tick++) {
+          scene17b.replaceAllElements(baseElements17, {
+            skipValidation: true,
+          });
+          const nextNonDeletedMap = scene17b.getNonDeletedElementsMap();
+          if (nextNonDeletedMap !== prevNonDeletedMap) {
+            freshCount++;
+          }
+          prevNonDeletedMap = nextNonDeletedMap;
+          h =
+            (Math.imul(h, 31) +
+              nextNonDeletedMap.size +
+              scene17b.getNonDeletedFramesLikes().length * 7 +
+              scene17b.getNonDeletedIframeLikes().length * 13) >>>
+            0;
+        }
+        uniqueMapRefs17b1 = freshCount;
+        sceneCountsHash17b1 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 17b2. store.ts — 10k-el StoreSnapshot.maybeClone + StoreChange.create x 20 commits
+    //       (14 no-deletion 1-el updates [IMMEDIATELY + NEVER same-version] + 6 hard-delete/reinsert commits)
+    // -------------------------------------------------------------------------
+    const appState17b2 = getDefaultAppState();
+    const storeTicks17b2: ReadonlyArray<{
+      action:
+        | typeof CaptureUpdateAction.IMMEDIATELY
+        | typeof CaptureUpdateAction.NEVER;
+      nextMap: SceneElementsMap;
+    }> = (() => {
+      const ticks: Array<{
+        action:
+          | typeof CaptureUpdateAction.IMMEDIATELY
+          | typeof CaptureUpdateAction.NEVER;
+        nextMap: SceneElementsMap;
+      }> = [];
+      let rollingMap = new Map(baseMap17) as SceneElementsMap;
+      const removedPool: OrderedExcalidrawElement[] = [];
+
+      for (let t = 0; t < 20; t++) {
+        const nextMap = new Map(rollingMap) as SceneElementsMap;
+        if (t < 7) {
+          // 7 no-deletion IMMEDIATELY 1-el version bumps
+          const targetId = `b17-rect-${100 + t}`;
+          const prev = nextMap.get(targetId)!;
+          nextMap.set(
+            targetId,
+            newElementWith(prev, {
+              x: prev.x + 12,
+              y: prev.y + 8,
+            }),
+          );
+          ticks.push({
+            action: CaptureUpdateAction.IMMEDIATELY,
+            nextMap,
+          });
+        } else if (t < 14) {
+          // 7 no-deletion NEVER same-version field changes (#54 hasSameVersionElementChange)
+          const targetId = `b17-rect-${200 + t}`;
+          const prev = nextMap.get(targetId)!;
+          nextMap.set(targetId, {
+            ...prev,
+            angle: (prev.angle + 0.15) as Radians,
+          });
+          ticks.push({
+            action: CaptureUpdateAction.NEVER,
+            nextMap,
+          });
+        } else if (t < 17) {
+          // 3 hard-deletion commits (key removed from nextElements -> tombstone in changedElements)
+          const targetId = `b17-rect-${300 + t}`;
+          const removed = nextMap.get(targetId)!;
+          removedPool.push(removed);
+          nextMap.delete(targetId);
+          ticks.push({
+            action: CaptureUpdateAction.IMMEDIATELY,
+            nextMap,
+          });
+        } else {
+          // 3 re-insertions back to 10k (version + 2 so it strictly exceeds the deletion tombstone's version + 1)
+          const restored = removedPool[t - 17];
+          nextMap.set(
+            restored.id,
+            newElementWith(
+              { ...restored, version: restored.version + 1 },
+              {
+                isDeleted: false,
+                x: restored.x + 5,
+              },
+            ),
+          );
+          ticks.push({
+            action: CaptureUpdateAction.IMMEDIATELY,
+            nextMap,
+          });
+        }
+        rollingMap = nextMap;
+      }
+      return ticks;
+    })();
+
+    let storeChangedTotal17b2 = 0;
+    let storeChecksum17b2 = 0;
+
+    const bench17b2 = measureBenchmark(
+      "17b2. store.ts StoreSnapshot.maybeClone + StoreChange.create (10,000 els: 14 no-del + 6 del/reinsert)",
+      1,
+      3,
+      () => {
+        let snap = StoreSnapshot.create(baseMap17, appState17b2);
+        let totalChanged = 0;
+        let checksum = 2166136261;
+
+        for (let t = 0; t < storeTicks17b2.length; t++) {
+          const tick = storeTicks17b2[t];
+          const nextSnap = snap.maybeClone(
+            tick.action,
+            tick.nextMap,
+            appState17b2,
+          );
+          const change = StoreChange.create(snap, nextSnap);
+          const changedIds = Object.keys(change.elements).sort();
+          totalChanged += changedIds.length;
+          for (let i = 0; i < changedIds.length; i++) {
+            const id = changedIds[i];
+            const el = change.elements[id];
+            checksum = hashStrStep(checksum, id);
+            checksum =
+              (Math.imul(checksum, 31) +
+                (el.isDeleted ? 1 : 0) +
+                Math.round(el.x * 10) +
+                Math.round(el.angle * 100)) >>>
+              0;
+          }
+          snap = nextSnap;
+        }
+
+        storeChangedTotal17b2 = totalChanged;
+        storeChecksum17b2 = checksum;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 17c1. fractionalIndex.ts — 10k-el valid-order fast path (syncInvalidIndices + Deterministic x 10 each)
+    // -------------------------------------------------------------------------
+    let validZeroBumps17c1 = true;
+    let validDeterministicRefs17c1 = true;
+    let validIndexHash17c1 = 0;
+
+    const bench17c1 = measureBenchmark(
+      "17c1. fractionalIndex.ts valid-order fast path (10,000 els: syncInvalidIndices x10 + Deterministic x10)",
+      1,
+      3,
+      () => {
+        let zeroBumps = true;
+        let sameRefs = true;
+        let h = 5381;
+
+        for (let i = 0; i < 10; i++) {
+          const synced = syncInvalidIndices(baseElements17);
+          if (
+            synced[0].version !== baseElements17[0].version ||
+            synced[N_ELEMENTS - 1].version !==
+              baseElements17[N_ELEMENTS - 1].version
+          ) {
+            zeroBumps = false;
+          }
+          h = hashStrStep(h, synced[i * 997].index);
+        }
+
+        for (let i = 0; i < 10; i++) {
+          const det = syncInvalidIndicesDeterministic(baseElements17);
+          if (
+            det[0] !== baseElements17[0] ||
+            det[N_ELEMENTS - 1] !== baseElements17[N_ELEMENTS - 1]
+          ) {
+            sameRefs = false;
+          }
+          h = hashStrStep(h, det[i * 991].index);
+        }
+
+        validZeroBumps17c1 = zeroBumps;
+        validDeterministicRefs17c1 = sameRefs;
+        validIndexHash17c1 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 17c2. fractionalIndex.ts — 10k-el syncMovedIndices batch move (25 moved els x 15 calls)
+    // -------------------------------------------------------------------------
+    // Build a deterministic reordered 10,000-el template where 25 elements (5 contiguous + 20 scattered)
+    // moved to new positions, while the remaining 9,975 stay strictly ascending.
+    const movedSourceIndices17c2 = new Set<number>([
+      4000, 4001, 4002, 4003, 4004,
+    ]);
+    for (let k = 0; k < 20; k++) {
+      movedSourceIndices17c2.add(250 + k * 420);
+    }
+    const stationary17c2: OrderedExcalidrawElement[] = [];
+    const movedOrig17c2: OrderedExcalidrawElement[] = [];
+    for (let i = 0; i < baseElements17.length; i++) {
+      if (movedSourceIndices17c2.has(i)) {
+        movedOrig17c2.push(baseElements17[i]);
+      } else {
+        stationary17c2.push(baseElements17[i]);
+      }
+    }
+    const movedTemplate17c2: OrderedExcalidrawElement[] = [];
+    const movedTargetSlots17c2: Array<{
+      slotIndex: number;
+      templateEl: OrderedExcalidrawElement;
+    }> = [];
+    let movedCursor17c2 = 0;
+    for (let i = 0; i < stationary17c2.length; i++) {
+      movedTemplate17c2.push(stationary17c2[i]);
+      if (i === 5200) {
+        // Insert 5 contiguous moved elements
+        for (let c = 0; c < 5; c++) {
+          const el = movedOrig17c2[movedCursor17c2++];
+          movedTargetSlots17c2.push({
+            slotIndex: movedTemplate17c2.length,
+            templateEl: el,
+          });
+          movedTemplate17c2.push(el);
+        }
+      } else if (
+        movedCursor17c2 < movedOrig17c2.length &&
+        i > 600 &&
+        i % 410 === 0
+      ) {
+        const el = movedOrig17c2[movedCursor17c2++];
+        movedTargetSlots17c2.push({
+          slotIndex: movedTemplate17c2.length,
+          templateEl: el,
+        });
+        movedTemplate17c2.push(el);
+      }
+    }
+    while (movedCursor17c2 < movedOrig17c2.length) {
+      const el = movedOrig17c2[movedCursor17c2++];
+      movedTargetSlots17c2.push({
+        slotIndex: movedTemplate17c2.length,
+        templateEl: el,
+      });
+      movedTemplate17c2.push(el);
+    }
+    expect(movedTemplate17c2.length).toBe(N_ELEMENTS);
+    expect(movedTargetSlots17c2.length).toBe(25);
+
+    let movedIndexHash17c2 = 0;
+    let movedValidAll17c2 = true;
+
+    const bench17c2 = measureBenchmark(
+      "17c2. fractionalIndex.ts syncMovedIndices (10,000 els, 25 moved els x 15 calls)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        let allValid = true;
+        for (let iter = 0; iter < 15; iter++) {
+          const workArr = movedTemplate17c2.slice();
+          const movedMap = new Map<string, OrderedExcalidrawElement>();
+          for (let j = 0; j < movedTargetSlots17c2.length; j++) {
+            const { slotIndex, templateEl } = movedTargetSlots17c2[j];
+            const freshClone: OrderedExcalidrawElement = { ...templateEl };
+            workArr[slotIndex] = freshClone;
+            movedMap.set(freshClone.id, freshClone);
+          }
+
+          const synced = syncMovedIndices(workArr, movedMap);
+          for (let j = 0; j < movedTargetSlots17c2.length; j++) {
+            const { slotIndex } = movedTargetSlots17c2[j];
+            const el = synced[slotIndex];
+            h = hashStrStep(h, el.index);
+            if (slotIndex > 0 && !(synced[slotIndex - 1].index < el.index)) {
+              allValid = false;
+            }
+            if (
+              slotIndex + 1 < synced.length &&
+              !(el.index < synced[slotIndex + 1].index)
+            ) {
+              allValid = false;
+            }
+          }
+        }
+        movedIndexHash17c2 = h;
+        movedValidAll17c2 = allValid;
+      },
+    );
+
+    expect(bench17a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench17b1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench17b2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench17c1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench17c2.medianMs).toBeGreaterThanOrEqual(0);
+
+    expect(visibleCount17a).toBe(18);
+    expect(textResizedHeight17a).toBeGreaterThan(60);
+    expect(arrowShifted17a).toBe(true);
+    expect(unboundOnDelete17a).toBe(true);
+    expect(reboundOnRestore17a).toBe(true);
+    expect(deltaChecksum17a).not.toBe(0);
+
+    expect(uniqueMapRefs17b1).toBe(20);
+    expect(sceneCountsHash17b1).not.toBe(0);
+
+    // 7 IMMEDIATELY + 7 NEVER + (1+2+3) hard-deletes + (3+2+1) re-insertions while remaining deleted keys stay absent = 26
+    expect(storeChangedTotal17b2).toBe(26);
+    expect(storeChecksum17b2).not.toBe(0);
+
+    expect(validZeroBumps17c1).toBe(true);
+    expect(validDeterministicRefs17c1).toBe(true);
+    expect(validIndexHash17c1).not.toBe(0);
+
+    expect(movedValidAll17c2).toBe(true);
+    expect(movedIndexHash17c2).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #9 Baseline: 17a(vis=${visibleCount17a}, h=${textResizedHeight17a.toFixed(
+        1,
+      )}, checksum=${deltaChecksum17a}), 17b1(freshMaps=${uniqueMapRefs17b1}, hash=${sceneCountsHash17b1}), 17b2(changed=${storeChangedTotal17b2}, checksum=${storeChecksum17b2}), 17c1(hash=${validIndexHash17c1}), 17c2(movedHash=${movedIndexHash17c2})`,
     );
   }, 30_000);
 });

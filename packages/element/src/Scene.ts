@@ -8,12 +8,7 @@ import {
   isTestEnv,
   toArray,
 } from "@excalidraw/common";
-import {
-  isNonDeletedElement,
-  isFrameLikeElement,
-  isIframeLikeElement,
-  getElementsInGroup,
-} from "@excalidraw/element";
+import { isNonDeletedElement, getElementsInGroup } from "@excalidraw/element";
 
 import {
   syncInvalidIndices,
@@ -51,23 +46,6 @@ type SceneStateCallback = () => void;
 type SceneStateCallbackRemover = () => void;
 
 type SelectionCacheIndex = 0 | 1 | 2 | 3;
-
-const getNonDeletedElements = <T extends ExcalidrawElement>(
-  allElements: readonly T[],
-) => {
-  const elementsMap = new Map() as NonDeletedSceneElementsMap;
-  const elements: NonDeleted<T>[] = [];
-  for (const element of allElements) {
-    if (!element.isDeleted) {
-      elements.push(element as NonDeleted<T>);
-      elementsMap.set(
-        element.id,
-        element as Ordered<NonDeletedExcalidrawElement>,
-      );
-    }
-  }
-  return { elementsMap, elements };
-};
 
 const validateIndicesThrottled = throttle(
   (elements: readonly ExcalidrawElement[]) => {
@@ -172,6 +150,34 @@ export class Scene {
 
   getFramesIncludingDeleted() {
     return this.frames;
+  }
+
+  /**
+   * Lightweight Scene factory for internal delta redraws over a small closure
+   * of elements: skips fractional-index validation/sync and update callbacks
+   * while preserving live object references so mutations reflect directly.
+   */
+  public static createForRedraw(
+    elements: readonly OrderedExcalidrawElement[],
+  ): Scene {
+    const scene = new Scene();
+    const nextNonDeletedElements: Ordered<NonDeletedExcalidrawElement>[] = [];
+    const nextNonDeletedElementsMap = new Map() as NonDeletedSceneElementsMap;
+
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      scene.elementsMap.set(element.id, element);
+      if (!element.isDeleted) {
+        const nonDeleted = element as Ordered<NonDeletedExcalidrawElement>;
+        nextNonDeletedElements.push(nonDeleted);
+        nextNonDeletedElementsMap.set(nonDeleted.id, nonDeleted);
+      }
+    }
+
+    scene.elements = elements;
+    scene.nonDeletedElements = nextNonDeletedElements;
+    scene.nonDeletedElementsMap = nextNonDeletedElementsMap;
+    return scene;
   }
 
   constructor(
@@ -295,35 +301,66 @@ export class Scene {
     },
   ) {
     // we do trust the insertion order on the map, though maybe we shouldn't and should prefer order defined by fractional indices
-    const _nextElements = toArray(nextElements);
-    const nextFrameLikes: ExcalidrawFrameLikeElement[] = [];
-    const nextNonDeletedIframeLikes: Ordered<
-      NonDeleted<ExcalidrawIframeLikeElement>
-    >[] = [];
+    const _nextElements = Array.isArray(nextElements)
+      ? nextElements
+      : toArray(nextElements);
 
     if (!options?.skipValidation) {
       validateIndicesThrottled(_nextElements);
     }
 
-    this.elements = syncInvalidIndices(_nextElements);
+    const syncedElements = syncInvalidIndices(_nextElements);
+    this.elements = syncedElements;
     this.elementsMap.clear();
-    this.elements.forEach((element) => {
-      if (isFrameLikeElement(element)) {
-        nextFrameLikes.push(element);
-      } else if (!element.isDeleted && isIframeLikeElement(element)) {
-        nextNonDeletedIframeLikes.push(
-          element as Ordered<NonDeleted<ExcalidrawIframeLikeElement>>,
-        );
-      }
-      this.elementsMap.set(element.id, element);
-    });
-    const nonDeletedElements = getNonDeletedElements(this.elements);
-    this.nonDeletedElements = nonDeletedElements.elements;
-    this.nonDeletedElementsMap = nonDeletedElements.elementsMap;
 
+    const nextNonDeletedElements: Ordered<NonDeletedExcalidrawElement>[] = [];
+    // MUST allocate a brand-new Map instance on EVERY replaceAllElements()
+    // because downstream WeakMap caches (scrollbars.ts, Renderer.ts) key on
+    // `scene.getNonDeletedElementsMap()` object identity.
+    const nextNonDeletedElementsMap = new Map() as NonDeletedSceneElementsMap;
+    const nextFrameLikes: ExcalidrawFrameLikeElement[] = [];
+    const nextNonDeletedFrameLikes: NonDeleted<ExcalidrawFrameLikeElement>[] =
+      [];
+    const nextNonDeletedIframeLikes: Ordered<
+      NonDeleted<ExcalidrawIframeLikeElement>
+    >[] = [];
+
+    for (let i = 0, len = syncedElements.length; i < len; i++) {
+      const element = syncedElements[i];
+      this.elementsMap.set(element.id, element);
+
+      const type = element.type;
+      if (!element.isDeleted) {
+        const nonDeleted = element as Ordered<NonDeletedExcalidrawElement>;
+        nextNonDeletedElements.push(nonDeleted);
+        nextNonDeletedElementsMap.set(nonDeleted.id, nonDeleted);
+
+        if (type === "frame" || type === "magicframe") {
+          const frame = nonDeleted as NonDeleted<ExcalidrawFrameLikeElement>;
+          nextFrameLikes.push(frame);
+          nextNonDeletedFrameLikes.push(frame);
+        } else if (type === "iframe" || type === "embeddable") {
+          nextNonDeletedIframeLikes.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawIframeLikeElement>>,
+          );
+        }
+      } else if (type === "frame" || type === "magicframe") {
+        nextFrameLikes.push(element as ExcalidrawFrameLikeElement);
+      }
+    }
+
+    this.nonDeletedElements = nextNonDeletedElements;
+    this.nonDeletedElementsMap = nextNonDeletedElementsMap;
     this.frames = nextFrameLikes;
-    this.nonDeletedFramesLikes = getNonDeletedElements(this.frames).elements;
+    this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
+
+    this.selectedElementsCache.selectedElementIds = null;
+    this.selectedElementsCache.elements = null;
+    this.selectedElementsCache.cache[0] = null;
+    this.selectedElementsCache.cache[1] = null;
+    this.selectedElementsCache.cache[2] = null;
+    this.selectedElementsCache.cache[3] = null;
 
     this.triggerUpdate();
   }
@@ -331,8 +368,10 @@ export class Scene {
   triggerUpdate() {
     this.sceneNonce = randomInteger();
 
-    for (const callback of Array.from(this.callbacks)) {
-      callback();
+    if (this.callbacks.size > 0) {
+      for (const callback of Array.from(this.callbacks)) {
+        callback();
+      }
     }
   }
 
@@ -467,11 +506,11 @@ export class Scene {
     );
 
     if (
-      // skip if the element is not in the scene (i.e. selection)
-      this.elementsMap.has(element.id) &&
+      options.informMutation &&
       // skip if the element's version hasn't changed, as mutateElement returned the same element
       prevVersion !== nextVersion &&
-      options.informMutation
+      // skip if the element is not in the scene (i.e. selection)
+      this.elementsMap.has(element.id)
     ) {
       this.triggerUpdate();
     }
