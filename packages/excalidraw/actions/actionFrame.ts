@@ -15,7 +15,6 @@ import {
   getElementsInNewFrame,
   removeAllElementsFromFrame,
 } from "@excalidraw/element";
-import { getFrameChildren } from "@excalidraw/element";
 import { fixBindingsAfterDeletion } from "@excalidraw/element";
 
 import { getElementsInGroup } from "@excalidraw/element";
@@ -61,11 +60,18 @@ const isSingleFrameSelected = (
 const hasLockedFrameChild = (
   frameId: ExcalidrawFrameLikeElement["id"],
   elementsMap: ElementsMap,
-): boolean =>
-  getFrameChildren(elementsMap, frameId).some(
-    (child) =>
-      !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
-  );
+): boolean => {
+  for (const child of elementsMap.values()) {
+    if (
+      child.frameId === frameId &&
+      !child.isDeleted &&
+      isElementOrBoundTextLocked(child, elementsMap)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 
 export const actionSelectAllElementsInFrame = register({
   name: "selectAllElementsInFrame",
@@ -83,10 +89,21 @@ export const actionSelectAllElementsInFrame = register({
       return false;
     }
 
-    const nonDeletedElements = getNonDeletedElements(elements);
-    const elementsInFrame = getNonDeletedElements(
-      getFrameChildren(nonDeletedElements, selectedElement.id),
-    ).filter((element) => !isBoundToContainer(element) && !element.locked);
+    const nonDeletedElements =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getNonDeletedElements()
+        : getNonDeletedElements(elements);
+    const elementsInFrame: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0; i < nonDeletedElements.length; i++) {
+      const element = nonDeletedElements[i];
+      if (
+        element.frameId === selectedElement.id &&
+        !isBoundToContainer(element) &&
+        !element.locked
+      ) {
+        elementsInFrame.push(element);
+      }
+    }
 
     return {
       elements,
@@ -188,41 +205,75 @@ export const getFrameToUnwrap = (
   selectedElements: readonly ExcalidrawElement[],
   elementsMap: ElementsMap,
 ): ExcalidrawFrameLikeElement | null => {
-  const elements = selectedElements.filter(
-    (element) => !isBoundToContainer(element),
-  );
-  const frames = elements.filter((element) => isFrameLikeElement(element));
-  if (frames.length > 1) {
+  let selectedFrame: ExcalidrawFrameLikeElement | null = null;
+  let firstNonBoundFrameId: ExcalidrawElement["frameId"] = null;
+  let hasNonBound = false;
+
+  for (let i = 0; i < selectedElements.length; i++) {
+    const element = selectedElements[i];
+    if (isBoundToContainer(element)) {
+      continue;
+    }
+    if (!hasNonBound) {
+      hasNonBound = true;
+      firstNonBoundFrameId = element.frameId;
+    }
+    if (isFrameLikeElement(element)) {
+      if (selectedFrame !== null) {
+        return null;
+      }
+      selectedFrame = element;
+    }
+  }
+
+  if (!hasNonBound) {
     return null;
   }
 
-  const frameId = frames[0]?.id ?? elements[0]?.frameId;
+  const frameId = selectedFrame ? selectedFrame.id : firstNonBoundFrameId;
   const frame = frameId ? elementsMap.get(frameId) : null;
-  if (
-    !frame ||
-    frame.isDeleted ||
-    frame.locked ||
-    !isFrameLikeElement(frame) ||
-    hasLockedFrameChild(frame.id, elementsMap)
-  ) {
+  if (!frame || frame.isDeleted || frame.locked || !isFrameLikeElement(frame)) {
     return null;
   }
 
-  const selectedChildren = elements.filter(
-    (element) => element.frameId === frame.id,
-  );
-  if (selectedChildren.length + frames.length !== elements.length) {
-    return null;
+  // Validate selection shape before touching the full scene map.
+  let selectedChildrenCount = 0;
+  for (let i = 0; i < selectedElements.length; i++) {
+    const element = selectedElements[i];
+    if (isBoundToContainer(element)) {
+      continue;
+    }
+    if (element.frameId === frame.id) {
+      selectedChildrenCount++;
+    } else if (!selectedFrame || element !== selectedFrame) {
+      return null;
+    }
   }
-  if (frames.length) {
+
+  // Single zero-allocation pass over elementsMap checking both locked children
+  // and (when no frame itself is selected) whether all non-bound children are
+  // selected, exiting early as soon as either invariant fails.
+  let liveNonBoundChildCount = 0;
+  for (const child of elementsMap.values()) {
+    if (child.frameId !== frame.id || child.isDeleted) {
+      continue;
+    }
+    if (isElementOrBoundTextLocked(child, elementsMap)) {
+      return null;
+    }
+    if (!selectedFrame && !isBoundToContainer(child)) {
+      liveNonBoundChildCount++;
+      if (liveNonBoundChildCount > selectedChildrenCount) {
+        return null;
+      }
+    }
+  }
+
+  if (selectedFrame) {
     return frame;
   }
 
-  // with no frame selected, all of its children have to be
-  const children = getFrameChildren(elementsMap, frame.id).filter(
-    (element) => !element.isDeleted && !isBoundToContainer(element),
-  );
-  return children.length === selectedChildren.length ? frame : null;
+  return liveNonBoundChildCount === selectedChildrenCount ? frame : null;
 };
 
 /** removes the frame, keeping its children selected in its place */
@@ -242,7 +293,17 @@ export const unwrapFrame = (
     return false;
   }
 
-  const children = getNonDeletedElements(getFrameChildren(elements, frame.id));
+  const preNonDeletedElements =
+    elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements);
+  const children: NonDeletedExcalidrawElement[] = [];
+  for (let i = 0; i < preNonDeletedElements.length; i++) {
+    const el = preNonDeletedElements[i];
+    if (el.frameId === frame.id) {
+      children.push(el);
+    }
+  }
 
   removeAllElementsFromFrame(elements, frame);
   app.scene.mutateElement(frame, { isDeleted: true });
@@ -284,25 +345,80 @@ const getElementsFramedWithSelection = (
     doBoundsIntersect(getElementBounds(element, elementsMap), selectionBounds);
 
   // what drawing a frame around the padded selection would take in
-  return getElementsInNewFrame(
+  const candidates = getElementsInNewFrame(
     app.scene.getNonDeletedElements(),
     newFrameElement(padBounds(selectionBounds, FRAME_PADDING)),
     elementsMap,
-  ).flatMap((element) => {
+  );
+
+  let candidateGroupIds: Set<string> | null = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const element = candidates[i];
+    if (!selected.has(element) && element.groupIds.length > 0) {
+      if (candidateGroupIds === null) {
+        candidateGroupIds = new Set();
+      }
+      candidateGroupIds.add(element.groupIds[element.groupIds.length - 1]);
+    }
+  }
+
+  // Index only candidate outermost groups in one O(N) pass instead of scanning
+  // the entire scene via `getElementsInGroup` per candidate (`O(G * N)`).
+  let groupMembersById: Map<string, NonDeletedExcalidrawElement[]> | null =
+    null;
+  if (candidateGroupIds !== null) {
+    groupMembersById = new Map();
+    for (const el of elementsMap.values()) {
+      const groupIds = el.groupIds;
+      for (let g = 0; g < groupIds.length; g++) {
+        const gid = groupIds[g];
+        if (candidateGroupIds.has(gid)) {
+          let members = groupMembersById.get(gid);
+          if (!members) {
+            members = [];
+            groupMembersById.set(gid, members);
+          }
+          members.push(el);
+        }
+      }
+    }
+  }
+
+  const result: ExcalidrawElement[] = [];
+  let processedGroupIds: Set<string> | null = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const element = candidates[i];
     if (selected.has(element)) {
-      return [];
+      continue;
     }
-    if (!element.groupIds.length) {
-      return !isElementOrBoundTextLocked(element, elementsMap) &&
+    if (element.groupIds.length === 0) {
+      if (
+        !isElementOrBoundTextLocked(element, elementsMap) &&
         overlapsSelection(element)
-        ? [element]
-        : [];
+      ) {
+        result.push(element);
+      }
+      continue;
     }
+    const outermostGroupId = element.groupIds[element.groupIds.length - 1];
+    if (processedGroupIds !== null && processedGroupIds.has(outermostGroupId)) {
+      continue;
+    }
+    if (processedGroupIds === null) {
+      processedGroupIds = new Set();
+    }
+    processedGroupIds.add(outermostGroupId);
+
     // groups go in whole, along with their locked elements (as when dragged
     // into a frame)
-    const group = getElementsInGroup(elementsMap, element.groupIds.at(-1)!);
-    return group.some(overlapsSelection) ? group : [];
-  });
+    const group = groupMembersById?.get(outermostGroupId);
+    if (group && group.some(overlapsSelection)) {
+      for (let j = 0; j < group.length; j++) {
+        result.push(group[j]);
+      }
+    }
+  }
+  return result;
 };
 
 /**
@@ -376,13 +492,6 @@ export const wrapInFrame = (
     }
   }
 
-  const liveFrameIds = new Set<ExcalidrawElement["id"]>();
-  for (const element of sceneElements) {
-    if (!element.isDeleted && isFrameLikeElement(element)) {
-      liveFrameIds.add(element.id);
-    }
-  }
-
   const frameRanges = new Map<
     ExcalidrawElement["id"],
     { start: number; end: number }
@@ -392,11 +501,15 @@ export const wrapInFrame = (
     if (element.isDeleted || movedChildIds.has(element.id)) {
       continue;
     }
-    const ownerFrameId = liveFrameIds.has(element.id)
-      ? element.id
-      : element.frameId && liveFrameIds.has(element.frameId)
-      ? element.frameId
-      : null;
+    let ownerFrameId: ExcalidrawElement["id"] | null = null;
+    if (isFrameLikeElement(element)) {
+      ownerFrameId = element.id;
+    } else if (element.frameId) {
+      const parentFrame = elementsMap.get(element.frameId);
+      if (parentFrame && isFrameLikeElement(parentFrame)) {
+        ownerFrameId = element.frameId;
+      }
+    }
     if (!ownerFrameId) {
       continue;
     }
@@ -448,16 +561,28 @@ export const wrapInFrame = (
     }
   }
 
+  const elementsWithFrame = new Array<ExcalidrawElement>(
+    sceneElements.length + 1,
+  );
+  for (let i = 0; i < frameIndex; i++) {
+    elementsWithFrame[i] = sceneElements[i];
+  }
+  elementsWithFrame[frameIndex] = frame;
+  for (let i = frameIndex; i < sceneElements.length; i++) {
+    elementsWithFrame[i + 1] = sceneElements[i];
+  }
+
+  const orderedChildren: ExcalidrawElement[] = [];
+  for (let i = 0; i < sceneElements.length; i++) {
+    const el = sceneElements[i];
+    if (children.has(el)) {
+      orderedChildren.push(el);
+    }
+  }
+
   const nextElements = addElementsToFrame(
-    syncMovedIndices(
-      [
-        ...sceneElements.slice(0, frameIndex),
-        frame,
-        ...sceneElements.slice(frameIndex),
-      ],
-      arrayToMap([frame]),
-    ),
-    sceneElements.filter((element) => children.has(element)),
+    syncMovedIndices(elementsWithFrame, arrayToMap([frame])),
+    orderedChildren,
     frame,
   );
 
@@ -501,7 +626,10 @@ export const actionWrapSelectionInFrame = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements = getSelectedElements(elements, appState);
+    const selectedElements =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elements, appState);
     return canWrapElementsInFrame(
       selectedElements,
       app.scene.getNonDeletedElementsMap(),
@@ -511,7 +639,10 @@ export const actionWrapSelectionInFrame = register({
     if (appState.viewModeEnabled) {
       return false;
     }
-    const selectedElements = getSelectedElements(elements, appState);
+    const selectedElements =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene.getSelectedElements(appState)
+        : getSelectedElements(elements, appState);
     const elementsMap = app.scene.getNonDeletedElementsMap();
     // selecting all of a frame's children unwraps them instead
     const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);

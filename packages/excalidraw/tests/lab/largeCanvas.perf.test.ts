@@ -12,13 +12,16 @@ import {
   toBrandedType,
 } from "@excalidraw/common";
 import {
+  AppStateDelta,
   CaptureUpdateAction,
   ElementsDelta,
   FlowChartNavigator,
   LinearElementEditor,
   Scene,
   ShapeCache,
+  Store,
   StoreChange,
+  StoreDelta,
   StoreSnapshot,
   addNewNodes,
   alignElements,
@@ -192,10 +195,24 @@ import {
   distributeVertically,
 } from "../../actions/actionDistribute";
 import {
+  actionToggleElementLock,
+  actionUnlockAllElements,
+} from "../../actions/actionElementLock";
+import {
+  actionRemoveAllElementsFromFrame,
+  actionWrapSelectionInFrame,
+  getFrameToUnwrap,
+  wrapInFrame,
+} from "../../actions/actionFrame";
+import {
   actionFlipHorizontal,
   actionFlipVertical,
 } from "../../actions/actionFlip";
 import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  createRedoAction,
+  createUndoAction,
+} from "../../actions/actionHistory";
 import {
   actionChangeFontSize,
   changeProperty,
@@ -209,11 +226,14 @@ import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
+import { executeSearch } from "../../components/SearchMenu";
 import { EraserTrail } from "../../eraser";
+import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
 import { exportScene } from "../../scene/export";
 
 import type App from "../../components/App";
+import type { SearchQuery } from "../../components/SearchMenu";
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
   InteractiveCanvasRenderConfig,
@@ -14337,6 +14357,503 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #16 Baseline: 24a(eraserHash=${eraserHash24a}), 24b(lassoHash=${lassoHash24b}), 24c(stylesHash=${stylesHash24c}), 24d(alignHash=${alignHash24d})`,
+    );
+  }, 60_000);
+
+  it("25. Phase-3 Shot #17 Baseline (actionFrame + actionElementLock + SearchMenu + actionHistory)", () => {
+    const hashStr25 = (h: number, s: string): number => {
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum25 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e4) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    const baseState25: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 25a. actionFrame.ts: 10k scene -> predicates + getFrameToUnwrap + wrapInFrame
+    //      with 80 deselected grouped elements inside selection bounds
+    // -------------------------------------------------------------------------
+    const frameEls25a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const mainFrame25a = newFrameElement({
+      x: 0,
+      y: 0,
+      width: 400,
+      height: 300,
+      name: "MainFrame",
+      seed: 510_000,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    mainFrame25a.id = "s17-f-main";
+    frameEls25a.push(mainFrame25a);
+
+    const frameChildA = newElement({
+      type: "rectangle",
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: mainFrame25a.id,
+      seed: 510_001,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    frameChildA.id = "s17-fc-a";
+    const frameChildB = newElement({
+      type: "rectangle",
+      x: 100,
+      y: 20,
+      width: 60,
+      height: 40,
+      frameId: mainFrame25a.id,
+      seed: 510_002,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    frameChildB.id = "s17-fc-b";
+    frameEls25a.push(frameChildA, frameChildB);
+
+    // 2 corner anchors for wrapInFrame enclosing 80 deselected grouped shapes (20 groups x 4)
+    const wrapAnchor1 = newElement({
+      type: "rectangle",
+      x: 500,
+      y: 0,
+      width: 40,
+      height: 40,
+      seed: 510_010,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    wrapAnchor1.id = "s17-wa-1";
+    const wrapAnchor2 = newElement({
+      type: "rectangle",
+      x: 1_260,
+      y: 560,
+      width: 40,
+      height: 40,
+      seed: 510_011,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    wrapAnchor2.id = "s17-wa-2";
+    frameEls25a.push(wrapAnchor1, wrapAnchor2);
+
+    for (let i = 0; i < 80; i++) {
+      const gEl = newElement({
+        type: "rectangle",
+        x: 540 + (i % 10) * 68,
+        y: 50 + Math.floor(i / 10) * 58,
+        width: 45,
+        height: 35,
+        groupIds: [`s17-wg-${Math.floor(i / 4)}` as GroupId],
+        seed: 510_100 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      gEl.id = `s17-wge-${i}`;
+      frameEls25a.push(gEl);
+    }
+    for (let i = 0; i < 9_915; i++) {
+      const bg = newElement({
+        type: "rectangle",
+        x: 3_000 + (i % 100) * 90,
+        y: 1_000 + Math.floor(i / 100) * 65,
+        width: 50,
+        height: 35,
+        groupIds: i < 2_000 ? [`s17-bg-${Math.floor(i / 5)}` as GroupId] : [],
+        seed: 511_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      bg.id = `s17-fbg-${i}`;
+      frameEls25a.push(bg);
+    }
+    const syncedFrame25a = syncInvalidIndices(frameEls25a);
+    const frameScene25a = new Scene(syncedFrame25a, { skipValidation: true });
+    const frameApp25a = {
+      scene: frameScene25a,
+      state: baseState25,
+    } as unknown as AppClassProperties;
+    const singleFrameState25a: AppState = {
+      ...baseState25,
+      selectedElementIds: { [mainFrame25a.id]: true },
+    };
+    const mixedSelState25a: AppState = {
+      ...baseState25,
+      selectedElementIds: { [frameChildA.id]: true, [wrapAnchor1.id]: true },
+    };
+    const wrapSelState25a: AppState = {
+      ...baseState25,
+      selectedElementIds: { [wrapAnchor1.id]: true, [wrapAnchor2.id]: true },
+    };
+
+    let frameHash25a = 0;
+    const bench25a = measureBenchmark(
+      "25a. actionFrame.ts 10k scene (20x getFrameToUnwrap + 20x predicates + 3x wrapInFrame w/ 20 groups)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const els = frameScene25a.getElementsIncludingDeleted();
+        const map = frameScene25a.getNonDeletedElementsMap();
+        const mixedSel = [frameChildA, wrapAnchor1];
+        const allChildrenSel = [frameChildA, frameChildB];
+        for (let r = 0; r < 10; r++) {
+          h = hashNum25(h, getFrameToUnwrap(mixedSel, map) ? 1 : 0);
+          h = hashNum25(h, getFrameToUnwrap(allChildrenSel, map) ? 2 : 0);
+          h = hashNum25(
+            h,
+            actionRemoveAllElementsFromFrame.predicate!(
+              els,
+              singleFrameState25a,
+              {} as AppClassProperties["props"],
+              frameApp25a,
+            )
+              ? 3
+              : 0,
+          );
+          h = hashNum25(
+            h,
+            actionWrapSelectionInFrame.predicate!(
+              els,
+              mixedSelState25a,
+              {} as AppClassProperties["props"],
+              frameApp25a,
+            )
+              ? 4
+              : 0,
+          );
+        }
+        for (let r = 0; r < 3; r++) {
+          // Clone elements inside a fresh scene so wrapInFrame mutations don't accumulate across runs
+          const res = wrapInFrame(
+            els,
+            wrapSelState25a,
+            [wrapAnchor1, wrapAnchor2],
+            frameApp25a,
+          );
+          if (res && !("then" in res) && res.elements) {
+            let framedCount = 0;
+            const newFrameId = res.elements.find(
+              (e) => e.type === "frame" && e.id !== mainFrame25a.id,
+            )?.id;
+            for (let i = 0; i < res.elements.length; i++) {
+              if (res.elements[i].frameId === newFrameId) {
+                framedCount++;
+              }
+            }
+            h = hashNum25(h, framedCount);
+          }
+          // Restore frameId=null on wrapped shapes for deterministic repeated runs
+          for (let i = 3; i < 85; i++) {
+            (frameEls25a[i] as Mutable<ExcalidrawElement>).frameId = null;
+          }
+        }
+        frameHash25a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 25b. actionElementLock.ts: 10k scene -> 20x predicates + 4x lock/unlock
+    //      200 elements + 2x unlockAllElements
+    // -------------------------------------------------------------------------
+    const lockEls25b: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const selLockIds25b: Record<string, true> = {};
+    for (let i = 0; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 90,
+        y: Math.floor(i / 100) * 65,
+        width: 55,
+        height: 35,
+        locked: i >= 200 && i < 400,
+        seed: 520_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s17-lk-${i}`;
+      lockEls25b.push(r);
+      if (i < 200) {
+        selLockIds25b[r.id] = true;
+      }
+    }
+    const syncedLock25b = syncInvalidIndices(lockEls25b);
+    const lockScene25b = new Scene(syncedLock25b, { skipValidation: true });
+    const lockSelState25b: AppState = {
+      ...baseState25,
+      selectedElementIds: selLockIds25b,
+    };
+    const lockApp25b = {
+      scene: lockScene25b,
+      state: lockSelState25b,
+    } as unknown as AppClassProperties;
+
+    let lockHash25b = 0;
+    const bench25b = measureBenchmark(
+      "25b. actionElementLock.ts 10k scene (20x predicates + 4x toggle 200 els + 2x unlockAll)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const els = lockScene25b.getElementsIncludingDeleted();
+        for (let r = 0; r < 20; r++) {
+          h = hashNum25(
+            h,
+            actionToggleElementLock.predicate!(
+              els,
+              lockSelState25b,
+              {} as AppClassProperties["props"],
+              lockApp25b,
+            )
+              ? 1
+              : 0,
+          );
+          h = hashNum25(
+            h,
+            actionUnlockAllElements.predicate!(
+              els,
+              baseState25,
+              {} as AppClassProperties["props"],
+              lockApp25b,
+            )
+              ? 2
+              : 0,
+          );
+        }
+        for (let r = 0; r < 4; r++) {
+          const lockedRes = actionToggleElementLock.perform(
+            els,
+            lockSelState25b,
+            null,
+            lockApp25b,
+          );
+          if (lockedRes && !("then" in lockedRes) && lockedRes.elements) {
+            h = hashNum25(h, lockedRes.elements[0].locked ? 1 : 0);
+            const lockedNextState: AppState = {
+              ...lockSelState25b,
+              lockedMultiSelections:
+                lockedRes.appState?.lockedMultiSelections ?? {},
+            };
+            const unlockedRes = actionToggleElementLock.perform(
+              lockedRes.elements,
+              lockedNextState,
+              null,
+              lockApp25b,
+            );
+            if (
+              unlockedRes &&
+              !("then" in unlockedRes) &&
+              unlockedRes.elements
+            ) {
+              h = hashNum25(h, unlockedRes.elements[0].locked ? 1 : 0);
+            }
+          }
+        }
+        for (let r = 0; r < 2; r++) {
+          const allRes = actionUnlockAllElements.perform(els, baseState25);
+          if (allRes && !("then" in allRes) && allRes.elements) {
+            h = hashNum25(h, allRes.elements[200].locked ? 1 : 0);
+            h = hashNum25(
+              h,
+              Object.keys(allRes.appState?.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        lockHash25b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 25c. SearchMenu.tsx: executeSearch on 10k scene (2k texts + 100 frames + 7.9k shapes)
+    //      10x multi-hit query + 10x miss query
+    // -------------------------------------------------------------------------
+    const searchEls25c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const multiLineLines: string[] = [];
+    for (let l = 0; l < 20; l++) {
+      multiLineLines.push(
+        l % 2 === 0
+          ? `Line ${l} contains target token and another target hit here`
+          : `Line ${l} regular filler copy without keyword`,
+      );
+    }
+    const multiLineBody = multiLineLines.join("\n");
+    for (let i = 0; i < 2_000; i++) {
+      const isHit = i < 12;
+      const body = isHit ? multiLineBody : `Regular label item ${i} note`;
+      const txt = newTextElement({
+        x: (i % 50) * 140,
+        y: Math.floor(i / 50) * 90,
+        text: body,
+        originalText: body,
+        textAlign: i % 3 === 0 ? "center" : "left",
+        fontSize: 20,
+        seed: 530_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s17-st-${i}`;
+      searchEls25c.push(txt);
+    }
+    for (let i = 0; i < 100; i++) {
+      const fr = newFrameElement({
+        x: (i % 10) * 320,
+        y: 4_000 + Math.floor(i / 10) * 260,
+        width: 280,
+        height: 200,
+        name: i < 5 ? `Target Section ${i}` : `Board Frame ${i}`,
+        seed: 533_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      fr.id = `s17-sf-${i}`;
+      searchEls25c.push(fr);
+    }
+    for (let i = 0; i < 7_900; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 7_000 + Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        seed: 534_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s17-sr-${i}`;
+      searchEls25c.push(r);
+    }
+    const syncedSearch25c = syncInvalidIndices(searchEls25c);
+    const searchScene25c = new Scene(syncedSearch25c, { skipValidation: true });
+    const searchApp25c = {
+      scene: searchScene25c,
+      state: baseState25,
+      visibleElements: syncedSearch25c.slice(0, 500),
+    } as unknown as AppClassProperties;
+
+    let searchHash25c = 0;
+    const bench25c = measureBenchmark(
+      "25c. SearchMenu.tsx executeSearch 10k scene (10x multi-line hit + 10x miss)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const onHit = (
+          items: ReadonlyArray<{
+            element: { id: string };
+            matchedLines: ReadonlyArray<{
+              offsetX: number;
+              offsetY: number;
+              width: number;
+            }>;
+          }>,
+          focusIdx: number | null,
+        ) => {
+          h = hashNum25(h, items.length);
+          h = hashNum25(h, focusIdx ?? -1);
+          for (let i = 0; i < items.length; i += 15) {
+            const ml = items[i].matchedLines[0];
+            h = hashStr25(h, items[i].element.id);
+            h = hashNum25(h, ml.offsetX);
+            h = hashNum25(h, ml.offsetY);
+            h = hashNum25(h, ml.width);
+          }
+        };
+        const onMiss = (
+          items: ReadonlyArray<unknown>,
+          focusIdx: number | null,
+        ) => {
+          h = hashNum25(h, items.length);
+          h = hashNum25(h, focusIdx ?? -1);
+        };
+        for (let r = 0; r < 10; r++) {
+          executeSearch("target" as SearchQuery, searchApp25c, onHit);
+          executeSearch(
+            "zzz_nomatch_token" as SearchQuery,
+            searchApp25c,
+            onMiss,
+          );
+        }
+        searchHash25c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 25d. actionHistory.tsx: 10k scene -> 15x Undo + 15x Redo
+    // -------------------------------------------------------------------------
+    const histEls25d: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        seed: 540_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s17-h-${i}`;
+      histEls25d.push(r);
+    }
+    const syncedHist25d = syncInvalidIndices(histEls25d);
+    const histScene25d = new Scene(syncedHist25d, { skipValidation: true });
+    const histApp25d = {
+      scene: histScene25d,
+      state: baseState25,
+      flowchart: { isCreatingChart: false },
+      drawShape: { hasPendingGesture: () => false },
+    } as unknown as AppClassProperties;
+    const histStore25d = new Store(histApp25d as unknown as App);
+    const history25d = new History(histStore25d);
+    const movedTarget = newElementWith(syncedHist25d[0], { x: 999, y: 888 });
+    const afterEls25d = syncedHist25d.slice();
+    afterEls25d[0] = movedTarget;
+    const snap0 = new Map(
+      syncedHist25d.map((e) => [e.id, e]),
+    ) as SceneElementsMap;
+    const snap1 = new Map(
+      afterEls25d.map((e) => [e.id, e]),
+    ) as SceneElementsMap;
+    histStore25d.snapshot = StoreSnapshot.create(snap1, baseState25);
+    const histDelta = ElementsDelta.calculate(snap0, snap1);
+    history25d.record(StoreDelta.create(histDelta, AppStateDelta.empty()));
+    histScene25d.replaceAllElements(afterEls25d);
+
+    const undoAction25d = createUndoAction(history25d);
+    const redoAction25d = createRedoAction(history25d);
+
+    let histHash25d = 0;
+    const bench25d = measureBenchmark(
+      "25d. actionHistory.tsx 10k scene (15x Undo + 15x Redo)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 15; r++) {
+          const uRes = undoAction25d.perform(
+            histScene25d.getElementsIncludingDeleted(),
+            baseState25,
+            null,
+            histApp25d,
+          );
+          if (uRes && !("then" in uRes) && uRes.elements) {
+            histScene25d.replaceAllElements(uRes.elements);
+            h = hashNum25(h, uRes.elements[0].x);
+          }
+          const rRes = redoAction25d.perform(
+            histScene25d.getElementsIncludingDeleted(),
+            baseState25,
+            null,
+            histApp25d,
+          );
+          if (rRes && !("then" in rRes) && rRes.elements) {
+            histScene25d.replaceAllElements(rRes.elements);
+            h = hashNum25(h, rRes.elements[0].x);
+          }
+        }
+        histHash25d = h;
+      },
+    );
+
+    expect(bench25a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench25b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench25c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench25d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(frameHash25a).not.toBe(0);
+    expect(lockHash25b).not.toBe(0);
+    expect(searchHash25c).not.toBe(0);
+    expect(histHash25d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #17 Baseline: 25a(frameHash=${frameHash25a}), 25b(lockHash=${lockHash25b}), 25c(searchHash=${searchHash25c}), 25d(histHash=${histHash25d})`,
     );
   }, 60_000);
 });

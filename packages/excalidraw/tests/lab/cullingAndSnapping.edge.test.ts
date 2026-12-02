@@ -29,7 +29,10 @@ import {
   ShapeCache,
   Store,
   StoreChange,
+  StoreDelta,
   StoreSnapshot,
+  AppStateDelta,
+  addElementsToFrame,
   addNewNodes,
   alignElements,
   bindBindingElement,
@@ -220,10 +223,26 @@ import {
   distributeVertically,
 } from "../../actions/actionDistribute";
 import {
+  actionToggleElementLock,
+  actionUnlockAllElements,
+} from "../../actions/actionElementLock";
+import {
+  actionRemoveAllElementsFromFrame,
+  actionSelectAllElementsInFrame,
+  actionWrapSelectionInFrame,
+  getFrameToUnwrap,
+  unwrapFrame,
+  wrapInFrame,
+} from "../../actions/actionFrame";
+import {
   actionFlipHorizontal,
   actionFlipVertical,
 } from "../../actions/actionFlip";
 import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  createRedoAction,
+  createUndoAction,
+} from "../../actions/actionHistory";
 import {
   actionChangeFontSize,
   changeProperty,
@@ -233,7 +252,9 @@ import {
   actionCopyStyles,
   actionPasteStyles,
 } from "../../actions/actionStyles";
+import { executeSearch } from "../../components/SearchMenu";
 import { EraserTrail } from "../../eraser";
+import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
 import { getLassoSelectedElementIds } from "../../lasso/utils";
 import {
@@ -279,6 +300,7 @@ import {
 
 import type { Op } from "roughjs/bin/core";
 
+import type { SearchQuery } from "../../components/SearchMenu";
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
   InteractiveCanvasRenderConfig,
@@ -27536,6 +27558,808 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(alignNode?.props?.visible).toBe(true);
       expect(distNode?.props?.hidden).toBe(false);
       expect(distNode?.props?.visible).toBe(true);
+    });
+  });
+
+  describe("Suite 36: Phase-3 Perf Shot #17 invariants (actionFrame, addElementsToFrame, actionElementLock, SearchMenu & actionHistory)", () => {
+    it("36a: actionFrame.ts + frame.ts addElementsToFrame + actionElementLock.ts edge parity", () => {
+      // 1. actionFrame.ts: getFrameToUnwrap, locked child & locked bound text (#94), selectAll, unwrap, wrapInFrame w/ grouped overlaps
+      const openFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 180,
+        name: "OpenF",
+        seed: 36_001,
+      });
+      const child1 = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: openFrame.id,
+        seed: 36_002,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const child1Text = newTextElement({
+        x: 30,
+        y: 30,
+        text: "C1",
+        containerId: child1.id,
+        frameId: openFrame.id,
+        seed: 36_003,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      child1.boundElements = [{ id: child1Text.id, type: "text" }];
+      const child2 = newElement({
+        type: "rectangle",
+        x: 110,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: openFrame.id,
+        seed: 36_004,
+      });
+
+      const lockedChildFrame = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 200,
+        height: 160,
+        name: "LockedChildF",
+        seed: 36_005,
+      });
+      const boxWithLockedText = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: lockedChildFrame.id,
+        seed: 36_006,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const lockedChildText = newTextElement({
+        x: 330,
+        y: 30,
+        text: "Locked",
+        containerId: boxWithLockedText.id,
+        frameId: lockedChildFrame.id,
+        locked: true,
+        seed: 36_007,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      boxWithLockedText.boundElements = [
+        { id: lockedChildText.id, type: "text" },
+      ];
+
+      // Deselected group overlapping wrap region (1 member inside selectionBounds, 1 outside -> whole group pulled in once!)
+      const wrapAnchorA = newElement({
+        type: "rectangle",
+        x: 600,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 36_008,
+      });
+      const wrapAnchorB = newElement({
+        type: "rectangle",
+        x: 820,
+        y: 160,
+        width: 40,
+        height: 40,
+        seed: 36_009,
+      });
+      const grpMember1 = newElement({
+        type: "rectangle",
+        x: 660,
+        y: 40,
+        width: 40,
+        height: 40,
+        groupIds: ["s36-wrap-grp" as GroupId],
+        seed: 36_010,
+      });
+      const grpMember2 = newElement({
+        type: "rectangle",
+        x: 720,
+        y: 40,
+        width: 40,
+        height: 40,
+        groupIds: ["s36-wrap-grp" as GroupId],
+        seed: 36_011,
+      });
+
+      const frameScene = new Scene(
+        syncInvalidIndices([
+          openFrame,
+          child1,
+          child1Text,
+          child2,
+          lockedChildFrame,
+          boxWithLockedText,
+          lockedChildText,
+          wrapAnchorA,
+          wrapAnchorB,
+          grpMember1,
+          grpMember2,
+        ]),
+      );
+      const frameMap = frameScene.getNonDeletedElementsMap();
+      const frameApp = createMockApp(createAppState(), frameScene);
+
+      // getFrameToUnwrap edge checks
+      expect(
+        getFrameToUnwrap([openFrame, lockedChildFrame], frameMap),
+      ).toBeNull();
+      expect(getFrameToUnwrap([child1], frameMap)).toBeNull(); // partial children
+      expect(getFrameToUnwrap([child1, wrapAnchorA], frameMap)).toBeNull(); // mixed outside
+      expect(getFrameToUnwrap([child1, child2], frameMap)).toBe(openFrame); // all non-bound children
+      expect(getFrameToUnwrap([openFrame, child1], frameMap)).toBe(openFrame); // frame + subset
+      expect(getFrameToUnwrap([lockedChildFrame], frameMap)).toBeNull(); // #94 locked bound text blocks unwrap!
+      expect(getFrameToUnwrap([boxWithLockedText], frameMap)).toBeNull();
+
+      // actionRemoveAllElementsFromFrame predicate blocks frame with locked bound text child (#94)
+      expect(
+        actionRemoveAllElementsFromFrame.predicate!(
+          frameScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [lockedChildFrame.id]: true },
+          }),
+          frameApp.props,
+          frameApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionRemoveAllElementsFromFrame.predicate!(
+          frameScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [openFrame.id]: true } }),
+          frameApp.props,
+          frameApp,
+        ),
+      ).toBe(true);
+
+      // actionSelectAllElementsInFrame selects unlocked non-bound children
+      const selectAllRes = actionSelectAllElementsInFrame.perform(
+        frameScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [openFrame.id]: true } }),
+        null,
+        frameApp,
+      );
+      expect(selectAllRes).not.toBe(false);
+      if (selectAllRes && !("then" in selectAllRes) && selectAllRes.appState) {
+        expect(selectAllRes.appState.selectedElementIds?.[child1.id]).toBe(
+          true,
+        );
+        expect(selectAllRes.appState.selectedElementIds?.[child2.id]).toBe(
+          true,
+        );
+        expect(
+          selectAllRes.appState.selectedElementIds?.[child1Text.id],
+        ).toBeUndefined();
+      }
+
+      // wrapInFrame pulls in whole group deduplicated + maintains valid fractional indices
+      const wrapRes = wrapInFrame(
+        frameScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: {
+            [wrapAnchorA.id]: true,
+            [wrapAnchorB.id]: true,
+          },
+        }),
+        [wrapAnchorA, wrapAnchorB],
+        frameApp,
+      );
+      expect(wrapRes).not.toBe(false);
+      if (wrapRes && !("then" in wrapRes) && wrapRes.elements) {
+        const newFrame = wrapRes.elements.find(
+          (e) =>
+            isFrameLikeElement(e) &&
+            e.id !== openFrame.id &&
+            e.id !== lockedChildFrame.id,
+        )!;
+        expect(newFrame).toBeDefined();
+        expect(wrapAnchorA.frameId).toBe(newFrame.id);
+        expect(wrapAnchorB.frameId).toBe(newFrame.id);
+        expect(grpMember1.frameId).toBe(newFrame.id);
+        expect(grpMember2.frameId).toBe(newFrame.id);
+        expect(() =>
+          validateFractionalIndices(wrapRes.elements!, {
+            shouldThrow: true,
+            includeBoundTextValidation: false,
+          }),
+        ).not.toThrow();
+      }
+
+      // unwrapFrame deletes openFrame and keeps children selected
+      const unwrapRes = unwrapFrame(
+        frameScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [openFrame.id]: true } }),
+        openFrame,
+        frameApp,
+      );
+      expect(unwrapRes).not.toBe(false);
+      expect(openFrame.isDeleted).toBe(true);
+      expect(child1.frameId).toBeNull();
+      expect(child2.frameId).toBeNull();
+
+      // actionWrapSelectionInFrame predicate works on live scene and detached array
+      expect(
+        actionWrapSelectionInFrame.predicate!(
+          frameScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [child1.id]: true } }),
+          frameApp.props,
+          frameApp,
+        ),
+      ).toBe(true);
+
+      // addElementsToFrame works on Map input too
+      const standaloneFrame = newFrameElement({
+        x: 0,
+        y: 500,
+        width: 200,
+        height: 200,
+        seed: 36_012,
+      });
+      const looseBox = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 520,
+        width: 40,
+        height: 40,
+        seed: 36_013,
+      });
+      const mapInput = arrayToMap(
+        syncInvalidIndices([looseBox, standaloneFrame]),
+      );
+      const mapOut = addElementsToFrame(mapInput, [looseBox], standaloneFrame);
+      expect(mapOut instanceof Map).toBe(true);
+      expect(mapOut.get(looseBox.id)?.frameId).toBe(standaloneFrame.id);
+
+      // 2. actionElementLock.ts: locked frame child guard (#95a), multi-lock/unlock group cleanup, frame lock & unlockAll
+      const lockFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+        locked: true,
+        seed: 36_020,
+      });
+      const lockFrameChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: lockFrame.id,
+        locked: true,
+        seed: 36_021,
+      });
+      const u1 = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 36_022,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const u1Text = newTextElement({
+        x: 310,
+        y: 10,
+        text: "U1",
+        containerId: u1.id,
+        seed: 36_023,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      u1.boundElements = [{ id: u1Text.id, type: "text" }];
+      const u2 = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 36_024,
+      });
+      const keptLockGrpEl = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 0,
+        width: 50,
+        height: 40,
+        locked: true,
+        groupIds: ["keep-lock-grp" as GroupId],
+        seed: 36_025,
+      });
+      const deletedLocked = {
+        ...newElement({
+          type: "rectangle",
+          x: 600,
+          y: 0,
+          width: 40,
+          height: 40,
+          locked: true,
+          seed: 36_026,
+        }),
+        isDeleted: true,
+      };
+
+      const lockScene = new Scene(
+        syncInvalidIndices([
+          lockFrame,
+          lockFrameChild,
+          u1,
+          u1Text,
+          u2,
+          keptLockGrpEl,
+          deletedLocked,
+        ]),
+      );
+      const lockApp = createMockApp(createAppState(), lockScene);
+
+      // Cannot unlock locked child when its locked frame is NOT selected (#95a)
+      expect(
+        actionToggleElementLock.predicate!(
+          lockScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [lockFrameChild.id]: true } }),
+          lockApp.props,
+          lockApp,
+        ),
+      ).toBe(false);
+      // CAN unlock when both locked frame and child are selected
+      expect(
+        actionToggleElementLock.predicate!(
+          lockScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: {
+              [lockFrame.id]: true,
+              [lockFrameChild.id]: true,
+            },
+          }),
+          lockApp.props,
+          lockApp,
+        ),
+      ).toBe(true);
+
+      // Lock u1 + u2 (non-frame fast path) -> locks u1, u1Text, u2 & adds temporary lock group
+      const lockTwoState = createAppState({
+        selectedElementIds: { [u1.id]: true, [u2.id]: true },
+        lockedMultiSelections: { "keep-lock-grp": true },
+      });
+      const lockTwoRes = actionToggleElementLock.perform(
+        lockScene.getElementsIncludingDeleted(),
+        lockTwoState,
+        null,
+        lockApp,
+      );
+      expect(lockTwoRes).not.toBe(false);
+      if (
+        lockTwoRes &&
+        !("then" in lockTwoRes) &&
+        lockTwoRes.elements &&
+        lockTwoRes.appState
+      ) {
+        const lockedU1 = lockTwoRes.elements.find((e) => e.id === u1.id)!;
+        const lockedU1Text = lockTwoRes.elements.find(
+          (e) => e.id === u1Text.id,
+        )!;
+        const lockedU2 = lockTwoRes.elements.find((e) => e.id === u2.id)!;
+        expect(lockedU1.locked).toBe(true);
+        expect(lockedU1Text.locked).toBe(true);
+        expect(lockedU2.locked).toBe(true);
+        const tempGroupId = lockTwoRes.appState.activeLockedId!;
+        expect(lockTwoRes.appState.lockedMultiSelections?.[tempGroupId]).toBe(
+          true,
+        );
+
+        // Unlock u1 + u2 -> removes tempGroupId from lockedMultiSelections while preserving "keep-lock-grp"!
+        lockScene.replaceAllElements(lockTwoRes.elements);
+        const unlockTwoRes = actionToggleElementLock.perform(
+          lockScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [u1.id]: true, [u2.id]: true },
+            lockedMultiSelections: lockTwoRes.appState.lockedMultiSelections,
+          }),
+          null,
+          lockApp,
+        );
+        expect(unlockTwoRes).not.toBe(false);
+        if (
+          unlockTwoRes &&
+          !("then" in unlockTwoRes) &&
+          unlockTwoRes.elements &&
+          unlockTwoRes.appState
+        ) {
+          expect(
+            unlockTwoRes.elements.find((e) => e.id === u1.id)!.locked,
+          ).toBe(false);
+          expect(
+            unlockTwoRes.elements.find((e) => e.id === u1Text.id)!.locked,
+          ).toBe(false);
+          expect(
+            unlockTwoRes.appState.lockedMultiSelections?.[tempGroupId],
+          ).toBeUndefined();
+          expect(
+            unlockTwoRes.appState.lockedMultiSelections?.["keep-lock-grp"],
+          ).toBe(true);
+          expect(unlockTwoRes.appState.selectedElementIds?.[u1.id]).toBe(true);
+          expect(unlockTwoRes.appState.selectedElementIds?.[u2.id]).toBe(true);
+        }
+      }
+
+      // actionUnlockAllElements predicate (2-arg compat & 4-arg) + perform unlocks all non-deleted locked elements & skips deletedLocked
+      expect(
+        actionUnlockAllElements.predicate!(
+          lockScene.getElementsIncludingDeleted(),
+          createAppState(),
+          lockApp.props,
+          lockApp,
+        ),
+      ).toBe(true);
+      const unlockAllRes = actionUnlockAllElements.perform(
+        lockScene.getElementsIncludingDeleted(),
+        createAppState({ lockedMultiSelections: { "keep-lock-grp": true } }),
+      );
+      expect(unlockAllRes).not.toBe(false);
+      if (
+        unlockAllRes &&
+        !("then" in unlockAllRes) &&
+        unlockAllRes.elements &&
+        unlockAllRes.appState
+      ) {
+        expect(
+          unlockAllRes.elements.find((e) => e.id === lockFrame.id)!.locked,
+        ).toBe(false);
+        expect(
+          unlockAllRes.elements.find((e) => e.id === keptLockGrpEl.id)!.locked,
+        ).toBe(false);
+        expect(
+          unlockAllRes.elements.find((e) => e.id === keptLockGrpEl.id)!
+            .groupIds,
+        ).toEqual([]);
+        // Deleted locked element stays untouched
+        expect(
+          unlockAllRes.elements.find((e) => e.id === deletedLocked.id)!.locked,
+        ).toBe(true);
+        expect(unlockAllRes.appState.lockedMultiSelections).toEqual({});
+      }
+
+      // Red-team regressions:
+      // 1) addElementsToFrame with cloned element ref (no duplicate IDs) & [boundText, container] ordering
+      const rtFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+        seed: 36_050,
+      });
+      const rtCont = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 30,
+        width: 100,
+        height: 60,
+        seed: 36_051,
+      });
+      const rtBoundText = newTextElement({
+        x: 40,
+        y: 45,
+        text: "rt",
+        originalText: "rt",
+        containerId: rtCont.id,
+        seed: 36_052,
+      });
+      (rtCont as Mutable<ExcalidrawElement>).boundElements = [
+        { id: rtBoundText.id, type: "text" },
+      ];
+      const rtSynced = syncInvalidIndices([rtFrame, rtCont, rtBoundText]);
+      const rtClonedCont = { ...rtCont };
+      const rtReordered = addElementsToFrame(
+        rtSynced,
+        [rtBoundText, rtClonedCont],
+        rtFrame,
+      );
+      const rtIds = rtReordered.map((e) => e.id);
+      expect(new Set(rtIds).size).toBe(rtIds.length);
+      expect(rtIds.indexOf(rtCont.id)).toBeLessThan(
+        rtIds.indexOf(rtBoundText.id),
+      );
+      expect(() =>
+        validateFractionalIndices(rtReordered, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        }),
+      ).not.toThrow();
+
+      // 2) actionElementLock: stale container (boundElements: null) + "toString" prototype groupId preservation
+      const staleCont = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 60,
+        groupIds: ["toString"],
+        seed: 36_060,
+      });
+      const staleText = newTextElement({
+        x: 20,
+        y: 25,
+        text: "stale",
+        originalText: "stale",
+        containerId: staleCont.id,
+        groupIds: ["toString"],
+        seed: 36_061,
+      });
+      const stalePeer = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 10,
+        width: 80,
+        height: 50,
+        groupIds: ["toString"],
+        seed: 36_062,
+      });
+      const staleScene = new Scene(
+        syncInvalidIndices([staleCont, staleText, stalePeer]),
+      );
+      const staleApp = {
+        scene: staleScene,
+        state: createAppState(),
+        props: {} as AppClassProperties["props"],
+      } as unknown as AppClassProperties;
+      const staleLockRes = actionToggleElementLock.perform(
+        staleScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [staleCont.id]: true, [stalePeer.id]: true },
+        }),
+        null,
+        staleApp,
+      );
+      expect(staleLockRes).not.toBe(false);
+      if (
+        staleLockRes &&
+        !("then" in staleLockRes) &&
+        staleLockRes.elements &&
+        staleLockRes.appState
+      ) {
+        expect(
+          staleLockRes.elements.find((e) => e.id === staleCont.id)!.locked,
+        ).toBe(true);
+        expect(
+          staleLockRes.elements.find((e) => e.id === staleText.id)!.locked,
+        ).toBe(true);
+        staleScene.replaceAllElements(staleLockRes.elements);
+        const staleUnlockRes = actionToggleElementLock.perform(
+          staleScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [staleCont.id]: true, [stalePeer.id]: true },
+            lockedMultiSelections: {
+              ...staleLockRes.appState.lockedMultiSelections,
+              "keep-other": true,
+            },
+          }),
+          null,
+          staleApp,
+        );
+        expect(staleUnlockRes).not.toBe(false);
+        if (
+          staleUnlockRes &&
+          !("then" in staleUnlockRes) &&
+          staleUnlockRes.elements
+        ) {
+          const uCont = staleUnlockRes.elements.find(
+            (e) => e.id === staleCont.id,
+          )!;
+          const uText = staleUnlockRes.elements.find(
+            (e) => e.id === staleText.id,
+          )!;
+          expect(uCont.locked).toBe(false);
+          expect(uText.locked).toBe(false);
+          expect(uCont.groupIds).toContain("toString");
+          expect(uText.groupIds).toContain("toString");
+        }
+        // Also verify actionUnlockAllElements preserves "toString" when lockedMultiSelections is non-empty
+        const staleUnlockAllRes = actionUnlockAllElements.perform(
+          staleScene.getElementsIncludingDeleted(),
+          createAppState({
+            lockedMultiSelections: {
+              ...staleLockRes.appState.lockedMultiSelections,
+              "keep-other": true,
+            },
+          }),
+        );
+        expect(staleUnlockAllRes).not.toBe(false);
+        if (
+          staleUnlockAllRes &&
+          !("then" in staleUnlockAllRes) &&
+          staleUnlockAllRes.elements
+        ) {
+          expect(
+            staleUnlockAllRes.elements.find((e) => e.id === staleCont.id)!
+              .groupIds,
+          ).toContain("toString");
+        }
+      }
+    });
+
+    it("36b: SearchMenu executeSearch (ordering, multiline/aligned/regex-escaped/focus) + actionHistory Undo/Redo map reuse", () => {
+      // 1. SearchMenu.tsx: executeSearch edge cases
+      const fLow = newFrameElement({
+        x: 0,
+        y: 300,
+        width: 200,
+        height: 150,
+        name: "Alpha [a+b] Frame",
+        seed: 36_101,
+      });
+      const fHigh = newFrameElement({
+        x: 0,
+        y: 50,
+        width: 200,
+        height: 150,
+        name: "Beta [A+B] Frame",
+        seed: 36_102,
+      });
+      const tMulti = newTextElement({
+        x: 100,
+        y: 120,
+        text: "[a+b] first [a+b]\nsecond line\nthird [A+B] end",
+        originalText: "[a+b] first [a+b]\nsecond line\nthird [A+B] end",
+        textAlign: "center",
+        fontSize: 20,
+        seed: 36_103,
+      });
+      const tLowerY = newTextElement({
+        x: 100,
+        y: 20,
+        text: "top [a+b]",
+        originalText: "top [a+b]",
+        textAlign: "right",
+        fontSize: 20,
+        seed: 36_104,
+      });
+
+      const searchScene = new Scene(
+        syncInvalidIndices([fLow, fHigh, tMulti, tLowerY]),
+      );
+      const searchApp = {
+        scene: searchScene,
+        state: createAppState(),
+        visibleElements: [tMulti, fLow],
+      } as unknown as AppClassProperties;
+
+      // Empty query -> [], null
+      let lastItems: unknown[] = ["sentinel"];
+      let lastFocus: number | null = 99;
+      executeSearch("" as SearchQuery, searchApp, (items, focus) => {
+        lastItems = items;
+        lastFocus = focus;
+      });
+      expect(lastItems).toEqual([]);
+      expect(lastFocus).toBeNull();
+
+      // Miss query -> [], null
+      executeSearch(
+        "no_such_substring" as SearchQuery,
+        searchApp,
+        (items, focus) => {
+          lastItems = items;
+          lastFocus = focus;
+        },
+      );
+      expect(lastItems).toEqual([]);
+      expect(lastFocus).toBeNull();
+
+      // Regex-special query "[a+b]": frames first (y-sorted: fHigh then fLow), then texts (y-sorted: tLowerY then tMulti x3)
+      executeSearch("[a+b]" as SearchQuery, searchApp, (items, focus) => {
+        expect(items.map((m) => m.element.id)).toEqual([
+          fHigh.id,
+          fLow.id,
+          tLowerY.id,
+          tMulti.id,
+          tMulti.id,
+          tMulti.id,
+        ]);
+        // First visible element in matchItems is fLow (index 1, since fHigh is not in visibleElements)
+        expect(focus).toBe(1);
+        // Line 0 col 0 match and Line 0 second match on tMulti have identical offsetY, increasing offsetX
+        expect(items[3].matchedLines[0].offsetY).toBe(0);
+        expect(items[4].matchedLines[0].offsetY).toBe(0);
+        expect(items[4].matchedLines[0].offsetX).toBeGreaterThan(
+          items[3].matchedLines[0].offsetX,
+        );
+        // Line 2 match on tMulti has strictly larger offsetY than line 0
+        expect(items[5].matchedLines[0].offsetY).toBeGreaterThan(0);
+        // Identical width for same-case / cached word metrics
+        expect(items[3].matchedLines[0].width).toBe(
+          items[4].matchedLines[0].width,
+        );
+      });
+
+      // 2. actionHistory.tsx: Undo & Redo reuse SceneElementsMap without mutating it & preserve gesture guards
+      const hRect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 20,
+        width: 80,
+        height: 50,
+        seed: 36_110,
+      });
+      const hPeer = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 20,
+        width: 80,
+        height: 50,
+        seed: 36_111,
+      });
+      const syncedH = syncInvalidIndices([hRect, hPeer]);
+      const histScene = new Scene(syncedH);
+      const histState = createAppState();
+      let pendingDrawShape = false;
+      const histApp = {
+        scene: histScene,
+        state: histState,
+        flowchart: { isCreatingChart: false },
+        drawShape: { hasPendingGesture: () => pendingDrawShape },
+      } as unknown as AppClassProperties;
+      const store = new Store(histApp as unknown as App);
+      const history = new History(store);
+
+      const movedHRect = newElementWith(syncedH[0], { x: 444 });
+      const afterEls = [movedHRect, syncedH[1]];
+      const snap0 = arrayToMap(syncedH) as SceneElementsMap;
+      const snap1 = arrayToMap(afterEls) as SceneElementsMap;
+      store.snapshot = StoreSnapshot.create(snap1, histState);
+      history.record(
+        StoreDelta.create(
+          ElementsDelta.calculate(snap0, snap1),
+          AppStateDelta.empty(),
+        ),
+      );
+      histScene.replaceAllElements(afterEls);
+
+      const undoAction = createUndoAction(history);
+      const redoAction = createRedoAction(history);
+
+      // Gesture guard: pending drawShape gesture blocks undo without popping stack
+      pendingDrawShape = true;
+      const blockedUndo = undoAction.perform(
+        histScene.getElementsIncludingDeleted(),
+        histState,
+        null,
+        histApp,
+      );
+      expect(
+        blockedUndo && !("then" in blockedUndo) && blockedUndo.elements,
+      ).toBeUndefined();
+      expect(history.isUndoStackEmpty).toBe(false);
+      pendingDrawShape = false;
+
+      // Live scene map reuse on Undo does NOT mutate live scene map in place
+      const liveMapBefore = histScene.getElementsMapIncludingDeleted();
+      const liveRectBefore = liveMapBefore.get(hRect.id)!;
+      const undoRes = undoAction.perform(
+        histScene.getElementsIncludingDeleted(),
+        histState,
+        null,
+        histApp,
+      );
+      expect(undoRes && !("then" in undoRes) && undoRes.elements).toBeDefined();
+      if (undoRes && !("then" in undoRes) && undoRes.elements) {
+        expect(undoRes.elements.find((e) => e.id === hRect.id)!.x).toBe(10);
+        // Live scene map entry was not mutated in place
+        expect(liveMapBefore.get(hRect.id)).toBe(liveRectBefore);
+        expect(liveMapBefore.get(hRect.id)!.x).toBe(444);
+        histScene.replaceAllElements(undoRes.elements);
+      }
+
+      // Detached array fallback on Redo works identically
+      const redoRes = redoAction.perform(
+        [...histScene.getElementsIncludingDeleted()],
+        histState,
+        null,
+        histApp,
+      );
+      expect(redoRes && !("then" in redoRes) && redoRes.elements).toBeDefined();
+      if (redoRes && !("then" in redoRes) && redoRes.elements) {
+        expect(redoRes.elements.find((e) => e.id === hRect.id)!.x).toBe(444);
+      }
     });
   });
 });

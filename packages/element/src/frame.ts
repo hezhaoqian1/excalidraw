@@ -844,26 +844,33 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
   elementsToAdd: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
 ): T => {
-  const elementsMap = arrayToMap(allElements);
+  const elementsMap =
+    allElements instanceof Map ? allElements : arrayToMap(allElements);
   const commonFrameId = getCommonFrameId(elementsToAdd);
 
-  const finalElementsToAdd = new Set<ExcalidrawElement>();
+  const finalElementsToAdd = new Map<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  >();
 
   const otherFrames = new Set<ExcalidrawFrameLikeElement["id"]>();
 
-  for (const element of elementsToAdd) {
+  for (let i = 0; i < elementsToAdd.length; i++) {
+    const element = elementsToAdd[i];
     if (isFrameLikeElement(element) && element.id !== frame.id) {
       otherFrames.add(element.id);
     }
   }
 
-  // - add bound text elements if not already in the array
+  // - add bound text elements if not already in the map
   // - keep elements already in the frame so mixed selections can be reordered
   //   together
-  for (const element of omitGroupsContainingFrameLikes(
+  const eligibleElements = omitGroupsContainingFrameLikes(
     allElements,
     elementsToAdd,
-  )) {
+  );
+  for (let i = 0; i < eligibleElements.length; i++) {
+    const element = eligibleElements[i];
     // don't add frames or their children
     if (
       isFrameLikeElement(element) ||
@@ -872,15 +879,20 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
       continue;
     }
 
-    finalElementsToAdd.add(element);
+    finalElementsToAdd.set(element.id, element);
 
     const boundTextElement = getBoundTextElement(element, elementsMap);
-    if (boundTextElement && !finalElementsToAdd.has(boundTextElement)) {
-      finalElementsToAdd.add(boundTextElement);
+    if (boundTextElement) {
+      // Ensure bound text always follows its container in `reorderedElements`
+      // even when `elementsToAdd` listed `[boundText, container]`.
+      const resolvedBoundText =
+        finalElementsToAdd.get(boundTextElement.id) ?? boundTextElement;
+      finalElementsToAdd.delete(boundTextElement.id);
+      finalElementsToAdd.set(boundTextElement.id, resolvedBoundText);
     }
   }
 
-  for (const element of finalElementsToAdd) {
+  for (const element of finalElementsToAdd.values()) {
     // we don't always need to update the element if it's already in the frame,
     // but we still need to accumulate in finalElementsToAdd so we potentially
     // reorder them if added together
@@ -905,9 +917,22 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
     return allElements;
   }
 
-  const otherElements = Array.from(allElements.values()).filter(
-    (element) => !finalElementsToAdd.has(element),
-  );
+  const otherElements: ExcalidrawElement[] = [];
+  if (Array.isArray(allElements)) {
+    for (let i = 0; i < allElements.length; i++) {
+      const element = allElements[i];
+      if (!finalElementsToAdd.has(element.id)) {
+        otherElements.push(element);
+      }
+    }
+  } else {
+    for (const element of allElements.values()) {
+      if (!finalElementsToAdd.has(element.id)) {
+        otherElements.push(element);
+      }
+    }
+  }
+
   const insertionIndex = getFrameChildrenInsertionIndex(
     otherElements,
     frame.id,
@@ -917,19 +942,29 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
     return allElements;
   }
 
-  const reorderedElements = [
-    ...otherElements.slice(0, insertionIndex),
-    ...finalElementsToAdd,
-    ...otherElements.slice(insertionIndex),
-  ];
+  const totalLen = otherElements.length + finalElementsToAdd.size;
+  const reorderedElements = new Array<ExcalidrawElement>(totalLen);
+  let writeIdx = 0;
+  for (let i = 0; i < insertionIndex; i++) {
+    reorderedElements[writeIdx++] = otherElements[i];
+  }
+  for (const element of finalElementsToAdd.values()) {
+    reorderedElements[writeIdx++] = element;
+  }
+  for (let i = insertionIndex; i < otherElements.length; i++) {
+    reorderedElements[writeIdx++] = otherElements[i];
+  }
 
-  syncMovedIndices(reorderedElements, arrayToMap([...finalElementsToAdd]));
+  syncMovedIndices(reorderedElements, finalElementsToAdd);
 
-  return (
-    Array.isArray(allElements)
-      ? reorderedElements
-      : new Map(reorderedElements.map((element) => [element.id, element]))
-  ) as T;
+  if (Array.isArray(allElements)) {
+    return reorderedElements as unknown as T;
+  }
+  const nextMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+  for (let i = 0; i < reorderedElements.length; i++) {
+    nextMap.set(reorderedElements[i].id, reorderedElements[i]);
+  }
+  return nextMap as unknown as T;
 };
 
 export const removeElementsFromFrame = (

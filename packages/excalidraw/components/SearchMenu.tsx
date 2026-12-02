@@ -78,7 +78,7 @@ type SearchMatches = {
   items: SearchMatchItem[];
 };
 
-type SearchQuery = string & { _brand: "SearchQuery" };
+export type SearchQuery = string & { _brand: "SearchQuery" };
 
 const buildAppStateSearchMatches = (
   matchItems: SearchMatchItem[],
@@ -706,39 +706,69 @@ const normalizeWrappedText = (
   return normalizedLines.join("\n");
 };
 
-const getMatchedLines = (
+type PreparedTextSearchLayout = {
+  font: ReturnType<typeof getFontString>;
+  lineIndexRanges: Array<{
+    line: string;
+    startIndex: number;
+    endIndex: number;
+    lineNumber: number;
+  }>;
+  lineWidths: Array<number | undefined> | null;
+  emptyLineHeight: number | null;
+  wordMetricsCache: Map<string, { width: number; height: number }>;
+};
+
+const prepareTextSearchLayout = (
   textElement: ExcalidrawTextElement,
-  searchQuery: SearchQuery,
-  index: number,
-  renderEnvironment?: RenderEnvironment,
-) => {
+): PreparedTextSearchLayout => {
   const normalizedText = normalizeWrappedText(
     textElement.text,
     textElement.originalText,
   );
-
   const lines = normalizedText.split("\n");
-
-  const lineIndexRanges = [];
+  const lineIndexRanges = new Array<{
+    line: string;
+    startIndex: number;
+    endIndex: number;
+    lineNumber: number;
+  }>(lines.length);
   let currentIndex = 0;
-  let lineNumber = 0;
 
-  for (const line of lines) {
+  for (let lineNumber = 0; lineNumber < lines.length; lineNumber++) {
+    const line = lines[lineNumber];
     const startIndex = currentIndex;
     const endIndex = startIndex + line.length - 1;
-
-    lineIndexRanges.push({
+    lineIndexRanges[lineNumber] = {
       line,
       startIndex,
       endIndex,
       lineNumber,
-    });
-
-    // Move to the next line's start index
+    };
     currentIndex = endIndex + 1;
-    lineNumber++;
   }
 
+  return {
+    font: getFontString(textElement),
+    lineIndexRanges,
+    lineWidths:
+      textElement.textAlign !== "left"
+        ? new Array<number | undefined>(lines.length)
+        : null,
+    emptyLineHeight: null,
+    wordMetricsCache: new Map(),
+  };
+};
+
+const getMatchedLinesFromLayout = (
+  layout: PreparedTextSearchLayout,
+  textElement: ExcalidrawTextElement,
+  searchQuery: SearchQuery,
+  index: number,
+  cursor: { lineIdx: number },
+  renderEnvironment?: RenderEnvironment,
+) => {
+  const { font, lineIndexRanges, lineWidths, wordMetricsCache } = layout;
   let startIndex = index;
   let remainingQuery = textElement.originalText.slice(
     index,
@@ -746,11 +776,22 @@ const getMatchedLines = (
   );
   const matchedLines: SearchMatch["matchedLines"] = [];
 
-  for (const lineIndexRange of lineIndexRanges) {
+  // Advance monotonic line cursor to the first line that can contain `index`.
+  let lineIdx = cursor.lineIdx;
+  while (
+    lineIdx < lineIndexRanges.length &&
+    lineIndexRanges[lineIdx].endIndex < startIndex
+  ) {
+    lineIdx++;
+  }
+  cursor.lineIdx = lineIdx;
+
+  for (let i = lineIdx; i < lineIndexRanges.length; i++) {
     if (remainingQuery === "") {
       break;
     }
 
+    const lineIndexRange = lineIndexRanges[i];
     if (
       startIndex >= lineIndexRange.startIndex &&
       startIndex <= lineIndexRange.endIndex
@@ -764,49 +805,70 @@ const getMatchedLines = (
       const matchedWord = remainingQuery.slice(0, matchCapacity);
       remainingQuery = remainingQuery.slice(matchCapacity);
 
-      const offset = measureText(
-        textToStart,
-        getFontString(textElement),
-        textElement.lineHeight,
-        renderEnvironment,
-      );
-
-      // measureText returns a non-zero width for the empty string
-      // which is not what we're after here, hence the check and the correction
+      let offsetWidth: number;
+      let offsetHeight: number;
       if (textToStart === "") {
-        offset.width = 0;
-      }
-
-      if (textElement.textAlign !== "left" && lineIndexRange.line.length > 0) {
-        const lineLength = measureText(
-          lineIndexRange.line,
-          getFontString(textElement),
+        // measureText returns a non-zero width for the empty string
+        // which is not what we're after here, hence the check and the correction
+        if (layout.emptyLineHeight === null) {
+          layout.emptyLineHeight = measureText(
+            "",
+            font,
+            textElement.lineHeight,
+            renderEnvironment,
+          ).height;
+        }
+        offsetWidth = 0;
+        offsetHeight = layout.emptyLineHeight;
+      } else {
+        const offset = measureText(
+          textToStart,
+          font,
           textElement.lineHeight,
           renderEnvironment,
         );
+        offsetWidth = offset.width;
+        offsetHeight = offset.height;
+      }
+
+      if (lineWidths !== null && lineIndexRange.line.length > 0) {
+        let lineWidth = lineWidths[i];
+        if (lineWidth === undefined) {
+          lineWidth = measureText(
+            lineIndexRange.line,
+            font,
+            textElement.lineHeight,
+            renderEnvironment,
+          ).width;
+          lineWidths[i] = lineWidth;
+        }
 
         const spaceToStart =
           textElement.textAlign === "center"
-            ? (textElement.width - lineLength.width) / 2
-            : textElement.width - lineLength.width;
-        offset.width += spaceToStart;
+            ? (textElement.width - lineWidth) / 2
+            : textElement.width - lineWidth;
+        offsetWidth += spaceToStart;
       }
 
-      const { width, height } = measureText(
-        matchedWord,
-        getFontString(textElement),
-        textElement.lineHeight,
-        renderEnvironment,
-      );
+      let wordMetrics = wordMetricsCache.get(matchedWord);
+      if (!wordMetrics) {
+        wordMetrics = measureText(
+          matchedWord,
+          font,
+          textElement.lineHeight,
+          renderEnvironment,
+        );
+        wordMetricsCache.set(matchedWord, wordMetrics);
+      }
 
-      const offsetX = offset.width;
-      const offsetY = lineIndexRange.lineNumber * offset.height;
+      const offsetX = offsetWidth;
+      const offsetY = lineIndexRange.lineNumber * offsetHeight;
 
       matchedLines.push({
         offsetX,
         offsetY,
-        width,
-        height,
+        width: wordMetrics.width,
+        height: wordMetrics.height,
         showOnCanvas: true,
       });
 
@@ -817,6 +879,12 @@ const getMatchedLines = (
   return matchedLines;
 };
 
+const FRAME_NAME_FONT = getFontString({
+  fontSize: FRAME_STYLE.nameFontSize,
+  fontFamily: FONT_FAMILY.Assistant,
+});
+const FRAME_NAME_LINE_HEIGHT = getLineHeight(FONT_FAMILY.Assistant);
+
 const getMatchInFrame = (
   frame: ExcalidrawFrameLikeElement,
   searchQuery: SearchQuery,
@@ -826,16 +894,14 @@ const getMatchInFrame = (
 ): SearchMatch["matchedLines"] => {
   const text = frame.name ?? getDefaultFrameName(frame);
   const matchedText = text.slice(index, index + searchQuery.length);
-
   const prefixText = text.slice(0, index);
-  const font = getFontString({
-    fontSize: FRAME_STYLE.nameFontSize,
-    fontFamily: FONT_FAMILY.Assistant,
-  });
 
-  const lineHeight = getLineHeight(FONT_FAMILY.Assistant);
-
-  const offset = measureText(prefixText, font, lineHeight, renderEnvironment);
+  const offset = measureText(
+    prefixText,
+    FRAME_NAME_FONT,
+    FRAME_NAME_LINE_HEIGHT,
+    renderEnvironment,
+  );
 
   // Correct non-zero width for empty string
   if (prefixText === "") {
@@ -844,8 +910,8 @@ const getMatchInFrame = (
 
   const matchedMetrics = measureText(
     matchedText,
-    font,
-    lineHeight,
+    FRAME_NAME_FONT,
+    FRAME_NAME_LINE_HEIGHT,
     renderEnvironment,
   );
 
@@ -868,7 +934,7 @@ const escapeSpecialCharacters = (string: string) => {
   return string.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
 };
 
-const executeSearch = (
+export const executeSearch = (
   searchQuery: SearchQuery,
   app: AppClassProperties,
   cb: (matchItems: SearchMatchItem[], focusIndex: number | null) => void,
@@ -879,31 +945,58 @@ const executeSearch = (
   }
 
   const elements = app.scene.getNonDeletedElements();
-  const texts = elements.filter((el) =>
-    isTextElement(el),
-  ) as ExcalidrawTextElement[];
+  const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
+  const matchedTexts: ExcalidrawTextElement[] = [];
+  const matchedFrames: ExcalidrawFrameLikeElement[] = [];
 
-  const frames = elements.filter((el) =>
-    isFrameLikeElement(el),
-  ) as ExcalidrawFrameLikeElement[];
+  // Filter matching texts & frames in a single pass before sorting only the
+  // matched subsets (preserving exact y-order stability).
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (isTextElement(el)) {
+      regex.lastIndex = 0;
+      if (regex.test(el.originalText)) {
+        matchedTexts.push(el);
+      }
+    } else if (isFrameLikeElement(el)) {
+      regex.lastIndex = 0;
+      const name = el.name ?? getDefaultFrameName(el);
+      if (regex.test(name)) {
+        matchedFrames.push(el);
+      }
+    }
+  }
 
-  texts.sort((a, b) => a.y - b.y);
-  frames.sort((a, b) => a.y - b.y);
+  if (matchedTexts.length === 0 && matchedFrames.length === 0) {
+    cb([], null);
+    return;
+  }
+
+  if (matchedTexts.length > 1) {
+    matchedTexts.sort((a, b) => a.y - b.y);
+  }
+  if (matchedFrames.length > 1) {
+    matchedFrames.sort((a, b) => a.y - b.y);
+  }
 
   const textMatches: SearchMatchItem[] = [];
 
-  const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
-
-  for (const textEl of texts) {
-    let match = null;
+  for (let i = 0; i < matchedTexts.length; i++) {
+    const textEl = matchedTexts[i];
     const text = textEl.originalText;
+    const layout = prepareTextSearchLayout(textEl);
+    const cursor = { lineIdx: 0 };
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null = null;
 
     while ((match = regex.exec(text)) !== null) {
       const preview = getMatchPreview(text, match.index, searchQuery);
-      const matchedLines = getMatchedLines(
+      const matchedLines = getMatchedLinesFromLayout(
+        layout,
         textEl,
         searchQuery,
         match.index,
+        cursor,
         app.renderEnvironment,
       );
 
@@ -920,10 +1013,13 @@ const executeSearch = (
   }
 
   const frameMatches: SearchMatchItem[] = [];
+  const zoomValue = app.state.zoom.value;
 
-  for (const frame of frames) {
-    let match = null;
+  for (let i = 0; i < matchedFrames.length; i++) {
+    const frame = matchedFrames[i];
     const name = frame.name ?? getDefaultFrameName(frame);
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null = null;
 
     while ((match = regex.exec(name)) !== null) {
       const preview = getMatchPreview(name, match.index, searchQuery);
@@ -931,7 +1027,7 @@ const executeSearch = (
         frame,
         searchQuery,
         match.index,
-        app.state.zoom.value,
+        zoomValue,
         app.renderEnvironment,
       );
 
@@ -947,17 +1043,32 @@ const executeSearch = (
     }
   }
 
-  const visibleIds = new Set(
-    app.visibleElements.map((visibleElement) => visibleElement.id),
-  );
-
   // putting frame matches first
-  const matchItems: SearchMatchItem[] = [...frameMatches, ...textMatches];
+  const matchItems: SearchMatchItem[] =
+    frameMatches.length === 0
+      ? textMatches
+      : textMatches.length === 0
+      ? frameMatches
+      : [...frameMatches, ...textMatches];
 
-  const firstVisibleIndex = matchItems.findIndex((matchItem) =>
-    visibleIds.has(matchItem.element.id),
-  );
-  const focusIndex = firstVisibleIndex !== -1 ? firstVisibleIndex : null;
+  if (matchItems.length === 0) {
+    cb(matchItems, null);
+    return;
+  }
+
+  const visibleIds = new Set<string>();
+  const visibleElements = app.visibleElements;
+  for (let i = 0; i < visibleElements.length; i++) {
+    visibleIds.add(visibleElements[i].id);
+  }
+
+  let focusIndex: number | null = null;
+  for (let i = 0; i < matchItems.length; i++) {
+    if (visibleIds.has(matchItems[i].element.id)) {
+      focusIndex = i;
+      break;
+    }
+  }
 
   cb(matchItems, focusIndex);
 };
