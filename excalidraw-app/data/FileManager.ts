@@ -41,6 +41,7 @@ export class FileManager {
   private _getFiles;
   private _saveFiles;
   private _onFileStatusChange;
+  private resetGeneration = 0;
 
   constructor({
     getFiles,
@@ -112,6 +113,13 @@ export class FileManager {
       }
     }
 
+    if (!addedFiles.size) {
+      return {
+        savedFiles: new Map<FileId, BinaryFileData>(),
+        erroredFiles: new Map<FileId, BinaryFileData>(),
+      };
+    }
+
     try {
       const { savedFiles, erroredFiles } = await this._saveFiles({
         addedFiles,
@@ -148,6 +156,7 @@ export class FileManager {
         erroredFiles: new Map(),
       };
     }
+    const generation = this.resetGeneration;
     for (const id of ids) {
       this.fetchingFiles.set(id, true);
     }
@@ -157,24 +166,48 @@ export class FileManager {
     try {
       const { loadedFiles, erroredFiles } = await this._getFiles(ids);
 
+      if (this.resetGeneration !== generation) {
+        return { loadedFiles, erroredFiles };
+      }
+
+      const settledIds = new Set<FileId>();
       for (const file of loadedFiles) {
         this.savedFiles.set(file.id, this.getFileVersion(file));
+        this.erroredFiles_fetch.delete(file.id);
+        settledIds.add(file.id);
       }
       for (const [fileId] of erroredFiles) {
+        this.erroredFiles_fetch.set(fileId, true);
+        settledIds.add(fileId);
+      }
+
+      const missingErrorIds = [...new Set(ids)].filter(
+        (id) => !settledIds.has(id),
+      );
+      for (const fileId of missingErrorIds) {
         this.erroredFiles_fetch.set(fileId, true);
       }
 
       this._onFileStatusChange?.([
         ...loadedFiles.map((f) => [f.id, "loaded"] as [FileId, "loaded"]),
-        ...[...erroredFiles.keys()].map(
+        ...[...erroredFiles.keys(), ...missingErrorIds].map(
           (id) => [id, "error"] as [FileId, "error"],
         ),
       ]);
 
       return { loadedFiles, erroredFiles };
+    } catch (error) {
+      if (this.resetGeneration === generation) {
+        this._onFileStatusChange?.(
+          [...new Set(ids)].map((id) => [id, "error"] as [FileId, "error"]),
+        );
+      }
+      throw error;
     } finally {
-      for (const id of ids) {
-        this.fetchingFiles.delete(id);
+      if (this.resetGeneration === generation) {
+        for (const id of ids) {
+          this.fetchingFiles.delete(id);
+        }
       }
     }
   };
@@ -210,6 +243,7 @@ export class FileManager {
   };
 
   reset() {
+    this.resetGeneration++;
     if (this._onFileStatusChange && this.fetchingFiles.size) {
       this._onFileStatusChange(
         [...this.fetchingFiles.keys()].map(
@@ -242,6 +276,14 @@ export const encodeFilesForUpload = async ({
   for (const [id, fileData] of files) {
     const buffer = new TextEncoder().encode(fileData.dataURL);
 
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(
+        t("errors.fileTooBig", {
+          maxSize: `${Math.trunc(maxBytes / 1024 / 1024)}MB`,
+        }),
+      );
+    }
+
     const encodedFile = await compressData<BinaryFileMetadata>(buffer, {
       encryptionKey,
       metadata: {
@@ -251,14 +293,6 @@ export const encodeFilesForUpload = async ({
         lastRetrieved: Date.now(),
       },
     });
-
-    if (buffer.byteLength > maxBytes) {
-      throw new Error(
-        t("errors.fileTooBig", {
-          maxSize: `${Math.trunc(maxBytes / 1024 / 1024)}MB`,
-        }),
-      );
-    }
 
     processedFiles.push({
       id,

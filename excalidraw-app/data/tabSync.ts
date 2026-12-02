@@ -10,8 +10,22 @@ const LOCAL_STATE_VERSIONS = {
 type BrowserStateTypes = keyof typeof LOCAL_STATE_VERSIONS;
 
 export const isBrowserStorageStateNewer = (type: BrowserStateTypes) => {
-  const storageTimestamp = JSON.parse(localStorage.getItem(type) || "-1");
-  return storageTimestamp > LOCAL_STATE_VERSIONS[type];
+  try {
+    const raw = localStorage.getItem(type);
+    if (raw == null) {
+      return false;
+    }
+    const storageTimestamp = JSON.parse(raw);
+    if (
+      typeof storageTimestamp !== "number" ||
+      !Number.isFinite(storageTimestamp)
+    ) {
+      return false;
+    }
+    return storageTimestamp > LOCAL_STATE_VERSIONS[type];
+  } catch {
+    return false;
+  }
 };
 
 export const updateBrowserStateVersion = (type: BrowserStateTypes) => {
