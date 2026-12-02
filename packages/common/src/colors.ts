@@ -10,6 +10,7 @@ import type { Degrees } from "@excalidraw/math";
 // ---------------------------------------------------------------------------
 
 // Browser-only cache to avoid memory leaks on server
+const MAX_DARK_MODE_COLORS_CACHE_SIZE = 1024;
 const DARK_MODE_COLORS_CACHE: Map<string, string> | null =
   typeof window !== "undefined" ? new Map() : null;
 
@@ -89,11 +90,15 @@ export const applyDarkModeFilter = (color: string, enable = true): string => {
   }
 
   const cached = DARK_MODE_COLORS_CACHE?.get(color);
-  if (cached) {
+  if (cached !== undefined) {
     return cached;
   }
 
   const tc = tinycolor(color);
+  if (!tc.isValid()) {
+    return color;
+  }
+
   const alpha = tc.getAlpha();
 
   // order of operations matters
@@ -115,6 +120,12 @@ export const applyDarkModeFilter = (color: string, enable = true): string => {
   const result = rgbToHex(rotated.r, rotated.g, rotated.b, alpha);
 
   if (DARK_MODE_COLORS_CACHE) {
+    if (DARK_MODE_COLORS_CACHE.size >= MAX_DARK_MODE_COLORS_CACHE_SIZE) {
+      const oldestKey = DARK_MODE_COLORS_CACHE.keys().next().value;
+      if (oldestKey !== undefined) {
+        DARK_MODE_COLORS_CACHE.delete(oldestKey);
+      }
+    }
     DARK_MODE_COLORS_CACHE.set(color, result);
   }
 
@@ -140,6 +151,10 @@ const _reverseDarkModeInvert = (
 
 export const removeDarkModeFilter = (color: string): string => {
   const tc = tinycolor(color);
+  if (!tc.isValid()) {
+    return color;
+  }
+
   const alpha = tc.getAlpha();
   const rgb = tc.toRgb();
 
@@ -342,20 +357,29 @@ export const getAllColorsSpecificShade = (index: 0 | 1 | 2 | 3 | 4) => [
 // other helpers
 // -----------------------------------------------------------------------------
 
+const clampByte = (value: number): number =>
+  Number.isNaN(value) ? 0 : Math.round(clamp(value, 0, 255));
+
 export const rgbToHex = (r: number, g: number, b: number, a?: number) => {
+  const safeR = clampByte(r);
+  const safeG = clampByte(g);
+  const safeB = clampByte(b);
   // (1 << 24) adds 0x1000000 to ensure the hex string is always 7 chars,
   // then slice(1) removes the leading "1" to get exactly 6 hex digits
   // e.g. rgb(0,0,0) -> 0x1000000 -> "1000000" -> "000000"
-  const hex6 = `#${((1 << 24) + (r << 16) + (g << 8) + b)
+  const hex6 = `#${((1 << 24) + (safeR << 16) + (safeG << 8) + safeB)
     .toString(16)
     .slice(1)}`;
-  if (a !== undefined && a < 1) {
-    // convert alpha from 0-1 float to 0-255 int, then to 2-digit hex
-    // e.g. 0.5 -> 128 -> "80"
-    const alphaHex = Math.round(a * 255)
-      .toString(16)
-      .padStart(2, "0");
-    return `${hex6}${alphaHex}`;
+  if (a !== undefined) {
+    const clampedAlpha = Number.isNaN(a) ? 1 : clamp(a, 0, 1);
+    if (clampedAlpha < 1) {
+      // convert alpha from 0-1 float to 0-255 int, then to 2-digit hex
+      // e.g. 0.5 -> 128 -> "80"
+      const alphaHex = Math.round(clampedAlpha * 255)
+        .toString(16)
+        .padStart(2, "0");
+      return `${hex6}${alphaHex}`;
+    }
   }
   return hex6;
 };
