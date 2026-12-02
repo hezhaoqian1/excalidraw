@@ -5,6 +5,7 @@ import {
   DEFAULT_FONT_FAMILY,
   IMAGE_MIME_TYPES,
   ROUNDNESS,
+  SVG_NS,
   THEME,
   arrayToMap,
   toBrandedType,
@@ -143,13 +144,17 @@ import {
   cancelStaticSceneThrottle,
   renderStaticScene,
 } from "../../renderer/staticScene";
+import { renderSceneToSvg } from "../../renderer/staticSvgScene";
+import { reconcileElements } from "../../data/reconcile";
 import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
 
+import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
   InteractiveCanvasRenderConfig,
   RenderableElementsMap,
+  SVGRenderConfig,
   ScrollBars,
   StaticCanvasRenderConfig,
 } from "../../scene/types";
@@ -164,7 +169,9 @@ import type {
 import type {
   AppClassProperties,
   AppState,
+  BinaryFiles,
   Collaborator,
+  DataURL,
   FrameNameBounds,
   KeyboardModifiersObject,
   NormalizedZoomValue,
@@ -11983,6 +11990,482 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #11 Baseline: 19a(checksum=${checksum19a}), 19b1(checksum=${checksum19b1}), 19b2(checksum=${checksum19b2}), 19c(updates=${triggerUpdates19c}, checksum=${checksum19c})`,
+    );
+  }, 60_000);
+
+  it("20. Phase-3 Shot #12 Baseline (Large-Canvas SVG Export + 10k Collab Reconcile)", () => {
+    const hashStr20 = (h: number, s: string | null | undefined): number => {
+      if (!s) {
+        return Math.imul(h ^ 0x9e3779b9, 16777619) >>> 0;
+      }
+      let out = h;
+      for (let i = 0; i < s.length; i++) {
+        out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return out;
+    };
+    const hashNum20 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 100) : 0;
+      return Math.imul(h ^ (q | 0), 16777619) >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 20a. staticSvgScene.ts: 1,500-element image-heavy + framed + text SVG export
+    // -------------------------------------------------------------------------
+    const svgElements20a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const files20a: BinaryFiles = {};
+    const FILE_COUNT_20A = 25;
+    for (let f = 0; f < FILE_COUNT_20A; f++) {
+      const fileId = `s12-file-${f}` as FileId;
+      files20a[fileId] = {
+        id: fileId,
+        mimeType: IMAGE_MIME_TYPES.png,
+        dataURL:
+          `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==` as DataURL,
+        created: 1_700_000_000_000 + f,
+      };
+    }
+
+    // 10 frames with 20 framed children each (210 elements)
+    const frames20a: Mutable<NonDeleted<ExcalidrawFrameElement>>[] = [];
+    for (let f = 0; f < 10; f++) {
+      const frame = newFrameElement({
+        x: (f % 5) * 600,
+        y: Math.floor(f / 5) * 500,
+        width: 520,
+        height: 420,
+        name: `SVG Frame ${f}`,
+        seed: 200_000 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `s12-svg-frame-${f}`;
+      frames20a.push(frame);
+      svgElements20a.push(frame);
+      for (let c = 0; c < 20; c++) {
+        const rect = newElement({
+          type: c % 3 === 0 ? "ellipse" : c % 3 === 1 ? "diamond" : "rectangle",
+          x: frame.x + 20 + (c % 5) * 95,
+          y: frame.y + 20 + Math.floor(c / 5) * 95,
+          width: 72,
+          height: 54,
+          frameId: frame.id,
+          seed: 201_000 + f * 30 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        rect.id = `s12-svg-fc-${f}-${c}`;
+        svgElements20a.push(rect);
+      }
+    }
+
+    // 500 images (reused symbols + cropped + linked + rounded) -> triggers O(I*N) querySelector in BEFORE!
+    for (let i = 0; i < 500; i++) {
+      const fileId = `s12-file-${i % FILE_COUNT_20A}` as FileId;
+      const img = newImageElement({
+        type: "image",
+        x: (i % 25) * 110,
+        y: 1_100 + Math.floor(i / 25) * 90,
+        width: 80,
+        height: 60,
+        fileId,
+        status: "saved",
+        link: i % 20 === 0 ? "https://excalidraw.com" : null,
+        roundness: i % 10 === 0 ? { type: ROUNDNESS.ADAPTIVE_RADIUS } : null,
+        crop:
+          i % 15 === 0
+            ? {
+                x: 10,
+                y: 10,
+                width: 60,
+                height: 40,
+                naturalWidth: 120,
+                naturalHeight: 80,
+              }
+            : null,
+        frameId: i < 40 ? frames20a[i % 10].id : null,
+        seed: 205_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+      img.id = `s12-svg-img-${i}`;
+      svgElements20a.push(img);
+    }
+
+    // 400 plain shapes + 200 multi-line texts + 100 labeled arrows (incl. rotated #25)
+    for (let i = 0; i < 400; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: (i % 20) * 120,
+        y: 3_000 + Math.floor(i / 20) * 90,
+        width: 90,
+        height: 55,
+        angle: (i % 4 === 0 ? 0.25 : 0) as Radians,
+        seed: 210_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s12-svg-sh-${i}`;
+      svgElements20a.push(el);
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const txt = newTextElement({
+        x: (i % 20) * 140,
+        y: 5_000 + Math.floor(i / 20) * 110,
+        text: `Line 1 of ${i}\nLine 2 value\nLine 3 metric\nLine 4 detail\nLine 5 end`,
+        strokeColor: "#1971c2",
+        seed: 215_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s12-svg-txt-${i}`;
+      svgElements20a.push(txt);
+    }
+
+    for (let i = 0; i < 80; i++) {
+      const arr = newArrowElement({
+        type: "arrow",
+        x: (i % 10) * 180,
+        y: 6_200 + Math.floor(i / 10) * 90,
+        width: 120,
+        height: 30,
+        angle: (i % 3 === 0 ? 0.35 : 0) as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 30)],
+        seed: 220_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s12-svg-arr-${i}`;
+      const lbl = newTextElement({
+        x: arr.x + 35,
+        y: arr.y + 5,
+        text: `A${i}`,
+        containerId: arr.id,
+        seed: 221_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      lbl.id = `s12-svg-arrlbl-${i}`;
+      arr.boundElements = [{ id: lbl.id, type: "text" }];
+      svgElements20a.push(arr, lbl);
+    }
+
+    // 2 embeddables
+    for (let i = 0; i < 2; i++) {
+      const emb = newEmbeddableElement({
+        type: "embeddable",
+        x: i * 320,
+        y: 7_200,
+        width: 280,
+        height: 180,
+        link: "https://excalidraw.com",
+        seed: 225_000 + i,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      emb.id = `s12-svg-emb-${i}`;
+      svgElements20a.push(emb);
+    }
+
+    const syncedSvgEls20a = syncInvalidIndices(
+      svgElements20a,
+    ) as unknown as NonDeletedExcalidrawElement[];
+    const svgMap20a = toBrandedType<RenderableElementsMap>(
+      arrayToMap(syncedSvgEls20a),
+    );
+    const svgRenderConfig20a: SVGRenderConfig = {
+      offsetX: 10,
+      offsetY: 10,
+      isExporting: true,
+      exportWithDarkMode: true,
+      theme: THEME.DARK,
+      canvasBackgroundColor: "#ffffff",
+      embedsValidationStatus: new Map(),
+      frameRendering: {
+        enabled: true,
+        clip: true,
+        outline: true,
+        name: false,
+      },
+      renderEmbeddables: false,
+      reuseImages: true,
+    };
+
+    // Pre-warm ShapeCache so benchmark measures staticSvgScene.ts rather than roughjs cache misses
+    {
+      const warmSvg = document.createElementNS(SVG_NS, "svg");
+      warmSvg.appendChild(document.createElementNS(SVG_NS, "defs"));
+      renderSceneToSvg(
+        syncedSvgEls20a,
+        svgMap20a,
+        rough.svg(warmSvg),
+        warmSvg,
+        files20a,
+        svgRenderConfig20a,
+      );
+    }
+
+    let svgLen20a = 0;
+    let svgHash20a = 0;
+    const bench20a = measureBenchmark(
+      "20a. staticSvgScene.ts 1,472-el image-heavy + framed + dark-text SVG export",
+      1,
+      3,
+      () => {
+        const svgRoot = document.createElementNS(SVG_NS, "svg");
+        svgRoot.appendChild(document.createElementNS(SVG_NS, "defs"));
+        const rsvg = rough.svg(svgRoot);
+        renderSceneToSvg(
+          syncedSvgEls20a,
+          svgMap20a,
+          rsvg,
+          svgRoot,
+          files20a,
+          svgRenderConfig20a,
+        );
+        const html = svgRoot.outerHTML;
+        svgLen20a = html.length;
+        svgHash20a = hashStr20(2166136261, html);
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 20b & 20c. reconcile.ts: 10,000-element clean & partial-repair collab sync
+    // -------------------------------------------------------------------------
+    const rawRec10k: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const recFrames: Mutable<NonDeleted<ExcalidrawFrameElement>>[] = [];
+    for (let f = 0; f < 20; f++) {
+      const frame = newFrameElement({
+        x: (f % 5) * 800,
+        y: Math.floor(f / 5) * 600,
+        width: 700,
+        height: 500,
+        name: `RecFrame ${f}`,
+        seed: 230_000 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `s12-rec-f-${f}`;
+      recFrames.push(frame);
+      rawRec10k.push(frame);
+    }
+
+    // 1,000 labeled containers + 1,000 adjacent bound texts (2,000 els)
+    const recContainers: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] = [];
+    for (let i = 0; i < 1_000; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 50) * 140,
+        y: Math.floor(i / 50) * 100,
+        width: 100,
+        height: 60,
+        frameId: i < 200 ? recFrames[i % 20].id : null,
+        seed: 231_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s12-rec-c-${i}`;
+      const txt = newTextElement({
+        x: rect.x + 10,
+        y: rect.y + 15,
+        text: `C${i}`,
+        containerId: rect.id,
+        frameId: rect.frameId,
+        seed: 233_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s12-rec-t-${i}`;
+      rect.boundElements = [{ id: txt.id, type: "text" }];
+      recContainers.push(rect);
+      rawRec10k.push(rect, txt);
+    }
+
+    // 500 bound arrows connecting containers
+    for (let i = 0; i < 500; i++) {
+      const src = recContainers[i];
+      const dst = recContainers[i + 500];
+      const arr = newArrowElement({
+        type: "arrow",
+        x: src.x + 100,
+        y: src.y + 30,
+        width: 60,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 10)],
+        seed: 235_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s12-rec-a-${i}`;
+      arr.startBinding = {
+        elementId: src.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      arr.endBinding = {
+        elementId: dst.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      src.boundElements = [
+        ...(src.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      dst.boundElements = [
+        ...(dst.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      rawRec10k.push(arr);
+    }
+
+    // 7,480 plain shapes -> total 10,000 elements
+    for (let i = 0; i < 7_480; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "ellipse" : "diamond",
+        x: (i % 100) * 130,
+        y: 3_000 + Math.floor(i / 100) * 90,
+        width: 80,
+        height: 50,
+        frameId: i < 300 ? recFrames[i % 20].id : null,
+        seed: 240_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s12-rec-p-${i}`;
+      rawRec10k.push(el);
+    }
+
+    const local10k = syncInvalidIndices(rawRec10k);
+    const idleAppState20: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Clean remote broadcast: JSON-cloned copies (distinct refs -> exercises areCanonicalEqual) + 20 newer updates
+    const cleanRemote10k = local10k.map((el, idx) => {
+      const cloned = {
+        ...el,
+        boundElements: el.boundElements
+          ? el.boundElements.map((b) => ({ ...b }))
+          : null,
+        groupIds: el.groupIds.slice(),
+      };
+      if (idx >= 3_000 && idx < 3_020) {
+        return {
+          ...cloned,
+          x: el.x + 25,
+          version: el.version + 1,
+          versionNonce: el.versionNonce + 7,
+        };
+      }
+      return cloned;
+    }) as unknown as RemoteExcalidrawElement[];
+
+    let cleanChanged20b = 0;
+    let cleanHash20b = 0;
+    const bench20b = measureBenchmark(
+      "20b. reconcile.ts 10k clean collab sync (9,980 equal JSON clones + 20 updates x 6)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        let changed = 0;
+        for (let r = 0; r < 6; r++) {
+          const out = reconcileElements(
+            local10k,
+            cleanRemote10k,
+            idleAppState20,
+          );
+          changed = 0;
+          for (let i = 0; i < out.length; i++) {
+            if (out[i] !== local10k[i]) {
+              changed++;
+            }
+          }
+          h = hashNum20(h, out.length);
+          h = hashNum20(h, changed);
+          for (let i = 0; i < out.length; i += 250) {
+            h = hashStr20(h, out[i].id);
+            h = hashStr20(h, out[i].index);
+            h = hashNum20(h, out[i].version);
+            h = hashNum20(h, out[i].x);
+          }
+        }
+        cleanChanged20b = changed;
+        cleanHash20b = h;
+      },
+    );
+
+    // Partial-repair remote broadcast: 40 orphaned frameIds, 20 deleted containers w/ live bound texts,
+    // 20 stale boundElements, 10 misplaced bound texts + active draft newElement protection
+    const repairRemote10k = cleanRemote10k.map((el) => ({
+      ...el,
+      boundElements: el.boundElements
+        ? el.boundElements.map((b) => ({ ...b }))
+        : null,
+    })) as unknown as Mutable<OrderedExcalidrawElement>[];
+
+    // Delete 5 frames -> orphans their children's frameId (Pass 1a)
+    for (let f = 0; f < 5; f++) {
+      repairRemote10k[f] = {
+        ...repairRemote10k[f],
+        isDeleted: true,
+        version: repairRemote10k[f].version + 2,
+      };
+    }
+    // Inject stale boundElements & orphan arrow bindings on 25 elements
+    for (let i = 0; i < 25; i++) {
+      const idx = 4_000 + i;
+      repairRemote10k[idx] = {
+        ...repairRemote10k[idx],
+        boundElements: [{ id: "non-existent-arrow", type: "arrow" }],
+        version: repairRemote10k[idx].version + 2,
+      };
+    }
+    // Move 10 bound texts out of adjacency by assigning them later indices (triggers Pass 4)
+    for (let i = 0; i < 10; i++) {
+      const textIdx = 20 + i * 2 + 1; // s12-rec-t-${i}
+      repairRemote10k[textIdx] = {
+        ...repairRemote10k[textIdx],
+        index: local10k[9_900 + i].index,
+        version: repairRemote10k[textIdx].version + 2,
+      };
+    }
+    const pinnedDraft20c = local10k[5_000];
+    const activeAppState20c: AppState = {
+      ...idleAppState20,
+      newElement: pinnedDraft20c as AppState["newElement"],
+    };
+
+    let repairDraftPreserved20c = false;
+    let repairHash20c = 0;
+    const bench20c = measureBenchmark(
+      "20c. reconcile.ts 10k partial-repair collab sync (Pass 1a/3/4 repairs + draft pin x 4)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        let preserved = true;
+        for (let r = 0; r < 4; r++) {
+          const out = reconcileElements(
+            local10k,
+            repairRemote10k as unknown as RemoteExcalidrawElement[],
+            activeAppState20c,
+          );
+          let foundDraft = false;
+          for (let i = 0; i < out.length; i++) {
+            const el = out[i];
+            if (el.id === pinnedDraft20c.id) {
+              foundDraft = el === pinnedDraft20c;
+            }
+          }
+          preserved = preserved && foundDraft;
+          h = hashNum20(h, out.length);
+          for (let i = 0; i < out.length; i += 100) {
+            const el = out[i];
+            h = hashStr20(h, el.id);
+            h = hashStr20(h, el.index);
+            h = hashStr20(h, el.frameId);
+            h = hashNum20(h, el.boundElements?.length ?? -1);
+          }
+        }
+        repairDraftPreserved20c = preserved;
+        repairHash20c = h;
+      },
+    );
+
+    expect(bench20a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench20b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench20c.medianMs).toBeGreaterThanOrEqual(0);
+
+    expect(svgLen20a).toBeGreaterThan(50_000);
+    expect(svgHash20a).not.toBe(0);
+    expect(cleanChanged20b).toBe(20);
+    expect(cleanHash20b).not.toBe(0);
+    expect(repairDraftPreserved20c).toBe(true);
+    expect(repairHash20c).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #12 Baseline: 20a(len=${svgLen20a}, svgHash=${svgHash20a}), 20b(changed=${cleanChanged20b}, cleanHash=${cleanHash20b}), 20c(draftPin=${repairDraftPreserved20c}, repairHash=${repairHash20c})`,
     );
   }, 60_000);
 });

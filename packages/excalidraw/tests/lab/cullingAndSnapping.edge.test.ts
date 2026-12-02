@@ -9,6 +9,7 @@ import {
   FRAME_STYLE,
   IMAGE_MIME_TYPES,
   ROUNDNESS,
+  SVG_NS,
   THEME,
   applyDarkModeFilter,
   arrayToMap,
@@ -178,6 +179,8 @@ import * as ReactUtils from "../../reactUtils";
 import * as RendererHelpers from "../../renderer/helpers";
 import * as InteractiveScene from "../../renderer/interactiveScene";
 import * as StaticScene from "../../renderer/staticScene";
+import { renderSceneToSvg } from "../../renderer/staticSvgScene";
+import { reconcileElements } from "../../data/reconcile";
 import { Renderer } from "../../scene/Renderer";
 import {
   SCROLLBAR_MARGIN,
@@ -207,9 +210,11 @@ import {
 
 import type { Op } from "roughjs/bin/core";
 
+import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
   InteractiveCanvasRenderConfig,
   RenderableElementsMap,
+  SVGRenderConfig,
   ScrollBars,
   StaticCanvasRenderConfig,
 } from "../../scene/types";
@@ -226,7 +231,9 @@ import type App from "../../components/App";
 import type {
   AppClassProperties,
   AppState,
+  BinaryFiles,
   Collaborator,
+  DataURL,
   ElementRenderOffsets,
   ElementRenderOverrides,
   ExcalidrawProps,
@@ -24337,6 +24344,351 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         null,
       );
       expect(Number.isNaN(nanXPt[0])).toBe(true);
+    });
+  });
+
+  // =========================================================================
+  // Suite 31: Phase-3 Shot #12 — staticSvgScene.ts, reconcile.ts &
+  //           orderByFractionalIndex Edge Cases
+  // =========================================================================
+  describe("Suite 31: Shot #12 staticSvgScene, reconcile & orderByFractionalIndex Edge Cases", () => {
+    it("31a. staticSvgScene.ts linked-image <a> defs parity, pre-existing symbol dedup, iframe top-layer & dark multi-line text", () => {
+      const fileId1 = "s12-edge-file-1" as FileId;
+      const fileId2 = "s12-edge-file-2" as FileId;
+      const files: BinaryFiles = {
+        [fileId1]: {
+          id: fileId1,
+          mimeType: IMAGE_MIME_TYPES.png,
+          dataURL:
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" as DataURL,
+          created: 1,
+        },
+        [fileId2]: {
+          id: fileId2,
+          mimeType: IMAGE_MIME_TYPES.png,
+          dataURL:
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" as DataURL,
+          created: 2,
+        },
+      };
+
+      // First image with fileId1 is LINKED -> symbol must prepend inside <a> (not <defs>)!
+      const linkedImg = newImageElement({
+        type: "image",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        fileId: fileId1,
+        status: "saved",
+        link: "https://excalidraw.com",
+        seed: 31_001,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+      // Second image with same fileId1 must REUSE the existing symbol (only 1 <symbol id="image-s12-edge-file-1">)
+      const secondImgSameFile = newImageElement({
+        type: "image",
+        x: 100,
+        y: 0,
+        width: 80,
+        height: 60,
+        fileId: fileId1,
+        status: "saved",
+        seed: 31_002,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+      // Third image with fileId2 already has a pre-populated <symbol> in svgRoot before renderSceneToSvg!
+      const preExistingSymbolImg = newImageElement({
+        type: "image",
+        x: 200,
+        y: 0,
+        width: 80,
+        height: 60,
+        fileId: fileId2,
+        status: "saved",
+        seed: 31_003,
+      }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+
+      // Embeddable appearing BEFORE a rectangle in elements array must still render AFTER the rectangle in SVG DOM
+      const embeddable = newEmbeddableElement({
+        type: "embeddable",
+        x: 0,
+        y: 120,
+        width: 200,
+        height: 120,
+        link: "https://excalidraw.com",
+        seed: 31_004,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      const multiLineText = newTextElement({
+        x: 20,
+        y: 300,
+        text: "Alpha\nBeta\nGamma",
+        strokeColor: "#1e1e1e",
+        seed: 31_005,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const rotatedArrow = newArrowElement({
+        type: "arrow",
+        x: 300,
+        y: 200,
+        width: 100,
+        height: 40,
+        angle: 0.4 as Radians,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 40)],
+        seed: 31_006,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const arrowLabel = newTextElement({
+        x: 330,
+        y: 210,
+        text: "RotLbl",
+        containerId: rotatedArrow.id,
+        seed: 31_007,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      rotatedArrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+
+      const els = syncInvalidIndices([
+        embeddable,
+        linkedImg,
+        secondImgSameFile,
+        preExistingSymbolImg,
+        multiLineText,
+        rotatedArrow,
+        arrowLabel,
+      ]) as unknown as NonDeletedExcalidrawElement[];
+      const map = toBrandedType<RenderableElementsMap>(arrayToMap(els));
+
+      const svgRoot = document.createElementNS(SVG_NS, "svg");
+      const defs = document.createElementNS(SVG_NS, "defs");
+      const preSym = document.createElementNS(SVG_NS, "symbol");
+      preSym.id = `image-${fileId2}`;
+      defs.appendChild(preSym);
+      svgRoot.appendChild(defs);
+
+      const config: SVGRenderConfig = {
+        offsetX: 0,
+        offsetY: 0,
+        isExporting: true,
+        exportWithDarkMode: true,
+        theme: THEME.DARK,
+        canvasBackgroundColor: "#ffffff",
+        embedsValidationStatus: new Map(),
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: false,
+        },
+        renderEmbeddables: false,
+        reuseImages: true,
+      };
+
+      renderSceneToSvg(els, map, rough.svg(svgRoot), svgRoot, files, config);
+
+      // 1. Linked image symbol prepended inside <a>, NOT <defs>, and reused by secondImgSameFile
+      const anchors = svgRoot.querySelectorAll("a");
+      expect(anchors.length).toBeGreaterThanOrEqual(1);
+      expect(anchors[0].querySelector(`#image-${fileId1}`)).not.toBeNull();
+      expect(svgRoot.querySelectorAll(`#image-${fileId1}`).length).toBe(1);
+
+      // 2. Pre-existing symbol in <defs> was NOT duplicated
+      expect(svgRoot.querySelectorAll(`#image-${fileId2}`).length).toBe(1);
+
+      // 3. Dark-mode multi-line text rendered 3 <text> children with inverted fill
+      const textGroup = svgRoot.querySelector(
+        `g[data-id="${multiLineText.id}"]`,
+      );
+      expect(textGroup).not.toBeNull();
+      const tNodes = textGroup!.querySelectorAll("text");
+      expect(tNodes.length).toBe(3);
+      expect(tNodes[0].getAttribute("fill")).toBe(
+        applyDarkModeFilter("#1e1e1e", true),
+      );
+      expect(tNodes[2].textContent).toBe("Gamma");
+
+      // 4. Rotated arrow label mask (#25) preserved
+      expect(svgRoot.querySelector(`#mask-${rotatedArrow.id}`)).not.toBeNull();
+
+      // 5. Embeddable rendered AFTER non-iframe elements even though it was index 0 in `els`
+      //    (wrapped in <a> because embeddable has `link`)
+      const children = Array.from(svgRoot.children);
+      const lastChild = children[children.length - 1];
+      expect(lastChild.tagName.toLowerCase()).toBe("a");
+      expect(
+        lastChild.querySelector(`[data-id="${embeddable.id}"]`),
+      ).not.toBeNull();
+    });
+
+    it("31b. reconcileElements idle 1-Map vs active-gesture duplicate remotes, Pass-3/Pass-4 fast paths & orderByFractionalIndex", () => {
+      const box = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 31_101,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boxText = newTextElement({
+        x: 10,
+        y: 15,
+        text: "Hello",
+        containerId: box.id,
+        seed: 31_102,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 30,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        seed: 31_103,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.startBinding = {
+        elementId: box.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      // Leave box.boundElements intentionally null so Pass 3 must repair BOTH text & arrow backlinks!
+      box.boundElements = null;
+
+      const draggedFrame = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 200,
+        height: 200,
+        name: "Dragged",
+        seed: 31_104,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      const targetShape = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 400,
+        width: 60,
+        height: 40,
+        seed: 31_105,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      // Place boxText at index 0 (out-of-order before box!) to exercise Pass 4 relocation
+      const local = syncInvalidIndices([
+        boxText,
+        box,
+        arrow,
+        draggedFrame,
+        targetShape,
+      ]);
+      const idleApp = createAppState();
+
+      // 1. Idle 1-Map path: duplicate remote entries `[v1, v5]` and `[v5, v1]` converge identically
+      const rLow = {
+        ...targetShape,
+        x: 410,
+        version: targetShape.version + 1,
+        versionNonce: 100,
+      };
+      const rHigh = {
+        ...targetShape,
+        x: 499,
+        version: targetShape.version + 5,
+        versionNonce: 200,
+      };
+      const outAsc = reconcileElements(
+        local,
+        [rLow, rHigh] as unknown as RemoteExcalidrawElement[],
+        idleApp,
+      );
+      const outDesc = reconcileElements(
+        local,
+        [rHigh, rLow] as unknown as RemoteExcalidrawElement[],
+        idleApp,
+      );
+      expect(outAsc.find((e) => e.id === targetShape.id)?.x).toBe(499);
+      expect(outDesc.find((e) => e.id === targetShape.id)?.x).toBe(499);
+
+      // 2. Pass 3 repaired BOTH text & arrow onto box.boundElements (sorted), and Pass 4 relocated boxText right after box!
+      const repairedBoxIdx = outAsc.findIndex((e) => e.id === box.id);
+      expect(outAsc[repairedBoxIdx].boundElements).toEqual([
+        { id: arrow.id, type: "arrow" },
+        { id: boxText.id, type: "text" },
+      ]);
+      expect(outAsc[repairedBoxIdx + 1]?.id).toBe(boxText.id);
+
+      // 3. Subsequent clean reconcile preserves object identity (`===`) via Pass-3 & Pass-4 zero-alloc fast paths
+      const cleanAgain = reconcileElements(
+        outAsc,
+        outAsc.map((el) => ({
+          ...el,
+          boundElements: el.boundElements
+            ? el.boundElements.map((b) => ({ ...b }))
+            : null,
+          groupIds: el.groupIds.slice(),
+        })) as unknown as RemoteExcalidrawElement[],
+        idleApp,
+      );
+      for (let i = 0; i < outAsc.length; i++) {
+        expect(cleanAgain[i]).toBe(outAsc[i]);
+      }
+
+      // 4. Active-gesture duplicate remote trap: local `targetShape` has `frameId: null`
+      //    (NOT locally edited), remote sends `[R1(v2, frameId=draggedFrame.id), R2(v5, frameId=null)]`.
+      //    Active drag of `draggedFrame` must NOT freeze R1 and reject R2!
+      const draggingApp = createAppState({
+        selectedElementIds: { [draggedFrame.id]: true },
+        selectedElementsAreBeingDragged: true,
+      });
+      const r1Framed = {
+        ...targetShape,
+        frameId: draggedFrame.id,
+        x: 510,
+        version: targetShape.version + 2,
+        versionNonce: 10,
+      };
+      const r2Higher = {
+        ...targetShape,
+        frameId: null,
+        x: 620,
+        version: targetShape.version + 5,
+        versionNonce: 20,
+      };
+      const outGesture = reconcileElements(
+        local,
+        [r1Framed, r2Higher] as unknown as RemoteExcalidrawElement[],
+        draggingApp,
+      );
+      expect(outGesture.find((e) => e.id === targetShape.id)?.x).toBe(620);
+
+      // 5. `orderByFractionalIndex` already-sorted fast path vs equal-index ID tie-breaking vs invalid key
+      const sorted = syncInvalidIndices([
+        newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 10,
+          height: 10,
+          seed: 31_201,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 10,
+          y: 0,
+          width: 10,
+          height: 10,
+          seed: 31_202,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 20,
+          y: 0,
+          width: 10,
+          height: 10,
+          seed: 31_203,
+        }),
+      ]);
+      const sameArr = orderByFractionalIndex(sorted);
+      expect(sameArr).toBe(sorted);
+      expect(sameArr.map((e) => e.id)).toEqual(sorted.map((e) => e.id));
+
+      // Equal valid index must still tie-break by `id` ascending
+      const tieA = { ...sorted[0], id: "b-id", index: sorted[0].index };
+      const tieB = { ...sorted[1], id: "a-id", index: sorted[0].index };
+      const orderedTie = orderByFractionalIndex([tieA, tieB]);
+      expect(orderedTie.map((e) => e.id)).toEqual(["a-id", "b-id"]);
     });
   });
 });

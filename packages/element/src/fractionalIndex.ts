@@ -148,8 +148,11 @@ export const orderByFractionalIndex = (
   elements: OrderedExcalidrawElement[],
 ) => {
   // Precompute invalid/missing indices once in O(N) so the comparator stays O(1)
-  // and allocates nothing on the common all-valid path.
+  // and allocates nothing on the common all-valid path. Also track whether the
+  // array is already in canonical order to skip TimSort on clean collab syncs.
   let invalidOrderedElements: Set<OrderedExcalidrawElement> | null = null;
+  let isAlreadySorted = true;
+  let prev: OrderedExcalidrawElement | null = null;
   for (let i = 0; i < elements.length; i++) {
     const element = elements[i];
     if (!isValidOrderKey(element.index)) {
@@ -157,7 +160,20 @@ export const orderByFractionalIndex = (
         invalidOrderedElements = new Set();
       }
       invalidOrderedElements.add(element);
+      isAlreadySorted = false;
+    } else if (isAlreadySorted && prev !== null) {
+      if (
+        prev.index > element.index ||
+        (prev.index === element.index && prev.id > element.id)
+      ) {
+        isAlreadySorted = false;
+      }
     }
+    prev = element;
+  }
+
+  if (isAlreadySorted) {
+    return elements;
   }
 
   return elements.sort((a, b) => {

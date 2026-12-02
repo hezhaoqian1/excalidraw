@@ -51,6 +51,7 @@ import {
 
 import type {
   ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   ExcalidrawTextElementWithContainer,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -59,6 +60,14 @@ import type { RenderableElementsMap, SVGRenderConfig } from "../scene/types";
 import type { AppState, BinaryFiles } from "../types";
 import type { Drawable } from "roughjs/bin/core";
 import type { RoughSVG } from "roughjs/bin/svg";
+
+type SvgRenderSession = {
+  ownerDocument: Document;
+  isTest: boolean;
+  isDarkTheme: boolean;
+  cachedDefs: Element | null;
+  knownIds: Set<string>;
+};
 
 const roughSVGDrawWithPrecision = (
   rsvg: RoughSVG,
@@ -78,27 +87,26 @@ const roughSVGDrawWithPrecision = (
 
 const maybeWrapNodesInFrameClipPath = (
   element: Readonly<NonDeletedExcalidrawElement>,
-  root: SVGElement,
   nodes: SVGElement[],
   frameRendering: AppState["frameRendering"],
   elementsMap: RenderableElementsMap,
+  containingFrame: ExcalidrawFrameLikeElement | null,
+  ownerDocument: Document,
 ) => {
   if (
+    !containingFrame ||
     !frameRendering.enabled ||
     !frameRendering.clip ||
     !isFrameClippable(element, elementsMap)
   ) {
     return null;
   }
-  const frame = getContainingFrame(element, elementsMap);
-  if (frame) {
-    const g = root.ownerDocument.createElementNS(SVG_NS, "g");
-    g.setAttributeNS(SVG_NS, "clip-path", `url(#${frame.id})`);
-    nodes.forEach((node) => g.appendChild(node));
-    return g;
+  const g = ownerDocument.createElementNS(SVG_NS, "g");
+  g.setAttributeNS(SVG_NS, "clip-path", `url(#${containingFrame.id})`);
+  for (let i = 0; i < nodes.length; i++) {
+    g.appendChild(nodes[i]);
   }
-
-  return null;
+  return g;
 };
 
 const renderElementToSvg = (
@@ -110,13 +118,23 @@ const renderElementToSvg = (
   offsetX: number,
   offsetY: number,
   renderConfig: SVGRenderConfig,
+  session: SvgRenderSession,
 ) => {
-  const offset = { x: offsetX, y: offsetY };
-  const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
-  let cx = (x2 - x1) / 2 - (element.x - x1);
-  let cy = (y2 - y1) / 2 - (element.y - y1);
-  if (isTextElement(element)) {
-    const container = getContainerElement(element, elementsMap);
+  const { ownerDocument, isTest, isDarkTheme } = session;
+  let cx: number;
+  let cy: number;
+  if (
+    element.type === "line" ||
+    element.type === "arrow" ||
+    element.type === "freedraw"
+  ) {
+    const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+    cx = (x2 - x1) / 2 - (element.x - x1);
+    cy = (y2 - y1) / 2 - (element.y - y1);
+  } else if (element.type === "text") {
+    const container = element.containerId
+      ? getContainerElement(element, elementsMap)
+      : null;
     if (isArrowElement(container)) {
       const [x1, y1, x2, y2] = getElementAbsoluteCoords(container, elementsMap);
 
@@ -129,7 +147,37 @@ const renderElementToSvg = (
       cy = (y2 - y1) / 2 - (boundTextCoords.y - y1);
       offsetX = offsetX + boundTextCoords.x - element.x;
       offsetY = offsetY + boundTextCoords.y - element.y;
+    } else if (
+      Number.isFinite(element.x) &&
+      Number.isFinite(element.y) &&
+      Number.isFinite(element.width) &&
+      Number.isFinite(element.height)
+    ) {
+      // Exact IEEE-754 parity with `(x2 - x1) / 2 - (element.x - x1)`
+      const x1 = element.x;
+      const y1 = element.y;
+      cx = (x1 + element.width - x1) / 2;
+      cy = (y1 + element.height - y1) / 2;
+    } else {
+      const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+      cx = (x2 - x1) / 2 - (element.x - x1);
+      cy = (y2 - y1) / 2 - (element.y - y1);
     }
+  } else if (
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y) &&
+    Number.isFinite(element.width) &&
+    Number.isFinite(element.height)
+  ) {
+    // Exact IEEE-754 parity with `(x2 - x1) / 2 - (element.x - x1)`
+    const x1 = element.x;
+    const y1 = element.y;
+    cx = (x1 + element.width - x1) / 2;
+    cy = (y1 + element.height - y1) / 2;
+  } else {
+    const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+    cx = (x2 - x1) / 2 - (element.x - x1);
+    cy = (y2 - y1) / 2 - (element.y - y1);
   }
   const degree = (180 * element.angle) / Math.PI;
 
@@ -138,23 +186,23 @@ const renderElementToSvg = (
 
   // if the element has a link, create an anchor tag and make that the new root
   if (element.link) {
-    const anchorTag = svgRoot.ownerDocument.createElementNS(SVG_NS, "a");
+    const anchorTag = ownerDocument.createElementNS(SVG_NS, "a");
     anchorTag.setAttribute("href", normalizeLink(element.link));
     root.appendChild(anchorTag);
     root = anchorTag;
   }
 
   const addToRoot = (node: SVGElement, element: ExcalidrawElement) => {
-    if (isTestEnv()) {
+    if (isTest) {
       node.setAttribute("data-id", element.id);
     }
     root.appendChild(node);
   };
 
-  const opacity =
-    ((getContainingFrame(element, elementsMap)?.opacity ?? 100) *
-      element.opacity) /
-    10000;
+  const containingFrame = element.frameId
+    ? getContainingFrame(element, elementsMap)
+    : null;
+  const opacity = ((containingFrame?.opacity ?? 100) * element.opacity) / 10000;
 
   switch (element.type) {
     case "selection": {
@@ -216,11 +264,10 @@ const renderElementToSvg = (
           renderConfig.theme === THEME.DARK,
         ),
       );
-      const clipPath = svgRoot.ownerDocument.createElementNS(
-        SVG_NS,
-        "clipPath",
-      );
-      clipPath.setAttribute("id", `sticky-note-clipPath-${element.id}`);
+      const clipPath = ownerDocument.createElementNS(SVG_NS, "clipPath");
+      const stickyClipId = `sticky-note-clipPath-${element.id}`;
+      clipPath.setAttribute("id", stickyClipId);
+      session.knownIds.add(stickyClipId);
       clipPath.setAttribute("clipPathUnits", "userSpaceOnUse");
       clipPath.appendChild(createPath(commands, "#000"));
       addToRoot(clipPath, element);
@@ -266,10 +313,11 @@ const renderElementToSvg = (
 
       const g = maybeWrapNodesInFrameClipPath(
         element,
-        root,
         [group],
         renderConfig.frameRendering,
         elementsMap,
+        containingFrame,
+        ownerDocument,
       );
 
       addToRoot(g || group, element);
@@ -298,10 +346,11 @@ const renderElementToSvg = (
 
       const g = maybeWrapNodesInFrameClipPath(
         element,
-        root,
         [node],
         renderConfig.frameRendering,
         elementsMap,
+        containingFrame,
+        ownerDocument,
       );
 
       addToRoot(g || node, element);
@@ -340,9 +389,10 @@ const renderElementToSvg = (
         rsvg,
         root,
         files,
-        label.x + offset.x - element.x,
-        label.y + offset.y - element.y,
+        label.x + offsetX - element.x,
+        label.y + offsetY - element.y,
         renderConfig,
+        session,
       );
 
       // render embeddable element + iframe
@@ -413,15 +463,17 @@ const renderElementToSvg = (
     }
     case "line":
     case "arrow": {
-      const boundText = getBoundTextElement(element, elementsMap);
+      const boundText =
+        element.boundElements && element.boundElements.length > 0
+          ? getBoundTextElement(element, elementsMap)
+          : null;
       let maskPath: SVGElement | null = null;
       if (boundText) {
-        maskPath = svgRoot.ownerDocument.createElementNS(SVG_NS, "mask");
-        maskPath.setAttribute("id", `mask-${element.id}`);
-        const maskRectVisible = svgRoot.ownerDocument.createElementNS(
-          SVG_NS,
-          "rect",
-        );
+        maskPath = ownerDocument.createElementNS(SVG_NS, "mask");
+        const maskId = `mask-${element.id}`;
+        maskPath.setAttribute("id", maskId);
+        session.knownIds.add(maskId);
+        const maskRectVisible = ownerDocument.createElementNS(SVG_NS, "rect");
         offsetX = offsetX || 0;
         offsetY = offsetY || 0;
         // Pin the mask to user space; the default maskUnits="objectBoundingBox"
@@ -441,9 +493,14 @@ const renderElementToSvg = (
         let maskAreaWidth = element.width + MASK_BLEED + offsetX;
         let maskAreaHeight = element.height + MASK_BLEED + offsetY;
 
-        const hasNegativeLocalPoint = element.points.some(
-          ([px, py]) => px < 0 || py < 0,
-        );
+        let hasNegativeLocalPoint = false;
+        for (let p = 0; p < element.points.length; p++) {
+          const pt = element.points[p];
+          if (pt[0] < 0 || pt[1] < 0) {
+            hasNegativeLocalPoint = true;
+            break;
+          }
+        }
         const fitsLegacyBounds =
           element.angle === 0 &&
           offsetX >= 0 &&
@@ -557,10 +614,11 @@ const renderElementToSvg = (
       const nodesToWrap = maskPath ? [group, maskPath] : [group];
       const g = maybeWrapNodesInFrameClipPath(
         element,
-        root,
         nodesToWrap,
         renderConfig.frameRendering,
         elementsMap,
+        containingFrame,
+        ownerDocument,
       );
       if (g) {
         addToRoot(g, element);
@@ -624,10 +682,11 @@ const renderElementToSvg = (
 
       const g = maybeWrapNodesInFrameClipPath(
         element,
-        root,
         [wrapper],
         renderConfig.frameRendering,
         elementsMap,
+        containingFrame,
+        ownerDocument,
       );
 
       addToRoot(g || wrapper, element);
@@ -658,12 +717,12 @@ const renderElementToSvg = (
           symbolId = `image-${element.id}`;
         }
 
-        let symbol = svgRoot.querySelector(`#${symbolId}`);
-        if (!symbol) {
-          symbol = svgRoot.ownerDocument.createElementNS(SVG_NS, "symbol");
+        if (!session.knownIds.has(symbolId)) {
+          const symbol = ownerDocument.createElementNS(SVG_NS, "symbol");
           symbol.id = symbolId;
+          session.knownIds.add(symbolId);
 
-          const image = svgRoot.ownerDocument.createElementNS(SVG_NS, "image");
+          const image = ownerDocument.createElementNS(SVG_NS, "image");
           image.setAttribute("href", fileData.dataURL);
           image.setAttribute("preserveAspectRatio", "none");
 
@@ -677,18 +736,20 @@ const renderElementToSvg = (
 
           symbol.appendChild(image);
 
-          (root.querySelector("defs") || root).prepend(symbol);
+          const defsTarget =
+            root === svgRoot
+              ? session.cachedDefs || root
+              : root.querySelector("defs") || root;
+          defsTarget.prepend(symbol);
         }
 
-        const use = svgRoot.ownerDocument.createElementNS(SVG_NS, "use");
+        const use = ownerDocument.createElementNS(SVG_NS, "use");
         use.setAttribute("href", `#${symbolId}`);
 
         let normalizedCropX = 0;
         let normalizedCropY = 0;
 
         if (element.crop) {
-          const { width: uncroppedWidth, height: uncroppedHeight } =
-            getUncroppedWidthAndHeight(element);
           const nextCropX =
             Number.isFinite(element.crop.naturalWidth) &&
             element.crop.naturalWidth > 0 &&
@@ -741,8 +802,10 @@ const renderElementToSvg = (
         }
 
         if (element.crop) {
-          const mask = svgRoot.ownerDocument.createElementNS(SVG_NS, "mask");
-          mask.setAttribute("id", `mask-image-crop-${element.id}`);
+          const mask = ownerDocument.createElementNS(SVG_NS, "mask");
+          const cropMaskId = `mask-image-crop-${element.id}`;
+          mask.setAttribute("id", cropMaskId);
+          session.knownIds.add(cropMaskId);
           mask.setAttribute("maskUnits", "userSpaceOnUse");
           mask.setAttribute("x", `${normalizedCropX}`);
           mask.setAttribute("y", `${normalizedCropY}`);
@@ -773,11 +836,10 @@ const renderElementToSvg = (
         );
 
         if (element.roundness) {
-          const clipPath = svgRoot.ownerDocument.createElementNS(
-            SVG_NS,
-            "clipPath",
-          );
-          clipPath.id = `image-clipPath-${element.id}`;
+          const clipPath = ownerDocument.createElementNS(SVG_NS, "clipPath");
+          const imageClipId = `image-clipPath-${element.id}`;
+          clipPath.id = imageClipId;
+          session.knownIds.add(imageClipId);
           clipPath.setAttribute("clipPathUnits", "userSpaceOnUse");
           const clipRect = svgRoot.ownerDocument.createElementNS(
             SVG_NS,
@@ -803,10 +865,11 @@ const renderElementToSvg = (
 
         const clipG = maybeWrapNodesInFrameClipPath(
           element,
-          root,
           [g],
           renderConfig.frameRendering,
           elementsMap,
+          containingFrame,
+          ownerDocument,
         );
         addToRoot(clipG || g, element);
       }
@@ -885,20 +948,18 @@ const renderElementToSvg = (
             : element.textAlign === "right" || direction === "rtl"
             ? "end"
             : "start";
+        const fontFamily = getFontFamilyString(element);
+        const fontSizeStr = `${element.fontSize}px`;
+        const fillColor = applyDarkModeFilter(element.strokeColor, isDarkTheme);
+        const xStr = `${horizontalOffset}`;
         for (let i = 0; i < lines.length; i++) {
-          const text = svgRoot.ownerDocument.createElementNS(SVG_NS, "text");
+          const text = ownerDocument.createElementNS(SVG_NS, "text");
           text.textContent = lines[i];
-          text.setAttribute("x", `${horizontalOffset}`);
+          text.setAttribute("x", xStr);
           text.setAttribute("y", `${i * lineHeightPx + verticalOffset}`);
-          text.setAttribute("font-family", getFontFamilyString(element));
-          text.setAttribute("font-size", `${element.fontSize}px`);
-          text.setAttribute(
-            "fill",
-            applyDarkModeFilter(
-              element.strokeColor,
-              renderConfig.theme === THEME.DARK,
-            ),
-          );
+          text.setAttribute("font-family", fontFamily);
+          text.setAttribute("font-size", fontSizeStr);
+          text.setAttribute("fill", fillColor);
           text.setAttribute("text-anchor", textAnchor);
           text.setAttribute("style", "white-space: pre;");
           text.setAttribute("direction", direction);
@@ -908,10 +969,11 @@ const renderElementToSvg = (
 
         const g = maybeWrapNodesInFrameClipPath(
           element,
-          root,
           [node],
           renderConfig.frameRendering,
           elementsMap,
+          containingFrame,
+          ownerDocument,
         );
 
         addToRoot(g || node, element);
@@ -935,75 +997,104 @@ export const renderSceneToSvg = (
     return;
   }
 
-  // render elements
-  elements
-    .filter((el) => !isIframeLikeElement(el))
-    .forEach((element) => {
-      if (!element.isDeleted) {
-        if (
-          isTextElement(element) &&
-          element.containerId &&
-          elementsMap.has(element.containerId)
-        ) {
-          // will be rendered with the container
-          return;
-        }
+  const knownIds = new Set<string>();
+  const existingWithIds = svgRoot.querySelectorAll("[id]");
+  for (let i = 0; i < existingWithIds.length; i++) {
+    const id = existingWithIds[i].id;
+    if (id) {
+      knownIds.add(id);
+    }
+  }
 
-        try {
-          renderElementToSvg(
-            element,
-            elementsMap,
-            rsvg,
-            svgRoot,
-            files,
-            element.x + renderConfig.offsetX,
-            element.y + renderConfig.offsetY,
-            renderConfig,
-          );
+  const session: SvgRenderSession = {
+    ownerDocument: svgRoot.ownerDocument,
+    isTest: isTestEnv(),
+    isDarkTheme: renderConfig.theme === THEME.DARK,
+    cachedDefs: svgRoot.querySelector("defs"),
+    knownIds,
+  };
 
-          const boundTextElement = getBoundTextElement(element, elementsMap);
-          if (boundTextElement?.isDeleted === false) {
-            renderElementToSvg(
-              boundTextElement as Readonly<NonDeletedExcalidrawElement>,
-              elementsMap,
-              rsvg,
-              svgRoot,
-              files,
-              boundTextElement.x + renderConfig.offsetX,
-              boundTextElement.y + renderConfig.offsetY,
-              renderConfig,
-            );
-          } else if (boundTextElement) {
-            // SAFETY: This should never happen, but log it just in case
-            console.error(
-              "[NONDELETED][INVARIANT] Skipped rendering deleted bound text element",
-            );
-          }
-        } catch (error: any) {
-          console.error(error);
-        }
+  const iframeElements: NonDeletedExcalidrawElement[] = [];
+  const offsetX = renderConfig.offsetX;
+  const offsetY = renderConfig.offsetY;
+
+  // render non-iframe elements in a single pass, collecting rare iframes for
+  // the top-layer pass below
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (element.isDeleted) {
+      continue;
+    }
+    if (isIframeLikeElement(element)) {
+      iframeElements.push(element);
+      continue;
+    }
+    if (
+      isTextElement(element) &&
+      element.containerId &&
+      elementsMap.has(element.containerId)
+    ) {
+      // will be rendered with the container
+      continue;
+    }
+
+    try {
+      renderElementToSvg(
+        element,
+        elementsMap,
+        rsvg,
+        svgRoot,
+        files,
+        element.x + offsetX,
+        element.y + offsetY,
+        renderConfig,
+        session,
+      );
+
+      const boundTextElement =
+        element.boundElements && element.boundElements.length > 0
+          ? getBoundTextElement(element, elementsMap)
+          : null;
+      if (boundTextElement?.isDeleted === false) {
+        renderElementToSvg(
+          boundTextElement as Readonly<NonDeletedExcalidrawElement>,
+          elementsMap,
+          rsvg,
+          svgRoot,
+          files,
+          boundTextElement.x + offsetX,
+          boundTextElement.y + offsetY,
+          renderConfig,
+          session,
+        );
+      } else if (boundTextElement) {
+        // SAFETY: This should never happen, but log it just in case
+        console.error(
+          "[NONDELETED][INVARIANT] Skipped rendering deleted bound text element",
+        );
       }
-    });
+    } catch (error: any) {
+      console.error(error);
+    }
+  }
 
   // render embeddables on top
-  elements
-    .filter((el) => isIframeLikeElement(el))
-    .forEach((element) => {
-      if (!element.isDeleted) {
-        try {
-          renderElementToSvg(
-            element,
-            elementsMap,
-            rsvg,
-            svgRoot,
-            files,
-            element.x + renderConfig.offsetX,
-            element.y + renderConfig.offsetY,
-            renderConfig,
-          );
-        } catch (error: any) {
-          console.error(error);
-        }
-      }
-    });
+  for (let i = 0; i < iframeElements.length; i++) {
+    const element = iframeElements[i];
+    try {
+      renderElementToSvg(
+        element,
+        elementsMap,
+        rsvg,
+        svgRoot,
+        files,
+        element.x + offsetX,
+        element.y + offsetY,
+        renderConfig,
+        session,
+      );
+    } catch (error: any) {
+      console.error(error);
+    }
+  }
 };
