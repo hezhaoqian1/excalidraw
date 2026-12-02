@@ -106,4 +106,146 @@ describe("BinaryHeap", () => {
       expect(heap.pop()).toBe(b);
     });
   });
+
+  describe("Wave 14 #123: remove, rescoreElement, and bounds hardening", () => {
+    type Node = { id: string; f: number };
+
+    it("remove() is a no-op for an absent node on a non-empty heap across all score orderings without hanging or corrupting the heap", () => {
+      const heap = numberHeap();
+      [10, 20, 30].forEach((n) => heap.push(n));
+
+      // absent > max, absent < min (previously infinite loop in bubbleUp(-1)),
+      // min < absent < max, and absent with score === tail
+      heap.remove(999);
+      heap.remove(-5);
+      heap.remove(15);
+
+      const objHeap = new BinaryHeap<Node>((node) => node.f);
+      const a = { id: "a", f: 10 };
+      const b = { id: "b", f: 20 };
+      const c = { id: "c", f: 30 };
+      [a, b, c].forEach((n) => objHeap.push(n));
+      objHeap.remove({ id: "absent-eq-end", f: 30 });
+
+      expect(heap.size()).toBe(3);
+      expect(drain(heap)).toEqual([10, 20, 30]);
+      expect(objHeap.size()).toBe(3);
+      expect([objHeap.pop(), objHeap.pop(), objHeap.pop()]).toEqual([a, b, c]);
+    });
+
+    it("remove() restores min-heap order even when the removed node's score was mutated beforehand and when removing the last element", () => {
+      const heapMut = new BinaryHeap<Node>((node) => node.f);
+      // Left subtree (idx 1) has large scores [50, 60, 70, 80, 90, 100, 110];
+      // right subtree (idx 2) has small scores [2, 3, 4], ending with tail 10 at idx 11.
+      const nodes = [1, 50, 2, 60, 70, 3, 4, 80, 90, 100, 110, 10].map(
+        (f, idx) => ({ id: `m${idx}`, f }),
+      );
+      nodes.forEach((n) => heapMut.push(n));
+
+      // Mutate node with f=60 (idx 3, parent f=50) down to 0, then remove it:
+      // replacement `end` (f=10) has 10 > 0 so old code sifts DOWN instead of UP past 50!
+      const target = nodes[3];
+      target.f = 0;
+      heapMut.remove(target);
+
+      const out: number[] = [];
+      while (heapMut.size() > 0) {
+        out.push(heapMut.pop()!.f);
+      }
+      expect(out).toEqual([1, 2, 3, 4, 10, 50, 70, 80, 90, 100, 110]);
+
+      // Removing the last element works cleanly too
+      const heapLast = numberHeap();
+      [1, 2, 3].forEach((n) => heapLast.push(n));
+      heapLast.remove(3);
+      expect(drain(heapLast)).toEqual([1, 2]);
+    });
+
+    it("rescoreElement() is a no-op for absent nodes and restores heap order when score increases, decreases, or stays unchanged", () => {
+      const heap = new BinaryHeap<Node>((node) => node.f);
+      const missing = { id: "missing", f: 5 };
+
+      // Absent node on empty heap must NOT throw or corrupt content[-1]
+      expect(() => heap.rescoreElement(missing)).not.toThrow();
+      expect(heap.size()).toBe(0);
+
+      const a = { id: "a", f: 10 };
+      const b = { id: "b", f: 20 };
+      const c = { id: "c", f: 30 };
+      const d = { id: "d", f: 40 };
+      const e = { id: "e", f: 50 };
+      [a, b, c, d, e].forEach((node) => heap.push(node));
+
+      // Absent node on non-empty heap must NOT throw or corrupt heap
+      expect(() => heap.rescoreElement(missing)).not.toThrow();
+      expect(heap.size()).toBe(5);
+
+      // Increasing root's score MUST sift it down toward leaves
+      // After this, heap is [b(20), d(40), c(30), a(45), e(50)]
+      a.f = 45;
+      heap.rescoreElement(a);
+
+      // Increasing a non-root interior node (d at idx 1, children a(45) & e(50)) MUST sift it down
+      d.f = 60;
+      heap.rescoreElement(d);
+
+      // Decreasing a leaf's score MUST sift it up toward root
+      e.f = 5;
+      heap.rescoreElement(e);
+
+      // Unchanged score keeps heap valid
+      heap.rescoreElement(c);
+
+      const drained: string[] = [];
+      while (heap.size() > 0) {
+        drained.push(heap.pop()!.id);
+      }
+      expect(drained).toEqual(["e", "b", "c", "a", "d"]);
+    });
+
+    it("remove() and rescoreElement() preserve min-heap order with NaN elements", () => {
+      let nanScore = 100;
+      const heap = new BinaryHeap<number>((n) =>
+        Number.isNaN(n) ? nanScore : n,
+      );
+      [1, 5, 2, Number.NaN].forEach((n) => heap.push(n));
+
+      // Removing root puts tail NaN at idx 0: bubbleUp(0) MUST still run even though NaN !== NaN
+      heap.remove(1);
+      expect(heap.pop()).toBe(2);
+      expect(heap.pop()).toBe(5);
+      expect(Number.isNaN(heap.pop()!)).toBe(true);
+
+      // rescoreElement(NaN) and remove(NaN) MUST locate NaN via SameValueZero
+      nanScore = 100;
+      const heap2 = new BinaryHeap<number>((n) =>
+        Number.isNaN(n) ? nanScore : n,
+      );
+      [10, 20, Number.NaN].forEach((n) => heap2.push(n));
+      nanScore = 1;
+      heap2.rescoreElement(Number.NaN);
+      expect(Number.isNaN(heap2.pop()!)).toBe(true);
+
+      heap2.push(Number.NaN);
+      heap2.remove(Number.NaN);
+      expect(heap2.size()).toBe(2);
+      expect(drain(heap2)).toEqual([10, 20]);
+    });
+
+    it("sinkDown() and bubbleUp() ignore out-of-range and non-integer indices", () => {
+      const heap = numberHeap();
+      [10, 20, 30].forEach((n) => heap.push(n));
+
+      expect(() => heap.sinkDown(-1)).not.toThrow();
+      expect(() => heap.sinkDown(999)).not.toThrow();
+      expect(() => heap.sinkDown(1.5)).not.toThrow();
+      expect(() => heap.sinkDown(Number.NaN)).not.toThrow();
+      expect(() => heap.bubbleUp(-1)).not.toThrow();
+      expect(() => heap.bubbleUp(999)).not.toThrow();
+      expect(() => heap.bubbleUp(1.5)).not.toThrow();
+      expect(() => heap.bubbleUp(Number.NaN)).not.toThrow();
+      expect(heap.size()).toBe(3);
+      expect(drain(heap)).toEqual([10, 20, 30]);
+    });
+  });
 });
