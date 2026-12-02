@@ -13,21 +13,72 @@ import type { RenderEnvironment } from "./renderEnvironment";
 
 import type { FontString, ExcalidrawTextElement } from "./types";
 
+const countLinesFast = (text: string): number => {
+  if (text.indexOf("\r") !== -1) {
+    return normalizeEOL(text).split("\n").length;
+  }
+  let count = 1;
+  let idx = text.indexOf("\n");
+  while (idx !== -1) {
+    count++;
+    idx = text.indexOf("\n", idx + 1);
+  }
+  return count;
+};
+
 export const measureText = (
   text: string,
   font: FontString,
   lineHeight: ExcalidrawTextElement["lineHeight"],
   env?: RenderEnvironment,
 ) => {
+  const fontSize = parseFloat(font);
+  const provider = resolveTextMetricsProvider(env);
+
+  // Fast path: no CR or TAB means normalizeText() is a no-op, so we can
+  // measure each line in a single zero-split scan while preserving empty-line
+  // -> " " replacement identically to split("\n").map(x => x || " ").join("\n").
+  if (text.indexOf("\r") === -1 && text.indexOf("\t") === -1) {
+    const firstNewline = text.indexOf("\n");
+    if (firstNewline === -1) {
+      const width = Math.max(0, provider.getLineWidth(text || " ", font));
+      const height = getLineHeightInPx(fontSize, lineHeight);
+      return { width, height };
+    }
+
+    let width = 0;
+    let lineCount = 0;
+    let start = 0;
+    let idx = firstNewline;
+    while (idx !== -1) {
+      const line = idx === start ? " " : text.slice(start, idx);
+      width = Math.max(width, provider.getLineWidth(line, font));
+      lineCount++;
+      start = idx + 1;
+      idx = text.indexOf("\n", start);
+    }
+    const lastLine = start === text.length ? " " : text.slice(start);
+    width = Math.max(width, provider.getLineWidth(lastLine, font));
+    lineCount++;
+
+    return {
+      width,
+      height: getLineHeightInPx(fontSize, lineHeight) * lineCount,
+    };
+  }
+
   const _text = text
     .split("\n")
     // replace empty lines with single space because leading/trailing empty
     // lines would be stripped from computation
     .map((x) => x || " ")
     .join("\n");
-  const fontSize = parseFloat(font);
-  const height = getTextHeight(_text, fontSize, lineHeight);
-  const width = getTextWidth(_text, font, env);
+  const lines = splitIntoLines(_text);
+  let width = 0;
+  for (let i = 0; i < lines.length; i++) {
+    width = Math.max(width, provider.getLineWidth(lines[i], font));
+  }
+  const height = getLineHeightInPx(fontSize, lineHeight) * lines.length;
   return { width, height };
 };
 
@@ -70,6 +121,9 @@ export const isMeasureTextSupported = () => {
 };
 
 export const normalizeText = (text: string) => {
+  if (text.indexOf("\r") === -1 && text.indexOf("\t") === -1) {
+    return text;
+  }
   return (
     normalizeEOL(text)
       // replace tabs with spaces so they render and measure correctly
@@ -86,7 +140,7 @@ const splitIntoLines = (text: string) => {
  * height-per-line by fontSize.
  */
 export const detectLineHeight = (textElement: ExcalidrawTextElement) => {
-  const lineCount = splitIntoLines(textElement.text).length;
+  const lineCount = countLinesFast(textElement.text);
   return (textElement.height /
     lineCount /
     textElement.fontSize) as ExcalidrawTextElement["lineHeight"];
@@ -143,6 +197,9 @@ export interface TextMetricsProvider {
 
 class CanvasTextMetricsProvider implements TextMetricsProvider {
   private canvas: HTMLCanvasElement;
+  private cachedContext: CanvasRenderingContext2D | null = null;
+  private cachedGetContext: HTMLCanvasElement["getContext"] | null = null;
+  private lastFont: FontString | null = null;
 
   constructor(env: RenderEnvironment) {
     this.canvas = getRenderEnvironment(env).createCanvas();
@@ -156,8 +213,22 @@ class CanvasTextMetricsProvider implements TextMetricsProvider {
    * > The advance width is the distance between the glyph's initial pen position and the next glyph's initial pen position.
    */
   public getLineWidth(text: string, fontString: FontString): number {
-    const context = this.canvas.getContext("2d")!;
-    context.font = fontString;
+    // Re-acquire context if `getContext` was monkey-patched or restored (e.g.
+    // browser capability probes / tests patching HTMLCanvasElement.prototype.getContext).
+    const currentGetContext = this.canvas.getContext;
+    if (
+      this.cachedContext === null ||
+      currentGetContext !== this.cachedGetContext
+    ) {
+      this.cachedContext = this.canvas.getContext("2d")!;
+      this.cachedGetContext = currentGetContext;
+      this.lastFont = null;
+    }
+    const context = this.cachedContext;
+    if (this.lastFont !== fontString) {
+      context.font = fontString;
+      this.lastFont = fontString;
+    }
     const metrics = context.measureText(text);
     const advanceWidth = metrics.width;
 
@@ -173,9 +244,8 @@ class CanvasTextMetricsProvider implements TextMetricsProvider {
 }
 
 const getDefaultTextMetricsProvider = (
-  env: RenderEnvironment | undefined,
+  resolvedEnv: RenderEnvironment,
 ): TextMetricsProvider => {
-  const resolvedEnv = getRenderEnvironment(env);
   let provider = defaultTextMetricsProviders.get(resolvedEnv);
   if (!provider) {
     provider = new CanvasTextMetricsProvider(resolvedEnv);
@@ -184,17 +254,23 @@ const getDefaultTextMetricsProvider = (
   return provider;
 };
 
+const resolveTextMetricsProvider = (
+  env: RenderEnvironment | undefined,
+): TextMetricsProvider => {
+  const resolvedEnv = getRenderEnvironment(env);
+  return (
+    resolvedEnv.textMetrics ??
+    customTextMetricsProvider ??
+    getDefaultTextMetricsProvider(resolvedEnv)
+  );
+};
+
 export const getLineWidth = (
   text: string,
   font: FontString,
   env?: RenderEnvironment,
 ) => {
-  const resolvedEnv = getRenderEnvironment(env);
-  const provider =
-    resolvedEnv.textMetrics ??
-    customTextMetricsProvider ??
-    getDefaultTextMetricsProvider(resolvedEnv);
-  return provider.getLineWidth(text, font);
+  return resolveTextMetricsProvider(env).getLineWidth(text, font);
 };
 
 export const getTextWidth = (
@@ -202,11 +278,31 @@ export const getTextWidth = (
   font: FontString,
   env?: RenderEnvironment,
 ) => {
+  const provider = resolveTextMetricsProvider(env);
+  if (text.indexOf("\r") === -1 && text.indexOf("\t") === -1) {
+    const firstNewline = text.indexOf("\n");
+    if (firstNewline === -1) {
+      return Math.max(0, provider.getLineWidth(text, font));
+    }
+    let width = 0;
+    let start = 0;
+    let idx = firstNewline;
+    while (idx !== -1) {
+      width = Math.max(
+        width,
+        provider.getLineWidth(text.slice(start, idx), font),
+      );
+      start = idx + 1;
+      idx = text.indexOf("\n", start);
+    }
+    return Math.max(width, provider.getLineWidth(text.slice(start), font));
+  }
+
   const lines = splitIntoLines(text);
   let width = 0;
-  lines.forEach((line) => {
-    width = Math.max(width, getLineWidth(line, font, env));
-  });
+  for (let i = 0; i < lines.length; i++) {
+    width = Math.max(width, provider.getLineWidth(lines[i], font));
+  }
 
   return width;
 };
@@ -216,8 +312,15 @@ export const getTextHeight = (
   fontSize: number,
   lineHeight: ExcalidrawTextElement["lineHeight"],
 ) => {
-  const lineCount = splitIntoLines(text).length;
+  const lineCount = countLinesFast(text);
   return getLineHeightInPx(fontSize, lineHeight) * lineCount;
+};
+
+type CharWidthFontCache = {
+  widths: Array<number>;
+  min: number;
+  max: number;
+  hasEntry: boolean;
 };
 
 export const charWidth = (() => {
@@ -226,7 +329,7 @@ export const charWidth = (() => {
   // Held weakly -- an editor's env closes over its owner window, and a strong
   // ref here would pin a closed popout's realm for the life of the process.
   let cachedEnv: WeakRef<RenderEnvironment> | undefined;
-  let cachedCharWidth: { [key: FontString]: Array<number> } = {};
+  let cachedCharWidth = new Map<FontString, CharWidthFontCache>();
 
   const isCachedEnv = (resolvedEnv: RenderEnvironment) =>
     cachedEnv?.deref() === resolvedEnv;
@@ -235,7 +338,7 @@ export const charWidth = (() => {
     const resolvedEnv = getRenderEnvironment(env);
     if (!isCachedEnv(resolvedEnv)) {
       cachedEnv = new WeakRef(resolvedEnv);
-      cachedCharWidth = {};
+      cachedCharWidth = new Map();
     }
   };
 
@@ -246,46 +349,74 @@ export const charWidth = (() => {
   ) => {
     selectEnv(env);
     const unicode = char.charCodeAt(0);
-    if (!cachedCharWidth[font]) {
-      cachedCharWidth[font] = [];
+    let entry = cachedCharWidth.get(font);
+    if (!entry) {
+      entry = {
+        widths: [],
+        min: Infinity,
+        max: -Infinity,
+        hasEntry: false,
+      };
+      cachedCharWidth.set(font, entry);
     }
-    if (cachedCharWidth[font][unicode] === undefined) {
-      cachedCharWidth[font][unicode] = getLineWidth(char, font, env);
+    let width = entry.widths[unicode];
+    if (width === undefined) {
+      width = getLineWidth(char, font, env);
+      entry.widths[unicode] = width;
+      if (!Number.isNaN(unicode) && width !== undefined) {
+        if (!entry.hasEntry) {
+          entry.min = width;
+          entry.max = width;
+          entry.hasEntry = true;
+        } else {
+          entry.min = Math.min(entry.min, width);
+          entry.max = Math.max(entry.max, width);
+        }
+      }
     }
-    return cachedCharWidth[font][unicode];
+    return width;
   };
 
   const getCache = (font: FontString, env?: RenderEnvironment) =>
-    isCachedEnv(getRenderEnvironment(env)) ? cachedCharWidth[font] : undefined;
+    isCachedEnv(getRenderEnvironment(env))
+      ? cachedCharWidth.get(font)?.widths
+      : undefined;
+
+  const getMinWidth = (font: FontString, env?: RenderEnvironment) => {
+    if (!isCachedEnv(getRenderEnvironment(env))) {
+      return 0;
+    }
+    const entry = cachedCharWidth.get(font);
+    return entry ? entry.min : 0;
+  };
+
+  const getMaxWidth = (font: FontString, env?: RenderEnvironment) => {
+    if (!isCachedEnv(getRenderEnvironment(env))) {
+      return 0;
+    }
+    const entry = cachedCharWidth.get(font);
+    return entry ? entry.max : 0;
+  };
 
   // dropped rather than emptied, so that the approximation helpers fall back
   // to measuring instead of reducing over an empty array
   const clearCache = (font: FontString) => {
-    delete cachedCharWidth[font];
+    cachedCharWidth.delete(font);
   };
 
   return {
     calculate,
     getCache,
+    getMinWidth,
+    getMaxWidth,
     clearCache,
   };
 })();
 
 export const getMinCharWidth = (font: FontString, env?: RenderEnvironment) => {
-  const cache = charWidth.getCache(font, env);
-  if (!cache) {
-    return 0;
-  }
-  const cacheWithOutEmpty = cache.filter((val) => val !== undefined);
-
-  return Math.min(...cacheWithOutEmpty);
+  return charWidth.getMinWidth(font, env);
 };
 
 export const getMaxCharWidth = (font: FontString, env?: RenderEnvironment) => {
-  const cache = charWidth.getCache(font, env);
-  if (!cache) {
-    return 0;
-  }
-  const cacheWithOutEmpty = cache.filter((val) => val !== undefined);
-  return Math.max(...cacheWithOutEmpty);
+  return charWidth.getMaxWidth(font, env);
 };

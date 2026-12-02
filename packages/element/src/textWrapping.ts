@@ -23,7 +23,92 @@ import type { FontString } from "./types";
  */
 let cachedCjkRegex: RegExp | undefined;
 let cachedLineBreakRegex: RegExp | undefined;
+let cachedLineBreakRegexIsAdvanced = false;
 let cachedEmojiRegex: RegExp | undefined;
+
+const WHITESPACE_REGEX = /\s/;
+
+const ASCII_WS = 1;
+const ASCII_OPEN = 2;
+const ASCII_CLOSE = 4;
+const ASCII_HYPHEN = 8;
+
+// Lookup table for ASCII 0x00..0x7F break classes matching `COMMON` in
+// `getLineBreakRegexAdvanced()`:
+// - WHITESPACE: 0x09..0x0D, 0x20
+// - HYPHEN: `-` (45)
+// - OPENING: `<` (60), `(` (40), `[` (91), `{` (123)
+// - CLOSING (ASCII subset of `>)]}.,:;!?…/`): `!` (33), `)` (41), `,` (44),
+//   `.` (46), `/` (47), `:` (58), `;` (59), `>` (62), `?` (63), `]` (93), `}` (125)
+const ASCII_CHAR_FLAGS = (() => {
+  const table = new Uint8Array(128);
+  table[9] = ASCII_WS;
+  table[10] = ASCII_WS;
+  table[11] = ASCII_WS;
+  table[12] = ASCII_WS;
+  table[13] = ASCII_WS;
+  table[32] = ASCII_WS;
+  table[45] = ASCII_HYPHEN;
+  table[40] = ASCII_OPEN;
+  table[60] = ASCII_OPEN;
+  table[91] = ASCII_OPEN;
+  table[123] = ASCII_OPEN;
+  table[33] = ASCII_CLOSE;
+  table[41] = ASCII_CLOSE;
+  table[44] = ASCII_CLOSE;
+  table[46] = ASCII_CLOSE;
+  table[47] = ASCII_CLOSE;
+  table[58] = ASCII_CLOSE;
+  table[59] = ASCII_CLOSE;
+  table[62] = ASCII_CLOSE;
+  table[63] = ASCII_CLOSE;
+  table[93] = ASCII_CLOSE;
+  table[125] = ASCII_CLOSE;
+  return table;
+})();
+
+const isAsciiWhitespaceCode = (code: number): boolean =>
+  code === 32 || (code >= 9 && code <= 13);
+
+const isAsciiString = (str: string): boolean => {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 127) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const tokenHasWhitespace = (token: string): boolean => {
+  if (token.length === 1) {
+    const code = token.charCodeAt(0);
+    return code <= 127
+      ? isAsciiWhitespaceCode(code)
+      : WHITESPACE_REGEX.test(token);
+  }
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code <= 127) {
+      if (isAsciiWhitespaceCode(code)) {
+        return true;
+      }
+    } else {
+      return WHITESPACE_REGEX.test(token);
+    }
+  }
+  return false;
+};
+
+const endsWithWhitespace = (str: string): boolean => {
+  const len = str.length;
+  if (len === 0) {
+    return false;
+  }
+  const lastCode = str.charCodeAt(len - 1);
+  return lastCode <= 127
+    ? isAsciiWhitespaceCode(lastCode)
+    : WHITESPACE_REGEX.test(str[len - 1]);
+};
 
 /**
  * Test if a given text contains any CJK characters (including symbols, punctuation, etc,).
@@ -40,8 +125,10 @@ const getLineBreakRegex = () => {
   if (!cachedLineBreakRegex) {
     try {
       cachedLineBreakRegex = getLineBreakRegexAdvanced();
+      cachedLineBreakRegexIsAdvanced = true;
     } catch {
       cachedLineBreakRegex = getLineBreakRegexSimple();
+      cachedLineBreakRegexIsAdvanced = false;
     }
   }
 
@@ -381,7 +468,52 @@ const Break = {
  * keep in mind that this assumes the input text is already NFC-normalized.
  */
 export const parseTokens = (line: string) => {
+  const len = line.length;
+  if (len === 0) {
+    return [];
+  }
+
   const breakLineRegex = getLineBreakRegex();
+
+  // Pure-ASCII linear scanner: every ASCII code point (0x00..0x7F) is already
+  // NFC-normalized and matches neither emoji nor CJK rules in
+  // getLineBreakRegexAdvanced(), so the only break opportunities are:
+  // 1. before and after ASCII whitespace
+  // 2. after `-` (0x2D)
+  // 3. after COMMON.CLOSING when immediately followed by COMMON.OPENING
+  //    (since CLOSING and OPENING are disjoint, `(?![CLOSING])` holds whenever
+  //    the next char is OPENING)
+  if (cachedLineBreakRegexIsAdvanced && isAsciiString(line)) {
+    const tokens: string[] = [];
+    let start = 0;
+    for (let i = 0; i < len; i++) {
+      const flags = ASCII_CHAR_FLAGS[line.charCodeAt(i)];
+      if (flags === 0) {
+        continue;
+      }
+      if (flags & ASCII_WS) {
+        if (i > start) {
+          tokens.push(line.slice(start, i));
+        }
+        tokens.push(line[i]);
+        start = i + 1;
+      } else if (flags & ASCII_HYPHEN) {
+        tokens.push(line.slice(start, i + 1));
+        start = i + 1;
+      } else if (
+        flags & ASCII_CLOSE &&
+        i + 1 < len &&
+        ASCII_CHAR_FLAGS[line.charCodeAt(i + 1)] & ASCII_OPEN
+      ) {
+        tokens.push(line.slice(start, i + 1));
+        start = i + 1;
+      }
+    }
+    if (start < len) {
+      tokens.push(start === 0 ? line : line.slice(start));
+    }
+    return tokens;
+  }
 
   // normalizing to single-codepoint composed chars due to canonical equivalence
   // of multi-codepoint versions for chars like č, で (~ so that we don't break a line in between c and ˇ)
@@ -401,9 +533,33 @@ export const wrapText = (
   maxWidth: number,
   env?: RenderEnvironment,
 ): string => {
-  return getWrappedTextLines(text, font, maxWidth, env)
-    .map((line) => line.text)
-    .join("\n");
+  if (!Number.isFinite(maxWidth) || maxWidth < 0) {
+    return text;
+  }
+
+  let lines: WrappedTextLine[];
+  if (text.indexOf("\n") === -1) {
+    if (getLineWidth(text, font, env) <= maxWidth) {
+      return text;
+    }
+    lines = [];
+    wrapLineInto(text, font, maxWidth, 0, lines, env);
+  } else {
+    lines = getWrappedTextLines(text, font, maxWidth, env);
+  }
+
+  const count = lines.length;
+  if (count === 0) {
+    return "";
+  }
+  if (count === 1) {
+    return lines[0].text;
+  }
+  let result = lines[0].text;
+  for (let i = 1; i < count; i++) {
+    result += `\n${lines[i].text}`;
+  }
+  return result;
 };
 
 /**
@@ -423,20 +579,29 @@ export type WrappedTextLine = {
  * Splits only on existing hard line breaks and preserves original offsets.
  */
 const getHardLineBreaks = (text: string): WrappedTextLine[] => {
-  let offset = 0;
+  const firstNewline = text.indexOf("\n");
+  if (firstNewline === -1) {
+    return [{ text, start: 0, end: text.length }];
+  }
 
-  return text.split("\n").map((line) => {
-    const start = offset;
-    const end = start + line.length;
-
-    offset = end + 1;
-
-    return {
-      text: line,
+  const result: WrappedTextLine[] = [];
+  let start = 0;
+  let idx = firstNewline;
+  while (idx !== -1) {
+    result.push({
+      text: text.slice(start, idx),
       start,
-      end,
-    };
+      end: idx,
+    });
+    start = idx + 1;
+    idx = text.indexOf("\n", start);
+  }
+  result.push({
+    text: text.slice(start),
+    start,
+    end: text.length,
   });
+  return result;
 };
 
 /**
@@ -459,41 +624,64 @@ export const getWrappedTextLines = (
   }
 
   const lines: WrappedTextLine[] = [];
-  let offset = 0;
+  const firstNewline = text.indexOf("\n");
 
-  for (const originalLine of text.split("\n")) {
+  if (firstNewline === -1) {
+    const originalLineWidth = getLineWidth(text, font, env);
+    if (originalLineWidth <= maxWidth) {
+      lines.push({
+        text,
+        start: 0,
+        end: text.length,
+      });
+    } else {
+      wrapLineInto(text, font, maxWidth, 0, lines, env);
+    }
+    return lines;
+  }
+
+  let start = 0;
+  let idx = firstNewline;
+  while (true) {
+    const originalLine =
+      idx === -1 ? text.slice(start) : text.slice(start, idx);
     const originalLineWidth = getLineWidth(originalLine, font, env);
 
     if (originalLineWidth <= maxWidth) {
       lines.push({
         text: originalLine,
-        start: offset,
-        end: offset + originalLine.length,
+        start,
+        end: start + originalLine.length,
       });
     } else {
-      lines.push(...wrapLine(originalLine, font, maxWidth, offset, env));
+      wrapLineInto(originalLine, font, maxWidth, start, lines, env);
     }
 
-    offset += originalLine.length + 1;
+    if (idx === -1) {
+      break;
+    }
+    start = idx + 1;
+    idx = text.indexOf("\n", start);
   }
 
   return lines;
 };
 
 /**
- * Wraps a single hard line into one or more visual lines.
+ * Wraps a single hard line into one or more visual lines, appending directly
+ * into `lines`.
  *
  * The line-local offsets are tracked in original-text code units so
  * we can map the visual line back to the source.
  */
-const wrapLine = (
+const wrapLineInto = (
   line: string,
   font: FontString,
   maxWidth: number,
   lineStart: number,
+  lines: WrappedTextLine[],
   env?: RenderEnvironment,
-): WrappedTextLine[] => {
-  const lines: WrappedTextLine[] = [];
+): void => {
   const tokens = parseTokens(line);
 
   let currentLine = "";
@@ -516,7 +704,7 @@ const wrapLine = (
       : getLineWidth(testLine, font, env);
 
     // build up the current line, skipping length check for possibly trailing whitespaces
-    if (/\s/.test(token) || testLineWidth <= maxWidth) {
+    if (tokenHasWhitespace(token) || testLineWidth <= maxWidth) {
       if (!currentLine) {
         currentLineStart = tokenStart;
       }
@@ -531,14 +719,19 @@ const wrapLine = (
     // current line is empty => just the token (word) is longer than `maxWidth` and needs to be wrapped
     if (!currentLine) {
       const wrappedWord = wrapWord(token, font, maxWidth, tokenStart, env);
-      const trailingLine = wrappedWord[wrappedWord.length - 1] ?? {
-        text: "",
-        start: tokenStart,
-        end: tokenStart,
-      };
-      const precedingLines = wrappedWord.slice(0, -1);
+      const lastWrappedIndex = wrappedWord.length - 1;
+      const trailingLine =
+        lastWrappedIndex >= 0
+          ? wrappedWord[lastWrappedIndex]
+          : {
+              text: "",
+              start: tokenStart,
+              end: tokenStart,
+            };
 
-      lines.push(...precedingLines);
+      for (let i = 0; i < lastWrappedIndex; i++) {
+        lines.push(wrappedWord[i]);
+      }
 
       // trailing line of the wrapped word might still be joined with next token/s
       currentLine = trailingLine.text;
@@ -573,8 +766,6 @@ const wrapLine = (
     );
     lines.push(trailingLine);
   }
-
-  return lines;
 };
 
 /**
@@ -587,8 +778,9 @@ const wrapWord = (
   wordStart: number,
   env?: RenderEnvironment,
 ): WrappedTextLine[] => {
+  const ascii = isAsciiString(word);
   // multi-codepoint emojis are already broken apart and shouldn't be broken further
-  if (getEmojiRegex().test(word)) {
+  if (!ascii && getEmojiRegex().test(word)) {
     return [
       {
         text: word,
@@ -601,7 +793,6 @@ const wrapWord = (
   satisfiesWordInvariant(word);
 
   const lines: WrappedTextLine[] = [];
-  const chars = Array.from(word);
 
   let currentLine = "";
   let currentLineStart = wordStart;
@@ -609,36 +800,74 @@ const wrapWord = (
   let currentLineWidth = 0;
   let offset = wordStart;
 
-  for (const char of chars) {
-    const charStart = offset;
-    const charEnd = charStart + char.length;
-    const _charWidth = charWidth.calculate(char, font, env);
-    const testLineWidth = currentLineWidth + _charWidth;
+  if (ascii) {
+    for (let i = 0; i < word.length; i++) {
+      const char = word[i];
+      const charStart = offset;
+      const charEnd = charStart + 1;
+      const _charWidth = charWidth.calculate(char, font, env);
+      const testLineWidth = currentLineWidth + _charWidth;
 
-    if (testLineWidth <= maxWidth) {
-      if (!currentLine) {
-        currentLineStart = charStart;
+      if (testLineWidth <= maxWidth) {
+        if (!currentLine) {
+          currentLineStart = charStart;
+        }
+        currentLine = currentLine + char;
+        currentLineEnd = charEnd;
+        currentLineWidth = testLineWidth;
+        offset = charEnd;
+        continue;
       }
-      currentLine = currentLine + char;
+
+      if (currentLine) {
+        lines.push({
+          text: currentLine,
+          start: currentLineStart,
+          end: currentLineEnd,
+        });
+      }
+
+      currentLine = char;
+      currentLineStart = charStart;
       currentLineEnd = charEnd;
-      currentLineWidth = testLineWidth;
+      currentLineWidth = _charWidth;
       offset = charEnd;
-      continue;
     }
+  } else {
+    const chars = Array.from(word);
 
-    if (currentLine) {
-      lines.push({
-        text: currentLine,
-        start: currentLineStart,
-        end: currentLineEnd,
-      });
+    for (let i = 0; i < chars.length; i++) {
+      const char = chars[i];
+      const charStart = offset;
+      const charEnd = charStart + char.length;
+      const _charWidth = charWidth.calculate(char, font, env);
+      const testLineWidth = currentLineWidth + _charWidth;
+
+      if (testLineWidth <= maxWidth) {
+        if (!currentLine) {
+          currentLineStart = charStart;
+        }
+        currentLine = currentLine + char;
+        currentLineEnd = charEnd;
+        currentLineWidth = testLineWidth;
+        offset = charEnd;
+        continue;
+      }
+
+      if (currentLine) {
+        lines.push({
+          text: currentLine,
+          start: currentLineStart,
+          end: currentLineEnd,
+        });
+      }
+
+      currentLine = char;
+      currentLineStart = charStart;
+      currentLineEnd = charEnd;
+      currentLineWidth = _charWidth;
+      offset = charEnd;
     }
-
-    currentLine = char;
-    currentLineStart = charStart;
-    currentLineEnd = charEnd;
-    currentLineWidth = _charWidth;
-    offset = charEnd;
   }
 
   if (currentLine) {
@@ -666,6 +895,16 @@ const trimLine = (
   maxWidth: number,
   env?: RenderEnvironment,
 ): WrappedTextLine => {
+  // Without trailing whitespace there is nothing trimLine can ever remove,
+  // regardless of measured width, so skip an extra measureText call.
+  if (!endsWithWhitespace(line)) {
+    return {
+      text: line,
+      start,
+      end,
+    };
+  }
+
   const shouldTrimWhitespaces = getLineWidth(line, font, env) > maxWidth;
 
   if (!shouldTrimWhitespaces) {
@@ -714,6 +953,13 @@ const trimLineEndAtSoftBreak = (
   start: number,
   end: number,
 ): WrappedTextLine => {
+  if (!endsWithWhitespace(line)) {
+    return {
+      text: line,
+      start,
+      end,
+    };
+  }
   const trimmedLine = line.trimEnd();
 
   return {
@@ -729,10 +975,7 @@ const trimLineEndAtSoftBreak = (
  * Handles multi-byte chars (é, 中) and purposefully does not handle multi-codepoint char (👨‍👩‍👧‍👦, 👩🏽‍🦰).
  */
 const isSingleCharacter = (maybeSingleCharacter: string) => {
-  return (
-    maybeSingleCharacter.codePointAt(0) !== undefined &&
-    maybeSingleCharacter.codePointAt(1) === undefined
-  );
+  return maybeSingleCharacter.length === 1;
 };
 
 /**
@@ -740,7 +983,7 @@ const isSingleCharacter = (maybeSingleCharacter: string) => {
  */
 const satisfiesWordInvariant = (word: string) => {
   if (isTestEnv() || isDevEnv()) {
-    if (/\s/.test(word)) {
+    if (tokenHasWhitespace(word)) {
       throw new Error("Word should not contain any whitespaces!");
     }
   }

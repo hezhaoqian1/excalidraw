@@ -8,6 +8,7 @@ import {
   SVG_NS,
   THEME,
   arrayToMap,
+  getFontString,
   toBrandedType,
 } from "@excalidraw/common";
 import {
@@ -21,7 +22,9 @@ import {
   alignElements,
   bindBindingElement,
   boundsContainBounds,
+  charWidth,
   clearElementCanvasCache,
+  distanceToElement,
   distributeElements,
   doBoundsIntersect,
   dragSelectedElements,
@@ -31,6 +34,7 @@ import {
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
   getAllHoveredElementAtPoint,
+  getApproxMinLineWidth,
   getCommonBounds,
   getDraggedElementsBounds,
   getElementAbsoluteCoords,
@@ -40,10 +44,14 @@ import {
   getElementsInResizingFrame,
   getElementsOverlappingFrame,
   getHoveredElementForBinding,
+  getMaxCharWidth,
   getMaximumGroups,
+  getMinCharWidth,
   getSelectedElements,
   getSelectedElementsByGroup,
   getVisibleAndNonSelectedElements,
+  getWrappedTextLines,
+  handleBindTextResize,
   hitElementBoundText,
   hitElementBoundingBox,
   hitElementItself,
@@ -55,6 +63,7 @@ import {
   isFrameClippable,
   isFrameLikeElement,
   isTextElement,
+  measureText,
   moveAllLeft,
   moveAllRight,
   moveOneLeft,
@@ -70,6 +79,8 @@ import {
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
+  normalizeBoundElementsOrder,
+  normalizeElementOrder,
   normalizeFixedPoint,
   omitGroupsContainingFrameLikes,
   redrawTextBoundingBox,
@@ -85,6 +96,7 @@ import {
   updateBoundElements,
   updateElbowArrowPoints,
   validateFractionalIndices,
+  wrapText,
 } from "@excalidraw/element";
 import {
   PRECISION,
@@ -12466,6 +12478,449 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #12 Baseline: 20a(len=${svgLen20a}, svgHash=${svgHash20a}), 20b(changed=${cleanChanged20b}, cleanHash=${cleanHash20b}), 20c(draftPin=${repairDraftPreserved20c}, repairHash=${repairHash20c})`,
+    );
+  }, 60_000);
+
+  it("21. Phase-3 Shot #13 Baseline (Text Wrapping/CJK Cliff + Geometry Distance + Element Sort)", () => {
+    const hashStr21 = (h: number, s: string | null | undefined): number => {
+      if (!s) {
+        return Math.imul(h ^ 0x9e3779b1, 16777619) >>> 0;
+      }
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum21 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e6) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 21a. textMeasurements.ts + textWrapping.ts + textElement.ts
+    //   - CJK sparse-array cliff in getApproxMinLineWidth / getMinCharWidth / getMaxCharWidth
+    //   - Large-canvas ASCII + CJK + emoji wrapText / getWrappedTextLines / measureText
+    //   - Bulk redrawTextBoundingBox + handleBindTextResize
+    // -------------------------------------------------------------------------
+    const font21a = getFontString({
+      fontSize: 20,
+      fontFamily: DEFAULT_FONT_FAMILY,
+    });
+    const lineHeight21a = 1.25 as ExcalidrawTextElement["lineHeight"];
+
+    const asciiParagraphs21a: string[] = [];
+    for (let i = 0; i < 240; i++) {
+      asciiParagraphs21a.push(
+        `Service-node-${i} handles distributed canvas-rendering, state-sync, and sub-millisecond layout-wrapping across 10,000+ interactive elements.\nLine two keeps hyphenated-tokens like auto-layout-engine-v${i} and superlongunbreakableidentifier${i}xxxxxxxxxxxx cleanly wrapped.`,
+      );
+    }
+    const mixedParagraphs21a: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      mixedParagraphs21a.push(
+        `第${i}节：大型画布性能架构设计（Excalidraw-Pro）「渲染管线」支持中文、日本語、한국어与🚀👨‍👩‍👧‍👦多码点表情！Price￥${
+          100 + i
+        }`,
+      );
+    }
+
+    // Build 120 bound containers (rects/diamonds/ellipses/arrows) + bound texts for redrawTextBoundingBox / handleBindTextResize
+    const textSceneEls21a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const textPairs21a: Array<{
+      container: Mutable<NonDeletedExcalidrawElement>;
+      text: Mutable<NonDeleted<ExcalidrawTextElement>>;
+    }> = [];
+    for (let i = 0; i < 120; i++) {
+      const kind = i % 4;
+      const cid = `s13-c-${i}`;
+      const tid = `s13-t-${i}`;
+      const container = (
+        kind === 3
+          ? newArrowElement({
+              type: "arrow",
+              x: (i % 20) * 220,
+              y: Math.floor(i / 20) * 140,
+              width: 180,
+              height: 40,
+              points: [
+                pointFrom<LocalPoint>(0, 0),
+                pointFrom<LocalPoint>(90, 20),
+                pointFrom<LocalPoint>(180, 40),
+              ],
+              boundElements: [{ id: tid, type: "text" }],
+              seed: 250_000 + i,
+            })
+          : newElement({
+              type:
+                kind === 0 ? "rectangle" : kind === 1 ? "diamond" : "ellipse",
+              x: (i % 20) * 220,
+              y: Math.floor(i / 20) * 140,
+              width: 160 + (i % 5) * 20,
+              height: 90 + (i % 3) * 15,
+              boundElements: [{ id: tid, type: "text" }],
+              seed: 250_000 + i,
+            })
+      ) as Mutable<NonDeletedExcalidrawElement>;
+      container.id = cid;
+      const originalText =
+        i % 5 === 0
+          ? mixedParagraphs21a[i % mixedParagraphs21a.length]
+          : `Component-${i}: renders cached layout-blocks and keeps bound-text aligned`;
+      const txt = newTextElement({
+        x: container.x + 10,
+        y: container.y + 10,
+        text: originalText,
+        originalText,
+        containerId: cid,
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY,
+        seed: 251_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = tid;
+      textSceneEls21a.push(container, txt);
+      textPairs21a.push({ container, text: txt });
+    }
+    const textScene21a = new Scene(syncInvalidIndices(textSceneEls21a), {
+      skipValidation: true,
+    });
+    const textSceneMap21a = textScene21a.getNonDeletedElementsMap();
+
+    let textHash21a = 0;
+    const bench21a1 = measureBenchmark(
+      "21a1. textMeasurements.ts CJK sparse-array cliff (getApproxMinLineWidth/Min/Max x 600 after CJK)",
+      1,
+      5,
+      () => {
+        charWidth.clearCache(font21a);
+        // Populate charWidth with high CJK code points (U+4E2D = 20013, U+9F99 = 40857)
+        charWidth.calculate("A", font21a);
+        charWidth.calculate(" ", font21a);
+        charWidth.calculate("中", font21a);
+        charWidth.calculate("龙", font21a);
+        let h = 2166136261;
+        for (let i = 0; i < 600; i++) {
+          h = hashNum21(h, getApproxMinLineWidth(font21a, lineHeight21a));
+          h = hashNum21(h, getMinCharWidth(font21a));
+          h = hashNum21(h, getMaxCharWidth(font21a));
+        }
+        textHash21a = h;
+      },
+    );
+
+    let wrapHash21a2 = 0;
+    const bench21a2 = measureBenchmark(
+      "21a2. textWrapping.ts + textElement.ts (240 ASCII + 60 CJK/emoji wrap/measure + 120 redraw/resize)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < asciiParagraphs21a.length; i++) {
+          const maxW = 180 + (i % 4) * 60;
+          const wrapped = wrapText(asciiParagraphs21a[i], font21a, maxW);
+          const m = measureText(wrapped, font21a, lineHeight21a);
+          h = hashStr21(h, wrapped);
+          h = hashNum21(h, m.width);
+          h = hashNum21(h, m.height);
+        }
+        for (let i = 0; i < mixedParagraphs21a.length; i++) {
+          const lines = getWrappedTextLines(
+            mixedParagraphs21a[i],
+            font21a,
+            200 + (i % 3) * 40,
+          );
+          h = hashNum21(h, lines.length);
+          for (let j = 0; j < lines.length; j++) {
+            h = hashStr21(h, lines[j].text);
+            h = hashNum21(h, lines[j].start);
+            h = hashNum21(h, lines[j].end);
+          }
+        }
+        for (let i = 0; i < textPairs21a.length; i++) {
+          const { container, text } = textPairs21a[i];
+          redrawTextBoundingBox(text, container, textScene21a, undefined, {
+            informMutation: false,
+            elementsMap: textSceneMap21a,
+          });
+          if (i % 3 === 0) {
+            handleBindTextResize(
+              container,
+              textScene21a,
+              "se",
+              false,
+              false,
+              false,
+              undefined,
+              false,
+              textSceneMap21a,
+            );
+          }
+          h = hashNum21(h, text.width);
+          h = hashNum21(h, text.height);
+          h = hashNum21(h, container.width);
+          h = hashNum21(h, container.height);
+        }
+        wrapHash21a2 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 21b. distance.ts: 5,000 mixed elements x 3 probes (15,000 distanceToElement calls)
+    //   incl. rounded rects/diamonds (unrotated & rotated), ellipses, curved arrows, 120-pt freedraws
+    // -------------------------------------------------------------------------
+    const distEls21b: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 5_000; i++) {
+      const col = i % 100;
+      const row = Math.floor(i / 100);
+      const x = col * 160;
+      const y = row * 120;
+      const seed = 260_000 + i;
+      const kind = i % 25;
+      if (kind < 10) {
+        const el = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: 100 + (i % 4) * 20,
+          height: 60 + (i % 3) * 15,
+          angle: (i % 3 === 0 ? 0 : 0.35 + (i % 5) * 0.12) as Radians,
+          roundness: i % 2 === 0 ? { type: ROUNDNESS.ADAPTIVE_RADIUS } : null,
+          seed,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        el.id = `s13-d-${i}`;
+        distEls21b.push(el);
+      } else if (kind < 17) {
+        const el = newElement({
+          type: "diamond",
+          x,
+          y,
+          width: 110 + (i % 4) * 15,
+          height: 80 + (i % 3) * 15,
+          angle: (i % 3 === 0 ? 0 : 0.25 + (i % 4) * 0.18) as Radians,
+          roundness:
+            i % 2 === 0 ? { type: ROUNDNESS.PROPORTIONAL_RADIUS } : null,
+          seed,
+        }) as Mutable<NonDeleted<ExcalidrawDiamondElement>>;
+        el.id = `s13-d-${i}`;
+        distEls21b.push(el);
+      } else if (kind < 21) {
+        const el = newElement({
+          type: "ellipse",
+          x,
+          y,
+          width: 100 + (i % 3) * 20,
+          height: 70 + (i % 3) * 10,
+          angle: (i % 2 === 0 ? 0 : 0.42) as Radians,
+          seed,
+        }) as Mutable<NonDeleted<ExcalidrawEllipseElement>>;
+        el.id = `s13-d-${i}`;
+        distEls21b.push(el);
+      } else if (kind < 24) {
+        const el = newArrowElement({
+          type: "arrow",
+          x,
+          y,
+          width: 110,
+          height: 60,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(55, -20),
+            pointFrom<LocalPoint>(110, 40),
+          ],
+          roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+          seed,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        el.id = `s13-d-${i}`;
+        distEls21b.push(el);
+      } else {
+        // 200 freedraws with 60 points each (large stroke outline polygons)
+        const pts: LocalPoint[] = [];
+        for (let p = 0; p < 60; p++) {
+          pts.push(
+            pointFrom<LocalPoint>(p * 2, Math.sin(p * 0.35 + i) * 25 + p * 0.4),
+          );
+        }
+        const el = newFreeDrawElement({
+          type: "freedraw",
+          x,
+          y,
+          points: pts,
+          simulatePressure: true,
+          seed,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        el.id = `s13-d-${i}`;
+        distEls21b.push(el);
+      }
+    }
+    const distMap21b = arrayToMap(distEls21b) as ElementsMap;
+    // Pre-warm linear/freedraw collision shapes once so we measure distance.ts itself
+    for (let i = 0; i < distEls21b.length; i++) {
+      const el = distEls21b[i];
+      if (el.type === "arrow" || el.type === "freedraw") {
+        distanceToElement(el, distMap21b, pointFrom<GlobalPoint>(el.x, el.y));
+      }
+    }
+    const probeOffsets21b: ReadonlyArray<readonly [number, number]> = [
+      [-12, 18],
+      [52, 34],
+      [135, -8],
+    ];
+
+    let distHash21b = 0;
+    const bench21b = measureBenchmark(
+      "21b. distance.ts 5,000 mixed elements x 3 probes (15,000 distanceToElement calls)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let p = 0; p < probeOffsets21b.length; p++) {
+          const ox = probeOffsets21b[p][0];
+          const oy = probeOffsets21b[p][1];
+          for (let i = 0; i < distEls21b.length; i++) {
+            const el = distEls21b[i];
+            const d = distanceToElement(
+              el,
+              distMap21b,
+              pointFrom<GlobalPoint>(el.x + ox, el.y + oy),
+            );
+            h = hashNum21(h, d);
+          }
+        }
+        distHash21b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 21c. sortElements.ts: 10,000 elements normalizeElementOrder (clean + fragmented)
+    // -------------------------------------------------------------------------
+    const cleanSort10k: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 1_000; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 50) * 120,
+        y: Math.floor(i / 50) * 80,
+        width: 90,
+        height: 50,
+        seed: 270_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s13-sc-${i}`;
+      const txt = newTextElement({
+        x: rect.x + 8,
+        y: rect.y + 8,
+        text: `S${i}`,
+        containerId: rect.id,
+        seed: 271_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s13-st-${i}`;
+      rect.boundElements = [{ id: txt.id, type: "text" }];
+      cleanSort10k.push(rect, txt);
+    }
+    for (let i = 0; i < 8_000; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 2_000 + Math.floor(i / 100) * 70,
+        width: 70,
+        height: 40,
+        seed: 272_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s13-sp-${i}`;
+      cleanSort10k.push(el);
+    }
+
+    // Fragmented 10k: 200 interleaved 2-level groups + 1,000 separated bound texts
+    const fragSort10k: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const detachedTexts: Mutable<NonDeleted<ExcalidrawTextElement>>[] = [];
+    for (let i = 0; i < 1_000; i++) {
+      const outerGrp = `s13-outer-${i % 100}` as GroupId;
+      const innerGrp = `s13-inner-${i % 200}` as GroupId;
+      const groupIds = i < 600 ? [innerGrp, outerGrp] : [outerGrp];
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 50) * 120,
+        y: Math.floor(i / 50) * 80,
+        width: 90,
+        height: 50,
+        groupIds,
+        seed: 280_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s13-fc-${i}`;
+      const txt = newTextElement({
+        x: rect.x + 8,
+        y: rect.y + 8,
+        text: `F${i}`,
+        containerId: rect.id,
+        groupIds,
+        seed: 281_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s13-ft-${i}`;
+      rect.boundElements = [{ id: txt.id, type: "text" }];
+      fragSort10k.push(rect);
+      detachedTexts.push(txt);
+    }
+    for (let i = 0; i < 8_000; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 2_000 + Math.floor(i / 100) * 70,
+        width: 70,
+        height: 40,
+        groupIds: i < 2_000 ? [`s13-outer-${i % 100}` as GroupId] : [],
+        seed: 282_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s13-fp-${i}`;
+      fragSort10k.push(el);
+    }
+    fragSort10k.push(...detachedTexts);
+
+    let cleanSortHash21c = 0;
+    const bench21c1 = measureBenchmark(
+      "21c1. sortElements.ts 10k clean normalizeElementOrder x 15",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 15; r++) {
+          const out = normalizeElementOrder(cleanSort10k);
+          h = hashNum21(h, out.length);
+          for (let i = 0; i < out.length; i += 250) {
+            h = hashStr21(h, out[i].id);
+          }
+        }
+        cleanSortHash21c = h;
+      },
+    );
+
+    let fragSortHash21c = 0;
+    const bench21c2 = measureBenchmark(
+      "21c2. sortElements.ts 10k fragmented groups + bound text normalizeElementOrder x 10",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 10; r++) {
+          const out = normalizeElementOrder(fragSort10k);
+          h = hashNum21(h, out.length);
+          for (let i = 0; i < out.length; i += 100) {
+            h = hashStr21(h, out[i].id);
+          }
+        }
+        fragSortHash21c = h;
+      },
+    );
+
+    expect(bench21a1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench21a2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench21b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench21c1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench21c2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(normalizeBoundElementsOrder(cleanSort10k).length).toBe(10_000);
+    expect(textHash21a).not.toBe(0);
+    expect(wrapHash21a2).not.toBe(0);
+    expect(distHash21b).not.toBe(0);
+    expect(cleanSortHash21c).not.toBe(0);
+    expect(fragSortHash21c).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #13 Baseline: 21a1(cjkHash=${textHash21a}), 21a2(wrapHash=${wrapHash21a2}), 21b(distHash=${distHash21b}), 21c1(cleanHash=${cleanSortHash21c}), 21c2(fragHash=${fragSortHash21c})`,
     );
   }, 60_000);
 });

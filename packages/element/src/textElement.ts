@@ -78,9 +78,11 @@ export const redrawTextBoundingBox = (
 
   let maxWidth = undefined;
 
+  const isArrowContainer = container ? isArrowElement(container) : false;
+
   if (!isProdEnv()) {
     invariant(
-      !container || !isArrowElement(container) || textElement.angle === 0,
+      !container || !isArrowContainer || textElement.angle === 0,
       "text element angle must be 0 if bound to arrow container",
     );
   }
@@ -92,13 +94,13 @@ export const redrawTextBoundingBox = (
     width: textElement.width,
     height: textElement.height,
     angle: (container
-      ? isArrowElement(container)
+      ? isArrowContainer
         ? 0
         : container.angle
       : textElement.angle) as Radians,
   };
 
-  boundTextUpdates.text = textElement.text;
+  const font = getFontString(textElement);
 
   if (container || !textElement.autoResize) {
     maxWidth = container
@@ -106,7 +108,7 @@ export const redrawTextBoundingBox = (
       : textElement.width;
     boundTextUpdates.text = wrapText(
       textElement.originalText,
-      getFontString(textElement),
+      font,
       maxWidth,
       renderEnvironment,
     );
@@ -114,7 +116,7 @@ export const redrawTextBoundingBox = (
 
   const metrics = measureText(
     boundTextUpdates.text,
-    getFontString(textElement),
+    font,
     textElement.lineHeight,
     renderEnvironment,
   );
@@ -126,35 +128,37 @@ export const redrawTextBoundingBox = (
   boundTextUpdates.height = metrics.height;
 
   if (container) {
-    const maxContainerHeight = getBoundTextMaxHeight(
-      container,
-      textElement as ExcalidrawTextElementWithContainer,
-    );
-    const maxContainerWidth = getBoundTextMaxWidth(container, textElement);
-
-    if (!isArrowElement(container) && metrics.height > maxContainerHeight) {
-      const nextHeight = computeContainerDimensionForBoundText(
-        metrics.height,
-        container.type,
-      );
-      scene.mutateElement(
+    if (!isArrowContainer) {
+      const maxContainerHeight = getBoundTextMaxHeight(
         container,
-        { height: nextHeight },
-        { informMutation, isDragging: false, elementsMap },
+        textElement as ExcalidrawTextElementWithContainer,
       );
-      updateOriginalContainerCache(container.id, nextHeight);
-    }
+      const maxContainerWidth = maxWidth!;
 
-    if (!isArrowElement(container) && metrics.width > maxContainerWidth) {
-      const nextWidth = computeContainerDimensionForBoundText(
-        metrics.width,
-        container.type,
-      );
-      scene.mutateElement(
-        container,
-        { width: nextWidth },
-        { informMutation, isDragging: false, elementsMap },
-      );
+      if (metrics.height > maxContainerHeight) {
+        const nextHeight = computeContainerDimensionForBoundText(
+          metrics.height,
+          container.type,
+        );
+        scene.mutateElement(
+          container,
+          { height: nextHeight },
+          { informMutation, isDragging: false, elementsMap },
+        );
+        updateOriginalContainerCache(container.id, nextHeight);
+      }
+
+      if (metrics.width > maxContainerWidth) {
+        const nextWidth = computeContainerDimensionForBoundText(
+          metrics.width,
+          container.type,
+        );
+        scene.mutateElement(
+          container,
+          { width: nextWidth },
+          { informMutation, isDragging: false, elementsMap },
+        );
+      }
     }
 
     const updatedTextElement = {
@@ -206,33 +210,43 @@ export const handleBindTextResize = (
     return;
   }
   resetOriginalContainerCache(container.id);
-  const textElement = getBoundTextElement(container, resolvedElementsMap);
+  const textElement = (resolvedElementsMap.get(boundTextElementId) ||
+    null) as NonDeleted<ExcalidrawTextElementWithContainer> | null;
+  if (textElement && !isNonDeletedElement(textElement)) {
+    console.error(
+      "[NONDELETED][INVARIANT] Bound text element `isDeleted: true` which is not expected.",
+    );
+  }
   if (textElement && textElement.text) {
     if (!container) {
       return;
     }
 
+    const isArrowContainer = isArrowElement(container);
     let text = textElement.text;
     let nextHeight = textElement.height;
     let nextWidth = textElement.width;
     const maxWidth = getBoundTextMaxWidth(container, textElement);
-    const maxHeight = getBoundTextMaxHeight(container, textElement);
+    const maxHeight = isArrowContainer
+      ? 0
+      : getBoundTextMaxHeight(container, textElement);
     let containerHeight = container.height;
     if (
       shouldMaintainAspectRatio ||
       (transformHandleType !== "n" && transformHandleType !== "s")
     ) {
+      const font = getFontString(textElement);
       if (text) {
         text = wrapText(
           textElement.originalText,
-          getFontString(textElement),
+          font,
           maxWidth,
           renderEnvironment,
         );
       }
       const metrics = measureText(
         text,
-        getFontString(textElement),
+        font,
         textElement.lineHeight,
         renderEnvironment,
       );
@@ -241,7 +255,7 @@ export const handleBindTextResize = (
     }
     // increase height in case text element height exceeds (but not an
     // arrow's, which its points determine, and its label doesn't grow)
-    if (!isArrowElement(container) && nextHeight > maxHeight) {
+    if (!isArrowContainer && nextHeight > maxHeight) {
       containerHeight = computeContainerDimensionForBoundText(
         nextHeight,
         container.type,
@@ -271,7 +285,7 @@ export const handleBindTextResize = (
       );
     }
 
-    if (!isArrowElement(container) && nextWidth > maxWidth) {
+    if (!isArrowContainer && nextWidth > maxWidth) {
       const containerWidth = computeContainerDimensionForBoundText(
         nextWidth,
         container.type,
@@ -293,7 +307,7 @@ export const handleBindTextResize = (
       { informMutation, isDragging: false, elementsMap: resolvedElementsMap },
     );
 
-    if (!isArrowElement(container)) {
+    if (!isArrowContainer) {
       scene.mutateElement(
         textElement,
         computeBoundTextPosition(container, textElement, resolvedElementsMap),
@@ -381,9 +395,17 @@ export const computeBoundTextPosition = (
 };
 
 export const getBoundTextElementId = (container: ExcalidrawElement | null) => {
-  return container?.boundElements?.length
-    ? container?.boundElements?.find((ele) => ele.type === "text")?.id || null
-    : null;
+  const boundElements = container?.boundElements;
+  if (!boundElements || boundElements.length === 0) {
+    return null;
+  }
+  for (let i = 0; i < boundElements.length; i++) {
+    const ele = boundElements[i];
+    if (ele.type === "text") {
+      return ele.id || null;
+    }
+  }
+  return null;
 };
 
 export const getBoundTextElement = (
