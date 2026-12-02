@@ -25,7 +25,7 @@ import {
 
 import type { LineSegment, LocalPoint, Radians } from "@excalidraw/math";
 import type { AppState, NullableGridSize } from "@excalidraw/excalidraw/types";
-import type { MapEntry, Mutable } from "@excalidraw/common/utility-types";
+import type { Mutable } from "@excalidraw/common/utility-types";
 import type { Bounds } from "@excalidraw/common";
 
 import { getCenterForBounds } from "./bounds";
@@ -1606,6 +1606,33 @@ export const reanchorTransferredBinding = (
   };
 };
 
+const EMPTY_STRING_SET: ReadonlySet<ExcalidrawElement["id"]> = new Set();
+const ORIGIN_LOCAL_POINT = pointFrom<LocalPoint>(0, 0);
+
+const findClosestPoint = (
+  points: readonly GlobalPoint[],
+  target: GlobalPoint,
+): GlobalPoint | undefined => {
+  const len = points.length;
+  if (len === 0) {
+    return undefined;
+  }
+  if (len === 1) {
+    return points[0];
+  }
+  let best = points[0];
+  let bestDistSq = pointDistanceSq(best, target);
+  for (let i = 1; i < len; i++) {
+    const pt = points[i];
+    const distSq = pointDistanceSq(pt, target);
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      best = pt;
+    }
+  }
+  return best;
+};
+
 /**
  * Places both bound ends of `arrow` where its bindings put them on the elements
  * in `elementsMap` they're bound to, and rewraps its label along it as placed.
@@ -1642,7 +1669,12 @@ export const updateBoundArrow = (
   LinearElementEditor.movePoints(
     arrow,
     scene,
-    getBoundPointUpdates(arrow, elementsMap),
+    getBoundPointUpdates(
+      arrow,
+      elementsMap,
+      startBindingElement,
+      endBindingElement,
+    ),
     undefined,
     {
       moveMidPointsWithElement:
@@ -1676,39 +1708,98 @@ export const updateBoundArrow = (
 const getBoundPointUpdates = (
   arrow: NonDeleted<ExcalidrawArrowElement>,
   elementsMap: ElementsMap,
-): PointsPositionUpdates =>
-  new Map(
-    bindableElementsVisitor(
+  preResolvedStart?: ExcalidrawElement | null,
+  preResolvedEnd?: ExcalidrawElement | null,
+): PointsPositionUpdates => {
+  const updates: PointsPositionUpdates = new Map();
+  const startBinding = arrow.startBinding;
+  const endBinding = arrow.endBinding;
+
+  const startRaw =
+    preResolvedStart !== undefined
+      ? preResolvedStart
+      : startBinding
+      ? elementsMap.get(startBinding.elementId) ?? null
+      : null;
+  const startBindable =
+    startRaw && isBindableElement(startRaw) ? startRaw : null;
+
+  const endRaw =
+    preResolvedEnd !== undefined
+      ? preResolvedEnd
+      : endBinding
+      ? elementsMap.get(endBinding.elementId) ?? null
+      : null;
+  const endBindable = endRaw && isBindableElement(endRaw) ? endRaw : null;
+
+  if ((!startBinding || !startBindable) && (!endBinding || !endBindable)) {
+    return updates;
+  }
+
+  if (
+    arrow.points.length === 0 ||
+    pointsEqual(arrow.points[arrow.points.length - 1], ORIGIN_LOCAL_POINT)
+  ) {
+    return updates;
+  }
+
+  // Precompute focus points once when both ends are bound so each endpoint does
+  // not re-run `extractBinding` + `getGlobalFixedPointForBindableElement` for
+  // the opposite end.
+  let startFocusPoint: GlobalPoint | null = null;
+  let endFocusPoint: GlobalPoint | null = null;
+
+  if (startBinding && startBindable) {
+    startFocusPoint = getGlobalFixedPointForBindableElement(
+      startBinding.fixedPoint,
+      startBindable,
       elementsMap,
+    );
+  }
+  if (endBinding && endBindable) {
+    endFocusPoint = getGlobalFixedPointForBindableElement(
+      endBinding.fixedPoint,
+      endBindable,
+      elementsMap,
+    );
+  }
+
+  if (startBinding && startBindable) {
+    const point = updateBoundPointImpl(
       arrow,
-      (bindableElement, bindingProp) => {
-        if (
-          bindableElement &&
-          isBindableElement(bindableElement) &&
-          (bindingProp === "startBinding" || bindingProp === "endBinding")
-        ) {
-          const point = updateBoundPoint(
-            arrow,
-            bindingProp,
-            arrow[bindingProp],
-            bindableElement,
-            elementsMap,
-          );
+      "startBinding",
+      startBinding,
+      startBindable,
+      elementsMap,
+      undefined,
+      startFocusPoint,
+      endBindable,
+      endFocusPoint,
+    );
+    if (point) {
+      updates.set(0, { point });
+    }
+  }
 
-          if (point) {
-            return [
-              bindingProp === "startBinding" ? 0 : arrow.points.length - 1,
-              { point },
-            ] as MapEntry<PointsPositionUpdates>;
-          }
-        }
+  if (endBinding && endBindable) {
+    const point = updateBoundPointImpl(
+      arrow,
+      "endBinding",
+      endBinding,
+      endBindable,
+      elementsMap,
+      undefined,
+      endFocusPoint,
+      startBindable,
+      startFocusPoint,
+    );
+    if (point) {
+      updates.set(arrow.points.length - 1, { point });
+    }
+  }
 
-        return null;
-      },
-    ).filter(
-      (update): update is MapEntry<PointsPositionUpdates> => update !== null,
-    ),
-  );
+  return updates;
+};
 
 /** Rewraps `arrow`'s label (if any) along it as placed. */
 const updateArrowLabel = (
@@ -1718,6 +1809,9 @@ const updateArrowLabel = (
   renderEnvironment?: RenderEnvironment,
   informMutation = true,
 ): boolean => {
+  if (!arrow.boundElements || arrow.boundElements.length === 0) {
+    return false;
+  }
   const boundText = getBoundTextElement(arrow, elementsMap);
   if (boundText && !boundText.isDeleted) {
     const prevVersion = boundText.version;
@@ -1891,18 +1985,76 @@ export const updateBoundElements = (
     return false;
   }
 
+  const boundElements = changedElement.boundElements;
+  if (!boundElements || boundElements.length === 0) {
+    return false;
+  }
+
+  const baseElementsMap: ElementsMap = scene.getNonDeletedElementsMap();
+  const changedElements = options?.changedElements;
+
+  // PERF: Only clone the full scene map when `changedElements` actually
+  // introduces an effective override AND at least one bound entry needs it.
+  let needsClone = false;
+  let keysMatchIds = true;
+  if (changedElements && changedElements.size > 0) {
+    for (const [key, element] of changedElements) {
+      if (key !== element.id) {
+        keysMatchIds = false;
+      }
+      if (
+        element.isDeleted
+          ? baseElementsMap.has(element.id)
+          : baseElementsMap.get(element.id) !== element
+      ) {
+        needsClone = true;
+      }
+    }
+  }
+
   const { simultaneouslyUpdated } = options ?? {};
   const simultaneouslyUpdatedElementIds = getSimultaneouslyUpdatedElementIds(
     simultaneouslyUpdated,
   );
   const informMutation = options?.informMutation ?? true;
   const updatedArrowIds = options?.updatedArrowIds;
-  let didMutate = false;
 
-  let elementsMap: ElementsMap = scene.getNonDeletedElementsMap();
-  if (options?.changedElements) {
-    elementsMap = new Map(elementsMap) as typeof elementsMap;
-    options.changedElements.forEach((element) => {
+  // Fast pre-check before cloning the entire scene map when overrides exist.
+  if (needsClone && keysMatchIds && changedElements) {
+    let mayHaveWork = false;
+    for (let i = 0; i < boundElements.length; i++) {
+      const id = boundElements[i].id;
+      let candidate: ExcalidrawElement | undefined;
+      if (changedElements.has(id)) {
+        const override = changedElements.get(id)!;
+        candidate = override.isDeleted ? undefined : override;
+      } else {
+        candidate = baseElementsMap.get(id);
+      }
+      if (candidate && !isNonDeletedElement(candidate)) {
+        mayHaveWork = true;
+        break;
+      }
+      if (
+        isArrowElement(candidate) &&
+        isNonDeletedElement(candidate) &&
+        doesNeedUpdate(candidate, changedElement) &&
+        !simultaneouslyUpdatedElementIds.has(candidate.id) &&
+        !updatedArrowIds?.has(candidate.id)
+      ) {
+        mayHaveWork = true;
+        break;
+      }
+    }
+    if (!mayHaveWork) {
+      return false;
+    }
+  }
+
+  let elementsMap: ElementsMap = baseElementsMap;
+  if (needsClone && changedElements) {
+    elementsMap = new Map(baseElementsMap) as typeof baseElementsMap;
+    changedElements.forEach((element) => {
       if (element.isDeleted) {
         elementsMap.delete(element.id);
       } else {
@@ -1911,7 +2063,15 @@ export const updateBoundElements = (
     });
   }
 
-  const visitor = (element: ExcalidrawElement | undefined) => {
+  let didMutate = false;
+  // Snapshot only when multiple entries exist so possible mutations cannot
+  // disturb visiting order.
+  const entries =
+    boundElements.length > 1 ? boundElements.slice() : boundElements;
+
+  for (let i = 0, len = entries.length; i < len; i++) {
+    const element = elementsMap.get(entries[i].id);
+
     // SAFETY: This should never happen, but log it just in case
     if (element && !isNonDeletedElement(element)) {
       console.error(
@@ -1920,21 +2080,21 @@ export const updateBoundElements = (
     }
 
     if (!isArrowElement(element) || !isNonDeletedElement(element)) {
-      return;
+      continue;
     }
 
     // In case the boundElements are stale
     if (!doesNeedUpdate(element, changedElement)) {
-      return;
+      continue;
     }
 
     // `linearElement` is being moved/scaled already, just update the binding
     if (simultaneouslyUpdatedElementIds.has(element.id)) {
-      return;
+      continue;
     }
 
     if (updatedArrowIds?.has(element.id)) {
-      return;
+      continue;
     }
     updatedArrowIds?.add(element.id);
 
@@ -1950,9 +2110,8 @@ export const updateBoundElements = (
     ) {
       didMutate = true;
     }
-  };
+  }
 
-  boundElementsVisitor(elementsMap, changedElement, visitor);
   return didMutate;
 };
 
@@ -2054,11 +2213,23 @@ export const updateBindings = (
         appState,
       );
     }
-  } else {
-    updateBoundElements(latestElement, scene, {
-      ...options,
-      changedElements: new Map([[latestElement.id, latestElement]]),
-    });
+  } else if (
+    isBindableElement(latestElement) &&
+    latestElement.boundElements &&
+    latestElement.boundElements.length > 0
+  ) {
+    const baseMap = scene.getNonDeletedElementsMap();
+    if (
+      !latestElement.isDeleted &&
+      baseMap.get(latestElement.id) === latestElement
+    ) {
+      updateBoundElements(latestElement, scene, options);
+    } else {
+      updateBoundElements(latestElement, scene, {
+        ...options,
+        changedElements: new Map([[latestElement.id, latestElement]]),
+      });
+    }
   }
 };
 
@@ -2090,12 +2261,16 @@ const simultaneouslyUpdatedElementIdsCache = new WeakMap<
 export const getSimultaneouslyUpdatedElementIds = (
   simultaneouslyUpdated: readonly ExcalidrawElement[] | undefined,
 ): ReadonlySet<ExcalidrawElement["id"]> => {
-  if (!simultaneouslyUpdated) {
-    return new Set();
+  if (!simultaneouslyUpdated || simultaneouslyUpdated.length === 0) {
+    return EMPTY_STRING_SET;
   }
   let ids = simultaneouslyUpdatedElementIdsCache.get(simultaneouslyUpdated);
   if (!ids) {
-    ids = new Set(simultaneouslyUpdated.map((element) => element.id));
+    const nextIds = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < simultaneouslyUpdated.length; i++) {
+      nextIds.add(simultaneouslyUpdated[i].id);
+    }
+    ids = nextIds;
     simultaneouslyUpdatedElementIdsCache.set(simultaneouslyUpdated, ids);
   }
   return ids;
@@ -2428,7 +2603,7 @@ const extractBinding = (
     element,
     fixedPoint: binding.fixedPoint,
     focusPoint: getGlobalFixedPointForBindableElement(
-      normalizeFixedPoint(binding.fixedPoint),
+      binding.fixedPoint,
       element,
       elementsMap,
     ),
@@ -2485,15 +2660,15 @@ const snapBoundPointToGrid = (
       pointFrom<GlobalPoint>(center[0] - extent, snappedY),
       pointFrom<GlobalPoint>(center[0] + extent, snappedY),
     );
-    const intersection = intersectElementWithLineSegment(
-      bindableElement,
-      elementsMap,
-      intersector,
-      bindingGap,
-    ).sort(
-      (a, b) =>
-        pointDistanceSq(a, outlinePoint) - pointDistanceSq(b, outlinePoint),
-    )[0];
+    const intersection = findClosestPoint(
+      intersectElementWithLineSegment(
+        bindableElement,
+        elementsMap,
+        intersector,
+        bindingGap,
+      ),
+      outlinePoint,
+    );
 
     return intersection ?? pointFrom<GlobalPoint>(outlinePoint[0], snappedY);
   }
@@ -2504,15 +2679,15 @@ const snapBoundPointToGrid = (
     pointFrom<GlobalPoint>(snappedX, center[1] - extent),
     pointFrom<GlobalPoint>(snappedX, center[1] + extent),
   );
-  const intersection = intersectElementWithLineSegment(
-    bindableElement,
-    elementsMap,
-    intersector,
-    bindingGap,
-  ).sort(
-    (a, b) =>
-      pointDistanceSq(a, outlinePoint) - pointDistanceSq(b, outlinePoint),
-  )[0];
+  const intersection = findClosestPoint(
+    intersectElementWithLineSegment(
+      bindableElement,
+      elementsMap,
+      intersector,
+      bindingGap,
+    ),
+    outlinePoint,
+  );
 
   return intersection ?? pointFrom<GlobalPoint>(snappedX, outlinePoint[1]);
 };
@@ -2520,32 +2695,34 @@ const snapBoundPointToGrid = (
 const elementArea = (element: ExcalidrawBindableElement) =>
   element.width * element.height;
 
-export const updateBoundPoint = (
+const updateBoundPointImpl = (
   arrow: NonDeleted<ExcalidrawArrowElement>,
   startOrEnd: "startBinding" | "endBinding",
   binding: FixedPointBinding | null | undefined,
   bindableElement: ExcalidrawBindableElement,
   elementsMap: ElementsMap,
   dragging?: boolean,
+  precomputedFocusPoint?: GlobalPoint | null,
+  precomputedOtherBindable?: ExcalidrawBindableElement | null,
+  precomputedOtherFocusPoint?: GlobalPoint | null,
 ): LocalPoint | null => {
   if (
     binding == null ||
     // We only need to update the other end if this is a 2 point line element
     (binding.elementId !== bindableElement.id && arrow.points.length > 2) ||
     // Initial arrow created on pointer down needs to not update the points
-    pointsEqual(
-      arrow.points[arrow.points.length - 1],
-      pointFrom<LocalPoint>(0, 0),
-    )
+    pointsEqual(arrow.points[arrow.points.length - 1], ORIGIN_LOCAL_POINT)
   ) {
     return null;
   }
 
-  const focusPoint = getGlobalFixedPointForBindableElement(
-    normalizeFixedPoint(binding.fixedPoint),
-    bindableElement,
-    elementsMap,
-  );
+  const focusPoint =
+    precomputedFocusPoint ??
+    getGlobalFixedPointForBindableElement(
+      binding.fixedPoint,
+      bindableElement,
+      elementsMap,
+    );
 
   // 0. Short-circuit for inside binding as it doesn't require any
   // calculations and is not affected by other bindings
@@ -2559,17 +2736,31 @@ export const updateBoundPoint = (
     );
   }
 
-  const { element: otherBindable, focusPoint: otherFocusPoint } =
-    extractBinding(
+  let otherBindable: ExcalidrawBindableElement | null;
+  let otherFocusPoint: GlobalPoint | null;
+  if (precomputedOtherBindable !== undefined) {
+    otherBindable = precomputedOtherBindable;
+    otherFocusPoint = precomputedOtherFocusPoint ?? null;
+  } else {
+    const other = extractBinding(
       arrow,
       startOrEnd === "startBinding" ? "endBinding" : "startBinding",
       elementsMap,
     );
-  const otherArrowPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
-    arrow,
-    startOrEnd === "startBinding" ? 1 : -2,
-    elementsMap,
-  );
+    otherBindable = other.element;
+    otherFocusPoint = other.focusPoint;
+  }
+
+  // Only compute `otherArrowPoint` when `otherFocusPoint` cannot be used
+  // (multi-point arrow or unbound opposite end).
+  const otherArrowPoint =
+    arrow.points.length === 2 && otherFocusPoint !== null
+      ? null
+      : LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          arrow,
+          startOrEnd === "startBinding" ? 1 : -2,
+          elementsMap,
+        );
   const otherFocusPointOrArrowPoint =
     arrow.points.length === 2
       ? otherFocusPoint || otherArrowPoint
@@ -2577,37 +2768,27 @@ export const updateBoundPoint = (
   const intersector =
     otherFocusPointOrArrowPoint &&
     lineSegment(focusPoint, otherFocusPointOrArrowPoint);
-  const otherOutlinePoint =
-    otherBindable &&
-    intersector &&
-    intersectElementWithLineSegment(
-      otherBindable,
-      elementsMap,
-      intersector,
-      getBindingGap(otherBindable),
-    ).sort(
-      (a, b) => pointDistanceSq(a, focusPoint) - pointDistanceSq(b, focusPoint),
-    )[0];
   const outlinePoint =
     intersector &&
-    intersectElementWithLineSegment(
-      bindableElement,
-      elementsMap,
-      intersector,
-      getBindingGap(bindableElement),
-    ).sort(
-      (a, b) =>
-        pointDistanceSq(a, otherFocusPointOrArrowPoint) -
-        pointDistanceSq(b, otherFocusPointOrArrowPoint),
-    )[0];
+    findClosestPoint(
+      intersectElementWithLineSegment(
+        bindableElement,
+        elementsMap,
+        intersector,
+        getBindingGap(bindableElement),
+      ),
+      otherFocusPointOrArrowPoint,
+    );
+
   const startHasArrowhead = arrow.startArrowhead !== null;
   const endHasArrowhead = arrow.endArrowhead !== null;
-  const resolvedTarget =
+  const useFocusOnShort =
     (!startHasArrowhead && !endHasArrowhead) ||
     (startOrEnd === "startBinding" && startHasArrowhead) ||
-    (startOrEnd === "endBinding" && endHasArrowhead)
-      ? focusPoint
-      : outlinePoint || focusPoint;
+    (startOrEnd === "endBinding" && endHasArrowhead);
+  const resolvedTarget = useFocusOnShort
+    ? focusPoint
+    : outlinePoint || focusPoint;
 
   // 1. Handle case when the outline point (or focus point) is inside
   // the other shape by short-circuiting to the focus point, otherwise
@@ -2635,17 +2816,13 @@ export const updateBoundPoint = (
     );
   }
 
-  const otherTargetPoint = otherBindable
-    ? otherOutlinePoint || otherFocusPoint || otherArrowPoint
-    : otherArrowPoint;
-  const arrowTooShort =
-    pointDistance(otherTargetPoint, outlinePoint || focusPoint) <=
-    BASE_ARROW_MIN_LENGTH;
-
   // 2. If the arrow is unconnected at the other end, just check arrow size
   // and short-circuit to the focus point if the arrow is too short to
   // avoid inversion
   if (!otherBindable) {
+    const arrowTooShort =
+      pointDistance(otherArrowPoint!, outlinePoint || focusPoint) <=
+      BASE_ARROW_MIN_LENGTH;
     return LinearElementEditor.createPointAt(
       arrow,
       elementsMap,
@@ -2655,17 +2832,34 @@ export const updateBoundPoint = (
     );
   }
 
-  // 3. If the arrow is too short while connected on both ends and
-  // the other arrow endpoint will not be inside the bindable, just
-  // check the arrow size and make a decision based on that
-  if (arrowTooShort) {
-    return LinearElementEditor.createPointAt(
-      arrow,
-      elementsMap,
-      resolvedTarget?.[0] ?? focusPoint[0],
-      resolvedTarget?.[1] ?? focusPoint[1],
-      null,
-    );
+  // 3. When connected at both ends, Steps 3 and 4 only diverge when
+  // `useFocusOnShort && outlinePoint` is true; skip the expensive opposite-end
+  // outline intersection and distance check whenever both branches agree.
+  if (useFocusOnShort && outlinePoint) {
+    const otherOutlinePoint =
+      intersector &&
+      findClosestPoint(
+        intersectElementWithLineSegment(
+          otherBindable,
+          elementsMap,
+          intersector,
+          getBindingGap(otherBindable),
+        ),
+        focusPoint,
+      );
+    const otherTargetPoint =
+      otherOutlinePoint || otherFocusPoint || otherArrowPoint!;
+    if (
+      pointDistance(otherTargetPoint, outlinePoint) <= BASE_ARROW_MIN_LENGTH
+    ) {
+      return LinearElementEditor.createPointAt(
+        arrow,
+        elementsMap,
+        focusPoint[0],
+        focusPoint[1],
+        null,
+      );
+    }
   }
 
   // 4. In the general case, snap to the outline if possible
@@ -2677,6 +2871,23 @@ export const updateBoundPoint = (
     null,
   );
 };
+
+export const updateBoundPoint = (
+  arrow: NonDeleted<ExcalidrawArrowElement>,
+  startOrEnd: "startBinding" | "endBinding",
+  binding: FixedPointBinding | null | undefined,
+  bindableElement: ExcalidrawBindableElement,
+  elementsMap: ElementsMap,
+  dragging?: boolean,
+): LocalPoint | null =>
+  updateBoundPointImpl(
+    arrow,
+    startOrEnd,
+    binding,
+    bindableElement,
+    elementsMap,
+    dragging,
+  );
 
 export const calculateFixedPointForElbowArrowBinding = (
   linearElement: NonDeleted<ExcalidrawElbowArrowElement>,
@@ -2802,22 +3013,22 @@ export const fixDuplicatedBindingsAfterDuplication = (
   origIdToDuplicateId: Map<ExcalidrawElement["id"], ExcalidrawElement["id"]>,
   duplicateElementsMap: NonDeletedSceneElementsMap,
 ) => {
-  for (const duplicateElement of duplicatedElements) {
+  for (let i = 0; i < duplicatedElements.length; i++) {
+    const duplicateElement = duplicatedElements[i];
     if ("boundElements" in duplicateElement && duplicateElement.boundElements) {
+      const prevBoundElements = duplicateElement.boundElements;
+      const nextBoundElements: Mutable<
+        NonNullable<ExcalidrawElement["boundElements"]>
+      > = [];
+      for (let j = 0; j < prevBoundElements.length; j++) {
+        const binding = prevBoundElements[j];
+        const newBindingId = origIdToDuplicateId.get(binding.id);
+        if (newBindingId) {
+          nextBoundElements.push({ ...binding, id: newBindingId });
+        }
+      }
       Object.assign(duplicateElement, {
-        boundElements: duplicateElement.boundElements.reduce(
-          (
-            acc: Mutable<NonNullable<ExcalidrawElement["boundElements"]>>,
-            binding,
-          ) => {
-            const newBindingId = origIdToDuplicateId.get(binding.id);
-            if (newBindingId) {
-              acc.push({ ...binding, id: newBindingId });
-            }
-            return acc;
-          },
-          [],
-        ),
+        boundElements: nextBoundElements,
       });
     }
 
@@ -2873,15 +3084,62 @@ export const fixBindingsAfterDeletion = (
   sceneElements: readonly ExcalidrawElement[],
   deletedElements: readonly ExcalidrawElement[],
 ): void => {
-  const elements = arrayToMap(sceneElements);
+  if (deletedElements.length === 0) {
+    return;
+  }
 
-  for (const element of deletedElements) {
-    BoundElement.unbindAffected(elements, element, (element, updates) =>
-      mutateElement(element, elements, updates),
-    );
-    BindableElement.unbindAffected(elements, element, (element, updates) =>
-      mutateElement(element, elements, updates),
-    );
+  // Collect only the neighbor IDs actually referenced by `deletedElements` so
+  // we avoid allocating a full 10k-entry `Map` for small or unbound deletions.
+  const neededIds = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < deletedElements.length; i++) {
+    const element = deletedElements[i];
+    if (element.frameId) {
+      neededIds.add(element.frameId);
+    }
+    if (isBoundToContainer(element)) {
+      neededIds.add(element.containerId);
+    }
+    if (isArrowElement(element)) {
+      if (element.startBinding) {
+        neededIds.add(element.startBinding.elementId);
+      }
+      if (element.endBinding) {
+        neededIds.add(element.endBinding.elementId);
+      }
+    }
+    if (element.boundElements && element.boundElements.length > 0) {
+      const boundElements = element.boundElements;
+      for (let j = 0; j < boundElements.length; j++) {
+        neededIds.add(boundElements[j].id);
+      }
+    }
+  }
+
+  if (neededIds.size === 0) {
+    return;
+  }
+
+  // Reverse scan matches `arrayToMap` last-wins semantics for duplicate IDs.
+  const elements: ElementsMap = new Map();
+  for (let i = sceneElements.length - 1; i >= 0; i--) {
+    const el = sceneElements[i];
+    if (neededIds.has(el.id) && !elements.has(el.id)) {
+      elements.set(el.id, el);
+      if (elements.size === neededIds.size) {
+        break;
+      }
+    }
+  }
+
+  const updateElement = (
+    affected: ExcalidrawElement,
+    updates: ElementUpdate<ExcalidrawElement>,
+  ) => mutateElement(affected, elements, updates);
+
+  for (let i = 0; i < deletedElements.length; i++) {
+    const element = deletedElements[i];
+    BoundElement.unbindAffected(elements, element, updateElement);
+    BindableElement.unbindAffected(elements, element, updateElement);
   }
 };
 
@@ -2992,6 +3250,62 @@ const bindableElementsVisitor = <T>(
   return result;
 };
 
+const removeIdFromBoundElements = (
+  boundElements: NonNullable<ExcalidrawElement["boundElements"]>,
+  idToRemove: ExcalidrawElement["id"],
+): Mutable<NonNullable<ExcalidrawElement["boundElements"]>> => {
+  const next: Mutable<NonNullable<ExcalidrawElement["boundElements"]>> = [];
+  for (let i = 0; i < boundElements.length; i++) {
+    const entry = boundElements[i];
+    if (entry.id !== idToRemove) {
+      next.push(entry);
+    }
+  }
+  return next;
+};
+
+const unbindBoundElementFromTarget = (
+  bindableElement: ExcalidrawElement | undefined,
+  boundElementId: ExcalidrawElement["id"],
+  updateElementWith: (
+    affected: ExcalidrawElement,
+    updates: ElementUpdate<ExcalidrawElement>,
+  ) => void,
+) => {
+  // bindable element is deleted, this is fine
+  if (
+    !bindableElement ||
+    bindableElement.isDeleted ||
+    !isBindableElement(bindableElement)
+  ) {
+    return;
+  }
+
+  const boundElements = bindableElement.boundElements;
+  if (!boundElements || boundElements.length === 0) {
+    return;
+  }
+
+  let matchCount = 0;
+  for (let i = 0; i < boundElements.length; i++) {
+    if (boundElements[i].id === boundElementId) {
+      matchCount++;
+    }
+  }
+  if (matchCount === 0) {
+    return;
+  }
+
+  for (let m = 0; m < matchCount; m++) {
+    const currentBoundElements = bindableElement.boundElements;
+    updateElementWith(bindableElement, {
+      boundElements: currentBoundElements
+        ? removeIdFromBoundElements(currentBoundElements, boundElementId)
+        : null,
+    });
+  }
+};
+
 /**
  * Bound element containing bindings to `frameId`, `containerId`, `startBinding` or `endBinding`.
  */
@@ -3013,27 +3327,37 @@ export class BoundElement {
       return;
     }
 
-    bindableElementsVisitor(elements, boundElement, (bindableElement) => {
-      // bindable element is deleted, this is fine
-      if (!bindableElement || bindableElement.isDeleted) {
-        return;
-      }
-
-      boundElementsVisitor(
-        elements,
-        bindableElement,
-        (_, __, boundElementId) => {
-          if (boundElementId === boundElement.id) {
-            updateElementWith(bindableElement, {
-              boundElements: newBoundElements(
-                bindableElement.boundElements,
-                new Set([boundElementId]),
-              ),
-            });
-          }
-        },
+    const boundElementId = boundElement.id;
+    if (boundElement.frameId) {
+      unbindBoundElementFromTarget(
+        elements.get(boundElement.frameId),
+        boundElementId,
+        updateElementWith,
       );
-    });
+    }
+    if (isBoundToContainer(boundElement)) {
+      unbindBoundElementFromTarget(
+        elements.get(boundElement.containerId),
+        boundElementId,
+        updateElementWith,
+      );
+    }
+    if (isArrowElement(boundElement)) {
+      if (boundElement.startBinding) {
+        unbindBoundElementFromTarget(
+          elements.get(boundElement.startBinding.elementId),
+          boundElementId,
+          updateElementWith,
+        );
+      }
+      if (boundElement.endBinding) {
+        unbindBoundElementFromTarget(
+          elements.get(boundElement.endBinding.elementId),
+          boundElementId,
+          updateElementWith,
+        );
+      }
+    }
   }
 
   /**
@@ -3125,27 +3449,50 @@ export class BindableElement {
       updates: ElementUpdate<ExcalidrawElement>,
     ) => void,
   ) {
-    if (!bindableElement) {
+    if (!bindableElement || !isBindableElement(bindableElement)) {
       return;
     }
 
-    boundElementsVisitor(elements, bindableElement, (boundElement) => {
+    const boundElements = bindableElement.boundElements;
+    if (!boundElements || boundElements.length === 0) {
+      return;
+    }
+
+    const entries =
+      boundElements.length > 1 ? boundElements.slice() : boundElements;
+    const bindableId = bindableElement.id;
+
+    for (let i = 0, len = entries.length; i < len; i++) {
+      const boundElement = elements.get(entries[i].id);
       // bound element is deleted, this is fine
       if (!boundElement || boundElement.isDeleted) {
-        return;
+        continue;
       }
 
-      bindableElementsVisitor(
-        elements,
-        boundElement,
-        (_, bindingProp, bindableElementId) => {
-          // making sure there is an element to be unbound
-          if (bindableElementId === bindableElement.id) {
-            updateElementWith(boundElement, { [bindingProp]: null });
-          }
-        },
-      );
-    });
+      if (boundElement.frameId === bindableId) {
+        updateElementWith(boundElement, { frameId: null });
+      }
+      if (
+        isBoundToContainer(boundElement) &&
+        boundElement.containerId === bindableId
+      ) {
+        updateElementWith(boundElement, {
+          containerId: null,
+        } as ElementUpdate<ExcalidrawTextElement>);
+      }
+      if (isArrowElement(boundElement)) {
+        if (boundElement.startBinding?.elementId === bindableId) {
+          updateElementWith(boundElement, {
+            startBinding: null,
+          } as ElementUpdate<ExcalidrawArrowElement>);
+        }
+        if (boundElement.endBinding?.elementId === bindableId) {
+          updateElementWith(boundElement, {
+            endBinding: null,
+          } as ElementUpdate<ExcalidrawArrowElement>);
+        }
+      }
+    }
   }
 
   /**
@@ -3191,12 +3538,18 @@ export class BindableElement {
         }
 
         if (isTextElement(boundElement)) {
-          const boundElements = bindableElement.boundElements?.slice() ?? [];
+          const boundElements = bindableElement.boundElements;
+          let lastTextId: string | undefined;
+          if (boundElements) {
+            for (let i = boundElements.length - 1; i >= 0; i--) {
+              if (boundElements[i].type === "text") {
+                lastTextId = boundElements[i].id;
+                break;
+              }
+            }
+          }
           // check if this is the last element in the array, if not, there is an previously bound text which should be unbound
-          if (
-            boundElements.reverse().find((x) => x.type === "text")?.id ===
-            boundElement.id
-          ) {
+          if (lastTextId === boundElement.id) {
             if (boundElement.containerId !== bindableElement.id) {
               // rebind if not bound already!
               updateElementWith(boundElement, {
@@ -3237,12 +3590,23 @@ export const getGlobalFixedPointForBindableElement = (
   elementsMap: ElementsMap,
 ): GlobalPoint => {
   const [fixedX, fixedY] = normalizeFixedPoint(fixedPointRatio);
+  const px = element.x + element.width * fixedX;
+  const py = element.y + element.height * fixedY;
+
+  if (
+    element.angle === 0 &&
+    Number.isFinite(px) &&
+    Number.isFinite(py) &&
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y) &&
+    Number.isFinite(element.width) &&
+    Number.isFinite(element.height)
+  ) {
+    return pointFrom<GlobalPoint>(px, py);
+  }
 
   return pointRotateRads(
-    pointFrom(
-      element.x + element.width * fixedX,
-      element.y + element.height * fixedY,
-    ),
+    pointFrom(px, py),
     elementCenterPoint(element, elementsMap),
     element.angle,
   );
@@ -3306,7 +3670,8 @@ export const isFixedPoint = (
   return (
     Array.isArray(fixedPoint) &&
     fixedPoint.length === 2 &&
-    fixedPoint.every((coord) => Number.isFinite(coord))
+    Number.isFinite(fixedPoint[0]) &&
+    Number.isFinite(fixedPoint[1])
   );
 };
 
@@ -3322,22 +3687,19 @@ export const normalizeFixedPoint = <T extends FixedPoint>(
 
   const EPSILON = 0.0001;
 
-  const clamped = fixedPoint.map((ratio) =>
-    clamp(ratio, -FIXED_POINT_BOUND, FIXED_POINT_BOUND),
-  ) as FixedPoint;
+  let x = clamp(fixedPoint[0], -FIXED_POINT_BOUND, FIXED_POINT_BOUND);
+  let y = clamp(fixedPoint[1], -FIXED_POINT_BOUND, FIXED_POINT_BOUND);
 
   // Do not allow a precise 0.5 for fixed point ratio
   // to avoid jumping arrow heading due to floating point imprecision
-  if (
-    Math.abs(clamped[0] - 0.5) < EPSILON ||
-    Math.abs(clamped[1] - 0.5) < EPSILON
-  ) {
-    return clamped.map((ratio) =>
-      Math.abs(ratio - 0.5) < EPSILON ? 0.5001 : ratio,
-    ) as FixedPoint;
+  if (Math.abs(x - 0.5) < EPSILON) {
+    x = 0.5001;
+  }
+  if (Math.abs(y - 0.5) < EPSILON) {
+    y = 0.5001;
   }
 
-  return clamped;
+  return [x, y];
 };
 
 type Side =
@@ -3407,7 +3769,7 @@ const SHAPE_CONFIGS: Record<ShapeType, SectorConfig[]> = {
 const getSectorBoundaries = (
   config: SectorConfig[],
 ): Array<{ start: number; end: number; side: Side }> => {
-  return config.map((sector, index) => {
+  return config.map((sector) => {
     const halfWidth = sector.sectorWidth / 2;
     let start = sector.centerAngle - halfWidth;
     let end = sector.centerAngle + halfWidth;
@@ -3418,6 +3780,15 @@ const getSectorBoundaries = (
 
     return { start, end, side: sector.side };
   });
+};
+
+const SHAPE_SECTOR_BOUNDARIES: Record<
+  ShapeType,
+  readonly { start: number; end: number; side: Side }[]
+> = {
+  rectangle: getSectorBoundaries(SHAPE_CONFIGS.rectangle),
+  diamond: getSectorBoundaries(SHAPE_CONFIGS.diamond),
+  ellipse: getSectorBoundaries(SHAPE_CONFIGS.ellipse),
 };
 
 // determine which side a point falls into using adaptive sectors
@@ -3440,7 +3811,7 @@ const getShapeSideAdaptive = (
 
   // get sector configuration for this shape type
   const config = SHAPE_CONFIGS[shapeType];
-  const boundaries = getSectorBoundaries(config);
+  const boundaries = SHAPE_SECTOR_BOUNDARIES[shapeType];
 
   // find which sector the angle falls into
   for (const boundary of boundaries) {

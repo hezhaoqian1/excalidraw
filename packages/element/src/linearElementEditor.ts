@@ -122,6 +122,15 @@ const getNormalizedPoints = ({
   };
 };
 
+const areFinitePoints = (points: readonly LocalPoint[]): boolean => {
+  for (let i = 0; i < points.length; i++) {
+    if (!Number.isFinite(points[i][0]) || !Number.isFinite(points[i][1])) {
+      return false;
+    }
+  }
+  return true;
+};
+
 type PointMoveOtherUpdates = {
   startBinding?: FixedPointBinding | null;
   endBinding?: FixedPointBinding | null;
@@ -1427,18 +1436,30 @@ export class LinearElementEditor {
       indexMaybeFromEnd < 0
         ? element.points.length + indexMaybeFromEnd
         : indexMaybeFromEnd;
-    const [, , , , cx, cy] = getElementAbsoluteCoords(element, elementsMap);
-    const center = pointFrom<GlobalPoint>(cx, cy);
     const p = element.points[index];
     const { x, y } = element;
+    const gx = p ? x + p[0] : x;
+    const gy = p ? y + p[1] : y;
 
-    return p
-      ? pointRotateRads(
-          pointFrom<GlobalPoint>(x + p[0], y + p[1]),
-          center,
-          element.angle,
-        )
-      : pointRotateRads(pointFrom<GlobalPoint>(x, y), center, element.angle);
+    if (
+      element.angle === 0 &&
+      Number.isFinite(gx) &&
+      Number.isFinite(gy) &&
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      areFinitePoints(element.points)
+    ) {
+      return pointFrom<GlobalPoint>(gx, gy);
+    }
+
+    const [, , , , cx, cy] = getElementAbsoluteCoords(element, elementsMap);
+    const center = pointFrom<GlobalPoint>(cx, cy);
+
+    return pointRotateRads(
+      pointFrom<GlobalPoint>(gx, gy),
+      center,
+      element.angle,
+    );
   }
 
   static pointFromAbsoluteCoords(
@@ -1446,8 +1467,16 @@ export class LinearElementEditor {
     absoluteCoords: GlobalPoint,
     elementsMap: ElementsMap,
   ): LocalPoint {
-    if (isElbowArrow(element)) {
-      // No rotation for elbow arrows
+    if (
+      isElbowArrow(element) ||
+      (element.angle === 0 &&
+        Number.isFinite(absoluteCoords[0]) &&
+        Number.isFinite(absoluteCoords[1]) &&
+        Number.isFinite(element.x) &&
+        Number.isFinite(element.y) &&
+        areFinitePoints(element.points))
+    ) {
+      // No rotation for elbow arrows or unrotated finite linear elements
       return pointFrom(
         absoluteCoords[0] - element.x,
         absoluteCoords[1] - element.y,
@@ -1513,12 +1542,37 @@ export class LinearElementEditor {
     scenePointerY: number,
     gridSize: NullableGridSize,
   ): LocalPoint {
-    const pointerOnGrid = getGridPoint(scenePointerX, scenePointerY, gridSize);
+    let px: number;
+    let py: number;
+    if (gridSize) {
+      const pointerOnGrid = getGridPoint(
+        scenePointerX,
+        scenePointerY,
+        gridSize,
+      );
+      px = pointerOnGrid[0];
+      py = pointerOnGrid[1];
+    } else {
+      px = scenePointerX;
+      py = scenePointerY;
+    }
+
+    if (
+      element.angle === 0 &&
+      Number.isFinite(px) &&
+      Number.isFinite(py) &&
+      Number.isFinite(element.x) &&
+      Number.isFinite(element.y) &&
+      areFinitePoints(element.points)
+    ) {
+      return pointFrom(px - element.x, py - element.y);
+    }
+
     const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
     const cx = (x1 + x2) / 2;
     const cy = (y1 + y2) / 2;
     const [rotatedX, rotatedY] = pointRotateRads(
-      pointFrom(pointerOnGrid[0], pointerOnGrid[1]),
+      pointFrom(px, py),
       pointFrom(cx, cy),
       -element.angle as Radians,
     );
@@ -1984,6 +2038,14 @@ export class LinearElementEditor {
           );
         });
 
+    let isDragging = false;
+    for (const update of pointUpdates.values()) {
+      if (update.isDragging) {
+        isDragging = true;
+        break;
+      }
+    }
+
     LinearElementEditor._updatePoints(
       element,
       scene,
@@ -1992,7 +2054,7 @@ export class LinearElementEditor {
       offsetY,
       otherUpdates,
       {
-        isDragging: Array.from(pointUpdates.values()).some((t) => t.isDragging),
+        isDragging,
         isBindingEnabled: options?.isBindingEnabled,
         isMidpointSnappingEnabled: options?.isMidpointSnappingEnabled,
         informMutation: options?.informMutation,
@@ -2191,27 +2253,44 @@ export class LinearElementEditor {
         elementsMap: options?.sceneElementsMap,
       });
     } else {
-      // TODO do we need to get precise coords here just to calc centers?
-      const nextCoords = getElementPointsCoords(element, nextPoints);
-      const prevCoords = getElementPointsCoords(element, element.points);
-      const nextCenterX = (nextCoords[0] + nextCoords[2]) / 2;
-      const nextCenterY = (nextCoords[1] + nextCoords[3]) / 2;
-      const prevCenterX = (prevCoords[0] + prevCoords[2]) / 2;
-      const prevCenterY = (prevCoords[1] + prevCoords[3]) / 2;
-      const dX = prevCenterX - nextCenterX;
-      const dY = prevCenterY - nextCenterY;
-      const rotatedOffset = pointRotateRads(
-        pointFrom(offsetX, offsetY),
-        pointFrom(dX, dY),
-        element.angle,
-      );
+      let nextX: number;
+      let nextY: number;
+      if (
+        element.angle === 0 &&
+        Number.isFinite(offsetX) &&
+        Number.isFinite(offsetY) &&
+        Number.isFinite(element.x) &&
+        Number.isFinite(element.y) &&
+        areFinitePoints(element.points) &&
+        areFinitePoints(nextPoints)
+      ) {
+        nextX = element.x + offsetX;
+        nextY = element.y + offsetY;
+      } else {
+        // TODO do we need to get precise coords here just to calc centers?
+        const nextCoords = getElementPointsCoords(element, nextPoints);
+        const prevCoords = getElementPointsCoords(element, element.points);
+        const nextCenterX = (nextCoords[0] + nextCoords[2]) / 2;
+        const nextCenterY = (nextCoords[1] + nextCoords[3]) / 2;
+        const prevCenterX = (prevCoords[0] + prevCoords[2]) / 2;
+        const prevCenterY = (prevCoords[1] + prevCoords[3]) / 2;
+        const dX = prevCenterX - nextCenterX;
+        const dY = prevCenterY - nextCenterY;
+        const rotatedOffset = pointRotateRads(
+          pointFrom(offsetX, offsetY),
+          pointFrom(dX, dY),
+          element.angle,
+        );
+        nextX = element.x + rotatedOffset[0];
+        nextY = element.y + rotatedOffset[1];
+      }
       scene.mutateElement(
         element,
         {
           ...otherUpdates,
           points: nextPoints,
-          x: element.x + rotatedOffset[0],
-          y: element.y + rotatedOffset[1],
+          x: nextX,
+          y: nextY,
         },
         {
           informMutation,

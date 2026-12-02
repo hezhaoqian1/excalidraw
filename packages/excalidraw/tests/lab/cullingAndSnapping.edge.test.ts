@@ -27,14 +27,18 @@ import {
   Store,
   StoreChange,
   StoreSnapshot,
+  alignElements,
   bindBindingElement,
   clearElementCanvasCache,
+  deconstructDiamondElement,
+  deconstructRectanguloidElement,
   distributeElements,
   dragSelectedElements,
   duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   elementsOverlappingBBox,
+  fixBindingsAfterDeletion,
   getAllHoveredElementAtPoint,
   getBoundTextElement,
   getBoundsFromPoints,
@@ -57,6 +61,7 @@ import {
   hitElementBoundText,
   hitElementBoundingBox,
   hitElementItself,
+  intersectElementWithLineSegment,
   isCursorInFrame,
   isElementInViewport,
   isElementIntersectingFrame,
@@ -82,6 +87,7 @@ import {
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
+  normalizeFixedPoint,
   orderByFractionalIndex,
   redrawTextBoundingBox,
   renderElement,
@@ -95,13 +101,17 @@ import {
   syncInvalidIndicesImmutable,
   syncMovedIndices,
   transformElements,
+  updateBindings,
   updateBoundArrow,
+  updateBoundElements,
+  updateBoundPoint,
   updateElbowArrowPoints,
   validateElbowPoints,
   validateFractionalIndices,
 } from "@excalidraw/element";
 import {
   isRightAngleRads,
+  lineSegment,
   pointFrom,
   pointRotateRads,
   rangeInclusive,
@@ -23700,6 +23710,633 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           pointFrom<LocalPoint>(10, 10),
         ]),
       ).toBe(false);
+    });
+  });
+
+  // =========================================================================
+  // Suite 30: Phase-3 Shot #11 — Binding, Align/Distribute, Local Shape
+  //           Intersection & Unrotated LinearElementEditor Edge Cases
+  // =========================================================================
+  describe("Suite 30: Shot #11 Binding, Align/Distribute & Local Shape Edge Cases", () => {
+    it("30a. binding.ts updateBindings/updateBoundElements override cloning, fixBindingsAfterDeletion & normalizeFixedPoint", () => {
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 30_001,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boxB = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 30_002,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const labelOnlyBox = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 30_003,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const labelText = newTextElement({
+        x: 510,
+        y: 15,
+        text: "OnlyText",
+        containerId: labelOnlyBox.id,
+        seed: 30_004,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      labelOnlyBox.boundElements = [{ id: labelText.id, type: "text" }];
+
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 30,
+        width: 160,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(160, 0)],
+        seed: 30_005,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.startBinding = {
+        elementId: boxA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      arrow.endBinding = {
+        elementId: boxB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      boxA.boundElements = [{ id: arrow.id, type: "arrow" }];
+      boxB.boundElements = [{ id: arrow.id, type: "arrow" }];
+
+      const scene = new Scene(
+        syncInvalidIndices([boxA, boxB, labelOnlyBox, labelText, arrow]),
+      );
+      const appState = createAppState({ width: 1200, height: 800 });
+
+      // 1. Text-only boundElements & unbound element return false without error
+      expect(updateBoundElements(labelOnlyBox, scene)).toBe(false);
+      updateBindings(labelOnlyBox, scene, appState);
+
+      // 2. Cloned `latestElement` NOT yet committed to scene MUST still clone
+      //    elementsMap and move arrow to the cloned coordinates!
+      const movedBoxAClone: Mutable<NonDeleted<ExcalidrawRectangleElement>> = {
+        ...boxA,
+        x: 40,
+        y: 50,
+      };
+      updateBindings(movedBoxAClone, scene, appState);
+      expect(arrow.x).toBeGreaterThan(135);
+      expect(arrow.y).toBeGreaterThan(70);
+
+      // 3. `changedElements` with `key !== element.id` & `isDeleted: true`
+      const deletedBoxB: Mutable<ExcalidrawRectangleElement> = {
+        ...boxB,
+        isDeleted: true,
+      };
+      const oddKeyMap = new Map<string, ExcalidrawElement>([
+        ["non-matching-key", deletedBoxB],
+      ]);
+      const prevArrowX = arrow.x;
+      boxA.x = 10;
+      boxA.y = 10;
+      updateBoundElements(boxA, scene, {
+        changedElements: oddKeyMap,
+        informMutation: false,
+      });
+      expect(arrow.x).not.toBe(prevArrowX);
+
+      // 4. `updateBoundPoint` short-arrow arrowhead asymmetry (start vs end)
+      const closeBoxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        seed: 30_006,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const closeBoxB = newElement({
+        type: "rectangle",
+        x: 90,
+        y: 0,
+        width: 80,
+        height: 60,
+        seed: 30_007,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const shortArrow = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 30,
+        width: 10,
+        height: 0,
+        startArrowhead: null,
+        endArrowhead: "arrow",
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(10, 0)],
+        seed: 30_008,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      shortArrow.startBinding = {
+        elementId: closeBoxA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      shortArrow.endBinding = {
+        elementId: closeBoxB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      const shortMap = arrayToMap([closeBoxA, closeBoxB, shortArrow]);
+      const startPt = updateBoundPoint(
+        shortArrow,
+        "startBinding",
+        shortArrow.startBinding,
+        closeBoxA,
+        shortMap,
+      );
+      const endPt = updateBoundPoint(
+        shortArrow,
+        "endBinding",
+        shortArrow.endBinding,
+        closeBoxB,
+        shortMap,
+      );
+      expect(startPt).not.toBeNull();
+      expect(endPt).not.toBeNull();
+      // End has arrowhead and arrow is short => falls back to focusPoint (x = 90)
+      expect(shortArrow.x + endPt![0]).toBeCloseTo(90, 2);
+
+      // 5. `fixBindingsAfterDeletion`: last-wins duplicate IDs & duplicate boundElements
+      const staleHub = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 80,
+        seed: 30_010,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const liveHub = {
+        ...staleHub,
+        boundElements: [
+          { id: "dup-arr-1", type: "arrow" as const },
+          { id: "dup-arr-1", type: "arrow" as const },
+          { id: "keep-arr", type: "arrow" as const },
+        ],
+      } as Mutable<ExcalidrawRectangleElement>;
+      const delArr = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 40,
+        width: 50,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 0)],
+        seed: 30_011,
+      }) as Mutable<ExcalidrawArrowElement>;
+      delArr.id = "dup-arr-1";
+      delArr.isDeleted = true;
+      delArr.startBinding = {
+        elementId: liveHub.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      const prevStaleVersion = staleHub.version;
+      const prevLiveVersion = liveHub.version;
+      fixBindingsAfterDeletion([staleHub, liveHub, delArr], [delArr]);
+      // Last-wins: staleHub untouched, liveHub unbound!
+      expect(staleHub.version).toBe(prevStaleVersion);
+      expect(liveHub.boundElements).toEqual([
+        { id: "keep-arr", type: "arrow" },
+      ]);
+      expect(liveHub.version).toBeGreaterThan(prevLiveVersion);
+
+      // Unbound-only deletion is a fast no-op
+      const plain = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 30_012,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      fixBindingsAfterDeletion([plain], [{ ...plain, isDeleted: true }]);
+      expect(plain.boundElements).toBeNull();
+
+      // [P1 #1] Regression: empty-points unbound arrow passed to updateBoundArrow must not throw
+      const emptyPointsArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        points: [],
+        seed: 30_013,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const emptyArrowScene = new Scene(syncInvalidIndices([emptyPointsArrow]));
+      expect(() =>
+        updateBoundArrow(
+          emptyPointsArrow,
+          emptyArrowScene,
+          emptyArrowScene.getNonDeletedElementsMap(),
+        ),
+      ).not.toThrow();
+
+      // [P1 #2] Regression: text element whose containerId is cleared mid-loop
+      // in fixBindingsAfterDeletion (flipping isBindableElement false -> true)
+      // must still unbind its own boundElements!
+      const hostRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        seed: 30_014,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const legacyText = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Legacy",
+        containerId: hostRect.id,
+        seed: 30_015,
+      }) as Mutable<ExcalidrawTextElement>;
+      const danglingArrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 40,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        seed: 30_016,
+      }) as Mutable<ExcalidrawArrowElement>;
+      danglingArrow.startBinding = {
+        elementId: legacyText.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      hostRect.boundElements = [{ id: legacyText.id, type: "text" }];
+      legacyText.boundElements = [{ id: danglingArrow.id, type: "arrow" }];
+      fixBindingsAfterDeletion(
+        [hostRect, legacyText, danglingArrow],
+        [hostRect, legacyText],
+      );
+      expect(legacyText.containerId).toBeNull();
+      expect(danglingArrow.startBinding).toBeNull();
+
+      // 6. `normalizeFixedPoint` edge cases
+      expect(
+        normalizeFixedPoint([NaN, 0.2] as unknown as [number, number]),
+      ).toEqual([0.5001, 0.5001]);
+      expect(
+        normalizeFixedPoint([Infinity, 0.5] as unknown as [number, number]),
+      ).toEqual([0.5001, 0.5001]);
+      expect(normalizeFixedPoint([-50, 50])).toEqual([-10, 10]);
+      expect(normalizeFixedPoint([0.5, 0.49995])).toEqual([0.5001, 0.5001]);
+      expect(normalizeFixedPoint([0.25, 0.75])).toEqual([0.25, 0.75]);
+    });
+
+    it("30b. alignElements/distributeElements cross-group arrow-label parity, locks, negative step & local shape intersection", () => {
+      // 1. Arrow with UNSELECTED wide bound text: alignment must NOT expand
+      //    arrow's bbox to include unselected label!
+      const rect1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 30_101,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const freeArrow = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 0,
+        width: 80,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 40)],
+        seed: 30_102,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const wideArrowLabel = newTextElement({
+        x: 100,
+        y: 10,
+        width: 320,
+        height: 40,
+        text: "A very wide label on the arrow",
+        containerId: freeArrow.id,
+        seed: 30_103,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      freeArrow.boundElements = [{ id: wideArrowLabel.id, type: "text" }];
+
+      const lockedFrame = newFrameElement({
+        x: 0,
+        y: 200,
+        width: 300,
+        height: 200,
+        name: "Locked",
+        locked: true,
+        seed: 30_104,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      const lockedChild = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 250,
+        width: 80,
+        height: 50,
+        frameId: lockedFrame.id,
+        seed: 30_105,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      const scene = new Scene(
+        syncInvalidIndices([
+          rect1,
+          freeArrow,
+          wideArrowLabel,
+          lockedFrame,
+          lockedChild,
+        ]),
+      );
+      const appState = createAppState({ width: 1200, height: 800 });
+
+      let triggerCount = 0;
+      const unsub = scene.onUpdate(() => {
+        triggerCount++;
+      });
+
+      // Align rect1, freeArrow (whose bound label is pulled into freeArrow's
+      // bucket by getSelectedElementsByGroup), and lockedChild to start (x=0)
+      alignElements(
+        [rect1, freeArrow, lockedChild],
+        { axis: "x", position: "start" },
+        scene,
+        appState,
+      );
+      // Single scene update (#40), lockedChild did not move, and the
+      // [freeArrow, wideArrowLabel] bucket's combined left edge aligns to x=0!
+      expect(triggerCount).toBe(1);
+      expect(lockedChild.x).toBe(50);
+      expect(
+        getCommonBounds(
+          [freeArrow, wideArrowLabel],
+          scene.getNonDeletedElementsMap(),
+        )[0],
+      ).toBeCloseTo(0, 1);
+
+      // Cross-group linear-text parity: arrow whose bound label is NOT in the
+      // scene map (unselected/external) must align by arrow's own x=0 without
+      // polluting selection bounds.
+      const orphanLabeledArrow = newArrowElement({
+        type: "arrow",
+        x: 240,
+        y: 0,
+        width: 80,
+        height: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 20)],
+        seed: 30_106,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      orphanLabeledArrow.boundElements = [
+        { id: "missing-label-id", type: "text" },
+      ];
+      const orphanAnchor = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 30_107,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const orphanScene = new Scene(
+        syncInvalidIndices([orphanAnchor, orphanLabeledArrow]),
+      );
+      alignElements(
+        [orphanAnchor, orphanLabeledArrow],
+        { axis: "x", position: "start" },
+        orphanScene,
+        appState,
+      );
+      expect(orphanLabeledArrow.x).toBeCloseTo(20, 1);
+
+      // 2. Overlapping boxes -> negative-step center distribution
+      const d1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 40,
+        seed: 30_110,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const d2 = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 0,
+        width: 100,
+        height: 40,
+        seed: 30_111,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const d3 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 0,
+        width: 100,
+        height: 40,
+        seed: 30_112,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const distScene = new Scene(syncInvalidIndices([d1, d2, d3]));
+      let distTriggers = 0;
+      distScene.onUpdate(() => {
+        distTriggers++;
+      });
+      distributeElements(
+        [d1, d2, d3],
+        distScene.getNonDeletedElementsMap(),
+        { space: "between", axis: "x" },
+        appState,
+        distScene,
+      );
+      expect(distTriggers).toBe(1);
+      expect(d1.x).toBe(0);
+      expect(d3.x).toBe(120);
+      // Midpoint of d2 is halfway between centers of d1 (50) and d3 (170) => center 110 => x=60
+      expect(d2.x).toBeCloseTo(60, 4);
+
+      unsub();
+
+      // 3. Local deconstructed shape intersection & translation parity
+      const rectShape = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 80,
+        width: 100,
+        height: 60,
+        roundness: { type: ROUNDNESS.ADAPTIVE_RADIUS },
+        angle: 0.4 as Radians,
+        seed: 30_120,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const diamondShape = newElement({
+        type: "diamond",
+        x: 320,
+        y: 120,
+        width: 120,
+        height: 90,
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        angle: 0.25 as Radians,
+        seed: 30_121,
+      }) as Mutable<ExcalidrawDiamondElement>;
+      const stickyShape = newStickyNoteElement({
+        type: "stickynote",
+        x: 520,
+        y: 80,
+        width: 140,
+        height: 140,
+        seed: 30_122,
+      }) as Mutable<ExcalidrawElement>;
+
+      const shapeMap = arrayToMap([rectShape, diamondShape, stickyShape]);
+      const rectHits1 = intersectElementWithLineSegment(
+        rectShape,
+        shapeMap,
+        lineSegment(
+          pointFrom<GlobalPoint>(170, 110),
+          pointFrom<GlobalPoint>(300, 110),
+        ),
+        5,
+      );
+      expect(rectHits1.length).toBeGreaterThan(0);
+
+      // Move rectShape by (+50, +35) and shift segment by (+50, +35): hit shifts identically!
+      rectShape.x += 50;
+      rectShape.y += 35;
+      rectShape.version += 1;
+      const rectHits2 = intersectElementWithLineSegment(
+        rectShape,
+        shapeMap,
+        lineSegment(
+          pointFrom<GlobalPoint>(220, 145),
+          pointFrom<GlobalPoint>(350, 145),
+        ),
+        5,
+      );
+      expect(rectHits2.length).toBe(rectHits1.length);
+      expect(rectHits2[0][0]).toBeCloseTo(rectHits1[0][0] + 50, 6);
+      expect(rectHits2[0][1]).toBeCloseTo(rectHits1[0][1] + 35, 6);
+
+      // Same translation invariance for diamond
+      const diaHits1 = intersectElementWithLineSegment(
+        diamondShape,
+        shapeMap,
+        lineSegment(
+          pointFrom<GlobalPoint>(380, 165),
+          pointFrom<GlobalPoint>(500, 165),
+        ),
+        5,
+      );
+      expect(diaHits1.length).toBeGreaterThan(0);
+      diamondShape.x -= 40;
+      diamondShape.y += 25;
+      diamondShape.version += 1;
+      const diaHits2 = intersectElementWithLineSegment(
+        diamondShape,
+        shapeMap,
+        lineSegment(
+          pointFrom<GlobalPoint>(340, 190),
+          pointFrom<GlobalPoint>(460, 190),
+        ),
+        5,
+      );
+      expect(diaHits2.length).toBe(diaHits1.length);
+      expect(diaHits2[0][0]).toBeCloseTo(diaHits1[0][0] - 40, 6);
+      expect(diaHits2[0][1]).toBeCloseTo(diaHits1[0][1] + 25, 6);
+
+      // Deconstruct functions remain valid after translation & on NaN fallback
+      const deconstructedRect = deconstructRectanguloidElement(rectShape, 5);
+      expect(deconstructedRect[0].length).toBe(4);
+      const deconstructedDiamond = deconstructDiamondElement(diamondShape, 5);
+      expect(deconstructedDiamond[0].length).toBe(4);
+
+      const nanRect = { ...rectShape, x: NaN } as ExcalidrawRectangleElement;
+      const nanHits = intersectElementWithLineSegment(
+        nanRect,
+        shapeMap,
+        lineSegment(
+          pointFrom<GlobalPoint>(0, 0),
+          pointFrom<GlobalPoint>(100, 100),
+        ),
+        5,
+      );
+      expect(nanHits).toEqual([]);
+
+      // 4. LinearElementEditor unrotated vs rotated & NaN-safe fast paths
+      const unrotatedLine = newLinearElement({
+        type: "line",
+        x: 50,
+        y: 80,
+        width: 100,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 40)],
+        angle: 0 as Radians,
+        seed: 30_130,
+      });
+      const lineMap = arrayToMap([unrotatedLine]);
+      expect(
+        LinearElementEditor.createPointAt(
+          unrotatedLine,
+          lineMap,
+          120,
+          130,
+          null,
+        ),
+      ).toEqual([70, 50]);
+      expect(
+        LinearElementEditor.createPointAt(
+          unrotatedLine,
+          lineMap,
+          123,
+          137,
+          20 as NullableGridSize,
+        ),
+      ).toEqual([70, 60]);
+      expect(
+        LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          unrotatedLine,
+          -1,
+          lineMap,
+        ),
+      ).toEqual([150, 120]);
+      expect(
+        LinearElementEditor.pointFromAbsoluteCoords(
+          unrotatedLine,
+          pointFrom<GlobalPoint>(150, 120),
+          lineMap,
+        ),
+      ).toEqual([100, 40]);
+
+      const nanLine = newLinearElement({
+        type: "line",
+        x: 50,
+        y: 80,
+        width: 100,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(NaN, 40)],
+        angle: 0 as Radians,
+        seed: 30_131,
+      });
+      const nanPointsPt = LinearElementEditor.createPointAt(
+        nanLine,
+        arrayToMap([nanLine]),
+        120,
+        130,
+        null,
+      );
+      expect(nanPointsPt).toEqual([70, 50]);
+
+      const nanXLine = { ...unrotatedLine, x: NaN };
+      const nanXPt = LinearElementEditor.createPointAt(
+        nanXLine,
+        arrayToMap([nanXLine]),
+        120,
+        130,
+        null,
+      );
+      expect(Number.isNaN(nanXPt[0])).toBe(true);
     });
   });
 });
