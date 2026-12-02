@@ -80,6 +80,30 @@ type SearchMatches = {
 
 type SearchQuery = string & { _brand: "SearchQuery" };
 
+const buildAppStateSearchMatches = (
+  matchItems: SearchMatchItem[],
+  focusIndex: number | null,
+) => {
+  if (!matchItems.length) {
+    return null;
+  }
+  const validFocusIndex =
+    focusIndex !== null && focusIndex >= 0 && focusIndex < matchItems.length
+      ? focusIndex
+      : null;
+  return {
+    focusedId:
+      validFocusIndex !== null
+        ? matchItems[validFocusIndex]?.element.id ?? null
+        : null,
+    matches: matchItems.map((searchMatch, index) => ({
+      id: searchMatch.element.id,
+      focus: index === validFocusIndex,
+      matchedLines: searchMatch.matchedLines,
+    })),
+  };
+};
+
 export const SearchMenu = () => {
   const app = useApp();
   const setAppState = useExcalidrawSetAppState();
@@ -97,9 +121,29 @@ export const SearchMenu = () => {
   });
   const searchedQueryRef = useRef<SearchQuery | null>(null);
   const lastSceneNonceRef = useRef<number | undefined>(undefined);
+  const isMountedRef = useRef(true);
 
   const [focusIndex, setFocusIndex] = useAtom(searchItemInFocusAtom);
+  const focusIndexRef = useRef(focusIndex);
+  focusIndexRef.current = focusIndex;
   const elementsMap = app.scene.getNonDeletedElementsMap();
+
+  const debouncedSearch = useMemo(
+    () =>
+      debounce(
+        (
+          query: SearchQuery,
+          cb: (
+            matchItems: SearchMatchItem[],
+            initialFocusIndex: number | null,
+          ) => void,
+        ) => {
+          executeSearch(query, app, cb);
+        },
+        SEARCH_DEBOUNCE,
+      ),
+    [app],
+  );
 
   useEffect(() => {
     if (isSearching) {
@@ -109,25 +153,50 @@ export const SearchMenu = () => {
       searchQuery !== searchedQueryRef.current ||
       app.scene.getSceneNonce() !== lastSceneNonceRef.current
     ) {
-      searchedQueryRef.current = null;
-      handleSearch(searchQuery, app, (matchItems, index) => {
+      const isNewQuery = searchQuery !== searchedQueryRef.current;
+      if (searchQuery === "") {
+        debouncedSearch.cancel();
+        if (searchedQueryRef.current !== searchQuery) {
+          setSearchMatches({
+            nonce: randomInteger(),
+            items: [],
+          });
+          setFocusIndex(null);
+        }
+        searchedQueryRef.current = searchQuery;
+        lastSceneNonceRef.current = app.scene.getSceneNonce();
+        setAppState((state) =>
+          state.searchMatches ? { searchMatches: null } : null,
+        );
+        return;
+      }
+
+      if (isNewQuery) {
+        searchedQueryRef.current = null;
+      }
+      debouncedSearch(searchQuery, (matchItems, initialFocusIndex) => {
+        if (!isMountedRef.current) {
+          return;
+        }
+        const prevFocusIndex = focusIndexRef.current;
+        const nextFocusIndex =
+          matchItems.length === 0
+            ? null
+            : prevFocusIndex === null
+            ? isNewQuery
+              ? initialFocusIndex
+              : null
+            : Math.min(Math.max(prevFocusIndex, 0), matchItems.length - 1);
+
         setSearchMatches({
           nonce: randomInteger(),
           items: matchItems,
         });
+        setFocusIndex(nextFocusIndex);
         searchedQueryRef.current = searchQuery;
         lastSceneNonceRef.current = app.scene.getSceneNonce();
         setAppState({
-          searchMatches: matchItems.length
-            ? {
-                focusedId: null,
-                matches: matchItems.map((searchMatch) => ({
-                  id: searchMatch.element.id,
-                  focus: false,
-                  matchedLines: searchMatch.matchedLines,
-                })),
-              }
-            : null,
+          searchMatches: buildAppStateSearchMatches(matchItems, nextFocusIndex),
         });
       });
     }
@@ -136,15 +205,15 @@ export const SearchMenu = () => {
     searchQuery,
     elementsMap,
     app,
+    debouncedSearch,
     setAppState,
     setFocusIndex,
-    lastSceneNonceRef,
   ]);
 
   const goToNextItem = () => {
     if (searchMatches.items.length > 0) {
       setFocusIndex((focusIndex) => {
-        if (focusIndex === null) {
+        if (focusIndex === null || focusIndex < 0) {
           return 0;
         }
 
@@ -156,13 +225,13 @@ export const SearchMenu = () => {
   const goToPreviousItem = () => {
     if (searchMatches.items.length > 0) {
       setFocusIndex((focusIndex) => {
-        if (focusIndex === null) {
+        if (focusIndex === null || focusIndex < 0) {
           return 0;
         }
 
         return focusIndex - 1 < 0
           ? searchMatches.items.length - 1
-          : focusIndex - 1;
+          : Math.min(focusIndex - 1, searchMatches.items.length - 1);
       });
     }
   };
@@ -255,7 +324,10 @@ export const SearchMenu = () => {
   }, [focusIndex, searchMatches, app]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      debouncedSearch.cancel();
       setFocusIndex(null);
       searchedQueryRef.current = null;
       lastSceneNonceRef.current = undefined;
@@ -264,7 +336,7 @@ export const SearchMenu = () => {
       });
       setIsSearching(false);
     };
-  }, [setAppState, setFocusIndex]);
+  }, [debouncedSearch, setAppState, setFocusIndex]);
 
   const stableState = useStable({
     goToNextItem,
@@ -353,27 +425,36 @@ export const SearchMenu = () => {
           icon={searchIcon}
           onChange={(value) => {
             setInputValue(value);
+            const nextQuery = value.trim() as SearchQuery;
+            if (nextQuery === "") {
+              debouncedSearch.cancel();
+              setSearchMatches({
+                nonce: randomInteger(),
+                items: [],
+              });
+              setFocusIndex(null);
+              searchedQueryRef.current = nextQuery;
+              lastSceneNonceRef.current = app.scene.getSceneNonce();
+              setAppState({
+                searchMatches: null,
+              });
+              setIsSearching(false);
+              return;
+            }
             setIsSearching(true);
-            const searchQuery = value.trim() as SearchQuery;
-            handleSearch(searchQuery, app, (matchItems, index) => {
+            debouncedSearch(nextQuery, (matchItems, index) => {
+              if (!isMountedRef.current) {
+                return;
+              }
               setSearchMatches({
                 nonce: randomInteger(),
                 items: matchItems,
               });
               setFocusIndex(index);
-              searchedQueryRef.current = searchQuery;
+              searchedQueryRef.current = nextQuery;
               lastSceneNonceRef.current = app.scene.getSceneNonce();
               setAppState({
-                searchMatches: matchItems.length
-                  ? {
-                      focusedId: null,
-                      matches: matchItems.map((searchMatch) => ({
-                        id: searchMatch.element.id,
-                        focus: false,
-                        matchedLines: searchMatch.matchedLines,
-                      })),
-                    }
-                  : null,
+                searchMatches: buildAppStateSearchMatches(matchItems, index),
               });
 
               setIsSearching(false);
@@ -386,7 +467,9 @@ export const SearchMenu = () => {
       <div className="layer-ui__search-count">
         {searchMatches.items.length > 0 && (
           <>
-            {focusIndex !== null && focusIndex > -1 ? (
+            {focusIndex !== null &&
+            focusIndex >= 0 &&
+            focusIndex < searchMatches.items.length ? (
               <div>
                 {focusIndex + 1} / {matchCount}
               </div>
@@ -603,20 +686,16 @@ const normalizeWrappedText = (
   for (let i = 0; i < wrappedLines.length; i++) {
     let currentLine = wrappedLines[i];
     const nextLine = wrappedLines[i + 1];
+    const searchStartIndex = originalIndex + currentLine.length;
 
     if (nextLine) {
       const nextLineIndexInOriginal = originalText.indexOf(
         nextLine,
-        originalIndex,
+        searchStartIndex,
       );
 
-      if (nextLineIndexInOriginal > currentLine.length + originalIndex) {
-        let j = nextLineIndexInOriginal - (currentLine.length + originalIndex);
-
-        while (j > 0) {
-          currentLine += " ";
-          j--;
-        }
+      if (nextLineIndexInOriginal > searchStartIndex) {
+        currentLine += " ".repeat(nextLineIndexInOriginal - searchStartIndex);
       }
     }
 
@@ -789,99 +868,96 @@ const escapeSpecialCharacters = (string: string) => {
   return string.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
 };
 
-const handleSearch = debounce(
-  (
-    searchQuery: SearchQuery,
-    app: AppClassProperties,
-    cb: (matchItems: SearchMatchItem[], focusIndex: number | null) => void,
-  ) => {
-    if (!searchQuery || searchQuery === "") {
-      cb([], null);
-      return;
-    }
+const executeSearch = (
+  searchQuery: SearchQuery,
+  app: AppClassProperties,
+  cb: (matchItems: SearchMatchItem[], focusIndex: number | null) => void,
+) => {
+  if (!searchQuery || searchQuery === "") {
+    cb([], null);
+    return;
+  }
 
-    const elements = app.scene.getNonDeletedElements();
-    const texts = elements.filter((el) =>
-      isTextElement(el),
-    ) as ExcalidrawTextElement[];
+  const elements = app.scene.getNonDeletedElements();
+  const texts = elements.filter((el) =>
+    isTextElement(el),
+  ) as ExcalidrawTextElement[];
 
-    const frames = elements.filter((el) =>
-      isFrameLikeElement(el),
-    ) as ExcalidrawFrameLikeElement[];
+  const frames = elements.filter((el) =>
+    isFrameLikeElement(el),
+  ) as ExcalidrawFrameLikeElement[];
 
-    texts.sort((a, b) => a.y - b.y);
-    frames.sort((a, b) => a.y - b.y);
+  texts.sort((a, b) => a.y - b.y);
+  frames.sort((a, b) => a.y - b.y);
 
-    const textMatches: SearchMatchItem[] = [];
+  const textMatches: SearchMatchItem[] = [];
 
-    const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
+  const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
 
-    for (const textEl of texts) {
-      let match = null;
-      const text = textEl.originalText;
+  for (const textEl of texts) {
+    let match = null;
+    const text = textEl.originalText;
 
-      while ((match = regex.exec(text)) !== null) {
-        const preview = getMatchPreview(text, match.index, searchQuery);
-        const matchedLines = getMatchedLines(
-          textEl,
+    while ((match = regex.exec(text)) !== null) {
+      const preview = getMatchPreview(text, match.index, searchQuery);
+      const matchedLines = getMatchedLines(
+        textEl,
+        searchQuery,
+        match.index,
+        app.renderEnvironment,
+      );
+
+      if (matchedLines.length > 0) {
+        textMatches.push({
+          element: textEl,
           searchQuery,
-          match.index,
-          app.renderEnvironment,
-        );
-
-        if (matchedLines.length > 0) {
-          textMatches.push({
-            element: textEl,
-            searchQuery,
-            preview,
-            index: match.index,
-            matchedLines,
-          });
-        }
+          preview,
+          index: match.index,
+          matchedLines,
+        });
       }
     }
+  }
 
-    const frameMatches: SearchMatchItem[] = [];
+  const frameMatches: SearchMatchItem[] = [];
 
-    for (const frame of frames) {
-      let match = null;
-      const name = frame.name ?? getDefaultFrameName(frame);
+  for (const frame of frames) {
+    let match = null;
+    const name = frame.name ?? getDefaultFrameName(frame);
 
-      while ((match = regex.exec(name)) !== null) {
-        const preview = getMatchPreview(name, match.index, searchQuery);
-        const matchedLines = getMatchInFrame(
-          frame,
+    while ((match = regex.exec(name)) !== null) {
+      const preview = getMatchPreview(name, match.index, searchQuery);
+      const matchedLines = getMatchInFrame(
+        frame,
+        searchQuery,
+        match.index,
+        app.state.zoom.value,
+        app.renderEnvironment,
+      );
+
+      if (matchedLines.length > 0) {
+        frameMatches.push({
+          element: frame,
           searchQuery,
-          match.index,
-          app.state.zoom.value,
-          app.renderEnvironment,
-        );
-
-        if (matchedLines.length > 0) {
-          frameMatches.push({
-            element: frame,
-            searchQuery,
-            preview,
-            index: match.index,
-            matchedLines,
-          });
-        }
+          preview,
+          index: match.index,
+          matchedLines,
+        });
       }
     }
+  }
 
-    const visibleIds = new Set(
-      app.visibleElements.map((visibleElement) => visibleElement.id),
-    );
+  const visibleIds = new Set(
+    app.visibleElements.map((visibleElement) => visibleElement.id),
+  );
 
-    // putting frame matches first
-    const matchItems: SearchMatchItem[] = [...frameMatches, ...textMatches];
+  // putting frame matches first
+  const matchItems: SearchMatchItem[] = [...frameMatches, ...textMatches];
 
-    const focusIndex =
-      matchItems.findIndex((matchItem) =>
-        visibleIds.has(matchItem.element.id),
-      ) ?? null;
+  const firstVisibleIndex = matchItems.findIndex((matchItem) =>
+    visibleIds.has(matchItem.element.id),
+  );
+  const focusIndex = firstVisibleIndex !== -1 ? firstVisibleIndex : null;
 
-    cb(matchItems, focusIndex);
-  },
-  SEARCH_DEBOUNCE,
-);
+  cb(matchItems, focusIndex);
+};
