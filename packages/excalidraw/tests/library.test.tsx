@@ -13,14 +13,22 @@ import type {
 
 import { parseLibraryJSON } from "../data/blob";
 import { serializeLibraryAsJSON } from "../data/json";
-import { distributeLibraryItemsOnSquareGrid } from "../data/library";
+import {
+  distributeLibraryItemsOnSquareGrid,
+  useHandleLibrary,
+} from "../data/library";
+import { t } from "../i18n";
 import { Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
 import { UI } from "./helpers/ui";
 import { fireEvent, render, waitFor } from "./test-utils";
 
-import type { LibraryItem, LibraryItems } from "../types";
+import type {
+  ExcalidrawImperativeAPI,
+  LibraryItem,
+  LibraryItems,
+} from "../types";
 
 const { h } = window;
 
@@ -439,5 +447,212 @@ describe("distributeLibraryItemsOnSquareGrid()", () => {
         }),
       ]),
     );
+  });
+});
+
+describe("Library queue poisoning, isolation, HTTP error handling & ownerWindow.confirm (#106)", () => {
+  it("recovers from a rejected task in setLibrary/updateLibrary without poisoning subsequent queued tasks and always clones getLatestLibrary()", async () => {
+    await render(<Excalidraw />);
+    await act(() => h.app.library.resetLibrary());
+
+    const validItem: LibraryItem = {
+      id: "lib106-valid",
+      name: "Valid Item",
+      status: "unpublished",
+      created: 1,
+      elements: [API.createElement({ type: "rectangle", id: "lib106-rect" })],
+    };
+
+    let rejectTask1!: (err: Error) => void;
+    const task1Source = new Promise<LibraryItems>((_, reject) => {
+      rejectTask1 = reject;
+    });
+
+    // Enqueue Task 1 (will reject) and Task 2 (valid item) back-to-back while Task 1 is pending,
+    // and call getLatestLibrary() while both are queued to verify it waits past Task 1's rejection
+    // for Task 2's committed state.
+    const task1 = h.app.library.updateLibrary({
+      libraryItems: task1Source,
+      merge: true,
+    });
+    const task2 = h.app.library.updateLibrary({
+      libraryItems: [validItem],
+      merge: true,
+    });
+    const latestAcrossFailureAndRecovery = h.app.library.getLatestLibrary();
+
+    rejectTask1(new Error("task1 failed"));
+
+    await expect(task1).rejects.toThrow("task1 failed");
+    const task2Result = await task2;
+    expect(task2Result).toHaveLength(1);
+    expect(task2Result[0].id).toBe(validItem.id);
+
+    const recoveredLatest = await latestAcrossFailureAndRecovery;
+    expect(recoveredLatest).toHaveLength(1);
+    expect(recoveredLatest[0].id).toBe(validItem.id);
+
+    // Mutating updateLibrary() result must NOT corrupt internal state
+    task2Result[0].name = "MUTATED_TASK2";
+
+    // Enqueue a rejecting tail task and call getLatestLibrary() while it is pending:
+    // getLatestLibrary() must still return a cloned copy (never raw internal reference!)
+    let rejectTask3!: (err: Error) => void;
+    const task3Source = new Promise<LibraryItems>((_, reject) => {
+      rejectTask3 = reject;
+    });
+    const task3 = h.app.library.setLibrary(task3Source);
+    const latestWhileRejecting = h.app.library.getLatestLibrary();
+    rejectTask3(new Error("task3 failed"));
+
+    await expect(task3).rejects.toThrow("task3 failed");
+    const snapshot = await latestWhileRejecting;
+    expect(snapshot).toHaveLength(1);
+    expect(snapshot[0].name).toBe("Valid Item");
+
+    // Mutating the returned snapshot must NOT corrupt Library internal state
+    snapshot[0].name = "MUTATED";
+    (snapshot as LibraryItem[]).push({
+      ...validItem,
+      id: "lib106-injected",
+    });
+
+    const fresh = await h.app.library.getLatestLibrary();
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0].id).toBe(validItem.id);
+    expect(fresh[0].name).toBe("Valid Item");
+  });
+
+  it("rejects HTTP 404 in importLibraryFromURL without parsing response blob and still loads persisted adapter library", async () => {
+    const originalHash = window.location.hash;
+    const persistedItem: LibraryItem = {
+      id: "lib106-persisted",
+      name: "Persisted",
+      status: "published",
+      created: 1,
+      elements: [API.createElement({ type: "ellipse", id: "lib106-el" })],
+    };
+    const blobSpy = vi.fn().mockResolvedValue(new Blob(["<html>404</html>"]));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: false,
+      status: 404,
+      blob: blobSpy,
+    } as unknown as Response);
+    const consoleErrSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    window.history.replaceState(
+      {},
+      "",
+      "#addLibrary=https%3A%2F%2Flibraries.excalidraw.com%2Fmissing.excalidrawlib",
+    );
+
+    const Host = () => {
+      const [excalidrawAPI, setExcalidrawAPI] =
+        React.useState<ExcalidrawImperativeAPI | null>(null);
+      const adapter = React.useMemo(
+        () => ({
+          load: async () => ({ libraryItems: [persistedItem] }),
+          save: async () => {},
+        }),
+        [],
+      );
+      useHandleLibrary({ excalidrawAPI, adapter });
+      return <Excalidraw onExcalidrawAPI={setExcalidrawAPI} />;
+    };
+
+    try {
+      await render(<Host />);
+
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "https://libraries.excalidraw.com/missing.excalidrawlib",
+        );
+        expect(h.state.errorMessage).toBe(t("alerts.couldNotLoadInvalidFile"));
+      });
+      expect(blobSpy).not.toHaveBeenCalled();
+
+      // The failed URL import must NOT poison the queued adapter init load
+      await waitFor(async () => {
+        const items = await h.app.library.getLatestLibrary();
+        expect(items.map((item) => item.id)).toContain(persistedItem.id);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      consoleErrSpy.mockRestore();
+      window.history.replaceState({}, "", originalHash || "#");
+    }
+  });
+
+  it("uses app.ownerWindow.confirm when updateLibrary is called with prompt: true", async () => {
+    await render(<Excalidraw />);
+    await act(() => h.app.library.resetLibrary());
+
+    const item: LibraryItem = {
+      id: "lib106-confirm",
+      name: "Prompted",
+      status: "unpublished",
+      created: 1,
+      elements: [API.createElement({ type: "rectangle", id: "lib106-c-rect" })],
+    };
+
+    const ownerConfirmSpy = vi.fn().mockReturnValue(true);
+    const globalConfirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const ownerWindowProxy = new Proxy(h.app.ownerWindow, {
+      get(target, prop, receiver) {
+        if (prop === "confirm") {
+          return ownerConfirmSpy;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const ownerWindowGetterSpy = vi
+      .spyOn(h.app, "ownerWindow", "get")
+      .mockReturnValue(ownerWindowProxy);
+
+    try {
+      const added = await act(() =>
+        h.app.library.updateLibrary({
+          libraryItems: [item],
+          prompt: true,
+        }),
+      );
+      expect(ownerConfirmSpy).toHaveBeenCalledTimes(1);
+      expect(globalConfirmSpy).not.toHaveBeenCalled();
+      expect(added).toHaveLength(1);
+      expect(added[0].id).toBe(item.id);
+
+      // When ownerWindow.confirm returns false, AbortError is swallowed without adding
+      ownerConfirmSpy.mockReturnValue(false);
+      const item2: LibraryItem = {
+        ...item,
+        id: "lib106-declined",
+        elements: [
+          API.createElement({ type: "ellipse", id: "lib106-declined-el" }),
+        ],
+      };
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const afterDecline = await act(() =>
+          h.app.library.updateLibrary({
+            libraryItems: [item2],
+            prompt: true,
+            merge: true,
+          }),
+        );
+        expect(ownerConfirmSpy).toHaveBeenCalledTimes(2);
+        expect(afterDecline.map((i) => i.id)).toEqual([item.id]);
+        // Mutating the AbortError fallback result must NOT corrupt internal state
+        afterDecline[0].name = "MUTATED_AFTER_ABORT";
+        const intactAfterAbort = await h.app.library.getLatestLibrary();
+        expect(intactAfterAbort[0].name).toBe("Prompted");
+      } finally {
+        warnSpy.mockRestore();
+      }
+    } finally {
+      ownerWindowGetterSpy.mockRestore();
+      globalConfirmSpy.mockRestore();
+    }
   });
 });

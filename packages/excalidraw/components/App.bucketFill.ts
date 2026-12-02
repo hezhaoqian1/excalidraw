@@ -14,8 +14,10 @@ import {
   isBoundToContainer,
   isBucketFillCompatible,
   isFrameLikeElement,
+  isPointInElement,
   isRestylableFill,
   newLinearElement,
+  rendersOpaqueFill,
   ShapeCache,
 } from "@excalidraw/element";
 
@@ -27,6 +29,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import { actionChangeBucketFillBackgroundColor } from "../actions";
+import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { editorJotaiStore } from "../editor-jotai";
 import { t } from "../i18n";
 
@@ -209,8 +212,15 @@ export class AppBucketFill {
    */
   private pending: ScenePoint | null = null;
 
+  private isEditingDisabled = () =>
+    this.app.state.viewModeEnabled || !this.app.isInteractionEnabled();
+
   /** Arm a fill at the pointer-down position; nothing mutates yet. */
   handlePointerDown = (scenePointer: ScenePoint) => {
+    if (this.isEditingDisabled()) {
+      this.pending = null;
+      return;
+    }
     this.pending = scenePointer;
   };
 
@@ -221,6 +231,9 @@ export class AppBucketFill {
   handlePointerUp = () => {
     const scenePointer = this.pending;
     this.pending = null;
+    if (this.isEditingDisabled()) {
+      return;
+    }
     if (scenePointer) {
       this.fill(scenePointer);
     }
@@ -232,6 +245,9 @@ export class AppBucketFill {
   };
 
   cycleBackgroundColor = () => {
+    if (this.isEditingDisabled()) {
+      return;
+    }
     const currentColor = this.getBucketFillBackgroundColor(
       this.app.state.currentItemBackgroundColor,
     );
@@ -249,6 +265,9 @@ export class AppBucketFill {
   };
 
   openTemporaryEyeDropper = () => {
+    if (this.isEditingDisabled()) {
+      return;
+    }
     if (editorJotaiStore.get(activeEyeDropperAtom)) {
       return;
     }
@@ -257,6 +276,9 @@ export class AppBucketFill {
       colorPickerType: "elementBackground",
       keepOpenOnAlt: true,
       onSelect: (color) => {
+        if (this.isEditingDisabled()) {
+          return;
+        }
         this.app.actionManager.executeAction(
           actionChangeBucketFillBackgroundColor,
           "ui",
@@ -284,6 +306,15 @@ export class AppBucketFill {
    * element (no-op when nothing would change). One undoable step.
    */
   private restyle = (element: NonDeletedExcalidrawElement) => {
+    if (
+      this.isEditingDisabled() ||
+      isElementEffectivelyLocked(
+        element,
+        this.app.scene.getNonDeletedElementsMap(),
+      )
+    ) {
+      return;
+    }
     const backgroundColor = this.getBucketFillBackgroundColor(
       this.app.state.currentItemBackgroundColor,
     );
@@ -307,6 +338,9 @@ export class AppBucketFill {
   };
 
   private fill = (scenePointer: ScenePoint) => {
+    if (this.isEditingDisabled()) {
+      return;
+    }
     // shared with the generic shape background, but a transparent fill would
     // be invisible, so fall back to a real color (appState is not mutated)
     const backgroundColor = this.getBucketFillBackgroundColor(
@@ -317,7 +351,25 @@ export class AppBucketFill {
     const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const point = pointFrom<GlobalPoint>(scenePointer.x, scenePointer.y);
 
-    const hitElement = this.app.getElementAtPosition(point[0], point[1]);
+    const hitElements = this.app.getElementsAtPosition(point[0], point[1], {
+      includeLockedElements: true,
+    });
+    const findTopVisibleFill = (
+      matcher: (element: NonDeletedExcalidrawElement) => boolean,
+    ): NonDeletedExcalidrawElement | null => {
+      for (let i = hitElements.length - 1; i >= 0; i--) {
+        const el = hitElements[i];
+        if (matcher(el)) {
+          return el;
+        }
+        // Never reach through opaque paint that visually covers the click point
+        // to restyle a buried fill underneath it.
+        if (rendersOpaqueFill(el) && isPointInElement(point, el, elementsMap)) {
+          break;
+        }
+      }
+      return null;
+    };
 
     // gap bridging is covered by the default gapTolerance (a bucket-specific
     // constant): connector edges close visual gaps without distorting the
@@ -329,8 +381,9 @@ export class AppBucketFill {
       // paint (e.g. an orphaned fill whose boundaries were deleted, or a
       // hand-drawn strokeless bg polygon on empty canvas) — restyling it is
       // the sensible outcome, and beats a toast
-      if (hitElement && isBucketFillCompatible(hitElement)) {
-        this.restyle(hitElement);
+      const restylable = findTopVisibleFill(isBucketFillCompatible);
+      if (restylable) {
+        this.restyle(restylable);
         return;
       }
       if (result.reason === "too_complex") {
@@ -355,15 +408,15 @@ export class AppBucketFill {
     // re-clicking an already-filled region shouldn't stack a duplicate:
     // restyle the existing fill with the current settings, or no-op when
     // nothing would change
-    if (
-      hitElement &&
+    const restylable = findTopVisibleFill((el) =>
       isRestylableFill({
-        hitElement,
+        hitElement: el,
         scenePoints: result.scenePoints,
         elementsMap,
-      })
-    ) {
-      this.restyle(hitElement);
+      }),
+    );
+    if (restylable) {
+      this.restyle(restylable);
       return;
     }
 
@@ -378,21 +431,30 @@ export class AppBucketFill {
     const owner = result.ownerId ? elementsMap.get(result.ownerId) : null;
     // owner-less fills (regions formed by open lines) take their frame from
     // the click position and only inherit a group shared by every boundary
-    const frameId = owner
+    const rawFrameId = owner
       ? isFrameLikeElement(owner)
         ? owner.id
         : owner.frameId
       : this.app.getTopLayerFrameAtSceneCoords(scenePointer)?.id ?? null;
+    const candidateFrame = rawFrameId ? elementsMap.get(rawFrameId) : null;
+    const frameId =
+      candidateFrame &&
+      !candidateFrame.isDeleted &&
+      isFrameLikeElement(candidateFrame) &&
+      !candidateFrame.locked
+        ? candidateFrame.id
+        : null;
     const { lockedMultiSelections } = this.app.state;
     const groupIds = owner
-      ? isFrameLikeElement(owner) || owner.locked
+      ? isFrameLikeElement(owner) ||
+        isElementEffectivelyLocked(owner, elementsMap)
         ? []
         : owner.groupIds.filter((groupId) => !lockedMultiSelections[groupId])
       : result.boundaryElementIds
           .map((id) => {
             const el = elementsMap.get(id);
             return el &&
-              !el.locked &&
+              !isElementEffectivelyLocked(el, elementsMap) &&
               !isFrameLikeElement(el) &&
               el.frameId === frameId
               ? el.groupIds.filter((groupId) => !lockedMultiSelections[groupId])

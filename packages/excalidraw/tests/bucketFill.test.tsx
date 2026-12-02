@@ -3,10 +3,13 @@ import {
   COLOR_PALETTE,
   KEYS,
 } from "@excalidraw/common";
-import { CaptureUpdateAction } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  computeBucketFillPolygon,
+} from "@excalidraw/element";
 import { pointFrom } from "@excalidraw/math";
 
-import type { LocalPoint } from "@excalidraw/math";
+import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
 import type { ExcalidrawLineElement } from "@excalidraw/element/types";
 
@@ -1208,5 +1211,607 @@ describe("bucket fill tool", () => {
     });
     mouse.clickAt(80, 70);
     expect(API.getSelectedElements().map((el) => el.id)).toEqual([fill!.id]);
+  });
+
+  it("does not restyle or duplicate a locked fill or an unlocked fill inside a locked frame (#104)", () => {
+    // 1. Directly locked fill inside a rectangle
+    const rect = API.createElement({
+      type: "rectangle",
+      id: "bf104-rect",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [rect],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+    mouse.clickAt(80, 70);
+
+    const createdFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(createdFill).toBeDefined();
+
+    // Lock the fill and commit the lock setup step, then try restyling with a different color
+    act(() => {
+      h.scene.mutateElement(createdFill, { locked: true });
+      h.app.scheduleCapture();
+      API.setAppState({ currentItemBackgroundColor: "#a5d8ff" });
+    });
+    const fillVersionBefore = h.scene.getNonDeletedElement(
+      createdFill.id,
+    )!.version;
+    const countBefore = h.elements.filter((el) => !el.isDeleted).length;
+    const undoBeforeLocked = API.getUndoStack().length;
+
+    mouse.clickAt(80, 70);
+
+    const liveLockedFill = h.scene.getNonDeletedElement(createdFill.id)!;
+    expect(liveLockedFill.backgroundColor).toBe("#ffec99");
+    expect(liveLockedFill.version).toBe(fillVersionBefore);
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(countBefore);
+    expect(API.getUndoStack().length).toBe(undoBeforeLocked);
+
+    // 2. Orphaned directly locked fill on empty canvas (no enclosing boundary)
+    const orphanLockedFill = API.createElement({
+      type: "line",
+      id: "bf104-orphan-locked",
+      x: 300,
+      y: 20,
+      width: 100,
+      height: 100,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(100, 0),
+        pointFrom<LocalPoint>(100, 100),
+        pointFrom<LocalPoint>(0, 100),
+        pointFrom<LocalPoint>(0, 0),
+      ],
+      polygon: true,
+      strokeColor: "transparent",
+      backgroundColor: "#ffec99",
+      locked: true,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [orphanLockedFill],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#b2f2bb" });
+    });
+    const orphanVersionBefore = h.scene.getNonDeletedElement(
+      orphanLockedFill.id,
+    )!.version;
+    const undoBeforeOrphan = API.getUndoStack().length;
+
+    mouse.clickAt(350, 70);
+
+    expect(
+      h.scene.getNonDeletedElement(orphanLockedFill.id)!.backgroundColor,
+    ).toBe("#ffec99");
+    expect(h.scene.getNonDeletedElement(orphanLockedFill.id)!.version).toBe(
+      orphanVersionBefore,
+    );
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(1);
+    expect(API.getUndoStack().length).toBe(undoBeforeOrphan);
+
+    // 3. Unlocked fill inside a locked frame
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "bf104-lf",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 200,
+      locked: false,
+    });
+    const framedRect = API.createElement({
+      type: "rectangle",
+      id: "bf104-frect",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: lockedFrame.id,
+      locked: false,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [framedRect, lockedFrame],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    mouse.clickAt(80, 70);
+
+    const framedFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(framedFill).toBeDefined();
+    expect(framedFill.frameId).toBe(lockedFrame.id);
+
+    // Lock the parent frame (leaving framedFill.locked === false!) and commit the setup step
+    act(() => {
+      const liveFrame = h.scene.getNonDeletedElement(lockedFrame.id)!;
+      h.scene.mutateElement(liveFrame, { locked: true });
+      h.app.scheduleCapture();
+      API.setAppState({ currentItemBackgroundColor: "#a5d8ff" });
+    });
+    const framedFillVerBefore = h.scene.getNonDeletedElement(
+      framedFill.id,
+    )!.version;
+    const countBeforeLockedFrame = h.elements.filter(
+      (el) => !el.isDeleted,
+    ).length;
+    const undoBeforeLockedFrame = API.getUndoStack().length;
+
+    mouse.clickAt(80, 70);
+
+    const liveFramedFill = h.scene.getNonDeletedElement(framedFill.id)!;
+    expect(liveFramedFill.backgroundColor).toBe("#ffec99");
+    expect(liveFramedFill.version).toBe(framedFillVerBefore);
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+      countBeforeLockedFrame,
+    );
+    expect(API.getUndoStack().length).toBe(undoBeforeLockedFrame);
+  });
+
+  it("places fills created over a locked frame or its children outside the locked frame span with frameId: null and groupIds: [] (#104)", () => {
+    // 1. Clicking empty space inside a locked frame with children
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "bf104-span-lf",
+      x: 0,
+      y: 0,
+      width: 260,
+      height: 220,
+      locked: true,
+    });
+    const childA = API.createElement({
+      type: "rectangle",
+      id: "bf104-span-childA",
+      x: 20,
+      y: 20,
+      width: 90,
+      height: 80,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: lockedFrame.id,
+      groupIds: ["bf104-g1"],
+      locked: false,
+    });
+    const childB = API.createElement({
+      type: "rectangle",
+      id: "bf104-span-childB",
+      x: 150,
+      y: 130,
+      width: 60,
+      height: 50,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: lockedFrame.id,
+      groupIds: ["bf104-g1"],
+      locked: false,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [childA, childB, lockedFrame],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // Click empty interior of lockedFrame (owner = lockedFrame)
+    mouse.clickAt(220, 40);
+
+    const frameRegionFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(frameRegionFill).toBeDefined();
+    expect(frameRegionFill.frameId).toBeNull();
+    expect(frameRegionFill.groupIds).toEqual([]);
+
+    const fillIdx = h.elements.findIndex((el) => el.id === frameRegionFill.id);
+    const firstSpanIdx = h.elements.findIndex((el) => el.id === childA.id);
+    const lastSpanIdx = h.elements.findIndex((el) => el.id === lockedFrame.id);
+    expect(fillIdx < firstSpanIdx || fillIdx > lastSpanIdx).toBe(true);
+
+    // 2. Clicking inside grouped unlocked childA inside lockedFrame (owner = childA):
+    //    must NOT attach to lockedFrame and must NOT inherit childA's groupIds!
+    act(() => {
+      h.app.updateScene({
+        elements: [childA, childB, lockedFrame],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#b2f2bb" });
+    });
+    mouse.clickAt(60, 60);
+
+    const childRegionFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(childRegionFill).toBeDefined();
+    expect(childRegionFill.frameId).toBeNull();
+    expect(childRegionFill.groupIds).toEqual([]);
+    const childFillIdx = h.elements.findIndex(
+      (el) => el.id === childRegionFill.id,
+    );
+    const childFirstIdx = h.elements.findIndex((el) => el.id === childA.id);
+    const childLastIdx = h.elements.findIndex((el) => el.id === lockedFrame.id);
+    expect(childFillIdx < childFirstIdx || childFillIdx > childLastIdx).toBe(
+      true,
+    );
+
+    // 2b. Genuine owner-less region (result.ownerId === null) formed by grouped
+    //     open lines on open canvas where one boundary line is locked / inside a
+    //     locked frame outside the click point -> frameId: null & groupIds: []
+    const sideLockedFrame = API.createElement({
+      type: "frame",
+      id: "bf104-open-side-lf",
+      x: 0,
+      y: 20,
+      width: 60,
+      height: 180,
+      locked: true,
+    });
+    const makeBoundaryLine = (
+      id: string,
+      x: number,
+      y: number,
+      dx: number,
+      dy: number,
+      extra: { frameId?: string | null; locked?: boolean } = {},
+    ) =>
+      API.createElement({
+        type: "line",
+        id,
+        x,
+        y,
+        width: Math.abs(dx),
+        height: Math.abs(dy),
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(dx, dy)],
+        strokeColor: "#1e1e1e",
+        frameId: extra.frameId ?? null,
+        groupIds: ["bf104-open-group"],
+        locked: extra.locked ?? false,
+      });
+    const lTop = makeBoundaryLine("bf104-ol-t", 40, 40, 120, 0);
+    const lRight = makeBoundaryLine("bf104-ol-r", 160, 40, 0, 120);
+    const lBottom = makeBoundaryLine("bf104-ol-b", 40, 160, 120, 0);
+    // lLeft is unlocked but lives inside sideLockedFrame (which does NOT enclose (100, 100))
+    const lLeft = makeBoundaryLine("bf104-ol-l", 40, 40, 0, 120, {
+      frameId: sideLockedFrame.id,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [lLeft, sideLockedFrame, lTop, lRight, lBottom],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffc9c9" });
+    });
+    const probeOpen = computeBucketFillPolygon({
+      point: pointFrom<GlobalPoint>(100, 100),
+      elements: h.scene.getNonDeletedElements(),
+      elementsMap: h.scene.getNonDeletedElementsMap(),
+    });
+    expect(probeOpen.ok).toBe(true);
+    if (probeOpen.ok) {
+      expect(probeOpen.ownerId).toBeNull();
+    }
+    mouse.clickAt(100, 100);
+
+    const openLinesFill = h.elements.find(
+      (el) =>
+        el.type === "line" && !el.isDeleted && el.strokeColor === "transparent",
+    ) as ExcalidrawLineElement | undefined;
+    expect(openLinesFill).toBeDefined();
+    expect(openLinesFill!.frameId).toBeNull();
+    expect(openLinesFill!.groupIds).toEqual([]);
+
+    // 3. Positive control: unlocked frame still receives frameId and restyles normally
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "bf104-pos-uf",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 160,
+      locked: false,
+    });
+    const unlockedRect = API.createElement({
+      type: "rectangle",
+      id: "bf104-pos-rect",
+      x: 20,
+      y: 20,
+      width: 100,
+      height: 80,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: unlockedFrame.id,
+      locked: false,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [unlockedRect, unlockedFrame],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    mouse.clickAt(60, 60);
+
+    const posFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(posFill).toBeDefined();
+    expect(posFill.frameId).toBe(unlockedFrame.id);
+
+    act(() => {
+      API.setAppState({ currentItemBackgroundColor: "#a5d8ff" });
+    });
+    mouse.clickAt(60, 60);
+    expect(h.scene.getNonDeletedElement(posFill.id)!.backgroundColor).toBe(
+      "#a5d8ff",
+    );
+  });
+
+  it("blocks direct AppBucketFill entry points in viewModeEnabled (#104)", () => {
+    seedRectangle();
+    act(() => {
+      API.setAppState({
+        currentItemBackgroundColor: "#ffec99",
+        viewModeEnabled: true,
+      });
+    });
+
+    const colorBefore = h.state.currentItemBackgroundColor;
+    const undoBefore = API.getUndoStack().length;
+
+    act(() => {
+      h.app.bucketFill.handlePointerDown({ x: 80, y: 70 });
+      h.app.bucketFill.handlePointerUp();
+      h.app.bucketFill.cycleBackgroundColor();
+      h.app.bucketFill.openTemporaryEyeDropper();
+    });
+
+    expect(
+      h.elements.filter((el) => el.type === "line" && !el.isDeleted),
+    ).toHaveLength(0);
+    expect(h.state.currentItemBackgroundColor).toBe(colorBefore);
+    expect(editorJotaiStore.get(activeEyeDropperAtom)).toBeNull();
+    expect(API.getUndoStack().length).toBe(undoBefore);
+
+    // Mid-gesture viewModeEnabled toggle between pointerDown and pointerUp aborts fill
+    act(() => {
+      API.setAppState({ viewModeEnabled: false });
+      h.app.bucketFill.handlePointerDown({ x: 80, y: 70 });
+      API.setAppState({ viewModeEnabled: true });
+      h.app.bucketFill.handlePointerUp();
+    });
+    expect(
+      h.elements.filter((el) => el.type === "line" && !el.isDeleted),
+    ).toHaveLength(0);
+    expect(API.getUndoStack().length).toBe(undoBefore);
+  });
+
+  it("restyles fills beneath locked transparent labeled shapes and standalone text, blocks restyling/stacking under locked-frame labeled shapes, and never reaches through opaque paint (#104)", () => {
+    // 1. Locked transparent rectangle with bound text over an existing unlocked fill:
+    //    re-clicking inside restyles the unlocked fill in place instead of stacking duplicates
+    const lockedLabeledRect = API.createElement({
+      type: "rectangle",
+      id: "bf104-vis-locked-rect",
+      x: 20,
+      y: 20,
+      width: 140,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+      boundElements: [{ id: "bf104-vis-locked-bt", type: "text" }],
+      locked: true,
+    });
+    const lockedBoundText = API.createElement({
+      type: "text",
+      id: "bf104-vis-locked-bt",
+      x: 60,
+      y: 60,
+      width: 60,
+      height: 20,
+      text: "label",
+      containerId: lockedLabeledRect.id,
+      locked: true,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [lockedLabeledRect, lockedBoundText],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    selectBucketFill();
+
+    // First click creates the unlocked fill below lockedLabeledRect
+    mouse.clickAt(90, 70);
+    const firstFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(firstFill).toBeDefined();
+    expect(firstFill.backgroundColor).toBe("#ffec99");
+
+    // Re-click directly over the labeled center with a new color:
+    // MUST restyle firstFill in place, ZERO duplicate fills!
+    act(() => {
+      API.setAppState({ currentItemBackgroundColor: "#a5d8ff" });
+    });
+    mouse.clickAt(90, 70);
+    const liveFillsAfterLabeled = h.elements.filter(
+      (el) => el.type === "line" && !el.isDeleted,
+    );
+    expect(liveFillsAfterLabeled).toHaveLength(1);
+    expect(liveFillsAfterLabeled[0].id).toBe(firstFill.id);
+    expect(liveFillsAfterLabeled[0].backgroundColor).toBe("#a5d8ff");
+
+    // 1b. Locked standalone text floating over the unlocked fill also lets clicks restyle in place
+    const lockedOverlayText = API.createElement({
+      type: "text",
+      id: "bf104-vis-overlay-text",
+      x: 40,
+      y: 40,
+      width: 100,
+      height: 60,
+      text: "floating",
+      locked: true,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [...h.elements, lockedOverlayText],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#b2f2bb" });
+    });
+    mouse.clickAt(90, 70);
+    const liveFillsAfterText = h.elements.filter(
+      (el) => el.type === "line" && !el.isDeleted,
+    );
+    expect(liveFillsAfterText).toHaveLength(1);
+    expect(liveFillsAfterText[0].id).toBe(firstFill.id);
+    expect(liveFillsAfterText[0].backgroundColor).toBe("#b2f2bb");
+
+    // 2. Locked frame containing a transparent labeled rectangle + existing framed fill:
+    //    clicking inside MUST neither mutate the framed fill nor stack a duplicate unlocked fill!
+    const lf = API.createElement({
+      type: "frame",
+      id: "bf104-vis-lf",
+      x: 0,
+      y: 0,
+      width: 240,
+      height: 200,
+      locked: false,
+    });
+    const lfRect = API.createElement({
+      type: "rectangle",
+      id: "bf104-vis-lf-rect",
+      x: 20,
+      y: 20,
+      width: 140,
+      height: 100,
+      roundness: null,
+      backgroundColor: "transparent",
+      frameId: lf.id,
+      boundElements: [{ id: "bf104-vis-lf-bt", type: "text" }],
+      locked: false,
+    });
+    const lfBt = API.createElement({
+      type: "text",
+      id: "bf104-vis-lf-bt",
+      x: 60,
+      y: 60,
+      width: 60,
+      height: 20,
+      text: "inside",
+      containerId: lfRect.id,
+      frameId: lf.id,
+      locked: false,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [lfRect, lfBt, lf],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#ffec99" });
+    });
+    mouse.clickAt(90, 70);
+    const lfFill = h.elements.find(
+      (el) => el.type === "line" && !el.isDeleted,
+    ) as ExcalidrawLineElement;
+    expect(lfFill).toBeDefined();
+    expect(lfFill.frameId).toBe(lf.id);
+
+    // Lock the parent frame (leaving lfFill, lfRect, lfBt individually unlocked)
+    act(() => {
+      const liveLf = h.scene.getNonDeletedElement(lf.id)!;
+      h.scene.mutateElement(liveLf, { locked: true });
+      h.app.scheduleCapture();
+      API.setAppState({ currentItemBackgroundColor: "#ffc9c9" });
+    });
+    const lfFillVerBefore = h.scene.getNonDeletedElement(lfFill.id)!.version;
+    const countBeforeLfClick = h.elements.filter((el) => !el.isDeleted).length;
+    const undoBeforeLfClick = API.getUndoStack().length;
+
+    mouse.clickAt(90, 70);
+
+    expect(h.scene.getNonDeletedElement(lfFill.id)!.backgroundColor).toBe(
+      "#ffec99",
+    );
+    expect(h.scene.getNonDeletedElement(lfFill.id)!.version).toBe(
+      lfFillVerBefore,
+    );
+    expect(h.elements.filter((el) => !el.isDeleted)).toHaveLength(
+      countBeforeLfClick,
+    );
+    expect(API.getUndoStack().length).toBe(undoBeforeLfClick);
+
+    // 3. Opaque solid shape covering an identical underlying fill:
+    //    clicking inside MUST NOT reach through opaque paint to restyle the buried fill!
+    const buriedFill = API.createElement({
+      type: "line",
+      id: "bf104-vis-buried-fill",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 100,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(120, 0),
+        pointFrom<LocalPoint>(120, 100),
+        pointFrom<LocalPoint>(0, 100),
+        pointFrom<LocalPoint>(0, 0),
+      ],
+      polygon: true,
+      strokeColor: "transparent",
+      backgroundColor: "#ffec99",
+      fillStyle: "solid",
+      opacity: 100,
+      locked: false,
+    });
+    const opaqueCover = API.createElement({
+      type: "rectangle",
+      id: "bf104-vis-opaque-cover",
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 100,
+      roundness: null,
+      strokeColor: "#1e1e1e",
+      backgroundColor: "#e03131",
+      fillStyle: "solid",
+      opacity: 100,
+      locked: false,
+    });
+    act(() => {
+      h.app.updateScene({
+        elements: [buriedFill, opaqueCover],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setAppState({ currentItemBackgroundColor: "#a5d8ff" });
+    });
+    const buriedVerBefore = h.scene.getNonDeletedElement(
+      buriedFill.id,
+    )!.version;
+
+    mouse.clickAt(80, 70);
+
+    const liveBuried = h.scene.getNonDeletedElement(buriedFill.id)!;
+    expect(liveBuried.backgroundColor).toBe("#ffec99");
+    expect(liveBuried.version).toBe(buriedVerBefore);
   });
 });
