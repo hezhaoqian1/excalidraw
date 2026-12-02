@@ -4,6 +4,13 @@ import { subsetWoff2GlyphsByCodepoints } from "../subset/subset-main";
 
 type DataURL = string;
 
+const getAssetPath = (): string | string[] | undefined =>
+  (
+    globalThis as typeof globalThis & {
+      EXCALIDRAW_ASSET_PATH?: string | string[];
+    }
+  ).EXCALIDRAW_ASSET_PATH;
+
 export class ExcalidrawFontFace {
   public readonly urls: URL[] | DataURL[];
   public readonly fontFace: FontFace;
@@ -35,6 +42,10 @@ export class ExcalidrawFontFace {
    * Retrieves `undefined` otherwise.
    */
   public toCSS(characters: string): Promise<string> | undefined {
+    if (!characters) {
+      return;
+    }
+
     // quick exit in case the characters are not within this font face's unicode range
     if (!this.getUnicodeRangeRegex().test(characters)) {
       return;
@@ -111,27 +122,85 @@ export class ExcalidrawFontFace {
     });
   }
 
-  private getUnicodeRangeRegex() {
-    // using \u{h} or \u{hhhhh} to match any number of hex digits,
-    // otherwise we would get an "Invalid Unicode escape" error
-    // e.g. U+0-1007F -> \u{0}-\u{1007F}
-    const unicodeRangeRegex = this.fontFace.unicodeRange
-      .split(/,\s*/)
-      .map((range) => {
-        const [start, end] = range.replace("U+", "").split("-");
-        if (end) {
-          return `\\u{${start}}-\\u{${end}}`;
+  private getUnicodeRangeRegex(): RegExp {
+    const raw = this.fontFace.unicodeRange?.trim();
+    if (!raw || raw.toLowerCase() === "all") {
+      return /[\s\S]/u;
+    }
+
+    const parts: string[] = [];
+    for (const segment of raw.split(",")) {
+      const trimmed = segment.trim();
+      if (!trimmed) {
+        continue;
+      }
+
+      const match = trimmed.match(/^u\+(.+)$/i);
+      if (!match) {
+        continue;
+      }
+
+      const spec = match[1];
+
+      // CSS Fonts Level 4 wildcard range: e.g. U+4??, U+00??, U+??????
+      if (/^[0-9a-f]*\?+$/i.test(spec) && spec.length <= 6) {
+        const start = parseInt(spec.replace(/\?/g, "0"), 16);
+        const end = Math.min(0x10ffff, parseInt(spec.replace(/\?/g, "f"), 16));
+        if (start <= end && start <= 0x10ffff) {
+          parts.push(`\\u{${start.toString(16)}}-\\u{${end.toString(16)}}`);
         }
+        continue;
+      }
 
-        return `\\u{${start}}`;
-      })
-      .join("");
+      // Explicit range: e.g. U+0-1007F, u+0041-005a
+      const rangeMatch = spec.match(/^([0-9a-f]{1,6})-([0-9a-f]{1,6})$/i);
+      if (rangeMatch) {
+        const start = parseInt(rangeMatch[1], 16);
+        const end = parseInt(rangeMatch[2], 16);
+        if (start <= end && end <= 0x10ffff) {
+          parts.push(`\\u{${start.toString(16)}}-\\u{${end.toString(16)}}`);
+        }
+        continue;
+      }
 
-    return new RegExp(`[${unicodeRangeRegex}]`, "u");
+      // Single codepoint: e.g. U+0020, u+200d
+      if (/^[0-9a-f]{1,6}$/i.test(spec)) {
+        const cp = parseInt(spec, 16);
+        if (cp <= 0x10ffff) {
+          parts.push(`\\u{${cp.toString(16)}}`);
+        }
+      }
+    }
+
+    if (parts.length === 0) {
+      return /[\s\S]/u;
+    }
+
+    return new RegExp(`[${parts.join("")}]`, "u");
   }
 
-  private static createUrls(uri: string): URL[] | DataURL[] {
-    if (uri.startsWith("data")) {
+  private static pushAssetUrl(
+    urls: URL[],
+    assetUrl: string,
+    baseUrl: string,
+  ): void {
+    const normalizedBaseUrl = this.normalizeBaseUrl(baseUrl);
+    if (!normalizedBaseUrl) {
+      return;
+    }
+
+    try {
+      urls.push(new URL(assetUrl, normalizedBaseUrl));
+    } catch {
+      // skip invalid asset path so fallback URL still loads cleanly
+    }
+  }
+
+  private static createUrls(
+    uri: string,
+    assetPath: string | string[] | undefined = getAssetPath(),
+  ): URL[] | DataURL[] {
+    if (uri.startsWith("data:")) {
       // don't create the URL instance, as parsing the huge dataurl string is expensive
       return [uri];
     }
@@ -141,7 +210,7 @@ export class ExcalidrawFontFace {
       return [];
     }
 
-    if (uri.startsWith("http")) {
+    if (/^https?:\/\//i.test(uri)) {
       // one url for http imports or data url
       return [new URL(uri)];
     }
@@ -150,17 +219,14 @@ export class ExcalidrawFontFace {
     const assetUrl: string = uri.replace(/^\/+/, "");
     const urls: URL[] = [];
 
-    if (typeof window.EXCALIDRAW_ASSET_PATH === "string") {
-      const normalizedBaseUrl = this.normalizeBaseUrl(
-        window.EXCALIDRAW_ASSET_PATH,
-      );
-
-      urls.push(new URL(assetUrl, normalizedBaseUrl));
-    } else if (Array.isArray(window.EXCALIDRAW_ASSET_PATH)) {
-      window.EXCALIDRAW_ASSET_PATH.forEach((path) => {
-        const normalizedBaseUrl = this.normalizeBaseUrl(path);
-        urls.push(new URL(assetUrl, normalizedBaseUrl));
-      });
+    if (typeof assetPath === "string") {
+      this.pushAssetUrl(urls, assetUrl, assetPath);
+    } else if (Array.isArray(assetPath)) {
+      for (const path of assetPath) {
+        if (typeof path === "string") {
+          this.pushAssetUrl(urls, assetUrl, path);
+        }
+      }
     }
 
     // fallback url for bundled fonts
@@ -188,22 +254,34 @@ export class ExcalidrawFontFace {
     }
   }
 
-  private static normalizeBaseUrl(baseUrl: string) {
-    let result = baseUrl;
-
-    // in case user passed a root-relative url (~absolute path),
-    // like "/" or "/some/path", or relative (starts with "./"),
-    // prepend it with `location.origin`
-    if (/^\.?\//.test(result)) {
-      result = new URL(
-        result.replace(/^\.?\/+/, ""),
-        window?.location?.origin,
-      ).toString();
+  private static normalizeBaseUrl(baseUrl: string): string | null {
+    const trimmed = baseUrl.trim();
+    if (!trimmed) {
+      return null;
     }
 
-    // ensure there is a trailing slash, otherwise url won't be correctly concatenated
-    result = `${result.replace(/\/+$/, "")}/`;
+    try {
+      let result = trimmed;
 
-    return result;
+      // in case user passed a root-relative url (~absolute path),
+      // like "/" or "/some/path", or relative (starts with "./"),
+      // prepend it with `location.origin`
+      if (/^\.?\//.test(result)) {
+        const origin = globalThis.location?.origin;
+        if (!origin || origin === "null") {
+          return null;
+        }
+        result = result.startsWith("//")
+          ? new URL(result, origin).toString()
+          : new URL(result.replace(/^\.?\/+/, ""), origin).toString();
+      }
+
+      // ensure there is a trailing slash, otherwise url won't be correctly concatenated
+      result = `${result.replace(/\/+$/, "")}/`;
+
+      return new URL(result).toString();
+    } catch {
+      return null;
+    }
   }
 }
