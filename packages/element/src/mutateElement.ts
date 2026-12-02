@@ -107,7 +107,11 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
         options,
       ),
     };
-  } else if (typeof points !== "undefined") {
+  } else if (
+    typeof points !== "undefined" &&
+    (typeof updates.width === "undefined" ||
+      typeof updates.height === "undefined")
+  ) {
     updates = {
       ...(points.length ? getSizeFromPoints(points) : { width: 0, height: 0 }),
       ...updates,
@@ -159,7 +163,13 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
 
       (element as any)[key] = value;
       didChange = true;
-      if (SHAPE_INVALIDATING_KEYS.has(key)) {
+      if (
+        !didChangeShape &&
+        key !== "x" &&
+        key !== "y" &&
+        key !== "angle" &&
+        SHAPE_INVALIDATING_KEYS.has(key)
+      ) {
         didChangeShape = true;
       }
     }

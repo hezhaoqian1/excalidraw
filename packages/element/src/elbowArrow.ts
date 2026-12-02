@@ -2,13 +2,11 @@ import {
   clamp,
   pointDistance,
   pointFrom,
-  pointScaleFromOrigin,
   pointsEqual,
   pointTranslate,
   vector,
   vectorCross,
   vectorFromPoint,
-  vectorScale,
   type GlobalPoint,
   type LocalPoint,
 } from "@excalidraw/math";
@@ -17,7 +15,6 @@ import {
   type Bounds,
   BinaryHeap,
   invariant,
-  isAnyTrue,
   getSizeFromPoints,
   isDevEnv,
   arrayToMap,
@@ -52,12 +49,7 @@ import {
   type ExcalidrawElbowArrowElement,
   type NonDeletedSceneElementsMap,
 } from "./types";
-import {
-  aabbForElement,
-  doBoundsIntersect,
-  getArrowheadSize,
-  pointInsideBounds,
-} from "./bounds";
+import { aabbForElement, getArrowheadSize, pointInsideBounds } from "./bounds";
 import { getHoveredElementForBinding } from "./collision";
 import { ELBOW_ARROW_CORNER_RADIUS } from "./shape";
 
@@ -88,6 +80,8 @@ type Node = {
 type Grid = {
   row: number;
   col: number;
+  xs: readonly number[];
+  ys: readonly number[];
   data: (Node | null)[];
 };
 
@@ -111,7 +105,26 @@ type ElbowArrowData = {
   commonBounds: Bounds;
   hoveredStartElement: ExcalidrawBindableElement | null;
   hoveredEndElement: ExcalidrawBindableElement | null;
+  startBaseAABB: Bounds | null;
+  endBaseAABB: Bounds | null;
 };
+
+const expandAABB = (
+  base: Bounds,
+  offset: [number, number, number, number],
+): Bounds => [
+  base[0] - offset[3],
+  base[1] - offset[0],
+  base[2] + offset[1],
+  base[3] + offset[2],
+];
+
+const expandAABBUniform = (base: Bounds, pad: number): Bounds => [
+  base[0] - pad,
+  base[1] - pad,
+  base[2] + pad,
+  base[3] + pad,
+];
 
 const DEDUP_TRESHOLD = 1;
 export const BASE_PADDING = 40;
@@ -936,49 +949,55 @@ export const updateElbowArrowPoints = (
         "you can't add new points between start and end manually to elbow arrows)",
     );
 
-    invariant(
-      !arrow.fixedSegments ||
-        arrow.fixedSegments
-          .map((s) => s.start[0] === s.end[0] || s.start[1] === s.end[1])
-          .every(Boolean),
-      "Fixed segments must be either horizontal or vertical",
-    );
+    if (arrow.fixedSegments) {
+      let validFixed = true;
+      for (let i = 0; i < arrow.fixedSegments.length; i++) {
+        const s = arrow.fixedSegments[i];
+        if (s.start[0] !== s.end[0] && s.start[1] !== s.end[1]) {
+          validFixed = false;
+          break;
+        }
+      }
+      invariant(
+        validFixed,
+        "Fixed segments must be either horizontal or vertical",
+      );
+    }
 
-    invariant(
-      !updates.fixedSegments ||
-        updates.fixedSegments
-          .map((s) => s.start[0] === s.end[0] || s.start[1] === s.end[1])
-          .every(Boolean),
-      "Updates to fixed segments must be either horizontal or vertical",
-    );
+    if (updates.fixedSegments) {
+      let validUpdatesFixed = true;
+      for (let i = 0; i < updates.fixedSegments.length; i++) {
+        const s = updates.fixedSegments[i];
+        if (s.start[0] !== s.end[0] && s.start[1] !== s.end[1]) {
+          validUpdatesFixed = false;
+          break;
+        }
+      }
+      invariant(
+        validUpdatesFixed,
+        "Updates to fixed segments must be either horizontal or vertical",
+      );
 
-    invariant(
-      arrow.points
-        .slice(1)
-        .map(
-          (p, i) => p[0] === arrow.points[i][0] || p[1] === arrow.points[i][1],
-        ),
-      "Elbow arrow segments must be either horizontal or vertical",
-    );
-
-    invariant(
-      updates.fixedSegments?.find(
-        (segment) =>
-          segment.index === 1 &&
-          pointsEqual(segment.start, (updates.points ?? arrow.points)[0]),
-      ) == null &&
-        updates.fixedSegments?.find(
-          (segment) =>
-            segment.index === (updates.points ?? arrow.points).length - 1 &&
-            pointsEqual(
-              segment.end,
-              (updates.points ?? arrow.points)[
-                (updates.points ?? arrow.points).length - 1
-              ],
-            ),
-        ) == null,
-      "The first and last segments cannot be fixed",
-    );
+      const checkPts = updates.points ?? arrow.points;
+      const lastSegIdx = checkPts.length - 1;
+      const firstPt = checkPts[0];
+      const lastPt = checkPts[lastSegIdx];
+      let hasInvalidEndpointSeg = false;
+      for (let i = 0; i < updates.fixedSegments.length; i++) {
+        const segment = updates.fixedSegments[i];
+        if (
+          (segment.index === 1 && pointsEqual(segment.start, firstPt)) ||
+          (segment.index === lastSegIdx && pointsEqual(segment.end, lastPt))
+        ) {
+          hasInvalidEndpointSeg = true;
+          break;
+        }
+      }
+      invariant(
+        !hasInvalidEndpointSeg,
+        "The first and last segments cannot be fixed",
+      );
+    }
   }
 
   const fixedSegments =
@@ -987,7 +1006,7 @@ export const updateElbowArrowPoints = (
       : updates.fixedSegments ?? [];
 
   const updatedPoints: readonly LocalPoint[] = updates.points
-    ? updates.points && updates.points.length === 2
+    ? updates.points.length === 2
       ? arrow.points.map((p, idx) =>
           idx === 0
             ? updates.points![0]
@@ -1039,6 +1058,55 @@ export const updateElbowArrowPoints = (
     );
   }
 
+  ////
+  // 1. Renormalize the arrow (pure short-circuit before `getElbowArrowData`)
+  ////
+  if (
+    updates.points === undefined &&
+    updates.fixedSegments === undefined &&
+    updates.startBinding === undefined &&
+    updates.endBinding === undefined
+  ) {
+    return handleSegmentRenormalization(arrow, elementsMap);
+  }
+
+  // Short circuit on no-op BEFORE `getElbowArrowData` to avoid huge performance hit
+  if (
+    updates.startBinding === arrow.startBinding &&
+    updates.endBinding === arrow.endBinding &&
+    updates.fixedSegments === undefined &&
+    updates.points !== undefined &&
+    updates.points.length === arrow.points.length &&
+    areUpdatedPointsValid
+  ) {
+    let allEqual = true;
+    for (let i = 0; i < updates.points.length; i++) {
+      if (!pointsEqual(updates.points[i], arrow.points[i])) {
+        allEqual = false;
+        break;
+      }
+    }
+    if (allEqual) {
+      return {};
+    }
+  }
+
+  ////
+  // 3 & 5. Pure fixed-segment short-circuits that do not consume `elbowArrowData`
+  //        (only reachable when `fixedSegments.length > 0`, matching Step 2 precedence)
+  ////
+  if (fixedSegments.length > 0) {
+    // 3. Handle releasing a fixed segment
+    if ((arrow.fixedSegments?.length ?? 0) > fixedSegments.length) {
+      return handleSegmentRelease(arrow, fixedSegments, elementsMap);
+    }
+
+    // 5. Handle resize (only reached when `updates.points` is defined; Step 4 handles `!updates.points`)
+    if (updates.points && updates.fixedSegments) {
+      return updates;
+    }
+  }
+
   const elbowArrowData = getElbowArrowData(
     {
       x: arrow.x,
@@ -1062,50 +1130,6 @@ export const updateElbowArrowPoints = (
     hoveredEndElement,
   } = elbowArrowData;
 
-  // 0. During all element replacement in the scene, we just need to renormalize
-  // the arrow
-  // TODO (dwelle,mtolmacs): Remove this once Scene.getScene() is removed
-  if (elementsMap.size === 0 && areUpdatedPointsValid) {
-    return normalizeArrowElementUpdate(
-      updatedPoints.map((p) =>
-        pointFrom<GlobalPoint>(arrow.x + p[0], arrow.y + p[1]),
-      ),
-      fixedSegments.length > 0 ? cloneFixedSegments(fixedSegments) : null,
-      fixedSegments.length > 0 ? arrow.startIsSpecial : null,
-      fixedSegments.length > 0 ? arrow.endIsSpecial : null,
-    );
-  }
-
-  ////
-  // 1. Renormalize the arrow
-  ////
-  if (
-    updates.points === undefined &&
-    updates.fixedSegments === undefined &&
-    updates.startBinding === undefined &&
-    updates.endBinding === undefined
-  ) {
-    return handleSegmentRenormalization(arrow, elementsMap);
-  }
-
-  // Short circuit on no-op to avoid huge performance hit
-  if (
-    updates.startBinding === arrow.startBinding &&
-    updates.endBinding === arrow.endBinding &&
-    updates.fixedSegments === undefined &&
-    updates.points !== undefined &&
-    updates.points.length === arrow.points.length &&
-    updates.points.every((p, i) =>
-      pointsEqual(
-        p,
-        arrow.points[i] ?? pointFrom<LocalPoint>(Infinity, Infinity),
-      ),
-    ) &&
-    areUpdatedPointsValid
-  ) {
-    return {};
-  }
-
   ////
   // 2. Just normal elbow arrow things
   ////
@@ -1116,12 +1140,6 @@ export const updateElbowArrowPoints = (
       null,
       null,
     );
-  }
-
-  ////
-  // 3. Handle releasing a fixed segment
-  if ((arrow.fixedSegments?.length ?? 0) > fixedSegments.length) {
-    return handleSegmentRelease(arrow, fixedSegments, elementsMap);
   }
 
   ////
@@ -1136,13 +1154,6 @@ export const updateElbowArrowPoints = (
       hoveredStartElement,
       hoveredEndElement,
     );
-  }
-
-  ////
-  // 5. Handle resize
-  ////
-  if (updates.points && updates.fixedSegments) {
-    return updates;
   }
 
   ////
@@ -1252,42 +1263,50 @@ const getElbowArrowData = (
       : null;
   }
 
+  const isDragging = options?.isDragging;
+  const arrowForSnap = isDragging
+    ? ({
+        ...arrow,
+        angle: 0,
+        type: "arrow",
+        elbowed: true,
+        points: nextPoints,
+      } as ExcalidrawElbowArrowElement)
+    : undefined;
+
   const startGlobalPoint = getGlobalPoint(
-    {
-      ...arrow,
-      angle: 0,
-      type: "arrow",
-      elbowed: true,
-      points: nextPoints,
-    } as ExcalidrawElbowArrowElement,
+    arrowForSnap,
     "start",
     arrow.startBinding?.fixedPoint,
     origStartGlobalPoint,
     zoom,
     hoveredStartElement,
     elementsMap,
-    options?.isDragging,
+    isDragging,
     options?.isBindingEnabled,
     options?.isMidpointSnappingEnabled,
   );
   const endGlobalPoint = getGlobalPoint(
-    {
-      ...arrow,
-      angle: 0,
-      type: "arrow",
-      elbowed: true,
-      points: nextPoints,
-    } as ExcalidrawElbowArrowElement,
+    arrowForSnap,
     "end",
     arrow.endBinding?.fixedPoint,
     origEndGlobalPoint,
     zoom,
     hoveredEndElement,
     elementsMap,
-    options?.isDragging,
+    isDragging,
     options?.isBindingEnabled,
     options?.isMidpointSnappingEnabled,
   );
+  const startBaseAABB = hoveredStartElement
+    ? aabbForElement(hoveredStartElement, elementsMap)
+    : null;
+  const endBaseAABB = hoveredEndElement
+    ? hoveredEndElement === hoveredStartElement
+      ? startBaseAABB
+      : aabbForElement(hoveredEndElement, elementsMap)
+    : null;
+
   const startHeading = getBindPointHeading(
     startGlobalPoint,
     endGlobalPoint,
@@ -1295,6 +1314,7 @@ const getElbowArrowData = (
     options?.isDragging ? origStartGlobalPoint : startGlobalPoint,
     elementsMap,
     zoom,
+    startBaseAABB,
   );
   const endHeading = getBindPointHeading(
     endGlobalPoint,
@@ -1303,6 +1323,7 @@ const getElbowArrowData = (
     options?.isDragging ? origEndGlobalPoint : endGlobalPoint,
     elementsMap,
     zoom,
+    endBaseAABB,
   );
   const startPointBounds = [
     startGlobalPoint[0] - 2,
@@ -1316,49 +1337,47 @@ const getElbowArrowData = (
     endGlobalPoint[0] + 2,
     endGlobalPoint[1] + 2,
   ] as Bounds;
-  const startElementBounds = hoveredStartElement
-    ? aabbForElement(
-        hoveredStartElement,
-        elementsMap,
-        offsetFromHeading(
-          startHeading,
-          arrow.startArrowhead
-            ? getBindingGap(hoveredStartElement) * 6
-            : getBindingGap(hoveredStartElement) * 2,
-          1,
-        ),
-      )
-    : startPointBounds;
-  const endElementBounds = hoveredEndElement
-    ? aabbForElement(
-        hoveredEndElement,
-        elementsMap,
-        offsetFromHeading(
-          endHeading,
-          arrow.endArrowhead
-            ? getBindingGap(hoveredEndElement) * 6
-            : getBindingGap(hoveredEndElement) * 2,
-          1,
-        ),
-      )
-    : endPointBounds;
+  const startElementBounds =
+    hoveredStartElement && startBaseAABB
+      ? expandAABB(
+          startBaseAABB,
+          offsetFromHeading(
+            startHeading,
+            arrow.startArrowhead
+              ? getBindingGap(hoveredStartElement) * 6
+              : getBindingGap(hoveredStartElement) * 2,
+            1,
+          ),
+        )
+      : startPointBounds;
+  const endElementBounds =
+    hoveredEndElement && endBaseAABB
+      ? expandAABB(
+          endBaseAABB,
+          offsetFromHeading(
+            endHeading,
+            arrow.endArrowhead
+              ? getBindingGap(hoveredEndElement) * 6
+              : getBindingGap(hoveredEndElement) * 2,
+            1,
+          ),
+        )
+      : endPointBounds;
   const boundsOverlap =
     pointInsideBounds(
       startGlobalPoint,
-      hoveredEndElement
-        ? aabbForElement(
-            hoveredEndElement,
-            elementsMap,
+      hoveredEndElement && endBaseAABB
+        ? expandAABB(
+            endBaseAABB,
             offsetFromHeading(endHeading, BASE_PADDING, BASE_PADDING),
           )
         : endPointBounds,
     ) ||
     pointInsideBounds(
       endGlobalPoint,
-      hoveredStartElement
-        ? aabbForElement(
-            hoveredStartElement,
-            elementsMap,
+      hoveredStartElement && startBaseAABB
+        ? expandAABB(
+            startBaseAABB,
             offsetFromHeading(startHeading, BASE_PADDING, BASE_PADDING),
           )
         : startPointBounds,
@@ -1405,8 +1424,8 @@ const getElbowArrowData = (
           BASE_PADDING,
         ),
     boundsOverlap,
-    hoveredStartElement && aabbForElement(hoveredStartElement, elementsMap),
-    hoveredEndElement && aabbForElement(hoveredEndElement, elementsMap),
+    startBaseAABB,
+    endBaseAABB,
   );
   const startDonglePosition = getDonglePosition(
     dynamicAABBs[0],
@@ -1430,6 +1449,8 @@ const getElbowArrowData = (
     commonBounds,
     hoveredStartElement,
     hoveredEndElement,
+    startBaseAABB,
+    endBaseAABB,
     boundsOverlap,
     startElementBounds,
     endElementBounds,
@@ -1438,15 +1459,10 @@ const getElbowArrowData = (
 
 /** Whether an axis-aligned segment passes through `bounds` */
 const segmentCrossesBounds = (a: GlobalPoint, b: GlobalPoint, bounds: Bounds) =>
-  doBoundsIntersect(
-    [
-      Math.min(a[0], b[0]),
-      Math.min(a[1], b[1]),
-      Math.max(a[0], b[0]),
-      Math.max(a[1], b[1]),
-    ],
-    bounds,
-  );
+  Math.min(a[0], b[0]) < bounds[2] &&
+  Math.max(a[0], b[0]) > bounds[0] &&
+  Math.min(a[1], b[1]) < bounds[3] &&
+  Math.max(a[1], b[1]) > bounds[1];
 
 /**
  * The route between two bound elements with one corner (when the arrow
@@ -1467,6 +1483,8 @@ const getSimpleRoute = (
     endGlobalPoint,
     hoveredStartElement,
     hoveredEndElement,
+    startBaseAABB,
+    endBaseAABB,
   }: ElbowArrowData,
   elementsMap: ElementsMap,
 ): GlobalPoint[] | null => {
@@ -1538,12 +1556,24 @@ const getSimpleRoute = (
     endGlobalPoint[1] + endHeading[1] * lastLeg,
   );
 
-  const [startBounds, endBounds] = [hoveredStartElement, hoveredEndElement].map(
-    (element) => {
-      const gap = getBindingGap(element);
-      return aabbForElement(element, elementsMap, [gap, gap, gap, gap]);
-    },
-  );
+  const startGap = getBindingGap(hoveredStartElement);
+  const endGap = getBindingGap(hoveredEndElement);
+  const startBounds = startBaseAABB
+    ? expandAABBUniform(startBaseAABB, startGap)
+    : aabbForElement(hoveredStartElement, elementsMap, [
+        startGap,
+        startGap,
+        startGap,
+        startGap,
+      ]);
+  const endBounds = endBaseAABB
+    ? expandAABBUniform(endBaseAABB, endGap)
+    : aabbForElement(hoveredEndElement, elementsMap, [
+        endGap,
+        endGap,
+        endGap,
+        endGap,
+      ]);
   // (the first leg leaves the start, and the last enters the end)
   if (
     segmentCrossesBounds(startGlobalPoint, firstTurn, endBounds) ||
@@ -1732,6 +1762,12 @@ const astar = (
 ) => {
   const bendMultiplier = m_dist(start.pos, end.pos);
   const effectiveBendMultiplier = Math.min(bendMultiplier, 1e4);
+  const bendPenalty = Math.pow(effectiveBendMultiplier, 3);
+  const bendHeuristic = Math.pow(effectiveBendMultiplier, 2);
+  const gridCol = grid.col;
+  const gridRow = grid.row;
+  const gridData = grid.data;
+  const aabbCount = aabbs.length;
   const open = new BinaryHeap<Node>((node) => node.f);
 
   open.push(start);
@@ -1753,11 +1789,54 @@ const astar = (
     // Normal case -- move current from open to closed, process each of its neighbors.
     current.closed = true;
 
-    // Find all neighbors for the current node.
-    const neighbors = getNeighbors(current.addr, grid);
+    const curCol = current.addr[0];
+    const curRow = current.addr[1];
+    const curX = current.pos[0];
+    const curY = current.pos[1];
+
+    let previousDirection: Heading;
+    if (current.parent) {
+      const dx = curX - current.parent.pos[0];
+      const dy = curY - current.parent.pos[1];
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      previousDirection =
+        dx > absY
+          ? HEADING_RIGHT
+          : dx <= -absY
+          ? HEADING_LEFT
+          : dy > absX
+          ? HEADING_DOWN
+          : HEADING_UP;
+    } else {
+      previousDirection = startHeading;
+    }
+    const reverseHeading = flipHeading(previousDirection);
 
     for (let i = 0; i < 4; i++) {
-      const neighbor = neighbors[i];
+      let neighbor: Node | null;
+      let neighborHeading: Heading;
+      if (i === 0) {
+        neighbor =
+          curRow > 0 ? gridData[(curRow - 1) * gridCol + curCol] : null;
+        neighborHeading = HEADING_UP;
+      } else if (i === 1) {
+        neighbor =
+          curCol + 1 < gridCol
+            ? gridData[curRow * gridCol + (curCol + 1)]
+            : null;
+        neighborHeading = HEADING_RIGHT;
+      } else if (i === 2) {
+        neighbor =
+          curRow + 1 < gridRow
+            ? gridData[(curRow + 1) * gridCol + curCol]
+            : null;
+        neighborHeading = HEADING_DOWN;
+      } else {
+        neighbor =
+          curCol > 0 ? gridData[curRow * gridCol + (curCol - 1)] : null;
+        neighborHeading = HEADING_LEFT;
+      }
 
       if (!neighbor || neighbor.closed) {
         // Not a valid node to process, skip to next neighbor.
@@ -1765,43 +1844,40 @@ const astar = (
       }
 
       // Intersect
-      const neighborHalfPoint = pointScaleFromOrigin(
-        neighbor.pos,
-        current.pos,
-        0.5,
-      );
-      if (
-        isAnyTrue(
-          ...aabbs.map((aabb) => pointInsideBounds(neighborHalfPoint, aabb)),
-        )
-      ) {
+      const halfX = curX + (neighbor.pos[0] - curX) * 0.5;
+      const halfY = curY + (neighbor.pos[1] - curY) * 0.5;
+      let blocked = false;
+      for (let b = 0; b < aabbCount; b++) {
+        const aabb = aabbs[b];
+        if (
+          halfX > aabb[0] &&
+          halfX < aabb[2] &&
+          halfY > aabb[1] &&
+          halfY < aabb[3]
+        ) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
         continue;
       }
 
-      // The g score is the shortest distance from start to current node.
-      // We need to check if the path we have arrived at this neighbor is the shortest one we have seen yet.
-      const neighborHeading = neighborIndexToHeading(i as 0 | 1 | 2 | 3);
-      const previousDirection = current.parent
-        ? vectorToHeading(vectorFromPoint(current.pos, current.parent.pos))
-        : startHeading;
-
       // Do not allow going in reverse
-      const reverseHeading = flipHeading(previousDirection);
-      const neighborIsReverseRoute =
+      if (
         compareHeading(reverseHeading, neighborHeading) ||
-        (gridAddressesEqual(start.addr, neighbor.addr) &&
-          compareHeading(neighborHeading, startHeading)) ||
-        (gridAddressesEqual(end.addr, neighbor.addr) &&
-          compareHeading(neighborHeading, endHeading));
-      if (neighborIsReverseRoute) {
+        (neighbor === start && compareHeading(neighborHeading, startHeading)) ||
+        (neighbor === end && compareHeading(neighborHeading, endHeading))
+      ) {
         continue;
       }
 
       const directionChange = previousDirection !== neighborHeading;
       const gScore =
         current.g +
-        m_dist(neighbor.pos, current.pos) +
-        (directionChange ? Math.pow(effectiveBendMultiplier, 3) : 0);
+        Math.abs(neighbor.pos[0] - curX) +
+        Math.abs(neighbor.pos[1] - curY) +
+        (directionChange ? bendPenalty : 0);
 
       const beenVisited = neighbor.visited;
 
@@ -1816,8 +1892,9 @@ const astar = (
         neighbor.visited = true;
         neighbor.parent = current;
         neighbor.h =
-          m_dist(end.pos, neighbor.pos) +
-          estBendCount * Math.pow(effectiveBendMultiplier, 2);
+          Math.abs(end.pos[0] - neighbor.pos[0]) +
+          Math.abs(end.pos[1] - neighbor.pos[1]) +
+          estBendCount * bendHeuristic;
         neighbor.g = gScore;
         neighbor.f = neighbor.g + neighbor.h;
         if (!beenVisited) {
@@ -1836,12 +1913,13 @@ const astar = (
 
 const pathTo = (start: Node, node: Node) => {
   let curr = node;
-  const path = [];
+  const path: Node[] = [];
   while (curr.parent) {
-    path.unshift(curr);
+    path.push(curr);
     curr = curr.parent;
   }
-  path.unshift(start);
+  path.push(start);
+  path.reverse();
 
   return path;
 };
@@ -2061,12 +2139,13 @@ const calculateGrid = (
     horizontal.add(end[0]);
   }
 
-  aabbs.forEach((aabb) => {
+  for (let i = 0; i < aabbs.length; i++) {
+    const aabb = aabbs[i];
     horizontal.add(aabb[0]);
     horizontal.add(aabb[2]);
     vertical.add(aabb[1]);
     vertical.add(aabb[3]);
-  });
+  }
 
   horizontal.add(common[0]);
   horizontal.add(common[2]);
@@ -2075,24 +2154,32 @@ const calculateGrid = (
 
   const _vertical = Array.from(vertical).sort((a, b) => a - b);
   const _horizontal = Array.from(horizontal).sort((a, b) => a - b);
+  const rows = _vertical.length;
+  const cols = _horizontal.length;
+  const data = new Array<Node>(rows * cols);
+  let idx = 0;
+  for (let row = 0; row < rows; row++) {
+    const y = _vertical[row];
+    for (let col = 0; col < cols; col++) {
+      data[idx++] = {
+        f: 0,
+        g: 0,
+        h: 0,
+        closed: false,
+        visited: false,
+        parent: null,
+        addr: [col, row] as GridAddress,
+        pos: [_horizontal[col], y] as GlobalPoint,
+      };
+    }
+  }
 
   return {
-    row: _vertical.length,
-    col: _horizontal.length,
-    data: _vertical.flatMap((y, row) =>
-      _horizontal.map(
-        (x, col): Node => ({
-          f: 0,
-          g: 0,
-          h: 0,
-          closed: false,
-          visited: false,
-          parent: null,
-          addr: [col, row] as GridAddress,
-          pos: [x, y] as GlobalPoint,
-        }),
-      ),
-    ),
+    row: rows,
+    col: cols,
+    xs: _horizontal,
+    ys: _vertical,
+    data,
   };
 };
 
@@ -2228,53 +2315,50 @@ const estimateSegmentCount = (
 };
 
 /**
- * Get neighboring points for a gived grid address
- */
-const getNeighbors = ([col, row]: [number, number], grid: Grid) =>
-  [
-    gridNodeFromAddr([col, row - 1], grid),
-    gridNodeFromAddr([col + 1, row], grid),
-    gridNodeFromAddr([col, row + 1], grid),
-    gridNodeFromAddr([col - 1, row], grid),
-  ] as [Node | null, Node | null, Node | null, Node | null];
-
-const gridNodeFromAddr = (
-  [col, row]: [col: number, row: number],
-  grid: Grid,
-): Node | null => {
-  if (col < 0 || col >= grid.col || row < 0 || row >= grid.row) {
-    return null;
-  }
-
-  return grid.data[row * grid.col + col] ?? null;
-};
-
-/**
  * Get node for global point on canvas (if exists)
  */
 const pointToGridNode = (point: GlobalPoint, grid: Grid): Node | null => {
-  for (let col = 0; col < grid.col; col++) {
-    for (let row = 0; row < grid.row; row++) {
-      const candidate = gridNodeFromAddr([col, row], grid);
-      if (
-        candidate &&
-        point[0] === candidate.pos[0] &&
-        point[1] === candidate.pos[1]
-      ) {
-        return candidate;
-      }
+  const px = point[0];
+  const py = point[1];
+  const xs = grid.xs;
+  let col = -1;
+  for (let c = 0; c < xs.length; c++) {
+    if (xs[c] === px) {
+      col = c;
+      break;
     }
   }
-
-  return null;
+  if (col === -1) {
+    return null;
+  }
+  const ys = grid.ys;
+  let row = -1;
+  for (let r = 0; r < ys.length; r++) {
+    if (ys[r] === py) {
+      row = r;
+      break;
+    }
+  }
+  if (row === -1) {
+    return null;
+  }
+  return grid.data[row * grid.col + col] ?? null;
 };
 
-const commonAABB = (aabbs: Bounds[]): Bounds => [
-  Math.min(...aabbs.map((aabb) => aabb[0])),
-  Math.min(...aabbs.map((aabb) => aabb[1])),
-  Math.max(...aabbs.map((aabb) => aabb[2])),
-  Math.max(...aabbs.map((aabb) => aabb[3])),
-];
+const commonAABB = (aabbs: Bounds[]): Bounds => {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < aabbs.length; i++) {
+    const aabb = aabbs[i];
+    minX = Math.min(minX, aabb[0]);
+    minY = Math.min(minY, aabb[1]);
+    maxX = Math.max(maxX, aabb[2]);
+    maxY = Math.max(maxY, aabb[3]);
+  }
+  return [minX, minY, maxX, maxY];
+};
 
 /// #region Utils
 
@@ -2316,12 +2400,9 @@ const normalizeArrowElementUpdate = (
 
   const offsetX = global[0][0];
   const offsetY = global[0][1];
-  let points = global.map((p) =>
-    pointTranslate<GlobalPoint, LocalPoint>(
-      p,
-      vectorScale(vectorFromPoint(global[0]), -1),
-    ),
-  );
+  const len = global.length;
+  const lastX = global[len - 1][0] - offsetX;
+  const lastY = global[len - 1][1] - offsetY;
 
   // NOTE (mtolmacs): This is a temporary check to see if the normalization
   // creates an overly large arrow. This should be removed once we have an answer.
@@ -2330,25 +2411,36 @@ const normalizeArrowElementUpdate = (
     offsetX > MAX_POS ||
     offsetY < -MAX_POS ||
     offsetY > MAX_POS ||
-    offsetX + points[points.length - 1][0] < -MAX_POS ||
-    offsetX + points[points.length - 1][0] > MAX_POS ||
-    offsetY + points[points.length - 1][1] < -MAX_POS ||
-    offsetY + points[points.length - 1][1] > MAX_POS
+    offsetX + lastX < -MAX_POS ||
+    offsetX + lastX > MAX_POS ||
+    offsetY + lastY < -MAX_POS ||
+    offsetY + lastY > MAX_POS
   ) {
+    const rawPoints = new Array<LocalPoint>(len);
+    for (let i = 0; i < len; i++) {
+      rawPoints[i] = pointFrom<LocalPoint>(
+        global[i][0] - offsetX,
+        global[i][1] - offsetY,
+      );
+    }
     console.error(
       "Elbow arrow normalization is outside reasonable bounds (> 1e6)",
       {
         x: offsetX,
         y: offsetY,
-        points,
-        ...getSizeFromPoints(points),
+        points: rawPoints,
+        ...getSizeFromPoints(rawPoints),
       },
     );
   }
 
-  points = points.map(([x, y]) =>
-    pointFrom<LocalPoint>(clamp(x, -1e6, 1e6), clamp(y, -1e6, 1e6)),
-  );
+  const points = new Array<LocalPoint>(len);
+  for (let i = 0; i < len; i++) {
+    points[i] = pointFrom<LocalPoint>(
+      clamp(global[i][0] - offsetX, -1e6, 1e6),
+      clamp(global[i][1] - offsetY, -1e6, 1e6),
+    );
+  }
 
   return {
     points,
@@ -2408,20 +2500,8 @@ const removeElbowArrowShortSegments = (
   return points;
 };
 
-const neighborIndexToHeading = (idx: number): Heading => {
-  switch (idx) {
-    case 0:
-      return HEADING_UP;
-    case 1:
-      return HEADING_RIGHT;
-    case 2:
-      return HEADING_DOWN;
-  }
-  return HEADING_LEFT;
-};
-
 const getGlobalPoint = (
-  arrow: ExcalidrawElbowArrowElement,
+  arrow: ExcalidrawElbowArrowElement | undefined,
   startOrEnd: "start" | "end",
   fixedPointRatio: [number, number] | undefined | null,
   initialPoint: GlobalPoint,
@@ -2433,7 +2513,7 @@ const getGlobalPoint = (
   isMidpointSnappingEnabled = true,
 ): GlobalPoint => {
   if (isDragging) {
-    if (isBindingEnabled && element && elementsMap) {
+    if (isBindingEnabled && element && elementsMap && arrow) {
       return bindPointToSnapToElementOutline(
         arrow,
         element,
@@ -2466,26 +2546,25 @@ const getBindPointHeading = (
   origPoint: GlobalPoint,
   elementsMap: ElementsMap,
   zoom?: AppState["zoom"],
-): Heading =>
-  getHeadingForElbowArrowSnap(
+  baseAABB?: Bounds | null,
+): Heading => {
+  let expandedBounds: Bounds | null | undefined;
+  if (hoveredElement) {
+    const dist = distanceToElement(hoveredElement, elementsMap, p);
+    expandedBounds = baseAABB
+      ? expandAABBUniform(baseAABB, dist)
+      : aabbForElement(hoveredElement, elementsMap, [dist, dist, dist, dist]);
+  }
+  return getHeadingForElbowArrowSnap(
     p,
     otherPoint,
     hoveredElement,
-    hoveredElement &&
-      aabbForElement(
-        hoveredElement,
-        elementsMap,
-        Array(4).fill(distanceToElement(hoveredElement, elementsMap, p)) as [
-          number,
-          number,
-          number,
-          number,
-        ],
-      ),
+    expandedBounds,
     origPoint,
     elementsMap,
     zoom,
   );
+};
 
 const getHoveredElement = (
   origPoint: GlobalPoint,
@@ -2496,18 +2575,21 @@ const getHoveredElement = (
   return getHoveredElementForBinding(origPoint, elements, elementsMap, zoom);
 };
 
-const gridAddressesEqual = (a: GridAddress, b: GridAddress): boolean =>
-  a[0] === b[0] && a[1] === b[1];
-
 export const validateElbowPoints = <P extends GlobalPoint | LocalPoint>(
   points: readonly P[],
   tolerance: number = DEDUP_TRESHOLD,
-) =>
-  points
-    .slice(1)
-    .map(
-      (p, i) =>
-        Math.abs(p[0] - points[i][0]) < tolerance ||
-        Math.abs(p[1] - points[i][1]) < tolerance,
-    )
-    .every(Boolean);
+) => {
+  for (let i = 1, len = points.length; i < len; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    if (
+      !(
+        Math.abs(curr[0] - prev[0]) < tolerance ||
+        Math.abs(curr[1] - prev[1]) < tolerance
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+};

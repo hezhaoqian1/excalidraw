@@ -59,7 +59,6 @@ import {
   isElbowArrow,
   isFrameLikeElement,
   isFreeDrawElement,
-  isImageElement,
   isLinearElement,
   isStickyNoteElement,
   isTextElement,
@@ -91,6 +90,7 @@ import type {
   ExcalidrawImageElement,
   ElementsMap,
   ExcalidrawElbowArrowElement,
+  FixedSegment,
 } from "./types";
 import type { ElementUpdate } from "./mutateElement";
 
@@ -277,6 +277,69 @@ const rotateSingleElement = (
   }
 };
 
+const rescalePointsXY = (
+  points: readonly LocalPoint[],
+  newWidth: number,
+  newHeight: number,
+): { points: LocalPoint[]; width: number; height: number } => {
+  const len = points.length;
+  if (len === 0) {
+    return { points: [], width: 0, height: 0 };
+  }
+  let minX = points[0][0];
+  let maxX = minX;
+  let minY = points[0][1];
+  let maxY = minY;
+  for (let i = 1; i < len; i++) {
+    const px = points[i][0];
+    const py = points[i][1];
+    if (px < minX || Number.isNaN(px)) {
+      minX = px;
+    }
+    if (px > maxX || Number.isNaN(px)) {
+      maxX = px;
+    }
+    if (py < minY || Number.isNaN(py)) {
+      minY = py;
+    }
+    if (py > maxY || Number.isNaN(py)) {
+      maxY = py;
+    }
+  }
+  const sizeX = maxX - minX;
+  const sizeY = maxY - minY;
+  const scaleX = sizeX === 0 ? 1 : newWidth / sizeX;
+  const scaleY = sizeY === 0 ? 1 : newHeight / sizeY;
+
+  const scaledPoints = new Array<LocalPoint>(len);
+  let outMinX = Infinity;
+  let outMaxX = -Infinity;
+  let outMinY = Infinity;
+  let outMaxY = -Infinity;
+  for (let i = 0; i < len; i++) {
+    const nx = points[i][0] * scaleX;
+    const ny = points[i][1] * scaleY;
+    scaledPoints[i] = pointFrom<LocalPoint>(nx, ny);
+    if (nx < outMinX || Number.isNaN(nx)) {
+      outMinX = nx;
+    }
+    if (nx > outMaxX || Number.isNaN(nx)) {
+      outMaxX = nx;
+    }
+    if (ny < outMinY || Number.isNaN(ny)) {
+      outMinY = ny;
+    }
+    if (ny > outMaxY || Number.isNaN(ny)) {
+      outMaxY = ny;
+    }
+  }
+  return {
+    points: scaledPoints,
+    width: outMaxX - outMinX,
+    height: outMaxY - outMinY,
+  };
+};
+
 export const rescalePointsInElement = (
   element: NonDeletedExcalidrawElement,
   width: number,
@@ -448,6 +511,43 @@ export const resizeSingleTextElement = (
   }
 };
 
+const MUTATE_NO_INFORM_OPTS = {
+  informMutation: false,
+  isDragging: false,
+} as const;
+
+const hasBoundArrow = (element: NonDeletedExcalidrawElement): boolean => {
+  const bound = element.boundElements;
+  if (!bound || bound.length === 0) {
+    return false;
+  }
+  for (let i = 0, len = bound.length; i < len; i++) {
+    if (bound[i].type === "arrow") {
+      return true;
+    }
+  }
+  return false;
+};
+
+type ArrowLabelResizeEntry = {
+  version: number;
+  fontSize: number;
+  fontFamily: number;
+  lineHeight: number;
+  originalText: string;
+  text: string;
+  width: number;
+  height: number;
+  maxWidth: number;
+  isUnwrapped: boolean;
+  renderEnvironment: RenderEnvironment | undefined;
+};
+
+const gestureArrowLabelCache = new WeakMap<
+  ElementsMap,
+  Map<string, ArrowLabelResizeEntry>
+>();
+
 const rotateMultipleElements = (
   originalElements: PointerDownState["originalElements"],
   elements: readonly NonDeletedExcalidrawElement[],
@@ -467,31 +567,37 @@ const rotateMultipleElements = (
     centerAngle -= centerAngle % SHIFT_LOCKING_ANGLE;
   }
 
-  const rotatedElementsMap = new Map<
-    ExcalidrawElement["id"],
-    NonDeletedExcalidrawElement
-  >(elements.map((element) => [element.id, element]));
+  const rotatedElementIds = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0, len = elements.length; i < len; i++) {
+    rotatedElementIds.add(elements[i].id);
+  }
 
-  const nonArrowRotatedElements: NonDeletedExcalidrawElement[] = [];
+  const elementsWithBoundArrows: NonDeletedExcalidrawElement[] = [];
   const selectedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
   let didMutate = false;
+  let lastDeltaAngle = NaN;
+  let lastCos = 1;
+  let lastSin = 0;
 
   // Pass 1: rotate all non-frame, non-elbow elements (and their bound text)
   // and unbind any selected arrows whose targets are outside the selection.
-  for (const element of elements) {
-    if (isFrameLikeElement(element)) {
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    const type = element.type;
+    if (type === "frame" || type === "magicframe") {
       continue;
     }
 
     if (isElbowArrow(element)) {
       if (
         element.startBinding &&
-        !rotatedElementsMap.has(element.startBinding.elementId)
+        !rotatedElementIds.has(element.startBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "start", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -501,12 +607,13 @@ const rotateMultipleElements = (
       }
       if (
         element.endBinding &&
-        !rotatedElementsMap.has(element.endBinding.elementId)
+        !rotatedElementIds.has(element.endBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "end", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -518,29 +625,56 @@ const rotateMultipleElements = (
       continue;
     }
 
-    const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
-    const cx = (x1 + x2) / 2;
-    const cy = (y1 + y2) / 2;
-    const origAngle = originalElements.get(element.id)?.angle ?? element.angle;
-    const [rotatedCX, rotatedCY] = pointRotateRads(
-      pointFrom(cx, cy),
-      pointFrom(centerX, centerY),
-      (centerAngle + origAngle - element.angle) as Radians,
-    );
+    let cx: number;
+    let cy: number;
+    if (
+      type === "freedraw" ||
+      type === "line" ||
+      type === "arrow" ||
+      (type === "text" && element.containerId !== null)
+    ) {
+      const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+      cx = (x1 + x2) / 2;
+      cy = (y1 + y2) / 2;
+    } else {
+      cx = (element.x + (element.x + element.width)) / 2;
+      cy = (element.y + (element.y + element.height)) / 2;
+    }
 
+    const origAngle = originalElements.get(element.id)?.angle ?? element.angle;
+    const deltaAngle = centerAngle + origAngle - element.angle;
+    let rotatedCX: number;
+    let rotatedCY: number;
+    if (deltaAngle === 0) {
+      rotatedCX = cx;
+      rotatedCY = cy;
+    } else {
+      if (deltaAngle !== lastDeltaAngle) {
+        lastDeltaAngle = deltaAngle;
+        lastCos = Math.cos(deltaAngle);
+        lastSin = Math.sin(deltaAngle);
+      }
+      const dx = cx - centerX;
+      const dy = cy - centerY;
+      rotatedCX = dx * lastCos - dy * lastSin + centerX;
+      rotatedCY = dx * lastSin + dy * lastCos + centerY;
+    }
+
+    const nextAngle = normalizeRadians((centerAngle + origAngle) as Radians);
     const prevVersion = element.version;
     scene.mutateElement(
       element,
       {
         x: element.x + (rotatedCX - cx),
         y: element.y + (rotatedCY - cy),
-        angle: normalizeRadians((centerAngle + origAngle) as Radians),
+        angle: nextAngle,
       },
-      { informMutation: false, isDragging: false },
+      MUTATE_NO_INFORM_OPTS,
     );
     if (
-      scene.getElement(element.id) !== null &&
-      element.version !== prevVersion
+      !didMutate &&
+      element.version !== prevVersion &&
+      scene.getElement(element.id) !== null
     ) {
       didMutate = true;
     }
@@ -548,12 +682,13 @@ const rotateMultipleElements = (
     if (isBindingElement(element)) {
       if (
         element.startBinding &&
-        !rotatedElementsMap.has(element.startBinding.elementId)
+        !rotatedElementIds.has(element.startBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "start", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -563,12 +698,13 @@ const rotateMultipleElements = (
       }
       if (
         element.endBinding &&
-        !rotatedElementsMap.has(element.endBinding.elementId)
+        !rotatedElementIds.has(element.endBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "end", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -576,9 +712,7 @@ const rotateMultipleElements = (
           didMutate = true;
         }
       }
-    }
-
-    if (!isArrowElement(element)) {
+    } else if (element.boundElements && element.boundElements.length > 0) {
       const boundText = getBoundTextElement(element, elementsMap);
       if (boundText) {
         const { x, y } = computeBoundTextPosition(
@@ -592,24 +726,28 @@ const rotateMultipleElements = (
           {
             x,
             y,
-            angle: normalizeRadians((centerAngle + origAngle) as Radians),
+            angle: nextAngle,
           },
-          { informMutation: false, isDragging: false },
+          MUTATE_NO_INFORM_OPTS,
         );
         if (
-          scene.getElement(boundText.id) !== null &&
-          boundText.version !== prevTextVersion
+          !didMutate &&
+          boundText.version !== prevTextVersion &&
+          scene.getElement(boundText.id) !== null
         ) {
           didMutate = true;
         }
       }
-      nonArrowRotatedElements.push(element);
+      if (hasBoundArrow(element)) {
+        elementsWithBoundArrows.push(element);
+      }
     }
   }
 
   // Pass 2: re-route selected elbow arrows and unselected bound arrows now
   // that every rotated element has settled its final Pass 1 coordinates.
-  for (const elbowArrow of selectedElbowArrows) {
+  for (let i = 0, len = selectedElbowArrows.length; i < len; i++) {
+    const elbowArrow = selectedElbowArrows[i];
     const prevVersion = elbowArrow.version;
     scene.mutateElement(
       elbowArrow,
@@ -617,48 +755,54 @@ const rotateMultipleElements = (
         // Needed to re-route the arrow against final rotated endpoints
         points: getArrowLocalFixedPoints(elbowArrow, elementsMap),
       },
-      { informMutation: false, isDragging: false },
+      MUTATE_NO_INFORM_OPTS,
     );
     if (
-      scene.getElement(elbowArrow.id) !== null &&
-      elbowArrow.version !== prevVersion
+      !didMutate &&
+      elbowArrow.version !== prevVersion &&
+      scene.getElement(elbowArrow.id) !== null
     ) {
       didMutate = true;
     }
 
-    const boundText = getBoundTextElement(elbowArrow, elementsMap);
-    if (boundText && !boundText.isDeleted) {
-      const prevTextVersion = boundText.version;
-      handleBindTextResize(
-        elbowArrow,
-        scene,
-        false,
-        false,
-        false,
-        false,
-        renderEnvironment,
-        false,
-      );
-      if (
-        scene.getElement(boundText.id) !== null &&
-        boundText.version !== prevTextVersion
-      ) {
-        didMutate = true;
+    if (elbowArrow.boundElements && elbowArrow.boundElements.length > 0) {
+      const boundText = getBoundTextElement(elbowArrow, elementsMap);
+      if (boundText && !boundText.isDeleted) {
+        const prevTextVersion = boundText.version;
+        handleBindTextResize(
+          elbowArrow,
+          scene,
+          false,
+          false,
+          false,
+          false,
+          renderEnvironment,
+          false,
+        );
+        if (
+          !didMutate &&
+          boundText.version !== prevTextVersion &&
+          scene.getElement(boundText.id) !== null
+        ) {
+          didMutate = true;
+        }
       }
     }
   }
 
-  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-  for (const element of nonArrowRotatedElements) {
-    if (
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elements,
-        renderEnvironment,
-        informMutation: false,
-        updatedArrowIds,
-      })
-    ) {
-      didMutate = true;
+  if (elementsWithBoundArrows.length > 0) {
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0, len = elementsWithBoundArrows.length; i < len; i++) {
+      if (
+        updateBoundElements(elementsWithBoundArrows[i], scene, {
+          simultaneouslyUpdated: elements,
+          renderEnvironment,
+          informMutation: false,
+          updatedArrowIds,
+        })
+      ) {
+        didMutate = true;
+      }
     }
   }
 
@@ -1302,6 +1446,176 @@ export const getNextSingleWidthAndHeightFromPointer = (
   };
 };
 
+type OriginalBBoxCacheEntry = {
+  originalMapSize: number;
+  elementsMap: ElementsMap;
+  hasBoundLinearText: boolean;
+  selectedIds: readonly string[];
+  origRefs: readonly (ExcalidrawElement | undefined)[];
+  origVersions: readonly number[];
+  boundTextIds: readonly string[];
+  boundTextOrigRefs: readonly ExcalidrawElement[];
+  boundTextOrigVersions: readonly number[];
+  boundingBox: BoundingBox;
+};
+
+const originalSelectionBBoxCache = new WeakMap<
+  ElementsMap,
+  OriginalBBoxCacheEntry
+>();
+
+const getOriginalSelectionBoundingBox = (
+  selectedElements: readonly NonDeletedExcalidrawElement[],
+  originalElementsMap: ElementsMap,
+  elementsMap: ElementsMap,
+): BoundingBox => {
+  const selLen = selectedElements.length;
+  // Never cache when `originalElementsMap` aliases the live mutable `elementsMap`
+  // (e.g. direct `resizeMultipleElements` calls omitting `originalElementsMap`).
+  const canCache = originalElementsMap !== elementsMap;
+  const cached = canCache
+    ? originalSelectionBBoxCache.get(originalElementsMap)
+    : undefined;
+  if (
+    cached !== undefined &&
+    cached.originalMapSize === originalElementsMap.size &&
+    cached.selectedIds.length === selLen &&
+    (!cached.hasBoundLinearText || cached.elementsMap === elementsMap)
+  ) {
+    let valid = true;
+    for (let i = 0; i < selLen; i++) {
+      const id = selectedElements[i].id;
+      const orig = originalElementsMap.get(id);
+      if (
+        id !== cached.selectedIds[i] ||
+        orig !== cached.origRefs[i] ||
+        (orig !== undefined && orig.version !== cached.origVersions[i])
+      ) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && cached.hasBoundLinearText) {
+      for (let i = 0, len = cached.boundTextIds.length; i < len; i++) {
+        const text = originalElementsMap.get(cached.boundTextIds[i]);
+        if (
+          text !== cached.boundTextOrigRefs[i] ||
+          text.version !== cached.boundTextOrigVersions[i]
+        ) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (valid) {
+      return cached.boundingBox;
+    }
+  }
+
+  // getCommonBoundingBox() uses getBoundTextElement() which returns null for
+  // original elements from pointerDownState, so we have to find and add these
+  // bound text elements manually. Additionally, the coordinates of bound text
+  // elements aren't always up to date.
+  const combined: ExcalidrawElement[] = [];
+  const selectedIds = canCache ? new Array<string>(selLen) : [];
+  const origRefs = canCache
+    ? new Array<ExcalidrawElement | undefined>(selLen)
+    : [];
+  const origVersions = canCache ? new Array<number>(selLen) : [];
+  const boundTextIds: string[] = [];
+  const boundTextOrigRefs: ExcalidrawElement[] = [];
+  const boundTextOrigVersions: number[] = [];
+
+  for (let i = 0; i < selLen; i++) {
+    const id = selectedElements[i].id;
+    const orig = originalElementsMap.get(id) as
+      | NonDeletedExcalidrawElement
+      | undefined;
+    if (canCache) {
+      selectedIds[i] = id;
+      origRefs[i] = orig;
+      origVersions[i] = orig ? orig.version : -1;
+    }
+    if (orig) {
+      combined.push(orig);
+    }
+  }
+
+  for (let i = 0, baseLen = combined.length; i < baseLen; i++) {
+    const orig = combined[i];
+    if (!isLinearElement(orig)) {
+      continue;
+    }
+    const textId = getBoundTextElementId(orig);
+    if (!textId) {
+      continue;
+    }
+    const text = originalElementsMap.get(textId) ?? null;
+    if (!isBoundToContainer(text)) {
+      continue;
+    }
+    if (canCache) {
+      boundTextIds.push(textId);
+      boundTextOrigRefs.push(text);
+      boundTextOrigVersions.push(text.version);
+    }
+    combined.push({
+      ...text,
+      ...LinearElementEditor.getBoundTextElementPosition(
+        orig,
+        text,
+        elementsMap,
+      ),
+    } as ExcalidrawTextElementWithContainer);
+  }
+
+  const boundingBox = getCommonBoundingBox(combined);
+  if (canCache) {
+    originalSelectionBBoxCache.set(originalElementsMap, {
+      originalMapSize: originalElementsMap.size,
+      elementsMap,
+      hasBoundLinearText: boundTextIds.length > 0,
+      selectedIds,
+      origRefs,
+      origVersions,
+      boundTextIds,
+      boundTextOrigRefs,
+      boundTextOrigVersions,
+      boundingBox,
+    });
+  }
+  return boundingBox;
+};
+
+const getResizeHandleAnchor = (
+  handleDirection: TransformHandleDirection,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  width: number,
+  height: number,
+): [number, number] => {
+  switch (handleDirection) {
+    case "ne":
+      return [minX, maxY];
+    case "se":
+      return [minX, minY];
+    case "sw":
+      return [maxX, minY];
+    case "nw":
+      return [maxX, maxY];
+    case "e":
+      return [minX, minY + height / 2];
+    case "w":
+      return [maxX, minY + height / 2];
+    case "n":
+      return [minX + width / 2, maxY];
+    case "s":
+      return [minX + width / 2, minY];
+  }
+};
+
 const getNextMultipleWidthAndHeightFromPointer = (
   selectedElements: readonly NonDeletedExcalidrawElement[],
   originalElementsMap: ElementsMap,
@@ -1317,63 +1631,29 @@ const getNextMultipleWidthAndHeightFromPointer = (
     shouldMaintainAspectRatio?: boolean;
   } = {},
 ) => {
-  const originalElementsArray = selectedElements.map(
-    (el) => originalElementsMap.get(el.id)!,
-  );
-
-  // getCommonBoundingBox() uses getBoundTextElement() which returns null for
-  // original elements from pointerDownState, so we have to find and add these
-  // bound text elements manually. Additionally, the coordinates of bound text
-  // elements aren't always up to date.
-  const boundTextElements = originalElementsArray.reduce((acc, orig) => {
-    if (!isLinearElement(orig)) {
-      return acc;
-    }
-    const textId = getBoundTextElementId(orig);
-    if (!textId) {
-      return acc;
-    }
-    const text = originalElementsMap.get(textId) ?? null;
-    if (!isBoundToContainer(text)) {
-      return acc;
-    }
-    return [
-      ...acc,
-      {
-        ...text,
-        ...LinearElementEditor.getBoundTextElementPosition(
-          orig,
-          text,
-          elementsMap,
-        ),
-      },
-    ];
-  }, [] as ExcalidrawTextElementWithContainer[]);
-
-  const originalBoundingBox = getCommonBoundingBox(
-    originalElementsArray.map((orig) => orig).concat(boundTextElements),
+  const originalBoundingBox = getOriginalSelectionBoundingBox(
+    selectedElements,
+    originalElementsMap,
+    elementsMap,
   );
 
   const { minX, minY, maxX, maxY, midX, midY } = originalBoundingBox;
   const width = maxX - minX;
   const height = maxY - minY;
 
-  const anchorsMap = {
-    ne: [minX, maxY],
-    se: [minX, minY],
-    sw: [maxX, minY],
-    nw: [maxX, maxY],
-    e: [minX, minY + height / 2],
-    w: [maxX, minY + height / 2],
-    n: [minX + width / 2, maxY],
-    s: [minX + width / 2, minY],
-  } as Record<TransformHandleDirection, GlobalPoint>;
-
   // anchor point must be on the opposite side of the dragged selection handle
   // or be the center of the selection if shouldResizeFromCenter
   const [anchorX, anchorY] = shouldResizeFromCenter
     ? [midX, midY]
-    : anchorsMap[handleDirection];
+    : getResizeHandleAnchor(
+        handleDirection,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        width,
+        height,
+      );
 
   const resizeFromCenterScale = shouldResizeFromCenter ? 2 : 1;
 
@@ -1397,28 +1677,38 @@ const getNextMultipleWidthAndHeightFromPointer = (
     nextHeight = height * scale * Math.sign(pointerY - anchorY);
   }
 
-  const flipConditionsMap: Record<
-    TransformHandleDirection,
-    // Condition for which we should flip or not flip the selected elements
-    // - when evaluated to `true`, we flip
-    // - therefore, setting it to always `false` means we do not flip (in that direction) at all
-    [x: boolean, y: boolean]
-  > = {
-    ne: [pointerX < anchorX, pointerY > anchorY],
-    se: [pointerX < anchorX, pointerY < anchorY],
-    sw: [pointerX > anchorX, pointerY < anchorY],
-    nw: [pointerX > anchorX, pointerY > anchorY],
-    // e.g. when resizing from the "e" side, we do not need to consider changes in the `y` direction
-    //      and therefore, we do not need to flip in the `y` direction at all
-    e: [pointerX < anchorX, false],
-    w: [pointerX > anchorX, false],
-    n: [false, pointerY > anchorY],
-    s: [false, pointerY < anchorY],
-  };
-
-  const [flipByX, flipByY] = flipConditionsMap[handleDirection].map(
-    (condition) => condition,
-  );
+  let flipByX = false;
+  let flipByY = false;
+  switch (handleDirection) {
+    case "ne":
+      flipByX = pointerX < anchorX;
+      flipByY = pointerY > anchorY;
+      break;
+    case "se":
+      flipByX = pointerX < anchorX;
+      flipByY = pointerY < anchorY;
+      break;
+    case "sw":
+      flipByX = pointerX > anchorX;
+      flipByY = pointerY < anchorY;
+      break;
+    case "nw":
+      flipByX = pointerX > anchorX;
+      flipByY = pointerY > anchorY;
+      break;
+    case "e":
+      flipByX = pointerX < anchorX;
+      break;
+    case "w":
+      flipByX = pointerX > anchorX;
+      break;
+    case "n":
+      flipByY = pointerY > anchorY;
+      break;
+    case "s":
+      flipByY = pointerY < anchorY;
+      break;
+  }
 
   return {
     originalBoundingBox,
@@ -1475,63 +1765,35 @@ export const resizeMultipleElements = (
     originalElementsMap = elementsMap;
   }
 
-  const targetElements = selectedElements.reduce(
-    (
-      acc: {
-        /** element at resize start */
-        orig: NonDeletedExcalidrawElement;
-        /** latest element */
-        latest: NonDeletedExcalidrawElement;
-      }[],
-      element,
-    ) => {
-      // originalElementsMap holds snapshots of the (non-deleted) selection
-      const origElement = originalElementsMap!.get(element.id) as
-        | NonDeletedExcalidrawElement
-        | undefined;
-      if (origElement) {
-        acc.push({ orig: origElement, latest: element });
-      }
-      return acc;
-    },
-    [],
-  );
+  const targetOrigs: NonDeletedExcalidrawElement[] = [];
+  const targetLatests: NonDeletedExcalidrawElement[] = [];
+  let keepAspectRatio = shouldMaintainAspectRatio;
 
-  let boundingBox: BoundingBox;
-
-  if (originalBoundingBox) {
-    boundingBox = originalBoundingBox;
-  } else {
-    const boundTextElements = targetElements.reduce((acc, { orig }) => {
-      if (!isLinearElement(orig)) {
-        return acc;
+  for (let i = 0, len = selectedElements.length; i < len; i++) {
+    const element = selectedElements[i];
+    // originalElementsMap holds snapshots of the (non-deleted) selection
+    const origElement = originalElementsMap.get(element.id) as
+      | NonDeletedExcalidrawElement
+      | undefined;
+    if (origElement) {
+      targetOrigs.push(origElement);
+      targetLatests.push(element);
+      if (
+        !keepAspectRatio &&
+        (element.angle !== 0 || element.type === "text" || isInGroup(element))
+      ) {
+        keepAspectRatio = true;
       }
-      const textId = getBoundTextElementId(orig);
-      if (!textId) {
-        return acc;
-      }
-      const text = originalElementsMap!.get(textId) ?? null;
-      if (!isBoundToContainer(text)) {
-        return acc;
-      }
-      return [
-        ...acc,
-        {
-          ...text,
-          ...LinearElementEditor.getBoundTextElementPosition(
-            orig,
-            text,
-            elementsMap,
-          ),
-        },
-      ];
-    }, [] as ExcalidrawTextElementWithContainer[]);
-
-    boundingBox = getCommonBoundingBox([
-      ...targetElements.map(({ orig }) => orig),
-      ...boundTextElements,
-    ]);
+    }
   }
+
+  const boundingBox =
+    originalBoundingBox ??
+    getOriginalSelectionBoundingBox(
+      selectedElements,
+      originalElementsMap,
+      elementsMap,
+    );
   const { minX, minY, maxX, maxY, midX, midY } = boundingBox;
   const width = maxX - minX;
   const height = maxY - minY;
@@ -1583,31 +1845,19 @@ export const resizeMultipleElements = (
       );
     }
 
-    const anchorsMap = {
-      ne: [minX, maxY],
-      se: [minX, minY],
-      sw: [maxX, minY],
-      nw: [maxX, maxY],
-      e: [minX, minY + height / 2],
-      w: [maxX, minY + height / 2],
-      n: [minX + width / 2, maxY],
-      s: [minX + width / 2, minY],
-    } as Record<TransformHandleDirection, GlobalPoint>;
-
     // anchor point must be on the opposite side of the dragged selection handle
     // or be the center of the selection if shouldResizeFromCenter
     const [anchorX, anchorY] = shouldResizeFromCenter
       ? [midX, midY]
-      : anchorsMap[handleDirection];
-
-    const keepAspectRatio =
-      shouldMaintainAspectRatio ||
-      targetElements.some(
-        (item) =>
-          item.latest.angle !== 0 ||
-          isTextElement(item.latest) ||
-          isInGroup(item.latest),
-      );
+      : getResizeHandleAnchor(
+          handleDirection,
+          minX,
+          minY,
+          maxX,
+          maxY,
+          width,
+          height,
+        );
 
     if (keepAspectRatio) {
       scaleX = scale;
@@ -1622,7 +1872,8 @@ export const resizeMultipleElements = (
      *    mirror points in the case of linear & freedraw elemenets
      * 3. adjust element angle
      */
-    const [flipFactorX, flipFactorY] = [flipByX ? -1 : 1, flipByY ? -1 : 1];
+    const flipFactorX = flipByX ? -1 : 1;
+    const flipFactorY = flipByY ? -1 : 1;
 
     type ResizeElementUpdate = Mutable<
       Pick<ExcalidrawElement, "x" | "y" | "width" | "height" | "angle">
@@ -1637,127 +1888,142 @@ export const resizeMultipleElements = (
 
     const elementsAndUpdates: {
       element: NonDeletedExcalidrawElement;
-      update: ResizeElementUpdate & {
-        boundTextFontSize?: ExcalidrawTextElement["fontSize"];
-      };
+      update: ResizeElementUpdate;
+      boundTextFontSize: ExcalidrawTextElement["fontSize"] | undefined;
     }[] = [];
 
-    for (const { orig, latest } of targetElements) {
+    for (let i = 0, len = targetOrigs.length; i < len; i++) {
+      const orig = targetOrigs[i];
+      const latest = targetLatests[i];
+      const origType = orig.type;
+
       // bounded text elements are updated along with their container elements
-      if (isTextElement(orig) && isBoundToContainer(orig)) {
+      if (origType === "text" && orig.containerId !== null) {
         continue;
       }
 
-      const width = orig.width * scaleX;
-      const height = orig.height * scaleY;
+      const nextElWidth = orig.width * scaleX;
+      const nextElHeight = orig.height * scaleY;
       const angle = normalizeRadians(
         (orig.angle * flipFactorX * flipFactorY) as Radians,
       );
 
       const isLinearOrFreeDraw =
-        isLinearElement(orig) || isFreeDrawElement(orig);
+        origType === "line" || origType === "arrow" || origType === "freedraw";
       const offsetX = orig.x - anchorX;
       const offsetY = orig.y - anchorY;
-      const shiftX = flipByX && !isLinearOrFreeDraw ? width : 0;
-      const shiftY = flipByY && !isLinearOrFreeDraw ? height : 0;
+      const shiftX = flipByX && !isLinearOrFreeDraw ? nextElWidth : 0;
+      const shiftY = flipByY && !isLinearOrFreeDraw ? nextElHeight : 0;
       const x = anchorX + flipFactorX * (offsetX * scaleX + shiftX);
       const y = anchorY + flipFactorY * (offsetY * scaleY + shiftY);
 
-      const rescaledPoints = rescalePointsInElement(
-        orig,
-        width * flipFactorX,
-        height * flipFactorY,
-        false,
-      );
-
-      const update: typeof elementsAndUpdates[0]["update"] = {
+      const update: ResizeElementUpdate = {
         x,
         y,
-        width,
-        height,
+        width: nextElWidth,
+        height: nextElHeight,
         angle,
-        ...rescaledPoints,
-        ...(rescaledPoints.points?.length
-          ? getSizeFromPoints(rescaledPoints.points)
-          : {}),
       };
 
-      if (isElbowArrow(orig)) {
-        // Mirror fixed point binding for elbow arrows
-        // when resize goes into the negative direction
-        if (orig.startBinding) {
-          update.startBinding = {
-            ...orig.startBinding,
-            fixedPoint: [
-              flipByX
-                ? -orig.startBinding.fixedPoint[0] + 1
-                : orig.startBinding.fixedPoint[0],
-              flipByY
-                ? -orig.startBinding.fixedPoint[1] + 1
-                : orig.startBinding.fixedPoint[1],
-            ],
-          };
+      if (isLinearOrFreeDraw) {
+        const rescaled = rescalePointsXY(
+          orig.points,
+          nextElWidth * flipFactorX,
+          nextElHeight * flipFactorY,
+        );
+        update.points = rescaled.points;
+        if (rescaled.points.length) {
+          update.width = rescaled.width;
+          update.height = rescaled.height;
         }
-        if (orig.endBinding) {
-          update.endBinding = {
-            ...orig.endBinding,
-            fixedPoint: [
-              flipByX
-                ? -orig.endBinding.fixedPoint[0] + 1
-                : orig.endBinding.fixedPoint[0],
-              flipByY
-                ? -orig.endBinding.fixedPoint[1] + 1
-                : orig.endBinding.fixedPoint[1],
-            ],
-          };
-        }
-        if (orig.fixedSegments && rescaledPoints.points) {
-          const rescaled = rescaledPoints.points;
-          update.fixedSegments = orig.fixedSegments
-            .filter(
-              (segment) => segment.index > 0 && segment.index < rescaled.length,
-            )
-            .map((segment) => {
-              const startPt = rescaled[segment.index - 1];
-              const endPt = rescaled[segment.index];
-              return {
-                ...segment,
-                start: pointFrom<LocalPoint>(startPt[0], startPt[1]),
-                end: pointFrom<LocalPoint>(endPt[0], endPt[1]),
-              };
-            });
-        }
-      }
 
-      if (isImageElement(orig)) {
+        if (isElbowArrow(orig)) {
+          // Mirror fixed point binding for elbow arrows
+          // when resize goes into the negative direction
+          if (orig.startBinding) {
+            update.startBinding = {
+              ...orig.startBinding,
+              fixedPoint: [
+                flipByX
+                  ? -orig.startBinding.fixedPoint[0] + 1
+                  : orig.startBinding.fixedPoint[0],
+                flipByY
+                  ? -orig.startBinding.fixedPoint[1] + 1
+                  : orig.startBinding.fixedPoint[1],
+              ],
+            };
+          }
+          if (orig.endBinding) {
+            update.endBinding = {
+              ...orig.endBinding,
+              fixedPoint: [
+                flipByX
+                  ? -orig.endBinding.fixedPoint[0] + 1
+                  : orig.endBinding.fixedPoint[0],
+                flipByY
+                  ? -orig.endBinding.fixedPoint[1] + 1
+                  : orig.endBinding.fixedPoint[1],
+              ],
+            };
+          }
+          if (orig.fixedSegments && rescaled.points) {
+            const rescaledPts = rescaled.points;
+            const nextFixedSegments: FixedSegment[] = [];
+            for (let s = 0; s < orig.fixedSegments.length; s++) {
+              const segment = orig.fixedSegments[s];
+              if (segment.index > 0 && segment.index < rescaledPts.length) {
+                const startPt = rescaledPts[segment.index - 1];
+                const endPt = rescaledPts[segment.index];
+                nextFixedSegments.push({
+                  ...segment,
+                  start: pointFrom<LocalPoint>(startPt[0], startPt[1]),
+                  end: pointFrom<LocalPoint>(endPt[0], endPt[1]),
+                });
+              }
+            }
+            update.fixedSegments = nextFixedSegments;
+          }
+        }
+      } else if (origType === "image") {
         update.scale = [
           orig.scale[0] * flipFactorX,
           orig.scale[1] * flipFactorY,
         ];
-      }
-
-      if (isTextElement(orig)) {
-        const metrics = measureFontSizeFromWidth(orig, elementsMap, width);
+      } else if (origType === "text") {
+        const metrics = measureFontSizeFromWidth(
+          orig,
+          elementsMap,
+          nextElWidth,
+        );
         if (!metrics) {
           return;
         }
         update.fontSize = metrics.size;
       }
 
-      const boundTextElement = originalElementsMap.get(
-        getBoundTextElementId(orig) ?? "",
-      ) as ExcalidrawTextElementWithContainer | undefined;
-
-      // sticky notes derive their label's size from the layout below
-      if (boundTextElement && !isStickyNoteElement(orig)) {
-        if (keepAspectRatio) {
-          const newFontSize = boundTextElement.fontSize * scale;
-          if (!Number.isFinite(newFontSize) || newFontSize < MIN_FONT_SIZE) {
-            return;
+      let boundTextFontSize: ExcalidrawTextElement["fontSize"] | undefined;
+      if (
+        orig.boundElements &&
+        orig.boundElements.length > 0 &&
+        origType !== "stickynote"
+      ) {
+        const boundTextId = getBoundTextElementId(orig);
+        const boundTextElement = boundTextId
+          ? (originalElementsMap.get(boundTextId) as
+              | ExcalidrawTextElementWithContainer
+              | undefined)
+          : undefined;
+        // sticky notes derive their label's size from the layout below
+        if (boundTextElement) {
+          if (keepAspectRatio) {
+            const newFontSize = boundTextElement.fontSize * scale;
+            if (!Number.isFinite(newFontSize) || newFontSize < MIN_FONT_SIZE) {
+              return;
+            }
+            boundTextFontSize = newFontSize;
+          } else {
+            boundTextFontSize = boundTextElement.fontSize;
           }
-          update.boundTextFontSize = newFontSize;
-        } else {
-          update.boundTextFontSize = boundTextElement.fontSize;
         }
       }
 
@@ -1774,14 +2040,22 @@ export const resizeMultipleElements = (
       elementsAndUpdates.push({
         element: latest,
         update,
+        boundTextFontSize,
       });
     }
 
-    const elementsToUpdate = elementsAndUpdates.map(({ element }) => element);
-    const resizedElementsMap = new Map<
-      ExcalidrawElement["id"],
-      NonDeletedExcalidrawElement
-    >(elementsAndUpdates.map(({ element }) => [element.id, element]));
+    const updateCount = elementsAndUpdates.length;
+    const elementsToUpdate = new Array<NonDeletedExcalidrawElement>(
+      updateCount,
+    );
+    const resizedElementIds = new Set<ExcalidrawElement["id"]>();
+    const elementsWithBoundArrows: NonDeletedExcalidrawElement[] = [];
+
+    for (let i = 0; i < updateCount; i++) {
+      const el = elementsAndUpdates[i].element;
+      elementsToUpdate[i] = el;
+      resizedElementIds.add(el.id);
+    }
 
     const selectedElbowUpdates: {
       element: NonDeleted<ExcalidrawElbowArrowElement>;
@@ -1798,12 +2072,13 @@ export const resizeMultipleElements = (
       }
       if (
         element.startBinding &&
-        !resizedElementsMap.has(element.startBinding.elementId)
+        !resizedElementIds.has(element.startBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "start", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -1813,12 +2088,13 @@ export const resizeMultipleElements = (
       }
       if (
         element.endBinding &&
-        !resizedElementsMap.has(element.endBinding.elementId)
+        !resizedElementIds.has(element.endBinding.elementId)
       ) {
         const unboundId = unbindBindingElement(element, "end", scene, {
           informMutation: false,
         });
         if (
+          !didMutate &&
           unboundId !== null &&
           (scene.getElement(element.id) !== null ||
             scene.getElement(unboundId) !== null)
@@ -1828,23 +2104,70 @@ export const resizeMultipleElements = (
       }
     };
 
+    const canCacheArrowLabel = originalElementsMap !== elementsMap;
+    let arrowLabelCache: Map<string, ArrowLabelResizeEntry> | undefined;
+
     const resizeBoundText = (
       element: NonDeletedExcalidrawElement,
       boundTextFontSize: ExcalidrawTextElement["fontSize"] | undefined,
       angle: Radians,
     ) => {
+      if (!boundTextFontSize) {
+        return;
+      }
       const boundTextElement = getBoundTextElement(element, elementsMap);
-      if (boundTextElement && boundTextFontSize) {
+      if (boundTextElement) {
+        const isArrowContainer = element.type === "arrow";
+        const useArrowLabelCache = canCacheArrowLabel && isArrowContainer;
+        let arrowMaxWidth = 0;
+        if (useArrowLabelCache) {
+          if (arrowLabelCache === undefined) {
+            arrowLabelCache = gestureArrowLabelCache.get(originalElementsMap);
+            if (arrowLabelCache === undefined) {
+              arrowLabelCache = new Map();
+              gestureArrowLabelCache.set(originalElementsMap, arrowLabelCache);
+            }
+          }
+          arrowMaxWidth = getBoundTextMaxWidth(element, boundTextElement);
+          if (boundTextElement.fontSize === boundTextFontSize) {
+            const cached = arrowLabelCache.get(boundTextElement.id);
+            if (
+              cached !== undefined &&
+              cached.version === boundTextElement.version &&
+              cached.fontSize === boundTextElement.fontSize &&
+              cached.fontFamily === boundTextElement.fontFamily &&
+              cached.lineHeight === boundTextElement.lineHeight &&
+              cached.originalText === boundTextElement.originalText &&
+              cached.text === boundTextElement.text &&
+              cached.width === boundTextElement.width &&
+              cached.height === boundTextElement.height &&
+              cached.renderEnvironment === renderEnvironment &&
+              (arrowMaxWidth === cached.maxWidth ||
+                (cached.isUnwrapped && arrowMaxWidth >= cached.maxWidth))
+            ) {
+              return;
+            }
+          }
+        }
+
         const prevContainerVersion = element.version;
         const prevTextVersion = boundTextElement.version;
-        scene.mutateElement(
-          boundTextElement,
-          {
-            fontSize: boundTextFontSize,
-            angle: isLinearElement(element) ? undefined : angle,
-          },
-          { informMutation: false, isDragging: false },
-        );
+        const prevFontSize = boundTextElement.fontSize;
+        const nextTextAngle = isLinearElement(element) ? undefined : angle;
+        if (
+          prevFontSize !== boundTextFontSize ||
+          (nextTextAngle !== undefined &&
+            boundTextElement.angle !== nextTextAngle)
+        ) {
+          scene.mutateElement(
+            boundTextElement,
+            {
+              fontSize: boundTextFontSize,
+              angle: nextTextAngle,
+            },
+            MUTATE_NO_INFORM_OPTS,
+          );
+        }
         handleBindTextResize(
           element,
           scene,
@@ -1854,12 +2177,39 @@ export const resizeMultipleElements = (
           flipByY,
           renderEnvironment,
           false,
+          elementsMap,
         );
+        if (useArrowLabelCache && arrowLabelCache !== undefined) {
+          const postMaxWidth =
+            prevFontSize === boundTextElement.fontSize
+              ? arrowMaxWidth
+              : getBoundTextMaxWidth(element, boundTextElement);
+          const origText = boundTextElement.originalText;
+          arrowLabelCache.set(boundTextElement.id, {
+            version: boundTextElement.version,
+            fontSize: boundTextElement.fontSize,
+            fontFamily: boundTextElement.fontFamily,
+            lineHeight: boundTextElement.lineHeight,
+            originalText: origText,
+            text: boundTextElement.text,
+            width: boundTextElement.width,
+            height: boundTextElement.height,
+            maxWidth: postMaxWidth,
+            isUnwrapped:
+              Number.isFinite(postMaxWidth) &&
+              postMaxWidth >= 0 &&
+              boundTextElement.text === origText &&
+              origText.indexOf("\t") === -1 &&
+              origText.indexOf("\r") === -1,
+            renderEnvironment,
+          });
+        }
         if (
-          (scene.getElement(element.id) !== null &&
-            element.version !== prevContainerVersion) ||
-          (scene.getElement(boundTextElement.id) !== null &&
-            boundTextElement.version !== prevTextVersion)
+          !didMutate &&
+          ((element.version !== prevContainerVersion &&
+            scene.getElement(element.id) !== null) ||
+            (boundTextElement.version !== prevTextVersion &&
+              scene.getElement(boundTextElement.id) !== null))
         ) {
           didMutate = true;
         }
@@ -1868,10 +2218,8 @@ export const resizeMultipleElements = (
 
     // Pass 1: resize all non-elbow elements (and settle sticky note / bound-text
     // layout) and unbind any selected arrows whose targets are outside the selection.
-    for (const {
-      element,
-      update: { boundTextFontSize, ...update },
-    } of elementsAndUpdates) {
+    for (let i = 0; i < updateCount; i++) {
+      const { element, update, boundTextFontSize } = elementsAndUpdates[i];
       if (isElbowArrow(element)) {
         unbindUnselectedArrowEnds(element);
         let nextUpdate = update;
@@ -1893,20 +2241,18 @@ export const resizeMultipleElements = (
 
       const { angle } = update;
       const prevVersion = element.version;
-      scene.mutateElement(element, update, {
-        informMutation: false,
-        isDragging: false,
-      });
+      scene.mutateElement(element, update, MUTATE_NO_INFORM_OPTS);
       if (
-        scene.getElement(element.id) !== null &&
-        element.version !== prevVersion
+        !didMutate &&
+        element.version !== prevVersion &&
+        scene.getElement(element.id) !== null
       ) {
         didMutate = true;
       }
 
       unbindUnselectedArrowEnds(element);
 
-      if (isStickyNoteElement(element)) {
+      if (element.type === "stickynote") {
         const prevStickyVersion = element.version;
         const stickyText = getBoundTextElement(element, elementsMap);
         const prevStickyTextVersion = stickyText?.version;
@@ -1927,30 +2273,34 @@ export const resizeMultipleElements = (
           informMutation: false,
         });
         if (
-          (scene.getElement(element.id) !== null &&
-            element.version !== prevStickyVersion) ||
-          (stickyText &&
-            scene.getElement(stickyText.id) !== null &&
-            stickyText.version !== prevStickyTextVersion)
+          !didMutate &&
+          ((element.version !== prevStickyVersion &&
+            scene.getElement(element.id) !== null) ||
+            (stickyText &&
+              stickyText.version !== prevStickyTextVersion &&
+              scene.getElement(stickyText.id) !== null))
         ) {
           didMutate = true;
         }
       } else {
         resizeBoundText(element, boundTextFontSize, angle);
       }
+
+      if (hasBoundArrow(element)) {
+        elementsWithBoundArrows.push(element);
+      }
     }
 
     // Pass 2A: route selected elbow arrows (and their bound text) against
     // final Pass 1 target bounds (including sticky note & text-expanded containers).
-    for (const { element, boundTextFontSize, update } of selectedElbowUpdates) {
+    for (let i = 0, len = selectedElbowUpdates.length; i < len; i++) {
+      const { element, boundTextFontSize, update } = selectedElbowUpdates[i];
       const prevVersion = element.version;
-      scene.mutateElement(element, update, {
-        informMutation: false,
-        isDragging: false,
-      });
+      scene.mutateElement(element, update, MUTATE_NO_INFORM_OPTS);
       if (
-        scene.getElement(element.id) !== null &&
-        element.version !== prevVersion
+        !didMutate &&
+        element.version !== prevVersion &&
+        scene.getElement(element.id) !== null
       ) {
         didMutate = true;
       }
@@ -1975,21 +2325,27 @@ export const resizeMultipleElements = (
       }
 
       resizeBoundText(element, boundTextFontSize, update.angle);
+
+      if (hasBoundArrow(element)) {
+        elementsWithBoundArrows.push(element);
+      }
     }
 
     // Pass 2B: update unselected bound arrows once against every resized
     // element's final geometry.
-    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-    for (const element of elementsToUpdate) {
-      if (
-        updateBoundElements(element, scene, {
-          simultaneouslyUpdated: elementsToUpdate,
-          renderEnvironment,
-          informMutation: false,
-          updatedArrowIds,
-        })
-      ) {
-        didMutate = true;
+    if (elementsWithBoundArrows.length > 0) {
+      const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+      for (let i = 0, len = elementsWithBoundArrows.length; i < len; i++) {
+        if (
+          updateBoundElements(elementsWithBoundArrows[i], scene, {
+            simultaneouslyUpdated: elementsToUpdate,
+            renderEnvironment,
+            informMutation: false,
+            updatedArrowIds,
+          })
+        ) {
+          didMutate = true;
+        }
       }
     }
 

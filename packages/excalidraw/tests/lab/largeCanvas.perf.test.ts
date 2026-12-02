@@ -69,10 +69,13 @@ import {
   omitGroupsContainingFrameLikes,
   redrawTextBoundingBox,
   renderElement,
+  resizeMultipleElements,
   selectGroupsFromGivenElements,
   syncInvalidIndices,
   syncInvalidIndicesDeterministic,
   syncMovedIndices,
+  transformElements,
+  updateElbowArrowPoints,
   validateFractionalIndices,
 } from "@excalidraw/element";
 import {
@@ -107,6 +110,7 @@ import type {
   ExcalidrawTextElementWithContainer,
   FileId,
   FillStyle,
+  FixedSegment,
   FontFamilyValues,
   GroupId,
   NonDeleted,
@@ -10673,6 +10677,599 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] Perf Shot #9 Baseline: 17a(vis=${visibleCount17a}, h=${textResizedHeight17a.toFixed(
         1,
       )}, checksum=${deltaChecksum17a}), 17b1(freshMaps=${uniqueMapRefs17b1}, hash=${sceneCountsHash17b1}), 17b2(changed=${storeChangedTotal17b2}, checksum=${storeChecksum17b2}), 17c1(hash=${validIndexHash17c1}), 17c2(movedHash=${movedIndexHash17c2})`,
+    );
+  }, 30_000);
+
+  it("Bench #18: 60Hz Multi-Resize/Rotate (resizeElements.ts) & Elbow Arrow Drag/Routing (elbowArrow.ts)", () => {
+    const hashNum18 = (h: number, v: number): number =>
+      (Math.imul(h, 31) + Math.round(v * 100)) >>> 0;
+
+    // -------------------------------------------------------------------------
+    // 18a. resizeElements.ts — 60Hz multi-resize of 1,000 selected elements
+    //      (200 labeled arrows + 200 bound texts + 600 shapes, plus 40 external
+    //      bound arrows on a 2,500-el scene) x 40 pointermove ticks
+    // -------------------------------------------------------------------------
+    const sceneEls18a: ExcalidrawElement[] = [];
+    const selected18a: NonDeletedExcalidrawElement[] = [];
+    const externalArrows18a: ExcalidrawArrowElement[] = [];
+
+    // 600 selected shapes (rects / ellipses / diamonds)
+    for (let i = 0; i < 600; i++) {
+      const col = i % 30;
+      const row = Math.floor(i / 30);
+      const shape = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "ellipse" : "diamond",
+        x: col * 110,
+        y: row * 90,
+        width: 80,
+        height: 55,
+        seed: 180_000 + i,
+      }) as Mutable<ExcalidrawElement>;
+      shape.id = `b18a-shape-${i}`;
+      sceneEls18a.push(shape);
+      selected18a.push(shape as NonDeletedExcalidrawElement);
+    }
+
+    // 200 selected labeled arrows + 200 bound texts (hits O(B^2) spread in BEFORE)
+    for (let i = 0; i < 200; i++) {
+      const x = (i % 20) * 140 + 20;
+      const y = Math.floor(i / 20) * 120 + 20;
+      const arrowId = `b18a-arrow-${i}`;
+      const labelId = `b18a-label-${i}`;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x,
+        y,
+        width: 100,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 20),
+          pointFrom<LocalPoint>(100, 40),
+        ],
+        boundElements: [{ id: labelId, type: "text" }],
+        seed: 181_000 + i,
+      }) as Mutable<ExcalidrawArrowElement>;
+      arrow.id = arrowId;
+
+      const label = newTextElement({
+        x: x + 35,
+        y: y + 12,
+        text: `L${i}`,
+        originalText: `L${i}`,
+        fontSize: 16,
+        containerId: arrowId,
+        seed: 182_000 + i,
+      }) as Mutable<ExcalidrawTextElement>;
+      label.id = labelId;
+
+      sceneEls18a.push(arrow, label);
+      selected18a.push(
+        arrow as NonDeletedExcalidrawElement,
+        label as NonDeletedExcalidrawElement,
+      );
+    }
+
+    // 40 unselected external arrows bound to first 40 selected shapes
+    for (let i = 0; i < 40; i++) {
+      const target = sceneEls18a[i] as Mutable<ExcalidrawElement>;
+      const extId = `b18a-ext-arrow-${i}`;
+      target.boundElements = [{ id: extId, type: "arrow" }];
+      const extArrow = newArrowElement({
+        type: "arrow",
+        x: target.x - 90,
+        y: target.y + 25,
+        width: 85,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(85, 0)],
+        seed: 183_000 + i,
+      }) as Mutable<ExcalidrawArrowElement>;
+      extArrow.id = extId;
+      extArrow.endBinding = {
+        elementId: target.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      sceneEls18a.push(extArrow);
+      externalArrows18a.push(extArrow);
+    }
+
+    // 1,460 background unselected elements to total 2,500 elements
+    for (let i = 0; i < 1_460; i++) {
+      const bg = newElement({
+        type: "rectangle",
+        x: 4_000 + (i % 40) * 90,
+        y: Math.floor(i / 40) * 70,
+        width: 60,
+        height: 40,
+        seed: 184_000 + i,
+      }) as Mutable<ExcalidrawElement>;
+      bg.id = `b18a-bg-${i}`;
+      sceneEls18a.push(bg);
+    }
+
+    const synced18a = syncInvalidIndices(sceneEls18a);
+    const baseSnapshots18a = synced18a.map((el) => ({
+      ...el,
+      ...("points" in el && Array.isArray(el.points)
+        ? { points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])) }
+        : {}),
+      boundElements: el.boundElements
+        ? el.boundElements.map((b) => ({ ...b }))
+        : null,
+    }));
+
+    let triggerUpdates18a = 0;
+    let resizeChecksum18a = 0;
+
+    const bench18a = measureBenchmark(
+      "18a. resizeElements.ts 60Hz multi-resize (1,000 selected incl. 200 labeled arrows x 40 ticks)",
+      1,
+      3,
+      () => {
+        const workEls = baseSnapshots18a.map((el) => ({
+          ...el,
+          ...("points" in el && Array.isArray(el.points)
+            ? {
+                points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])),
+              }
+            : {}),
+          boundElements: el.boundElements
+            ? el.boundElements.map((b) => ({ ...b }))
+            : null,
+        })) as unknown as OrderedExcalidrawElement[];
+        const scene = new Scene();
+        scene.replaceAllElements(workEls);
+
+        let updates = 0;
+        const unsub = scene.onUpdate(() => {
+          updates++;
+        });
+
+        const liveMap = scene.getNonDeletedElementsMap();
+        const selLive: NonDeletedExcalidrawElement[] = [];
+        const origMap = new Map<string, NonDeletedExcalidrawElement>();
+        for (let i = 0; i < selected18a.length; i++) {
+          const el = liveMap.get(selected18a[i].id)!;
+          selLive.push(el);
+          origMap.set(el.id, {
+            ...el,
+            ...("points" in el && Array.isArray(el.points)
+              ? {
+                  points: el.points.map((p) =>
+                    pointFrom<LocalPoint>(p[0], p[1]),
+                  ),
+                }
+              : {}),
+          } as NonDeletedExcalidrawElement);
+        }
+
+        for (let tick = 1; tick <= 40; tick++) {
+          transformElements(
+            origMap,
+            "se",
+            selLive,
+            scene,
+            false,
+            false,
+            false,
+            3_300 + tick * 15,
+            1_800 + tick * 10,
+            0,
+            0,
+          );
+        }
+        // Also exercise direct resizeMultipleElements (without originalBoundingBox)
+        resizeMultipleElements(
+          selLive,
+          scene.getNonDeletedElementsMap(),
+          "se",
+          scene,
+          origMap,
+          { nextWidth: 3_600, nextHeight: 2_000 },
+        );
+
+        unsub();
+
+        let h = 2166136261;
+        for (let i = 0; i < selLive.length; i += 7) {
+          const el = selLive[i];
+          h = hashNum18(h, el.x);
+          h = hashNum18(h, el.y);
+          h = hashNum18(h, el.width);
+          h = hashNum18(h, el.height);
+        }
+        for (let i = 0; i < externalArrows18a.length; i++) {
+          const ext = liveMap.get(externalArrows18a[i].id)!;
+          h = hashNum18(h, ext.x);
+          h = hashNum18(h, ext.y);
+          h = hashNum18(h, ext.width);
+        }
+
+        triggerUpdates18a = updates;
+        resizeChecksum18a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 18b. resizeElements.ts — 60Hz multi-rotate of 1,000 selected shapes +
+    //      80 bound texts + 40 external bound arrows x 40 ticks
+    // -------------------------------------------------------------------------
+    const sceneEls18b: ExcalidrawElement[] = [];
+    const selectedIds18b: string[] = [];
+    const extIds18b: string[] = [];
+
+    for (let i = 0; i < 1_000; i++) {
+      const col = i % 40;
+      const row = Math.floor(i / 40);
+      const id = `b18b-shape-${i}`;
+      const shape = newElement({
+        type: i % 2 === 0 ? "rectangle" : "ellipse",
+        x: col * 90,
+        y: row * 70,
+        width: 65,
+        height: 45,
+        seed: 185_000 + i,
+      }) as Mutable<ExcalidrawElement>;
+      shape.id = id;
+      sceneEls18b.push(shape);
+      selectedIds18b.push(id);
+
+      if (i < 80) {
+        const textId = `b18b-txt-${i}`;
+        shape.boundElements = [{ id: textId, type: "text" }];
+        const txt = newTextElement({
+          x: shape.x + 10,
+          y: shape.y + 10,
+          text: `R${i}`,
+          originalText: `R${i}`,
+          fontSize: 14,
+          containerId: id,
+          seed: 186_000 + i,
+        }) as Mutable<ExcalidrawTextElement>;
+        txt.id = textId;
+        sceneEls18b.push(txt);
+      } else if (i < 120) {
+        const extId = `b18b-ext-${i}`;
+        shape.boundElements = [{ id: extId, type: "arrow" }];
+        const extArrow = newArrowElement({
+          type: "arrow",
+          x: shape.x - 80,
+          y: shape.y + 20,
+          width: 75,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(75, 0)],
+          seed: 187_000 + i,
+        }) as Mutable<ExcalidrawArrowElement>;
+        extArrow.id = extId;
+        extArrow.endBinding = {
+          elementId: id,
+          fixedPoint: [0, 0.5],
+          mode: "orbit",
+        };
+        sceneEls18b.push(extArrow);
+        extIds18b.push(extId);
+      }
+    }
+
+    const synced18b = syncInvalidIndices(sceneEls18b);
+    const baseSnapshots18b = synced18b.map((el) => ({
+      ...el,
+      ...("points" in el && Array.isArray(el.points)
+        ? { points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])) }
+        : {}),
+      boundElements: el.boundElements
+        ? el.boundElements.map((b) => ({ ...b }))
+        : null,
+    }));
+
+    let triggerUpdates18b = 0;
+    let rotateChecksum18b = 0;
+
+    const bench18b = measureBenchmark(
+      "18b. resizeElements.ts 60Hz multi-rotate (1,000 selected + 80 bound texts + 40 ext arrows x 40 ticks)",
+      1,
+      3,
+      () => {
+        const workEls = baseSnapshots18b.map((el) => ({
+          ...el,
+          ...("points" in el && Array.isArray(el.points)
+            ? {
+                points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])),
+              }
+            : {}),
+          boundElements: el.boundElements
+            ? el.boundElements.map((b) => ({ ...b }))
+            : null,
+        })) as unknown as OrderedExcalidrawElement[];
+        const scene = new Scene();
+        scene.replaceAllElements(workEls);
+
+        let updates = 0;
+        const unsub = scene.onUpdate(() => {
+          updates++;
+        });
+
+        const liveMap = scene.getNonDeletedElementsMap();
+        const selLive: NonDeletedExcalidrawElement[] = [];
+        const origMap = new Map<string, NonDeletedExcalidrawElement>();
+        for (let i = 0; i < selectedIds18b.length; i++) {
+          const el = liveMap.get(selectedIds18b[i])!;
+          selLive.push(el);
+          origMap.set(el.id, { ...el });
+        }
+
+        const cx = 1_800;
+        const cy = 900;
+        for (let tick = 1; tick <= 40; tick++) {
+          const theta = (tick / 40) * Math.PI * 1.5;
+          transformElements(
+            origMap,
+            "rotation",
+            selLive,
+            scene,
+            false,
+            false,
+            false,
+            cx + Math.cos(theta) * 500,
+            cy + Math.sin(theta) * 500,
+            cx,
+            cy,
+          );
+        }
+
+        unsub();
+
+        let h = 2166136261;
+        for (let i = 0; i < selLive.length; i += 9) {
+          const el = selLive[i];
+          h = hashNum18(h, el.x);
+          h = hashNum18(h, el.y);
+          h = hashNum18(h, el.angle);
+        }
+        for (let i = 0; i < extIds18b.length; i++) {
+          const ext = liveMap.get(extIds18b[i])!;
+          h = hashNum18(h, ext.x);
+          h = hashNum18(h, ext.y);
+        }
+
+        triggerUpdates18b = updates;
+        rotateChecksum18b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 18c1 & 18c2. elbowArrow.ts — 5,000-element scene:
+    //   18c1: 60Hz drag short-circuits (no-op + fixedSegments resize + renorm x 60)
+    //   18c2: Batch bound elbow A* routing (50 bound elbow arrows x 8 moves = 400 routes)
+    // -------------------------------------------------------------------------
+    const sceneEls18c: ExcalidrawElement[] = [];
+    const elbowPairs18c: {
+      arrow: ExcalidrawElbowArrowElement;
+      startBox: Mutable<ExcalidrawRectangleElement>;
+      endBox: Mutable<ExcalidrawRectangleElement>;
+    }[] = [];
+
+    for (let i = 0; i < 50; i++) {
+      const bx = (i % 10) * 500;
+      const by = Math.floor(i / 10) * 400;
+      const startId = `b18c-start-${i}`;
+      const endId = `b18c-end-${i}`;
+      const arrowId = `b18c-elbow-${i}`;
+
+      const startBox = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 110,
+        height: 70,
+        angle: ((i % 4) * 0.15) as Radians,
+        boundElements: [{ id: arrowId, type: "arrow" }],
+        seed: 188_000 + i,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      startBox.id = startId;
+
+      const endBox = newElement({
+        type: "rectangle",
+        x: bx + 220 + (i % 3) * 40,
+        y: by + 110 + (i % 5) * 25,
+        width: 120,
+        height: 75,
+        angle: (((i + 1) % 3) * 0.2) as Radians,
+        boundElements: [{ id: arrowId, type: "arrow" }],
+        seed: 189_000 + i,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      endBox.id = endId;
+
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: startBox.x + startBox.width,
+        y: startBox.y + 35,
+        width: 200,
+        height: 120,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(100, 0),
+          pointFrom<LocalPoint>(100, 120),
+          pointFrom<LocalPoint>(200, 120),
+        ],
+        elbowed: true,
+        roundness: null,
+        startArrowhead: i % 2 === 0 ? "arrow" : null,
+        endArrowhead: "arrow",
+        seed: 190_000 + i,
+      }) as Mutable<ExcalidrawElbowArrowElement>;
+      elbow.id = arrowId;
+      elbow.startBinding = {
+        elementId: startId,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      elbow.endBinding = {
+        elementId: endId,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      sceneEls18c.push(startBox, endBox, elbow);
+      elbowPairs18c.push({ arrow: elbow, startBox, endBox });
+    }
+
+    // Pad scene to 5,000 elements
+    for (let i = 0; i < 4_850; i++) {
+      const pad = newElement({
+        type: "rectangle",
+        x: 6_000 + (i % 70) * 80,
+        y: Math.floor(i / 70) * 65,
+        width: 55,
+        height: 40,
+        seed: 191_000 + i,
+      }) as Mutable<ExcalidrawElement>;
+      pad.id = `b18c-pad-${i}`;
+      sceneEls18c.push(pad);
+    }
+
+    const scene18c = new Scene();
+    scene18c.replaceAllElements(syncInvalidIndices(sceneEls18c));
+    const elementsMap18c = scene18c.getNonDeletedElementsMap();
+
+    const fixedSegElbow18c: ExcalidrawElbowArrowElement = {
+      ...elbowPairs18c[0].arrow,
+      fixedSegments: [
+        {
+          index: 2,
+          start: pointFrom<LocalPoint>(100, 0),
+          end: pointFrom<LocalPoint>(100, 120),
+        },
+      ],
+    };
+
+    let shortCircuitChecksum18c1 = 0;
+    const bench18c1 = measureBenchmark(
+      "18c1. elbowArrow.ts 60Hz drag short-circuits on 5,000-el map (no-op + fixedSeg resize + renorm x 60)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let iter = 0; iter < 20; iter++) {
+          // 1) No-op identical points during drag
+          const baseArrow = elbowPairs18c[iter % 10].arrow;
+          const noop = updateElbowArrowPoints(
+            baseArrow,
+            elementsMap18c,
+            {
+              points: baseArrow.points,
+              startBinding: baseArrow.startBinding,
+              endBinding: baseArrow.endBinding,
+            },
+            { isDragging: true, isBindingEnabled: true },
+          );
+          h = hashNum18(h, Object.keys(noop).length);
+
+          // 2) Fixed-segment resize during drag
+          const scaledPts: LocalPoint[] = [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(100 + iter * 2, 0),
+            pointFrom<LocalPoint>(100 + iter * 2, 120 + iter),
+            pointFrom<LocalPoint>(200 + iter * 4, 120 + iter),
+          ];
+          const scaledFixed: FixedSegment[] = [
+            {
+              index: 2,
+              start: scaledPts[1],
+              end: scaledPts[2],
+            },
+          ];
+          const resized = updateElbowArrowPoints(
+            fixedSegElbow18c,
+            elementsMap18c,
+            { points: scaledPts, fixedSegments: scaledFixed },
+            { isDragging: true, isBindingEnabled: true },
+          );
+          h = hashNum18(h, resized.points?.length ?? 0);
+          if (resized.points) {
+            h = hashNum18(h, resized.points[resized.points.length - 1][0]);
+          }
+
+          // 3) Pure renormalization during drag
+          const renorm = updateElbowArrowPoints(
+            fixedSegElbow18c,
+            elementsMap18c,
+            {},
+            { isDragging: true, isBindingEnabled: true },
+          );
+          h = hashNum18(h, renorm.x ?? 0);
+          h = hashNum18(h, renorm.points?.length ?? 0);
+        }
+        shortCircuitChecksum18c1 = h;
+      },
+    );
+
+    let routeCount18c2 = 0;
+    let routeChecksum18c2 = 0;
+    const bench18c2 = measureBenchmark(
+      "18c2. elbowArrow.ts batch bound A* routing (50 bound arrows x 8 moves = 400 routes on 5,000-el map)",
+      1,
+      3,
+      () => {
+        let count = 0;
+        let h = 2166136261;
+        for (let move = 0; move < 8; move++) {
+          const dx = (move - 4) * 35;
+          const dy = ((move % 4) - 1) * 45;
+          for (let i = 0; i < elbowPairs18c.length; i++) {
+            const { arrow, endBox } = elbowPairs18c[i];
+            const prevEndX = endBox.x;
+            const prevEndY = endBox.y;
+            endBox.x = prevEndX + dx;
+            endBox.y = prevEndY + dy;
+
+            const updated = updateElbowArrowPoints(
+              arrow,
+              elementsMap18c,
+              {
+                points: [
+                  pointFrom<LocalPoint>(0, 0),
+                  pointFrom<LocalPoint>(200 + dx, 120 + dy),
+                ],
+              },
+              { isDragging: false },
+            );
+
+            endBox.x = prevEndX;
+            endBox.y = prevEndY;
+
+            const pts = updated.points ?? [];
+            count++;
+            h = hashNum18(h, updated.x ?? 0);
+            h = hashNum18(h, updated.y ?? 0);
+            h = hashNum18(h, pts.length);
+            for (let p = 0; p < pts.length; p++) {
+              h = hashNum18(h, pts[p][0]);
+              h = hashNum18(h, pts[p][1]);
+            }
+          }
+        }
+        routeCount18c2 = count;
+        routeChecksum18c2 = h;
+      },
+    );
+
+    expect(bench18a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench18b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench18c1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench18c2.medianMs).toBeGreaterThanOrEqual(0);
+
+    expect(triggerUpdates18a).toBe(41);
+    expect(resizeChecksum18a).not.toBe(0);
+    expect(triggerUpdates18b).toBe(40);
+    expect(rotateChecksum18b).not.toBe(0);
+    expect(shortCircuitChecksum18c1).not.toBe(0);
+    expect(routeCount18c2).toBe(400);
+    expect(routeChecksum18c2).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #10 Baseline: 18a(updates=${triggerUpdates18a}, checksum=${resizeChecksum18a}), 18b(updates=${triggerUpdates18b}, checksum=${rotateChecksum18b}), 18c1(checksum=${shortCircuitChecksum18c1}), 18c2(routes=${routeCount18c2}, checksum=${routeChecksum18c2})`,
     );
   }, 30_000);
 });

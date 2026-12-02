@@ -86,6 +86,7 @@ import {
   redrawTextBoundingBox,
   renderElement,
   replaceAllElementsInFrame,
+  resizeMultipleElements,
   selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
   shouldIgnoreElementFromSelection,
@@ -93,7 +94,10 @@ import {
   syncInvalidIndicesDeterministic,
   syncInvalidIndicesImmutable,
   syncMovedIndices,
+  transformElements,
   updateBoundArrow,
+  updateElbowArrowPoints,
+  validateElbowPoints,
   validateFractionalIndices,
 } from "@excalidraw/element";
 import {
@@ -128,6 +132,7 @@ import type {
   ExcalidrawTextElementWithContainer,
   FileId,
   FixedPointBinding,
+  FixedSegment,
   FontFamilyValues,
   FractionalIndex,
   GroupId,
@@ -23109,6 +23114,592 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           expectedSortedIds,
         );
       }
+    });
+  });
+
+  describe("Suite 29: Perf Shot #10 — resizeElements.ts & elbowArrow.ts 60Hz invariants and parity", () => {
+    it("(a) resizeElements.ts preserves #40 single triggerUpdate, all-or-nothing abort, sticky-note/elbow order, flip, and originalBoundingBox cache invalidation", () => {
+      // 1. Mixed multi-resize: rect + labeled arrow + bound text + sticky note + selected elbow + external arrow
+      const rect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        seed: 29_001,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const rect2 = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 200,
+        width: 100,
+        height: 60,
+        seed: 29_002,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 40,
+        width: 180,
+        height: 160,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(90, 80),
+          pointFrom<LocalPoint>(180, 160),
+        ],
+        seed: 29_003,
+      }) as Mutable<ExcalidrawArrowElement>;
+      arrow.startBinding = {
+        elementId: rect.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      arrow.endBinding = {
+        elementId: rect2.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      const arrowLabel = newTextElement({
+        x: 190,
+        y: 110,
+        text: "edge",
+        originalText: "edge",
+        fontSize: 18,
+        containerId: arrow.id,
+        seed: 29_004,
+      }) as Mutable<ExcalidrawTextElement>;
+      arrow.boundElements = [{ id: arrowLabel.id, type: "text" }];
+
+      const extArrow = newArrowElement({
+        type: "arrow",
+        x: -100,
+        y: 40,
+        width: 95,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(95, 0)],
+        seed: 29_005,
+      }) as Mutable<ExcalidrawArrowElement>;
+      extArrow.endBinding = {
+        elementId: rect.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      rect.boundElements = [
+        { id: arrow.id, type: "arrow" },
+        { id: extArrow.id, type: "arrow" },
+      ];
+      rect2.boundElements = [{ id: arrow.id, type: "arrow" }];
+
+      const sticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 200,
+        width: 160,
+        height: 160,
+        seed: 29_006,
+      }) as Mutable<ExcalidrawStickyNoteElement>;
+      const stickyLabel = newTextElement({
+        x: 10,
+        y: 210,
+        text: "Note",
+        originalText: "Note",
+        fontSize: 20,
+        containerId: sticky.id,
+        seed: 29_007,
+      }) as Mutable<ExcalidrawTextElement>;
+      sticky.boundElements = [{ id: stickyLabel.id, type: "text" }];
+
+      const scene = new Scene();
+      scene.replaceAllElements(
+        syncInvalidIndices([
+          rect,
+          rect2,
+          arrow,
+          arrowLabel,
+          extArrow,
+          sticky,
+          stickyLabel,
+        ]),
+      );
+
+      let triggerCount = 0;
+      const unsub = scene.onUpdate(() => {
+        triggerCount++;
+      });
+
+      const selected = [
+        rect,
+        rect2,
+        arrow,
+        arrowLabel,
+        sticky,
+        stickyLabel,
+      ] as NonDeletedExcalidrawElement[];
+      const origMap = new Map<string, NonDeletedExcalidrawElement>();
+      for (const el of selected) {
+        origMap.set(el.id, {
+          ...el,
+          ...("points" in el
+            ? {
+                points: el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])),
+              }
+            : {}),
+        } as NonDeletedExcalidrawElement);
+      }
+
+      // Single resize tick -> exactly 1 triggerUpdate (#40)
+      transformElements(
+        origMap,
+        "se",
+        selected,
+        scene,
+        false,
+        false,
+        false,
+        600,
+        540,
+        0,
+        0,
+      );
+      expect(triggerCount).toBe(1);
+      expect(rect.width).toBeGreaterThan(120);
+      expect(rect2.x).toBeGreaterThan(300);
+
+      // Flip across X/Y via "se" handle past anchor (0, 0) -> single triggerUpdate
+      transformElements(
+        origMap,
+        "se",
+        selected,
+        scene,
+        false,
+        false,
+        false,
+        -200,
+        -150,
+        0,
+        0,
+      );
+      expect(triggerCount).toBe(2);
+      expect(rect.x).toBeLessThan(0);
+
+      // Cache invalidation trap: reuse SAME `origMap` reference with a DIFFERENT `selected` subset
+      const subSelected = [rect, rect2] as NonDeletedExcalidrawElement[];
+      const prevRect2Width = rect2.width;
+      transformElements(
+        origMap,
+        "se",
+        subSelected,
+        scene,
+        false,
+        false,
+        false,
+        800,
+        520,
+        0,
+        0,
+      );
+      expect(triggerCount).toBe(3);
+      // Subset bounding box is [0,0]..[400,260] (height 260, not 360 with sticky)
+      expect(rect2.height).toBeCloseTo(60 * (520 / 260), 4);
+      expect(rect2.width).not.toBe(prevRect2Width);
+
+      // Cache aliasing trap: direct resizeMultipleElements with originalElementsMap === live elementsMap
+      // MUST NOT serve a stale cached bbox after in-place mutations
+      const liveElementsMap = scene.getNonDeletedElementsMap();
+      const prevRectWidthAlias = rect.width;
+      resizeMultipleElements(
+        subSelected,
+        liveElementsMap,
+        "se",
+        scene,
+        liveElementsMap,
+        { nextWidth: 1_000, nextHeight: 600 },
+      );
+      expect(rect.width).not.toBe(prevRectWidthAlias);
+      const afterFirstAliasWidth = rect.width;
+      resizeMultipleElements(
+        subSelected,
+        liveElementsMap,
+        "se",
+        scene,
+        liveElementsMap,
+        { nextWidth: 500, nextHeight: 300 },
+      );
+      expect(rect.width).toBeCloseTo(afterFirstAliasWidth / 2, 3);
+
+      // All-or-nothing abort guard: shrink below MIN_FONT_SIZE -> 0 mutations, 0 triggerUpdates
+      const vRectBefore = rect.version;
+      const vRect2Before = rect2.version;
+      const triggersBeforeAbort = triggerCount;
+      resizeMultipleElements(
+        selected,
+        scene.getNonDeletedElementsMap(),
+        "se",
+        scene,
+        origMap,
+        { nextWidth: 1, nextHeight: 1, shouldMaintainAspectRatio: true },
+      );
+      expect(rect.version).toBe(vRectBefore);
+      expect(rect2.version).toBe(vRect2Before);
+      expect(triggerCount).toBe(triggersBeforeAbort);
+
+      // [P1 #2 regression]: arrow label grown via keepAspectRatio (fontSize 20 -> ~28)
+      // followed by non-proportional shrink at same fontSize MUST re-wrap (no stale pre-mutation maxWidth cache hit)
+      const wrapArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(400, 0)],
+        seed: 29_011,
+      }) as Mutable<ExcalidrawArrowElement>;
+      const wrapLabel = newTextElement({
+        x: 50,
+        y: -10,
+        text: "alpha beta gamma delta epsilon zeta",
+        originalText: "alpha beta gamma delta epsilon zeta",
+        fontSize: 20,
+        containerId: wrapArrow.id,
+        seed: 29_012,
+      }) as Mutable<ExcalidrawTextElement>;
+      wrapArrow.boundElements = [{ id: wrapLabel.id, type: "text" }];
+      const wrapRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 100,
+        width: 400,
+        height: 100,
+        seed: 29_013,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const wrapScene = new Scene();
+      wrapScene.replaceAllElements(
+        syncInvalidIndices([wrapArrow, wrapLabel, wrapRect]),
+      );
+      const wrapSel = [wrapArrow, wrapRect] as NonDeletedExcalidrawElement[];
+      const wrapOrig = new Map<string, NonDeletedExcalidrawElement>([
+        [
+          wrapArrow.id,
+          {
+            ...wrapArrow,
+            points: wrapArrow.points.map((p) =>
+              pointFrom<LocalPoint>(p[0], p[1]),
+            ),
+          } as NonDeletedExcalidrawElement,
+        ],
+        [wrapLabel.id, { ...wrapLabel } as NonDeletedExcalidrawElement],
+        [wrapRect.id, { ...wrapRect } as NonDeletedExcalidrawElement],
+      ]);
+      // Tick 1: proportional grow (arrow width 600 -> maxWidth = 420px >= 350px, fits unwrapped; fontSize grows > 25)
+      resizeMultipleElements(
+        wrapSel,
+        wrapScene.getNonDeletedElementsMap(),
+        "se",
+        wrapScene,
+        wrapOrig,
+        { nextWidth: 600, nextHeight: 300, shouldMaintainAspectRatio: true },
+      );
+      expect(wrapLabel.fontSize).toBeGreaterThan(25);
+      expect(wrapLabel.text).toBe("alpha beta gamma delta epsilon zeta");
+      // Tick 2: update orig snapshot fontSize on SAME wrapOrig ref (simulating non-proportional shrink at same grown fontSize)
+      wrapOrig.set(wrapLabel.id, {
+        ...wrapLabel,
+      } as NonDeletedExcalidrawElement);
+      // Shrink arrow width to 120 -> maxWidth = max(84, ~282) < 350px -> MUST wrap!
+      resizeMultipleElements(
+        wrapSel,
+        wrapScene.getNonDeletedElementsMap(),
+        "se",
+        wrapScene,
+        wrapOrig,
+        { nextWidth: 120, nextHeight: 200, shouldMaintainAspectRatio: false },
+      );
+      expect(wrapLabel.text).toContain("\n");
+
+      // Multi-rotate: skips frame, unbinds external-bound selected arrow, single triggerUpdate
+      const frame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 500,
+        height: 500,
+        seed: 29_008,
+      }) as Mutable<ExcalidrawFrameElement>;
+      const unSelectedTarget = newElement({
+        type: "rectangle",
+        x: 700,
+        y: 700,
+        width: 80,
+        height: 80,
+        seed: 29_009,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const halfBoundArrow = newArrowElement({
+        type: "arrow",
+        x: 400,
+        y: 230,
+        width: 300,
+        height: 470,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(300, 470)],
+        seed: 29_010,
+      }) as Mutable<ExcalidrawArrowElement>;
+      halfBoundArrow.startBinding = {
+        elementId: rect2.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      halfBoundArrow.endBinding = {
+        elementId: unSelectedTarget.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      rect2.boundElements = [
+        ...(rect2.boundElements ?? []),
+        { id: halfBoundArrow.id, type: "arrow" },
+      ];
+      unSelectedTarget.boundElements = [
+        { id: halfBoundArrow.id, type: "arrow" },
+      ];
+      scene.replaceAllElements(
+        syncInvalidIndices([
+          ...scene.getElementsIncludingDeleted(),
+          frame,
+          unSelectedTarget,
+          halfBoundArrow,
+        ]),
+      );
+      const triggersBeforeRot = triggerCount;
+      const rotSel = [
+        frame,
+        rect,
+        rect2,
+        halfBoundArrow,
+      ] as NonDeletedExcalidrawElement[];
+      const rotOrig = new Map(rotSel.map((el) => [el.id, { ...el }]));
+      transformElements(
+        rotOrig,
+        "rotation",
+        rotSel,
+        scene,
+        false,
+        false,
+        false,
+        350,
+        200,
+        200,
+        200,
+      );
+      expect(triggerCount).toBe(triggersBeforeRot + 1);
+      expect(frame.angle).toBe(0);
+      expect(rect.angle).not.toBe(0);
+      // Unselected end MUST be unbound, selected start MUST remain bound
+      expect(halfBoundArrow.startBinding?.elementId).toBe(rect2.id);
+      expect(halfBoundArrow.endBinding).toBeNull();
+
+      unsub();
+    });
+
+    it("(b) elbowArrow.ts preserves routing parity, drag short-circuits, live hover mutation safety, and validateElbowPoints", () => {
+      const boxA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 29_101,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const boxB = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 140,
+        width: 110,
+        height: 70,
+        angle: 0.25 as Radians,
+        seed: 29_102,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const elbow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 30,
+        width: 160,
+        height: 145,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(80, 145),
+          pointFrom<LocalPoint>(160, 145),
+        ],
+        elbowed: true,
+        roundness: null,
+        startArrowhead: "arrow",
+        endArrowhead: "arrow",
+        seed: 29_103,
+      }) as Mutable<ExcalidrawElbowArrowElement>;
+      elbow.startBinding = {
+        elementId: boxA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      elbow.endBinding = {
+        elementId: boxB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+
+      const rawMap = arrayToMap(
+        syncInvalidIndices([boxA, boxB, elbow]),
+      ) as NonDeletedSceneElementsMap;
+
+      // 1. Standard bound route is strictly orthogonal
+      const routed = updateElbowArrowPoints(
+        elbow,
+        rawMap,
+        {
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(160, 145),
+          ],
+        },
+        { isDragging: false },
+      );
+      expect(routed.points && routed.points.length >= 2).toBe(true);
+      expect(validateElbowPoints(routed.points!)).toBe(true);
+
+      // 2. Drag short-circuit: identical points returns `{}`
+      const noop = updateElbowArrowPoints(
+        elbow,
+        rawMap,
+        {
+          points: elbow.points,
+          startBinding: elbow.startBinding,
+          endBinding: elbow.endBinding,
+        },
+        { isDragging: true, isBindingEnabled: true },
+      );
+      expect(Object.keys(noop).length).toBe(0);
+
+      // 3. Drag short-circuit: fixedSegments resize returns `updates` directly
+      const fixedSeg: FixedSegment[] = [
+        {
+          index: 2,
+          start: pointFrom<LocalPoint>(80, 0),
+          end: pointFrom<LocalPoint>(80, 145),
+        },
+      ];
+      const elbowWithFixed: ExcalidrawElbowArrowElement = {
+        ...elbow,
+        fixedSegments: fixedSeg,
+      };
+      const resizeUpdate = {
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(90, 0),
+          pointFrom<LocalPoint>(90, 160),
+          pointFrom<LocalPoint>(180, 160),
+        ],
+        fixedSegments: [
+          {
+            index: 2,
+            start: pointFrom<LocalPoint>(90, 0),
+            end: pointFrom<LocalPoint>(90, 160),
+          },
+        ],
+      };
+      const resizeRes = updateElbowArrowPoints(
+        elbowWithFixed,
+        rawMap,
+        resizeUpdate,
+        { isDragging: true, isBindingEnabled: true },
+      );
+      expect(resizeRes).toBe(resizeUpdate);
+
+      // 4. Drag short-circuit: segment release routes cleanly without crashing
+      const released = updateElbowArrowPoints(
+        elbowWithFixed,
+        rawMap,
+        { fixedSegments: [] },
+        { isDragging: true, isBindingEnabled: true },
+      );
+      expect(released.points && validateElbowPoints(released.points)).toBe(
+        true,
+      );
+
+      // 5. Raw Map in-place mutation safety during active drag (`isDragging: true`):
+      //    insert a brand-new bindable box under the dragged endpoint on the SAME Map ref
+      const freeElbow = newArrowElement({
+        type: "arrow",
+        x: 500,
+        y: 500,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        elbowed: true,
+        roundness: null,
+        seed: 29_104,
+      }) as Mutable<ExcalidrawElbowArrowElement>;
+      rawMap.set(
+        freeElbow.id,
+        syncInvalidIndices([
+          freeElbow,
+        ])[0] as NonDeletedSceneElementsMap extends Map<string, infer V>
+          ? V
+          : never,
+      );
+
+      const beforeBoxAdded = updateElbowArrowPoints(
+        freeElbow,
+        rawMap,
+        {
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 40)],
+        },
+        { isDragging: true, isBindingEnabled: true },
+      );
+      const boxC = newElement({
+        type: "rectangle",
+        x: 640,
+        y: 510,
+        width: 100,
+        height: 80,
+        seed: 29_105,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      // Mutate SAME Map ref in place
+      rawMap.set(
+        boxC.id,
+        syncInvalidIndices([boxC])[0] as NonDeletedSceneElementsMap extends Map<
+          string,
+          infer V
+        >
+          ? V
+          : never,
+      );
+      const afterBoxAdded = updateElbowArrowPoints(
+        freeElbow,
+        rawMap,
+        {
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 40)],
+        },
+        { isDragging: true, isBindingEnabled: true },
+      );
+      expect(
+        afterBoxAdded.points && validateElbowPoints(afterBoxAdded.points),
+      ).toBe(true);
+      // Hovering boxC snaps endpoint onto boxC's outline/gap instead of raw (650, 540)
+      expect(afterBoxAdded.points).not.toEqual(beforeBoxAdded.points);
+
+      // 6. validateElbowPoints edge cases
+      expect(validateElbowPoints([])).toBe(true);
+      expect(validateElbowPoints([pointFrom<LocalPoint>(0, 0)])).toBe(true);
+      expect(
+        validateElbowPoints([
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(10, 0.5),
+          pointFrom<LocalPoint>(10.2, 20),
+        ]),
+      ).toBe(true);
+      expect(
+        validateElbowPoints([
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(10, 10),
+        ]),
+      ).toBe(false);
     });
   });
 });
