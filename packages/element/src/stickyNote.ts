@@ -159,6 +159,18 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   elements: readonly T[],
   prevElementsMap: ElementsMap,
 ): readonly T[] => {
+  let hasUnlockedStickyNote = false;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (!el.isDeleted && !el.locked && isStickyNoteElement(el)) {
+      hasUnlockedStickyNote = true;
+      break;
+    }
+  }
+  if (!hasUnlockedStickyNote) {
+    return elements;
+  }
+
   const elementsMap = arrayToMap(elements);
   const inkById = new Map<string, string>();
   for (const container of elements) {

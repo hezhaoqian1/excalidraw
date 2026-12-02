@@ -306,7 +306,7 @@ const Panel = ({
 
   useEffect(() => {
     const elements = [...genericElements, ...linearElements].sort((a, b) =>
-      a.id.localeCompare(b.id),
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
     );
     const newPositionRef = `
       ${app.state.scrollX}${app.state.scrollY}${app.state.offsetTop}${
@@ -459,6 +459,7 @@ export const adjustBoundTextSize = (
   boundText: ExcalidrawTextElementWithContainer,
   scene: Scene,
   renderEnvironment?: RenderEnvironment,
+  informMutation = true,
 ) => {
   const maxWidth = getBoundTextMaxWidth(container, boundText);
   const maxHeight = getBoundTextMaxHeight(container, boundText);
@@ -506,14 +507,20 @@ export const adjustBoundTextSize = (
     );
   }
 
-  scene.mutateElement(boundText, {
-    fontSize: nextFontSize,
-    text: nextText,
-    width: metrics.width,
-    height: metrics.height,
-  });
+  scene.mutateElement(
+    boundText,
+    {
+      fontSize: nextFontSize,
+      text: nextText,
+      width: metrics.width,
+      height: metrics.height,
+    },
+    { informMutation, isDragging: false },
+  );
 
-  redrawTextBoundingBox(boundText, container, scene, renderEnvironment);
+  redrawTextBoundingBox(boundText, container, scene, renderEnvironment, {
+    informMutation,
+  });
 };
 
 const restoreCachedLinearElement = (
@@ -605,10 +612,10 @@ export const convertElementTypes = (
     return false;
   }
 
-  const selectedElementIds = selectedElements.reduce(
-    (acc, element) => ({ ...acc, [element.id]: true }),
-    {},
-  );
+  const selectedElementIds: Record<ExcalidrawElement["id"], true> = {};
+  for (let i = 0; i < selectedElements.length; i++) {
+    selectedElementIds[selectedElements[i].id] = true;
+  }
 
   const advancement = direction === "right" ? 1 : -1;
 
@@ -640,41 +647,40 @@ export const convertElementTypes = (
       return false;
     }
 
-    const convertedElements: Record<string, NonDeletedExcalidrawElement> = {};
+    const convertedElements = new Map<
+      ExcalidrawElement["id"],
+      NonDeletedExcalidrawElement
+    >();
 
     for (const element of convertibleGenericElements) {
       if (element.type === nextType) {
         continue;
       }
       const convertedElement = convertElementType(element, nextType, app);
-      convertedElements[convertedElement.id] = convertedElement;
+      convertedElements.set(convertedElement.id, convertedElement);
     }
 
-    if (Object.keys(convertedElements).length === 0) {
+    if (convertedElements.size === 0) {
       return false;
     }
 
-    const nextElements = [];
+    const allSceneElements = app.scene.getElementsIncludingDeleted();
+    const nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
 
-    for (const element of app.scene.getElementsIncludingDeleted()) {
-      if (convertedElements[element.id]) {
-        nextElements.push(convertedElements[element.id]);
-      } else {
-        nextElements.push(element);
-      }
+    for (let i = 0; i < allSceneElements.length; i++) {
+      const element = allSceneElements[i];
+      nextElements[i] = convertedElements.get(element.id) ?? element;
     }
 
     app.scene.replaceAllElements(nextElements);
 
-    const convertedValues = Object.values(convertedElements);
+    const nextElementsMap = app.scene.getNonDeletedElementsMap();
+    let didMutatePostReplace = false;
 
     // Pass 1: adjust bound text (and allow container growth at MIN_FONT_SIZE)
     // BEFORE anchoring & routing bound arrows so arrows attach to settled outlines.
-    for (const element of convertedValues) {
-      const boundText = getBoundTextElement(
-        element,
-        app.scene.getNonDeletedElementsMap(),
-      );
+    for (const element of convertedElements.values()) {
+      const boundText = getBoundTextElement(element, nextElementsMap);
       if (boundText) {
         const cachedFontSize = FONT_SIZE_CONVERSION_CACHE.get(
           element.id,
@@ -694,22 +700,28 @@ export const convertElementTypes = (
           boundText,
           app.scene,
           app.renderEnvironment,
+          false,
         );
+        didMutatePostReplace = true;
       }
     }
 
     // Pass 2: reanchor all converted bindables first, then route bound arrows
     // once (deduplicated across multi-shape conversions).
-    for (const element of convertedValues) {
-      if (isBindableElement(element)) {
+    const bindablesWithArrows: NonDeletedExcalidrawElement[] = [];
+    for (const element of convertedElements.values()) {
+      if (
+        isBindableElement(element) &&
+        element.boundElements?.some((b) => b.type === "arrow")
+      ) {
         reanchorBindingsToOutline(element, app.scene, app.state.zoom);
+        bindablesWithArrows.push(element);
       }
     }
 
-    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-    let didMutateBindings = false;
-    for (const element of convertedValues) {
-      if (isBindableElement(element)) {
+    if (bindablesWithArrows.length > 0) {
+      const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+      for (const element of bindablesWithArrows) {
         if (
           updateBoundElements(element, app.scene, {
             updatedArrowIds,
@@ -717,11 +729,11 @@ export const convertElementTypes = (
             informMutation: false,
           })
         ) {
-          didMutateBindings = true;
+          didMutatePostReplace = true;
         }
       }
     }
-    if (didMutateBindings) {
+    if (didMutatePostReplace) {
       app.scene.triggerUpdate();
     }
 
@@ -767,10 +779,7 @@ export const convertElementTypes = (
     const targetLinearType = nextType as ConvertibleLinearTypes;
     const newlyConvertedElements: ExcalidrawLinearElement[] = [];
     const convertedLinearIds: ExcalidrawElement["id"][] = [];
-    let convertedCount = 0;
-
-    const nextElementsMap: Map<ExcalidrawElement["id"], ExcalidrawElement> =
-      new Map(app.scene.getElementsMapIncludingDeleted());
+    const convertedById = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
 
     for (const element of convertibleLinearElements) {
       if (getLinearElementSubType(element) === targetLinearType) {
@@ -791,28 +800,35 @@ export const convertElementTypes = (
         getLinearElementSubType(cachedElement) === targetLinearType
       ) {
         const restored = restoreCachedLinearElement(cachedElement, element);
-        nextElementsMap.set(restored.id, restored);
+        convertedById.set(restored.id, restored);
         convertedLinearIds.push(restored.id);
-        convertedCount++;
       } else {
         const converted = convertElementType(element, targetLinearType, app);
-        nextElementsMap.set(converted.id, converted);
+        convertedById.set(converted.id, converted);
         if (isLinearElement(converted)) {
           newlyConvertedElements.push(converted);
           convertedLinearIds.push(converted.id);
         }
-        convertedCount++;
       }
     }
 
-    if (convertedCount === 0) {
+    if (convertedById.size === 0) {
       return false;
     }
 
-    app.scene.replaceAllElements(nextElementsMap);
+    const allSceneElements = app.scene.getElementsIncludingDeleted();
+    const nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
+    for (let i = 0; i < allSceneElements.length; i++) {
+      const element = allSceneElements[i];
+      nextElements[i] = convertedById.get(element.id) ?? element;
+    }
+
+    app.scene.replaceAllElements(nextElements);
 
     // post normalization (only for freshly converted linear elements;
     // cache hits already hold their normalized subtype geometry/style)
+    const nextNonDeletedMap = app.scene.getNonDeletedElementsMap();
+    let didPostNormalize = false;
     for (const element of newlyConvertedElements) {
       if (isElbowArrow(element)) {
         const nextPoints = convertLineToElbow(element);
@@ -828,18 +844,19 @@ export const convertElementTypes = (
             index: i + 1,
           });
         }
-        const updates = updateElbowArrowPoints(
-          element,
-          app.scene.getNonDeletedElementsMap(),
-          {
-            points: nextPoints,
-            fixedSegments,
-          },
-        );
-        app.scene.mutateElement(element, {
-          ...updates,
-          endArrowhead: "arrow",
+        const updates = updateElbowArrowPoints(element, nextNonDeletedMap, {
+          points: nextPoints,
+          fixedSegments,
         });
+        app.scene.mutateElement(
+          element,
+          {
+            ...updates,
+            endArrowhead: "arrow",
+          },
+          { informMutation: false, isDragging: false },
+        );
+        didPostNormalize = true;
       } else {
         // if we're converting to non-elbow linear element, check if
         // we've already cached one of these linear elements so we can
@@ -854,11 +871,19 @@ export const convertElementTypes = (
           const points = similarCachedLinearElement.points.map((point) =>
             pointFrom<LocalPoint>(point[0], point[1]),
           );
-          app.scene.mutateElement(element, {
-            points,
-          });
+          app.scene.mutateElement(
+            element,
+            {
+              points,
+            },
+            { informMutation: false, isDragging: false },
+          );
+          didPostNormalize = true;
         }
       }
+    }
+    if (didPostNormalize) {
+      app.scene.triggerUpdate();
     }
 
     if (LINEAR_ELEMENT_CONVERSION_GEOMETRY_CACHE.size > 0) {

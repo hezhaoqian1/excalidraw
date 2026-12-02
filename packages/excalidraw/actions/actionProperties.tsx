@@ -201,11 +201,35 @@ const getStylesPanelInfo = (app: AppClassProperties) => {
   } as const;
 };
 
+const getSceneElementsMap = (
+  elements: readonly ExcalidrawElement[],
+  app?: AppClassProperties,
+): ElementsMap =>
+  app && elements === app.scene.getElementsIncludingDeleted()
+    ? app.scene.getElementsMapIncludingDeleted()
+    : arrayToMap(elements);
+
+const getSceneSelectedElements = (
+  elements: readonly ExcalidrawElement[],
+  appState: Pick<AppState, "selectedElementIds">,
+  app: AppClassProperties | undefined,
+  includeBoundTextElement = false,
+) =>
+  app && elements === app.scene.getElementsIncludingDeleted()
+    ? app.scene.getSelectedElements({
+        selectedElementIds: appState.selectedElementIds,
+        includeBoundTextElement,
+      })
+    : getSelectedElements(elements, appState, {
+        includeBoundTextElement,
+      });
+
 const hasOnlyLockedSelection = (
   elements: readonly ExcalidrawElement[],
   appState: Pick<AppState, "selectedElementIds" | "editingTextElement">,
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
   includeBoundText = false,
+  app?: AppClassProperties,
 ): boolean => {
   if (appState.editingTextElement) {
     const editingElement = elementsMap.get(appState.editingTextElement.id);
@@ -215,9 +239,12 @@ const hasOnlyLockedSelection = (
     return isElementEffectivelyLocked(editingElement, elementsMap);
   }
 
-  const selectedElements = getSelectedElements(elements, appState, {
-    includeBoundTextElement: includeBoundText,
-  });
+  const selectedElements = getSceneSelectedElements(
+    elements,
+    appState,
+    app,
+    includeBoundText,
+  );
   if (selectedElements.length === 0) {
     return false;
   }
@@ -231,6 +258,7 @@ const hasOnlyLockedTextSelection = (
   elements: readonly ExcalidrawElement[],
   appState: Pick<AppState, "selectedElementIds" | "editingTextElement">,
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  app?: AppClassProperties,
 ): boolean => {
   if (appState.editingTextElement) {
     const editingElement = elementsMap.get(appState.editingTextElement.id);
@@ -240,9 +268,12 @@ const hasOnlyLockedTextSelection = (
     return isElementEffectivelyLocked(editingElement, elementsMap);
   }
 
-  const selectedElements = getSelectedElements(elements, appState, {
-    includeBoundTextElement: true,
-  });
+  const selectedElements = getSceneSelectedElements(
+    elements,
+    appState,
+    app,
+    true,
+  );
   if (selectedElements.length === 0) {
     return false;
   }
@@ -650,7 +681,7 @@ const changeFontSize = (
       elements.length === elementsMap.size)
       ? elementsMap
       : arrayToMap(elements);
-  if (hasOnlyLockedTextSelection(elements, appState, prevElementsMap)) {
+  if (hasOnlyLockedTextSelection(elements, appState, prevElementsMap, app)) {
     return false as const;
   }
 
@@ -834,7 +865,7 @@ export const actionChangeStrokeColor = register<
   name: "changeStrokeColor",
   label: "labels.stroke",
   trackEvent: false,
-  perform: (elements, appState, value) => {
+  perform: (elements, appState, value, app) => {
     if (appState.viewModeEnabled) {
       return false;
     }
@@ -846,7 +877,10 @@ export const actionChangeStrokeColor = register<
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
-    const elementsMap = arrayToMap(elements);
+    const elementsMap = getSceneElementsMap(elements, app);
+    let selectedElementsForTarget:
+      | readonly NonDeletedExcalidrawElement[]
+      | undefined;
     if (appState.editingTextElement) {
       const editingElement = elementsMap.get(appState.editingTextElement.id);
       if (
@@ -857,12 +891,15 @@ export const actionChangeStrokeColor = register<
         return false;
       }
     } else {
-      const selectedElements = getSelectedElements(elements, appState, {
-        includeBoundTextElement: true,
-      });
+      selectedElementsForTarget = getSceneSelectedElements(
+        elements,
+        appState,
+        app,
+        true,
+      );
       if (
-        selectedElements.length > 0 &&
-        !selectedElements.some(
+        selectedElementsForTarget.length > 0 &&
+        !selectedElementsForTarget.some(
           (el) => !isStrokeColorMutationBlocked(el, elementsMap),
         )
       ) {
@@ -871,7 +908,12 @@ export const actionChangeStrokeColor = register<
     }
     // resolved from the state the action runs against — never from the
     // render-time closure of the memoized picker (see `resolveColorTarget`)
-    const target = resolveColorTarget(appState, elements, "strokeColor");
+    const target = resolveColorTarget(appState, elements, "strokeColor", {
+      elementsMap,
+      selectedElements:
+        selectedElementsForTarget ??
+        getSceneSelectedElements(elements, appState, app, true),
+    });
 
     return {
       // a note and its label share one ink: coloring the label while editing
@@ -968,17 +1010,26 @@ export const actionChangeBackgroundColor = register<
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
-    const elementsMap = arrayToMap(elements);
-    if (hasOnlyLockedSelection(elements, appState, elementsMap)) {
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
-    const target = resolveColorTarget(appState, elements, "backgroundColor");
+    const rawSelectedElements = getSceneSelectedElements(
+      elements,
+      appState,
+      app,
+      false,
+    );
+    const target = resolveColorTarget(appState, elements, "backgroundColor", {
+      elementsMap,
+      selectedElements: rawSelectedElements,
+    });
 
     let nextElements;
 
-    const selectedElements = app.scene
-      .getSelectedElements(appState)
-      .filter((el) => !isElementEffectivelyLocked(el, elementsMap));
+    const selectedElements = rawSelectedElements.filter(
+      (el) => !isElementEffectivelyLocked(el, elementsMap),
+    );
     const shouldEnablePolygon =
       !isTransparent(color) &&
       // `every` is vacuously true with nothing selected (editing text)
@@ -999,14 +1050,19 @@ export const actionChangeBackgroundColor = register<
         return el;
       });
     } else {
-      nextElements = changeProperty(elements, appState, (el) =>
-        // a note's label passes the pick on to the note (below)
-        getColorTargetElement(el, "backgroundColor", elementsMap) === el
-          ? newElementWith(
-              el,
-              getColorUpdate(el, "backgroundColor", color, elementsMap),
-            )
-          : el,
+      nextElements = changeProperty(
+        elements,
+        appState,
+        (el) =>
+          // a note's label passes the pick on to the note (below)
+          getColorTargetElement(el, "backgroundColor", elementsMap) === el
+            ? newElementWith(
+                el,
+                getColorUpdate(el, "backgroundColor", color, elementsMap),
+              )
+            : el,
+        false,
+        elementsMap,
       );
       // editing a note's label (no selection): the label has no fill, the
       // pick colors the note — text and background in one editing pass
@@ -1158,10 +1214,11 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
   label: "labels.fill",
   trackEvent: false,
   perform: (elements, appState, value, app) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
@@ -1173,8 +1230,13 @@ export const actionChangeFillStyle = register<ExcalidrawElement["fillStyle"]>({
       })`,
     );
     return {
-      elements: changeProperty(elements, appState, (el) =>
-        hasFillStyle(el.type) ? newElementWith(el, { fillStyle: value }) : el,
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) =>
+          hasFillStyle(el.type) ? newElementWith(el, { fillStyle: value }) : el,
+        false,
+        elementsMap,
       ),
       appState: { ...appState, currentItemFillStyle: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -1276,21 +1338,27 @@ export const actionChangeStrokeWidth = register<StrokeWidthKey>({
   name: "changeStrokeWidth",
   label: "labels.strokeWidth",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
     invariant(value, "actionChangeStrokeWidth: value must be defined");
 
     return {
-      elements: changeProperty(elements, appState, (el) =>
-        newElementWith(el, {
-          strokeWidth: getStrokeWidthForElement(el, value),
-        }),
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) =>
+          newElementWith(el, {
+            strokeWidth: getStrokeWidthForElement(el, value),
+          }),
+        false,
+        elementsMap,
       ),
       appState: { ...appState, currentItemStrokeWidthKey: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -1341,20 +1409,26 @@ export const actionChangeSloppiness = register<ExcalidrawElement["roughness"]>({
   name: "changeSloppiness",
   label: "labels.sloppiness",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
     return {
-      elements: changeProperty(elements, appState, (el) =>
-        newElementWith(el, {
-          seed: randomInteger(),
-          roughness: value,
-        }),
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) =>
+          newElementWith(el, {
+            seed: randomInteger(),
+            roughness: value,
+          }),
+        false,
+        elementsMap,
       ),
       appState: { ...appState, currentItemRoughness: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -1402,28 +1476,35 @@ export const actionChangeFreedrawMode = register<StrokeVariability>({
   name: "changeFreedrawMode",
   label: "labels.pressure",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
     const variability = value || "constant";
 
     return {
-      elements: changeProperty(elements, appState, (el) => {
-        if (el.type !== "freedraw") {
-          return el;
-        }
-        return newElementWith(el, {
-          strokeOptions: {
-            ...el.strokeOptions,
-            variability,
-          },
-        }) as ExcalidrawElement;
-      }),
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) => {
+          if (el.type !== "freedraw") {
+            return el;
+          }
+          return newElementWith(el, {
+            strokeOptions: {
+              ...el.strokeOptions,
+              variability,
+            },
+          }) as ExcalidrawElement;
+        },
+        false,
+        elementsMap,
+      ),
       appState: { ...appState, currentItemStrokeVariability: variability },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
@@ -1492,19 +1573,25 @@ export const actionChangeStrokeStyle = register<
   name: "changeStrokeStyle",
   label: "labels.strokeStyle",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
     return {
-      elements: changeProperty(elements, appState, (el) =>
-        newElementWith(el, {
-          strokeStyle: value,
-        }),
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) =>
+          newElementWith(el, {
+            strokeStyle: value,
+          }),
+        false,
+        elementsMap,
       ),
       appState: { ...appState, currentItemStrokeStyle: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -1552,11 +1639,12 @@ export const actionChangeOpacity = register<ExcalidrawElement["opacity"]>({
   name: "changeOpacity",
   label: "labels.opacity",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements), true)
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, true, app)) {
       return false;
     }
 
@@ -1569,6 +1657,7 @@ export const actionChangeOpacity = register<ExcalidrawElement["opacity"]>({
             opacity: value,
           }),
         true,
+        elementsMap,
       ),
       appState: { ...appState, currentItemOpacity: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -1799,7 +1888,7 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
 
     const { cachedElements, resetAll, resetContainers, ...nextAppState } =
       value ?? {};
-    const prevElementsMap = arrayToMap(elements);
+    const prevElementsMap = getSceneElementsMap(elements, app);
 
     if (resetAll) {
       const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
@@ -1849,7 +1938,7 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
 
     if (
       (currentItemFontFamily || currentHoveredFontFamily) &&
-      hasOnlyLockedTextSelection(elements, appState, prevElementsMap)
+      hasOnlyLockedTextSelection(elements, appState, prevElementsMap, app)
     ) {
       return false;
     }
@@ -1866,9 +1955,12 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
       nextFontFamily = currentHoveredFontFamily;
       nextCaptureUpdateAction = CaptureUpdateAction.EVENTUALLY;
 
-      const selectedTextElements = getSelectedElements(elements, appState, {
-        includeBoundTextElement: true,
-      }).filter((element) => isTextElement(element));
+      const selectedTextElements = getSceneSelectedElements(
+        elements,
+        appState,
+        app,
+        true,
+      ).filter((element) => isTextElement(element));
 
       // skip on hover re-render for more than 200 text elements or for text element with more than 5000 chars combined
       if (selectedTextElements.length > 200) {
@@ -1925,122 +2017,125 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
 
       // following causes re-render so make sure we changed the family
       // otherwise it could cause unexpected issues, such as preventing opening the popover when in wysiwyg
-      const nextElements = [
-        ...changeProperty(
-          elements,
-          appState,
-          (oldElement) => {
-            if (
-              isTextElement(oldElement) &&
-              (oldElement.fontFamily !== nextFontFamily ||
-                currentItemFontFamily) // force update on selection
-            ) {
-              const newElement: ExcalidrawTextElement = newElementWith(
-                oldElement,
-                {
-                  fontFamily: nextFontFamily,
-                  lineHeight: getLineHeight(nextFontFamily!),
-                },
-              );
+      const nextElements = changeProperty(
+        elements,
+        appState,
+        (oldElement) => {
+          if (
+            isTextElement(oldElement) &&
+            (oldElement.fontFamily !== nextFontFamily || currentItemFontFamily) // force update on selection
+          ) {
+            const newElement: ExcalidrawTextElement = newElementWith(
+              oldElement,
+              {
+                fontFamily: nextFontFamily,
+                lineHeight: getLineHeight(nextFontFamily!),
+              },
+            );
 
-              if (!skipFontFaceCheck) {
-                for (const char of Array.from(newElement.originalText)) {
-                  uniqueChars.add(char);
-                }
+            if (!skipFontFaceCheck) {
+              for (const char of Array.from(newElement.originalText)) {
+                uniqueChars.add(char);
               }
-
-              changedTextIds.add(newElement.id);
-
-              return newElement;
             }
 
-            return oldElement;
-          },
-          true,
-        ),
-      ];
+            changedTextIds.add(newElement.id);
 
-      const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+            return newElement;
+          }
+
+          return oldElement;
+        },
+        true,
+        prevElementsMap,
+      );
+
       const nextNonDeletedElementsMap = new Map<
         ExcalidrawElement["id"],
         NonDeletedExcalidrawElement
       >();
-      for (let i = 0; i < nextElements.length; i++) {
-        const el = nextElements[i];
-        nextIndexById.set(el.id, i);
-        if (isNonDeletedElement(el)) {
-          nextNonDeletedElementsMap.set(el.id, el);
-        }
-      }
-
       const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
 
-      for (const textId of changedTextIds) {
-        const textIdx = nextIndexById.get(textId);
-        if (textIdx === undefined) {
-          continue;
-        }
-        const existingText = nextElements[textIdx];
-        if (
-          !isTextElement(existingText) ||
-          !isNonDeletedElement(existingText)
-        ) {
-          continue;
-        }
-        let textElement = existingText;
-        if (existingText === prevElementsMap.get(existingText.id)) {
-          const clonedText = { ...existingText };
-          nextElements[textIdx] = clonedText;
-          nextNonDeletedElementsMap.set(clonedText.id, clonedText);
-          textElement = clonedText;
-        }
-
-        let container: NonDeletedExcalidrawElement | null = null;
-        if (textElement.containerId) {
-          const containerIdx = nextIndexById.get(textElement.containerId);
-          if (containerIdx !== undefined) {
-            const existingContainer = nextElements[containerIdx];
-            if (
-              isNonDeletedElement(existingContainer) &&
-              !isElementEffectivelyLocked(existingContainer, prevElementsMap)
-            ) {
-              const cachedContainer = resetContainers
-                ? cachedElements?.get(existingContainer.id)
-                : undefined;
-              let resolvedContainer: NonDeletedExcalidrawElement =
-                existingContainer;
-              if (cachedContainer) {
-                let resetContainer = restoreCachedElementProps(
-                  existingContainer,
-                  cachedContainer,
-                );
-                if (resetContainer === prevElementsMap.get(resetContainer.id)) {
-                  resetContainer = { ...resetContainer };
-                }
-                nextElements[containerIdx] = resetContainer;
-                nextNonDeletedElementsMap.set(
-                  resetContainer.id,
-                  resetContainer,
-                );
-                resolvedContainer = resetContainer;
-              } else if (
-                existingContainer === prevElementsMap.get(existingContainer.id)
-              ) {
-                const clonedContainer = { ...existingContainer };
-                nextElements[containerIdx] = clonedContainer;
-                nextNonDeletedElementsMap.set(
-                  clonedContainer.id,
-                  clonedContainer,
-                );
-                resolvedContainer = clonedContainer;
-              }
-              container = resolvedContainer;
-            }
+      if (changedTextIds.size > 0) {
+        const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+        for (let i = 0; i < nextElements.length; i++) {
+          const el = nextElements[i];
+          nextIndexById.set(el.id, i);
+          if (isNonDeletedElement(el)) {
+            nextNonDeletedElementsMap.set(el.id, el);
           }
         }
 
-        elementContainerMapping.set(textElement, container);
-        candidateBindableIds.add(container ? container.id : textElement.id);
+        for (const textId of changedTextIds) {
+          const textIdx = nextIndexById.get(textId);
+          if (textIdx === undefined) {
+            continue;
+          }
+          const existingText = nextElements[textIdx];
+          if (
+            !isTextElement(existingText) ||
+            !isNonDeletedElement(existingText)
+          ) {
+            continue;
+          }
+          let textElement = existingText;
+          if (existingText === prevElementsMap.get(existingText.id)) {
+            const clonedText = { ...existingText };
+            nextElements[textIdx] = clonedText;
+            nextNonDeletedElementsMap.set(clonedText.id, clonedText);
+            textElement = clonedText;
+          }
+
+          let container: NonDeletedExcalidrawElement | null = null;
+          if (textElement.containerId) {
+            const containerIdx = nextIndexById.get(textElement.containerId);
+            if (containerIdx !== undefined) {
+              const existingContainer = nextElements[containerIdx];
+              if (
+                isNonDeletedElement(existingContainer) &&
+                !isElementEffectivelyLocked(existingContainer, prevElementsMap)
+              ) {
+                const cachedContainer = resetContainers
+                  ? cachedElements?.get(existingContainer.id)
+                  : undefined;
+                let resolvedContainer: NonDeletedExcalidrawElement =
+                  existingContainer;
+                if (cachedContainer) {
+                  let resetContainer = restoreCachedElementProps(
+                    existingContainer,
+                    cachedContainer,
+                  );
+                  if (
+                    resetContainer === prevElementsMap.get(resetContainer.id)
+                  ) {
+                    resetContainer = { ...resetContainer };
+                  }
+                  nextElements[containerIdx] = resetContainer;
+                  nextNonDeletedElementsMap.set(
+                    resetContainer.id,
+                    resetContainer,
+                  );
+                  resolvedContainer = resetContainer;
+                } else if (
+                  existingContainer ===
+                  prevElementsMap.get(existingContainer.id)
+                ) {
+                  const clonedContainer = { ...existingContainer };
+                  nextElements[containerIdx] = clonedContainer;
+                  nextNonDeletedElementsMap.set(
+                    clonedContainer.id,
+                    clonedContainer,
+                  );
+                  resolvedContainer = clonedContainer;
+                }
+                container = resolvedContainer;
+              }
+            }
+          }
+
+          elementContainerMapping.set(textElement, container);
+          candidateBindableIds.add(container ? container.id : textElement.id);
+        }
       }
 
       // size is irrelevant, but necessary
@@ -2364,12 +2459,11 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
                   }
                 }
               } else {
-                const selectedElements = getSelectedElements(
+                const selectedElements = getSceneSelectedElements(
                   elements,
                   appState,
-                  {
-                    includeBoundTextElement: true,
-                  },
+                  app,
+                  true,
                 );
 
                 for (const element of selectedElements) {
@@ -2429,27 +2523,83 @@ const applyTextAlignmentProperty = (
   appState: Readonly<AppState>,
   app: AppClassProperties,
   updateText: (oldElement: ExcalidrawTextElement) => ExcalidrawTextElement,
+  precomputedElementsMap?: ElementsMap,
 ): ExcalidrawElement[] => {
-  const prevElementsMap = arrayToMap(elements);
+  const prevElementsMap =
+    precomputedElementsMap ?? getSceneElementsMap(elements, app);
   const changedTextIds = new Set<ExcalidrawElement["id"]>();
+  const changedTexts: ExcalidrawTextElement[] = [];
+  let hasContainerizedText = false;
 
-  const nextElements = [
-    ...changeProperty(
-      elements,
-      appState,
-      (oldElement) => {
-        if (isTextElement(oldElement)) {
-          changedTextIds.add(oldElement.id);
-          return updateText(oldElement);
+  const nextElements = changeProperty(
+    elements,
+    appState,
+    (oldElement) => {
+      if (isTextElement(oldElement)) {
+        changedTextIds.add(oldElement.id);
+        const updated = updateText(oldElement);
+        if (updated.containerId) {
+          hasContainerizedText = true;
         }
-        return oldElement;
-      },
-      true,
-    ),
-  ];
+        changedTexts.push(updated);
+        return updated;
+      }
+      return oldElement;
+    },
+    true,
+    prevElementsMap,
+  );
 
   if (!changedTextIds.size) {
     return nextElements;
+  }
+
+  const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
+
+  if (!hasContainerizedText) {
+    const compactMap: ElementsMap = new Map();
+    for (let i = 0; i < changedTexts.length; i++) {
+      const t = changedTexts[i];
+      if (isNonDeletedElement(t)) {
+        compactMap.set(t.id, t);
+      }
+    }
+    let needsCloneFixup = false;
+    for (let i = 0; i < changedTexts.length; i++) {
+      if (changedTexts[i] === prevElementsMap.get(changedTexts[i].id)) {
+        needsCloneFixup = true;
+        break;
+      }
+    }
+    if (!needsCloneFixup) {
+      for (let i = 0; i < changedTexts.length; i++) {
+        const textElement = changedTexts[i];
+        if (!isNonDeletedElement(textElement)) {
+          continue;
+        }
+        redrawTextBoundingBox(
+          textElement,
+          null,
+          app.scene,
+          app.renderEnvironment,
+          {
+            informMutation: false,
+            elementsMap: compactMap,
+          },
+        );
+        candidateBindableIds.add(textElement.id);
+      }
+
+      routeBoundArrowsForChangedBindables(
+        prevElementsMap,
+        nextElements,
+        candidateBindableIds,
+        app,
+        changedTextIds,
+      );
+
+      return nextElements;
+    }
   }
 
   const nextIndexById = new Map<ExcalidrawElement["id"], number>();
@@ -2461,8 +2611,6 @@ const applyTextAlignmentProperty = (
       nextNonDeletedElementsMap.set(el.id, el);
     }
   }
-
-  const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
 
   for (const textId of changedTextIds) {
     const textIdx = nextIndexById.get(textId);
@@ -2541,10 +2689,11 @@ export const actionChangeTextAlign = register<TextAlign>({
   label: "Change text alignment",
   trackEvent: false,
   perform: (elements, appState, value, app) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedTextSelection(elements, appState, arrayToMap(elements))
-    ) {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedTextSelection(elements, appState, elementsMap, app)) {
       return false;
     }
 
@@ -2554,6 +2703,7 @@ export const actionChangeTextAlign = register<TextAlign>({
         appState,
         app,
         (oldElement) => newElementWith(oldElement, { textAlign: value }),
+        elementsMap,
       ),
       appState: {
         ...appState,
@@ -2634,10 +2784,11 @@ export const actionChangeVerticalAlign = register<VerticalAlign>({
   label: "Change vertical alignment",
   trackEvent: { category: "element" },
   perform: (elements, appState, value, app) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedTextSelection(elements, appState, arrayToMap(elements))
-    ) {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedTextSelection(elements, appState, elementsMap, app)) {
       return false;
     }
 
@@ -2647,6 +2798,7 @@ export const actionChangeVerticalAlign = register<VerticalAlign>({
         appState,
         app,
         (oldElement) => newElementWith(oldElement, { verticalAlign: value }),
+        elementsMap,
       ),
       appState: {
         ...appState,
@@ -2724,33 +2876,40 @@ export const actionChangeRoundness = register<"sharp" | "round">({
   name: "changeRoundness",
   label: "Change edge roundness",
   trackEvent: false,
-  perform: (elements, appState, value) => {
-    if (
-      appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, arrayToMap(elements))
-    ) {
+  perform: (elements, appState, value, app) => {
+    if (appState.viewModeEnabled) {
+      return false;
+    }
+    const elementsMap = getSceneElementsMap(elements, app);
+    if (hasOnlyLockedSelection(elements, appState, elementsMap, false, app)) {
       return false;
     }
 
     return {
-      elements: changeProperty(elements, appState, (el) => {
-        if (isElbowArrow(el)) {
-          return el;
-        }
+      elements: changeProperty(
+        elements,
+        appState,
+        (el) => {
+          if (isElbowArrow(el)) {
+            return el;
+          }
 
-        const nextElement = newElementWith(el, {
-          roundness:
-            value === "round"
-              ? {
-                  type: isUsingAdaptiveRadius(el.type)
-                    ? ROUNDNESS.ADAPTIVE_RADIUS
-                    : ROUNDNESS.PROPORTIONAL_RADIUS,
-                }
-              : null,
-        });
+          const nextElement = newElementWith(el, {
+            roundness:
+              value === "round"
+                ? {
+                    type: isUsingAdaptiveRadius(el.type)
+                      ? ROUNDNESS.ADAPTIVE_RADIUS
+                      : ROUNDNESS.PROPORTIONAL_RADIUS,
+                  }
+                : null,
+          });
 
-        return nextElement;
-      }),
+          return nextElement;
+        },
+        false,
+        elementsMap,
+      ),
       appState: {
         ...appState,
         currentItemRoundness: value,

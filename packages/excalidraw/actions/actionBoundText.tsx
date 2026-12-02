@@ -280,7 +280,9 @@ export const actionUnbindText = register({
         // the freed texts stay selected along with their former containers
         ...getSelectionStateForElements(
           [...selectedElements, ...freedTextElements],
-          getNonDeletedElements(elements),
+          elements === app.scene.getElementsIncludingDeleted()
+            ? app.scene.getNonDeletedElements()
+            : getNonDeletedElements(elements),
           appState,
         ),
       },
@@ -533,6 +535,10 @@ export const bindTextToContainer = (
 
   const nextElements = pushTextAboveContainer(elements, container, textElement);
 
+  const hasNoDeletedSource =
+    elements === app.scene.getElementsIncludingDeleted() &&
+    elements.length === app.scene.getNonDeletedElements().length;
+
   return {
     elements: nextElements,
     appState: {
@@ -540,7 +546,9 @@ export const bindTextToContainer = (
       // with the line editor of an arrow
       ...getSelectionStateForElements(
         [container],
-        getNonDeletedElements(nextElements),
+        hasNoDeletedSource
+          ? (nextElements as readonly NonDeletedExcalidrawElement[])
+          : getNonDeletedElements(nextElements),
         appState,
       ),
     },
@@ -644,13 +652,39 @@ export const wrapTextsInContainers = (
   textElements: readonly ExcalidrawTextElement[],
   app: AppClassProperties,
 ): ActionResult => {
-  let updatedElements: readonly ExcalidrawElement[] = elements.slice();
+  if (textElements.length === 0) {
+    return {
+      elements: elements.slice(),
+      appState: {
+        ...appState,
+        selectedElementIds: {},
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    };
+  }
+
+  const isLiveScene = elements === app.scene.getElementsIncludingDeleted();
   const updatedElementsMap = new Map<
     ExcalidrawElement["id"],
     ExcalidrawElement
-  >(arrayToMap(updatedElements));
+  >(
+    isLiveScene
+      ? app.scene.getElementsMapIncludingDeleted()
+      : arrayToMap(elements),
+  );
   const containerIds: Mutable<AppState["selectedElementIds"]> = {};
   const containersWithArrows: NonDeleted<ExcalidrawElement>[] = [];
+  const containersBeforeTextId = new Map<
+    ExcalidrawElement["id"],
+    ExcalidrawElement[]
+  >();
+  const movedMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+  const defaultRoundnessType =
+    getDefaultAppState().currentItemRoundness === "round"
+      ? isUsingAdaptiveRadius("rectangle")
+        ? ROUNDNESS.ADAPTIVE_RADIUS
+        : ROUNDNESS.PROPORTIONAL_RADIUS
+      : null;
 
   for (const textElement of textElements) {
     const liveArrowIds = new Set<ExcalidrawElement["id"]>();
@@ -684,13 +718,7 @@ export const wrapTextsInContainers = (
       angle: textElement.angle,
       strokeColor: textElement.strokeColor,
       roundness:
-        getDefaultAppState().currentItemRoundness === "round"
-          ? {
-              type: isUsingAdaptiveRadius("rectangle")
-                ? ROUNDNESS.ADAPTIVE_RADIUS
-                : ROUNDNESS.PROPORTIONAL_RADIUS,
-            }
-          : null,
+        defaultRoundnessType !== null ? { type: defaultRoundnessType } : null,
       x: textElement.x - BOUND_TEXT_PADDING,
       y: textElement.y - BOUND_TEXT_PADDING,
       width: computeContainerDimensionForBoundText(
@@ -774,16 +802,49 @@ export const wrapTextsInContainers = (
       }
     }
 
-    updatedElements = pushContainerBelowText(
-      [...updatedElements, container],
-      container,
-      textElement,
-    );
+    let bucket = containersBeforeTextId.get(textElement.id);
+    if (!bucket) {
+      bucket = [];
+      containersBeforeTextId.set(textElement.id, bucket);
+    }
+    bucket.push(container);
+    movedMap.set(container.id, container);
+    movedMap.set(textElement.id, textElement);
 
     containerIds[container.id] = true;
     if (liveArrowIds.size > 0) {
       containersWithArrows.push(container);
     }
+  }
+
+  // Emit all wrapped containers directly below their texts in ONE O(N + K) pass
+  // and sync moved indices once (replacing K x O(N) `pushContainerBelowText`).
+  const nextElements: ExcalidrawElement[] = new Array(
+    elements.length + textElements.length,
+  );
+  let writeIdx = 0;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    const containersForEl = containersBeforeTextId.get(el.id);
+    if (containersForEl) {
+      for (let j = 0; j < containersForEl.length; j++) {
+        nextElements[writeIdx++] = containersForEl[j];
+      }
+      containersBeforeTextId.delete(el.id);
+    }
+    nextElements[writeIdx++] = el;
+  }
+  if (containersBeforeTextId.size > 0) {
+    for (const [missingTextId, leftover] of containersBeforeTextId) {
+      movedMap.delete(missingTextId);
+      for (let j = 0; j < leftover.length; j++) {
+        nextElements[writeIdx++] = leftover[j];
+        movedMap.delete(leftover[j].id);
+      }
+    }
+  }
+  if (movedMap.size > 0) {
+    syncMovedIndices(nextElements, movedMap);
   }
 
   // Pass 2: re-route all inherited simple & elbow arrows onto the padded outer
@@ -801,7 +862,7 @@ export const wrapTextsInContainers = (
   }
 
   return {
-    elements: updatedElements,
+    elements: nextElements,
     appState: {
       ...appState,
       selectedElementIds: containerIds,

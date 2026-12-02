@@ -572,13 +572,26 @@ const LayerUI = ({
                   ? "backgroundColor"
                   : "strokeColor";
 
+              const isLiveScene =
+                elements === app.scene.getNonDeletedElements() ||
+                elements === app.scene.getElementsIncludingDeleted();
+              const elementsMap = isLiveScene
+                ? app.scene.getNonDeletedElementsMap()
+                : arrayToMap(elements);
+              const includeBoundText = property === "strokeColor";
+
               if (selectedElements.length) {
-                const elementsMap = arrayToMap(elements);
                 // a note's visible text is its label, so stroke picks
                 // include bound labels
-                const targets = getSelectedElements(elements, appState, {
-                  includeBoundTextElement: property === "strokeColor",
-                }).filter(
+                const rawTargets = isLiveScene
+                  ? app.scene.getSelectedElements({
+                      selectedElementIds: appState.selectedElementIds,
+                      includeBoundTextElement: includeBoundText,
+                    })
+                  : getSelectedElements(elements, appState, {
+                      includeBoundTextElement: includeBoundText,
+                    });
+                const targets = rawTargets.filter(
                   (element) =>
                     !isElementEffectivelyLocked(element, elementsMap) &&
                     !(
@@ -602,7 +615,20 @@ const LayerUI = ({
               } else {
                 setAppState(
                   getColorTargetAppStateUpdates(
-                    resolveColorTarget(appState, elements, property),
+                    resolveColorTarget(
+                      appState,
+                      elements,
+                      property,
+                      isLiveScene
+                        ? {
+                            elementsMap,
+                            selectedElements: app.scene.getSelectedElements({
+                              selectedElementIds: appState.selectedElementIds,
+                              includeBoundTextElement: includeBoundText,
+                            }),
+                          }
+                        : undefined,
+                    ),
                     color,
                   ) as Pick<AppState, ColorDefaultKey>,
                 );

@@ -9,6 +9,8 @@ import { vi } from "vitest";
 
 import {
   BOUND_TEXT_PADDING,
+  DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+  DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
   DEFAULT_FONT_FAMILY,
   DEFAULT_TRANSFORM_HANDLE_SPACING,
   FRAME_STYLE,
@@ -134,6 +136,7 @@ import {
   syncInvalidIndicesDeterministic,
   syncInvalidIndicesImmutable,
   syncMovedIndices,
+  syncStickyNoteInk,
   transformElements,
   updateBindings,
   updateBoundArrow,
@@ -220,6 +223,7 @@ import {
   actionAlignTop,
   alignActionsPredicate,
 } from "../../actions/actionAlign";
+import { wrapTextsInContainers } from "../../actions/actionBoundText";
 import {
   actionDeleteSelected,
   getLockedBoundContainerIdsForScene,
@@ -253,7 +257,13 @@ import {
   createUndoAction,
 } from "../../actions/actionHistory";
 import {
+  actionChangeBackgroundColor,
+  actionChangeFontFamily,
   actionChangeFontSize,
+  actionChangeOpacity,
+  actionChangeStrokeColor,
+  actionChangeTextAlign,
+  actionChangeVerticalAlign,
   changeProperty,
   getFormValue,
 } from "../../actions/actionProperties";
@@ -268,6 +278,8 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import * as AppModule from "../../components/App";
+import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
+import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
 import {
@@ -29102,6 +29114,608 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           appMock,
         ),
       ).toBe(false);
+    });
+  });
+
+  describe("Suite 38: Phase-3 Shot #19 (ColorPicker custom colors, wrapTextsInContainers batching, syncStickyNoteInk, actionProperties detached guard & ConvertElementTypePopup)", () => {
+    it("38a: getMostUsedCustomColors hasOwn/transparent/tie-break parity, wrapTextsInContainers batch order/shared arrows/missing-text fallback & syncStickyNoteInk pre-scan", () => {
+      // 1. getMostUsedCustomColors: prototype-inherited palette keys must NOT exclude custom colors,
+      // repeated transparent variants are memoized, deleted skipped, tie-break order preserved.
+      const protoPalette = Object.assign(
+        Object.create({ inheritedKey: "#c0ffee" }),
+        {
+          black: "#1e1e1e",
+          shades: ["#a5d8ff", "#4dabf7"],
+        },
+      );
+      const cpEls = [
+        newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#1e1e1e", // in palette (string)
+          backgroundColor: "transparent",
+          seed: 38_001,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 50,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#4dabf7", // in palette (array)
+          backgroundColor: "#00000000", // transparent hex8
+          seed: 38_002,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 100,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#00000000", // transparent hex8 repeated
+          backgroundColor: "rgba(0, 0, 0, 0)",
+          seed: 38_003,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 150,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#c0ffee", // on palette prototype ONLY -> still custom!
+          backgroundColor: "#112233",
+          seed: 38_004,
+        }),
+        newElement({
+          type: "rectangle",
+          x: 200,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#abcdef",
+          backgroundColor: "#112233",
+          seed: 38_005,
+        }),
+        {
+          ...newElement({
+            type: "rectangle",
+            x: 250,
+            y: 0,
+            width: 40,
+            height: 40,
+            strokeColor: "#abcdef",
+            backgroundColor: "#445566",
+            seed: 38_006,
+          }),
+          isDeleted: true, // deleted -> ignored
+        },
+        newElement({
+          type: "rectangle",
+          x: 300,
+          y: 0,
+          width: 40,
+          height: 40,
+          strokeColor: "#998877", // ties with #c0ffee and #abcdef (1 each)
+          backgroundColor: "#445566",
+          seed: 38_007,
+        }),
+      ];
+      expect(
+        getMostUsedCustomColors(cpEls, "elementStroke", protoPalette),
+      ).toEqual(["#c0ffee", "#abcdef", "#998877"]);
+      expect(
+        getMostUsedCustomColors(
+          cpEls,
+          "elementBackground",
+          DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+        ),
+      ).toEqual(["#112233", "#445566"]);
+      expect(
+        getMostUsedCustomColors(
+          cpEls,
+          "elementStroke",
+          DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
+        ),
+      ).toEqual(["#c0ffee", "#abcdef", "#998877"]);
+
+      // 2. wrapTextsInContainers: empty list, batch wrapping with shared arrow between two wrapped texts,
+      // fractional index invariants, and missing-text fallback.
+      const baseState = createAppState();
+      const emptyWrap = wrapTextsInContainers(cpEls, baseState, [], {
+        scene: new Scene(syncInvalidIndices(cpEls)),
+        state: baseState,
+      } as unknown as AppClassProperties);
+      expect(emptyWrap && !("then" in emptyWrap) && emptyWrap.elements).toEqual(
+        cpEls,
+      );
+      expect(
+        emptyWrap && !("then" in emptyWrap) && emptyWrap.elements,
+      ).not.toBe(cpEls);
+
+      const tA = newTextElement({
+        x: 0,
+        y: 0,
+        text: "Alpha",
+        originalText: "Alpha",
+        seed: 38_010,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const tB = newTextElement({
+        x: 300,
+        y: 0,
+        text: "Beta",
+        originalText: "Beta",
+        seed: 38_011,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const sharedArrow = newArrowElement({
+        type: "arrow",
+        x: 70,
+        y: 12,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+        seed: 38_012,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      sharedArrow.startBinding = {
+        elementId: tA.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      sharedArrow.endBinding = {
+        elementId: tB.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      tA.boundElements = [{ id: sharedArrow.id, type: "arrow" }];
+      tB.boundElements = [{ id: sharedArrow.id, type: "arrow" }];
+      const bgRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 200,
+        width: 80,
+        height: 40,
+        seed: 38_013,
+      });
+
+      const wrapScene = new Scene(
+        syncInvalidIndices([bgRect, tA, sharedArrow, tB]),
+      );
+      const wrapApp = {
+        scene: wrapScene,
+        state: baseState,
+      } as unknown as AppClassProperties;
+
+      const wrapRes = wrapTextsInContainers(
+        wrapScene.getElementsIncludingDeleted(),
+        baseState,
+        [tA, tB],
+        wrapApp,
+      );
+      expect(wrapRes && !("then" in wrapRes)).toBe(true);
+      if (wrapRes && !("then" in wrapRes) && wrapRes.elements) {
+        expect(wrapRes.elements.length).toBe(6);
+        // Fractional indices AND bound-text adjacency invariants must hold
+        validateFractionalIndices(wrapRes.elements, {
+          shouldThrow: true,
+          includeBoundTextValidation: true,
+        });
+        const idxA = wrapRes.elements.findIndex((e) => e.id === tA.id);
+        const idxB = wrapRes.elements.findIndex((e) => e.id === tB.id);
+        const contA = wrapRes.elements[idxA - 1];
+        const contB = wrapRes.elements[idxB - 1];
+        expect(contA.type).toBe("rectangle");
+        expect(contB.type).toBe("rectangle");
+        expect(tA.containerId).toBe(contA.id);
+        expect(tB.containerId).toBe(contB.id);
+        // Shared arrow must preserve BOTH re-anchored bindings onto the new containers!
+        expect(sharedArrow.startBinding?.elementId).toBe(contA.id);
+        expect(sharedArrow.endBinding?.elementId).toBe(contB.id);
+        expect(
+          contA.boundElements?.some(
+            (b) => b.id === sharedArrow.id && b.type === "arrow",
+          ),
+        ).toBe(true);
+        expect(
+          contB.boundElements?.some(
+            (b) => b.id === sharedArrow.id && b.type === "arrow",
+          ),
+        ).toBe(true);
+      }
+
+      // Missing text (not in elements array) appends container at tail without throwing
+      const orphanText = newTextElement({
+        x: 500,
+        y: 500,
+        text: "Orphan",
+        originalText: "Orphan",
+        seed: 38_014,
+      });
+      const fallbackScene = new Scene(syncInvalidIndices([bgRect]));
+      const fallbackRes = wrapTextsInContainers(
+        fallbackScene.getElementsIncludingDeleted(),
+        baseState,
+        [orphanText],
+        {
+          scene: fallbackScene,
+          state: baseState,
+        } as unknown as AppClassProperties,
+      );
+      expect(
+        fallbackRes &&
+          !("then" in fallbackRes) &&
+          fallbackRes.elements?.length === 2,
+      ).toBe(true);
+
+      // 3. syncStickyNoteInk: zero-alloc ref-identity return when no unlocked non-deleted sticky exists,
+      // and accurate ink sync when unlocked sticky note label color changes.
+      const lockedSticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 180,
+        locked: true,
+        seed: 38_020,
+      });
+      const deletedSticky: ExcalidrawElement = {
+        ...newStickyNoteElement({
+          type: "stickynote",
+          x: 200,
+          y: 0,
+          width: 180,
+          height: 180,
+          seed: 38_021,
+        }),
+        isDeleted: true,
+      };
+      const noActiveStickyEls = [bgRect, lockedSticky, deletedSticky];
+      const noActiveStickyMap = arrayToMap(noActiveStickyEls);
+      expect(syncStickyNoteInk(noActiveStickyEls, noActiveStickyMap)).toBe(
+        noActiveStickyEls,
+      );
+
+      const liveSticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 180,
+        strokeColor: "#1e1e1e",
+        seed: 38_022,
+      }) as Mutable<NonDeleted<ExcalidrawStickyNoteElement>>;
+      const stickyLabel = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Note",
+        originalText: "Note",
+        strokeColor: "#1e1e1e",
+        containerId: liveSticky.id,
+        seed: 38_023,
+      });
+      liveSticky.boundElements = [{ id: stickyLabel.id, type: "text" }];
+      const prevStickyMap = arrayToMap([liveSticky, stickyLabel]);
+      const restyledLabel = newElementWith(stickyLabel, {
+        strokeColor: "#e03131",
+      });
+      const syncedSticky = syncStickyNoteInk(
+        [liveSticky, restyledLabel],
+        prevStickyMap,
+      );
+      expect(syncedSticky).not.toBe(noActiveStickyEls);
+      expect(syncedSticky[0].strokeColor).toBe("#e03131");
+      expect(syncedSticky[1].strokeColor).toBe("#e03131");
+    });
+
+    it("38b: actionProperties detached-array lock isolation, standalone/bound text alignment & ConvertElementTypePopup batched updates + prototype-safe Map", () => {
+      // 1. actionProperties detached-array fallback vs live-scene cache
+      const rect1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        strokeColor: "#1e1e1e",
+        backgroundColor: "#ffffff",
+        opacity: 100,
+        seed: 38_100,
+      });
+      const standaloneText = newTextElement({
+        x: 150,
+        y: 0,
+        text: "Standalone",
+        originalText: "Standalone",
+        textAlign: "left",
+        seed: 38_101,
+      });
+      const boundBox = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 120,
+        height: 80,
+        seed: 38_102,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boundLabel = newTextElement({
+        x: 310,
+        y: 25,
+        text: "Bound",
+        originalText: "Bound",
+        containerId: boundBox.id,
+        textAlign: "center",
+        seed: 38_103,
+      });
+      boundBox.boundElements = [{ id: boundLabel.id, type: "text" }];
+
+      const propScene = new Scene(
+        syncInvalidIndices([rect1, standaloneText, boundBox, boundLabel]),
+      );
+      const baseState = createAppState();
+      const propApp = {
+        scene: propScene,
+        state: baseState,
+        ownerDocument: document,
+        fonts: { onLoaded: () => {} },
+      } as unknown as AppClassProperties;
+
+      // Detached array where rect1 is LOCKED while live scene has rect1 UNLOCKED -> MUST block!
+      const lockedRect1 = newElementWith(rect1, { locked: true });
+      const detachedLockedRectEls = syncInvalidIndices(
+        propScene
+          .getElementsIncludingDeleted()
+          .map((e) => (e.id === rect1.id ? lockedRect1 : e)),
+      );
+      const selRect1State = createAppState({
+        selectedElementIds: { [rect1.id]: true },
+      });
+      expect(
+        actionChangeStrokeColor.perform(
+          detachedLockedRectEls,
+          selRect1State,
+          { color: "#e03131" },
+          propApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionChangeBackgroundColor.perform(
+          detachedLockedRectEls,
+          selRect1State,
+          { color: "#a5d8ff" },
+          propApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionChangeOpacity.perform(
+          detachedLockedRectEls,
+          selRect1State,
+          50,
+          propApp,
+        ),
+      ).toBe(false);
+
+      // Detached array where standaloneText is LOCKED while live scene has it UNLOCKED -> MUST block!
+      const lockedStandaloneText = newElementWith(standaloneText, {
+        locked: true,
+      });
+      const detachedLockedTextEls = syncInvalidIndices(
+        propScene
+          .getElementsIncludingDeleted()
+          .map((e) => (e.id === standaloneText.id ? lockedStandaloneText : e)),
+      );
+      const selTextState = createAppState({
+        selectedElementIds: { [standaloneText.id]: true },
+      });
+      expect(
+        actionChangeTextAlign.perform(
+          detachedLockedTextEls,
+          selTextState,
+          "right",
+          propApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionChangeVerticalAlign.perform(
+          detachedLockedTextEls,
+          selTextState,
+          "top",
+          propApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionChangeFontFamily.perform(
+          detachedLockedTextEls,
+          selTextState,
+          { currentItemFontFamily: 2 as FontFamilyValues },
+          propApp,
+        ),
+      ).toBe(false);
+
+      // Live scene standalone text alignment fast path: updates alignment without mutating live scene object
+      const liveTextAlignRes = actionChangeTextAlign.perform(
+        propScene.getElementsIncludingDeleted(),
+        selTextState,
+        "right",
+        propApp,
+      );
+      expect(
+        liveTextAlignRes &&
+          !("then" in liveTextAlignRes) &&
+          (liveTextAlignRes.elements?.[1] as ExcalidrawTextElement).textAlign,
+      ).toBe("right");
+      expect(standaloneText.textAlign).toBe("left");
+
+      // Live scene bound container alignment full path: updates boundLabel without mutating live object
+      const selBoundBoxState = createAppState({
+        selectedElementIds: { [boundBox.id]: true },
+      });
+      const liveBoundAlignRes = actionChangeTextAlign.perform(
+        propScene.getElementsIncludingDeleted(),
+        selBoundBoxState,
+        "left",
+        propApp,
+      );
+      expect(
+        liveBoundAlignRes &&
+          !("then" in liveBoundAlignRes) &&
+          (liveBoundAlignRes.elements?.[3] as ExcalidrawTextElement).textAlign,
+      ).toBe("left");
+      expect(boundLabel.textAlign).toBe("center");
+
+      // 2. ConvertElementTypePopup.convertElementTypes:
+      //    (a) Generic batch with prototype-colliding ID "toString" + bound text + shared arrow
+      //        verifies batched triggerUpdate (<= 2) & accurate conversion/re-anchoring.
+      const protoRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 70,
+        seed: 38_200,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      protoRect.id = "toString";
+      const protoLabel = newTextElement({
+        x: 10,
+        y: 20,
+        text: "Proto",
+        originalText: "Proto",
+        containerId: protoRect.id,
+        seed: 38_201,
+      });
+      const secondRect = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 0,
+        width: 120,
+        height: 70,
+        seed: 38_202,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const secondLabel = newTextElement({
+        x: 270,
+        y: 20,
+        text: "Second",
+        originalText: "Second",
+        containerId: secondRect.id,
+        seed: 38_203,
+      });
+      const linkArrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 35,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 0)],
+        seed: 38_204,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      linkArrow.startBinding = {
+        elementId: protoRect.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      linkArrow.endBinding = {
+        elementId: secondRect.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      protoRect.boundElements = [
+        { id: protoLabel.id, type: "text" },
+        { id: linkArrow.id, type: "arrow" },
+      ];
+      secondRect.boundElements = [
+        { id: secondLabel.id, type: "text" },
+        { id: linkArrow.id, type: "arrow" },
+      ];
+
+      const convScene = new Scene(
+        syncInvalidIndices([
+          protoRect,
+          protoLabel,
+          secondRect,
+          secondLabel,
+          linkArrow,
+        ]),
+      );
+      let genericTriggers = 0;
+      const origGenTrigger = convScene.triggerUpdate.bind(convScene);
+      convScene.triggerUpdate = () => {
+        genericTriggers++;
+        origGenTrigger();
+      };
+      const convState = createAppState({
+        selectedElementIds: { [protoRect.id]: true, [secondRect.id]: true },
+      });
+      const convApp = {
+        scene: convScene,
+        state: convState,
+        setState: () => {},
+      } as unknown as App;
+
+      expect(
+        convertElementTypes(convApp, {
+          conversionType: "generic",
+          nextType: "diamond",
+        }),
+      ).toBe(true);
+      expect(convScene.getElement("toString")?.type).toBe("diamond");
+      expect(convScene.getElement(secondRect.id)?.type).toBe("diamond");
+      expect(genericTriggers).toBeLessThanOrEqual(2);
+
+      //    (b) Linear batch conversion (3 lines -> elbowArrow -> line) with batched triggerUpdate (<= 2)
+      const lines = [0, 1, 2].map((idx) =>
+        newLinearElement({
+          type: "line",
+          x: idx * 150,
+          y: 200,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(80, 40),
+            pointFrom<LocalPoint>(120, 40),
+          ],
+          seed: 38_210 + idx,
+        }),
+      );
+      const linScene = new Scene(syncInvalidIndices(lines));
+      let linTriggers = 0;
+      const origLinTrigger = linScene.triggerUpdate.bind(linScene);
+      linScene.triggerUpdate = () => {
+        linTriggers++;
+        origLinTrigger();
+      };
+      const linSel: Record<string, true> = {};
+      for (const l of lines) {
+        linSel[l.id] = true;
+      }
+      const linState = createAppState({ selectedElementIds: linSel });
+      const linApp = {
+        scene: linScene,
+        state: linState,
+        setState: () => {},
+      } as unknown as App;
+
+      expect(
+        convertElementTypes(linApp, {
+          conversionType: "linear",
+          nextType: "elbowArrow",
+        }),
+      ).toBe(true);
+      expect(linTriggers).toBeLessThanOrEqual(2);
+      for (const l of lines) {
+        const updated = linScene.getElement(l.id);
+        expect(updated?.type).toBe("arrow");
+        expect(updated && "elbowed" in updated ? updated.elbowed : false).toBe(
+          true,
+        );
+      }
+
+      linTriggers = 0;
+      expect(
+        convertElementTypes(linApp, {
+          conversionType: "linear",
+          nextType: "line",
+        }),
+      ).toBe(true);
+      expect(linTriggers).toBeLessThanOrEqual(2);
+      for (const l of lines) {
+        const back = linScene.getElement(l.id);
+        expect(back?.type).toBe("line");
+        expect(back!.version).toBeGreaterThan(l.version);
+      }
     });
   });
 });
