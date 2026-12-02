@@ -27076,6 +27076,82 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         lazySegments: true,
       });
       expect(nanOverlapRes.selectedElementIds).toContain(nanStrokeRect.id);
+
+      // Regression [Main Red-Team P1]: thick freedraw (strokeWidth = 4) outer stroke outline
+      // extends ~8.5px past its centerline — intersectionTest uses getFreedrawMaxStrokeRadius
+      // (and disables pruning if stroke radius is non-finite) so stroke-band hits are never pruned.
+      const thickFreedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 800,
+        y: 300,
+        points: [
+          pointFrom<LocalPoint>(0, 40),
+          pointFrom<LocalPoint>(40, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(120, 40),
+        ],
+        strokeWidth: 4,
+        simulatePressure: false,
+        seed: 35_018,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      thickFreedraw.pressures = [1, 1, 1, 1];
+      const thickFdOutline = getFreedrawOutlinePoints(thickFreedraw);
+      let peakPt = thickFdOutline[0];
+      for (let i = 1; i < thickFdOutline.length; i++) {
+        if (thickFdOutline[i][1] < peakPt[1]) {
+          peakPt = thickFdOutline[i];
+        }
+      }
+      const peakX = thickFreedraw.x + peakPt[0];
+      const minOutlineY = thickFreedraw.y + peakPt[1];
+      // Confirm outline extends well beyond raw strokeWidth (4px) above centerline y=300
+      expect(thickFreedraw.y - minOutlineY).toBeGreaterThan(
+        thickFreedraw.strokeWidth + 2,
+      );
+      const bandY = minOutlineY + 1.5; // strictly above centerline - strokeWidth, strictly inside outline
+      const thickFdMap = arrayToMap([thickFreedraw]) as ElementsMap;
+
+      // Overlap lasso crossing the upper outer stroke band at (peakX, bandY)
+      const thickFdOverlap = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(peakX - 10, 260),
+          pointFrom<GlobalPoint>(peakX - 10, 305),
+          pointFrom<GlobalPoint>(peakX + 10, bandY),
+          pointFrom<GlobalPoint>(peakX + 10, 260),
+        ],
+        elements: [thickFreedraw],
+        elementsMap: thickFdMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "overlap",
+        lazySegments: true,
+      });
+      expect(thickFdOverlap.selectedElementIds).toContain(thickFreedraw.id);
+
+      // Contain mode: concave notch dipping across the upper stroke band -> must NOT be contained
+      const thickFdContainNotch = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom<GlobalPoint>(770, 260),
+          pointFrom<GlobalPoint>(peakX - 5, 260),
+          pointFrom<GlobalPoint>(peakX - 5, 302),
+          pointFrom<GlobalPoint>(peakX + 5, 302),
+          pointFrom<GlobalPoint>(peakX + 5, 260),
+          pointFrom<GlobalPoint>(950, 260),
+          pointFrom<GlobalPoint>(950, 360),
+          pointFrom<GlobalPoint>(770, 360),
+        ],
+        elements: [thickFreedraw],
+        elementsMap: thickFdMap,
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "contain",
+        lazySegments: true,
+      });
+      expect(thickFdContainNotch.selectedElementIds).not.toContain(
+        thickFreedraw.id,
+      );
     });
 
     it("35b: actionStyles.ts (plain/text/bound-arrow/sticky/elbow) + actionAlign & actionDistribute exact predicate & panel parity", () => {

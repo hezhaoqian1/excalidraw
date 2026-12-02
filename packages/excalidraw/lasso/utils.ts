@@ -20,10 +20,12 @@ import {
   getContainingFrame,
   getElementBounds,
   getElementLineSegments,
+  getFreedrawMaxStrokeRadius,
   intersectElementWithLineSegment,
   isBoundToContainer,
   isElementInGroup,
   isFrameClippable,
+  isFreeDrawElement,
   pointInsideBoundsInclusive,
 } from "@excalidraw/element";
 
@@ -650,10 +652,13 @@ const intersectionTest = (
     ? getElementBounds(positionedBoundText, elementsMap)
     : null;
 
-  const elemMargin = Number.isFinite(element.strokeWidth)
-    ? Math.max(2, element.strokeWidth)
-    : 2;
+  const isFreedraw = isFreeDrawElement(element);
+  const rawMargin = isFreedraw
+    ? getFreedrawMaxStrokeRadius(element)
+    : element.strokeWidth;
+  const elemMargin = Number.isFinite(rawMargin) ? Math.max(2, rawMargin) : 2;
   const elemFinite =
+    (!isFreedraw || Number.isFinite(rawMargin)) &&
     Number.isFinite(elementBounds[0]) &&
     Number.isFinite(elementBounds[1]) &&
     Number.isFinite(elementBounds[2]) &&
