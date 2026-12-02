@@ -104,7 +104,10 @@ import {
 } from "../../snapping";
 import * as RendererHelpers from "../../renderer/helpers";
 import { renderInteractiveScene } from "../../renderer/interactiveScene";
-import { renderStaticScene } from "../../renderer/staticScene";
+import {
+  cancelStaticSceneThrottle,
+  renderStaticScene,
+} from "../../renderer/staticScene";
 import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
@@ -7314,5 +7317,889 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
         2,
       )}`,
     );
+  });
+
+  it("Bench #14: StaticScene Batched Canvas2D State Hoisting & Steady-State Drag Backdrop (1,500 visible els)", () => {
+    const ownerDoc = document;
+    const ownerWin = ownerDoc.defaultView ?? window;
+
+    const attachFastNoopContext = (canvas: HTMLCanvasElement) => {
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let globalAlpha = 1;
+      let filter = "none";
+      let imageSmoothingEnabled = true;
+      const noopCtx = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get filter() {
+          return filter;
+        },
+        set filter(v: string) {
+          filter = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save() {},
+        restore() {},
+        setTransform() {},
+        resetTransform() {},
+        getTransform() {
+          return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as DOMMatrix;
+        },
+        translate() {},
+        scale() {},
+        rotate() {},
+        transform() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        roundRect() {},
+        clip() {},
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage() {},
+      } as unknown as CanvasRenderingContext2D;
+
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? noopCtx : null),
+      });
+    };
+
+    type SavedHoistState = {
+      a: number;
+      b: number;
+      c: number;
+      d: number;
+      e: number;
+      f: number;
+      clipId: number;
+      imageSmoothingEnabled: boolean;
+      globalAlpha: number;
+      strokeStyle: string;
+      fillStyle: string;
+      lineWidth: number;
+      globalCompositeOperation: GlobalCompositeOperation;
+    };
+
+    const createStateHoistBenchCanvas = (
+      pixelWidth: number,
+      pixelHeight: number,
+    ) => {
+      const canvas = ownerDoc.createElement("canvas");
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+
+      let a = 1;
+      let b = 0;
+      let c = 0;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      let activeClipId = 0;
+      let pendingClipId = 0;
+      let imageSmoothingEnabled = true;
+      let globalAlpha = 1;
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let globalCompositeOperation: GlobalCompositeOperation = "source-over";
+      const stack: SavedHoistState[] = [];
+
+      let getTransformCalls = 0;
+      let setTransformCalls = 0;
+      let imageSmoothingGets = 0;
+      let imageSmoothingSets = 0;
+      let globalAlphaGets = 0;
+      let globalAlphaSets = 0;
+      let drawImageCalls = 0;
+      let renderStateChecksum = 0;
+
+      const computeClipHash = (x: number, y: number, w: number, h: number) =>
+        Math.round(
+          (a * x + e) * 1.13 + (d * y + f) * 2.17 + a * w * 3.19 + d * h * 4.23,
+        );
+
+      const ctxImpl = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          globalAlphaGets++;
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlphaSets++;
+          globalAlpha = v;
+        },
+        get imageSmoothingEnabled() {
+          imageSmoothingGets++;
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingSets++;
+          imageSmoothingEnabled = v;
+        },
+        get globalCompositeOperation() {
+          return globalCompositeOperation;
+        },
+        set globalCompositeOperation(v: GlobalCompositeOperation) {
+          globalCompositeOperation = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        save() {
+          stack.push({
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            clipId: activeClipId,
+            imageSmoothingEnabled,
+            globalAlpha,
+            strokeStyle,
+            fillStyle,
+            lineWidth,
+            globalCompositeOperation,
+          });
+        },
+        restore() {
+          const prev = stack.pop();
+          if (prev) {
+            a = prev.a;
+            b = prev.b;
+            c = prev.c;
+            d = prev.d;
+            e = prev.e;
+            f = prev.f;
+            activeClipId = prev.clipId;
+            imageSmoothingEnabled = prev.imageSmoothingEnabled;
+            globalAlpha = prev.globalAlpha;
+            strokeStyle = prev.strokeStyle;
+            fillStyle = prev.fillStyle;
+            lineWidth = prev.lineWidth;
+            globalCompositeOperation = prev.globalCompositeOperation;
+          }
+        },
+        setTransform(
+          na: number,
+          nb: number,
+          nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          setTransformCalls++;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          b = 0;
+          c = 0;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        getTransform() {
+          getTransformCalls++;
+          return { a, b, c, d, e, f } as DOMMatrix;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx + c * ty;
+          f += b * tx + d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          b *= sx;
+          c *= sy;
+          d *= sy;
+        },
+        rotate(angle: number) {
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          const nc = c * cos - a * sin;
+          const nd = d * cos - b * sin;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+        },
+        transform(
+          m11: number,
+          m12: number,
+          m21: number,
+          m22: number,
+          dx: number,
+          dy: number,
+        ) {
+          const na = a * m11 + c * m12;
+          const nb = b * m11 + d * m12;
+          const nc = a * m21 + c * m22;
+          const nd = b * m21 + d * m22;
+          const ne = a * dx + c * dy + e;
+          const nf = b * dx + d * dy + f;
+          a = na;
+          b = nb;
+          c = nc;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        beginPath() {
+          pendingClipId = 0;
+        },
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect(x: number, y: number, w: number, h: number) {
+          pendingClipId = computeClipHash(x, y, w, h);
+        },
+        roundRect(x: number, y: number, w: number, h: number) {
+          pendingClipId = computeClipHash(x, y, w, h);
+        },
+        clip() {
+          if (pendingClipId !== 0) {
+            activeClipId = pendingClipId;
+          }
+        },
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(
+          _source: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw = 0,
+          dh = 0,
+        ) {
+          drawImageCalls++;
+          // Read backing fields directly (never inflate getter counters)
+          const smoothBit = imageSmoothingEnabled ? 1 : 0;
+          const stateVal =
+            dx * 0.011 +
+            dy * 0.013 +
+            dw * 0.017 +
+            dh * 0.019 +
+            a * 0.23 +
+            b * 0.29 +
+            c * 0.31 +
+            d * 0.37 +
+            e * 0.007 +
+            f * 0.009 +
+            smoothBit * 17.3 +
+            globalAlpha * 41.7 +
+            activeClipId * 0.0013;
+          renderStateChecksum += Math.round(stateVal * 1e3) / 1e3;
+        },
+      };
+
+      const context = ctxImpl as unknown as CanvasRenderingContext2D;
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? context : null),
+      });
+
+      return {
+        canvas,
+        context,
+        resetMetrics() {
+          getTransformCalls = 0;
+          setTransformCalls = 0;
+          imageSmoothingGets = 0;
+          imageSmoothingSets = 0;
+          globalAlphaGets = 0;
+          globalAlphaSets = 0;
+          drawImageCalls = 0;
+          renderStateChecksum = 0;
+          stack.length = 0;
+          activeClipId = 0;
+          pendingClipId = 0;
+        },
+        getMetrics() {
+          return {
+            getTransformCalls,
+            setTransformCalls,
+            imageSmoothingGets,
+            imageSmoothingSets,
+            globalAlphaGets,
+            globalAlphaSets,
+            drawImageCalls,
+            renderStateChecksum,
+            stackDepth: stack.length,
+          };
+        },
+      };
+    };
+
+    const fastEnv14: RenderEnvironment = {
+      document: ownerDoc,
+      createCanvas: () => {
+        const c = ownerDoc.createElement("canvas");
+        attachFastNoopContext(c);
+        return c;
+      },
+      createImage: () => new ownerWin.Image(),
+    };
+
+    try {
+      clearElementCanvasCache();
+
+      // -----------------------------------------------------------------------
+      // 14a. 1,500 visible cached mixed elements x 20 frames (scale=2, zoom=1)
+      // -----------------------------------------------------------------------
+      const rng14a = createMulberry32(14014);
+      const elements14a: NonDeletedExcalidrawElement[] = [];
+      let nonce14a = 140_000;
+
+      // 5 frames x 15 children = 80 elements (frames placed right after children)
+      for (let fIdx = 0; fIdx < 5; fIdx++) {
+        const fx = fIdx * 280 + 20;
+        const fy = 20;
+        const frame = newFrameElement({
+          x: fx,
+          y: fy,
+          width: 250,
+          height: 180,
+          name: `F${fIdx}`,
+          seed: 140_100 + fIdx,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        frame.id = `b14a-frame-${fIdx}`;
+
+        for (let cIdx = 0; cIdx < 15; cIdx++) {
+          const child = newElement({
+            type: cIdx % 2 === 0 ? "rectangle" : "ellipse",
+            x: fx + 10 + (cIdx % 5) * 44,
+            y: fy + 16 + Math.floor(cIdx / 5) * 48,
+            width: 34,
+            height: 26,
+            frameId: frame.id,
+            strokeColor: STROKE_COLORS[cIdx % STROKE_COLORS.length],
+            backgroundColor: BACKGROUND_COLORS[cIdx % BACKGROUND_COLORS.length],
+            fillStyle: "solid",
+            roughness: 1,
+            seed: 141_000 + fIdx * 30 + cIdx,
+            version: 1,
+            versionNonce: ++nonce14a,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          child.id = `b14a-fc-${fIdx}-${cIdx}`;
+          elements14a.push(child);
+        }
+        elements14a.push(frame);
+      }
+
+      // 150 containers + 150 bound texts = 300 elements
+      for (let i = 0; i < 150; i++) {
+        const bx = (i % 25) * 58 + 20;
+        const by = 220 + Math.floor(i / 25) * 44;
+        const boxId = `b14a-box-${i}`;
+        const txtId = `b14a-btxt-${i}`;
+        const box = newElement({
+          type: "rectangle",
+          x: bx,
+          y: by,
+          width: 48,
+          height: 30,
+          opacity: i % 5 === 0 ? 50 : 100,
+          boundElements: [{ id: txtId, type: "text" }],
+          strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+          backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+          fillStyle: "solid",
+          roughness: 1,
+          seed: 142_000 + i,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        box.id = boxId;
+
+        const txt = newTextElement({
+          x: bx + 6,
+          y: by + 6,
+          text: `B${i}`,
+          originalText: `B${i}`,
+          containerId: boxId,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 14,
+          opacity: box.opacity,
+          seed: 143_000 + i,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+        txt.id = txtId;
+        txt.width = 34;
+        txt.height = 18;
+        elements14a.push(box, txt);
+      }
+
+      // 100 rotated shapes
+      for (let i = 0; i < 100; i++) {
+        const rx = (i % 25) * 58 + 20;
+        const ry = 500 + Math.floor(i / 25) * 42;
+        const el = newElement({
+          type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+          x: rx,
+          y: ry,
+          width: 40,
+          height: 28,
+          angle: (0.25 + (i % 5) * 0.15) as Radians,
+          strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+          backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+          fillStyle: "solid",
+          roughness: 1,
+          seed: 144_000 + i,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = `b14a-rot-${i}`;
+        elements14a.push(el);
+      }
+
+      // 75 freedraw strokes (imageSmoothingEnabled === true)
+      for (let i = 0; i < 75; i++) {
+        const fx = (i % 25) * 58 + 20;
+        const fy = 680 + Math.floor(i / 25) * 38;
+        const pts: LocalPoint[] = [];
+        for (let p = 0; p < 12; p++) {
+          pts.push(pointFrom<LocalPoint>(p * 3, Math.sin(p * 0.7 + i) * 10));
+        }
+        const fd = newFreeDrawElement({
+          type: "freedraw",
+          x: fx,
+          y: fy,
+          width: 34,
+          height: 20,
+          points: pts,
+          pressures: [],
+          simulatePressure: true,
+          strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+          seed: 145_000 + i,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+        fd.id = `b14a-fd-${i}`;
+        elements14a.push(fd);
+      }
+
+      // 945 axis-aligned snapped shapes (1,500 total visible elements)
+      for (let i = 0; i < 945; i++) {
+        const sx = (i % 45) * 34 + 16;
+        const sy = 800 + Math.floor(i / 45) * 32;
+        const el = newElement({
+          type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+          x: sx,
+          y: sy,
+          width: 26 + Math.floor(rng14a() * 8),
+          height: 20 + Math.floor(rng14a() * 6),
+          opacity: i % 10 === 0 ? 60 : 100,
+          strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+          backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+          fillStyle: "solid",
+          roughness: 1,
+          seed: 146_000 + i,
+          version: 1,
+          versionNonce: ++nonce14a,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = `b14a-snap-${i}`;
+        elements14a.push(el);
+      }
+
+      expect(elements14a.length).toBe(1_500);
+      const ordered14a = syncInvalidIndices(elements14a);
+      const elementsMap14a = toBrandedType<RenderableElementsMap>(
+        arrayToMap(ordered14a),
+      );
+      const allElementsMap14a = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(ordered14a),
+      );
+
+      const rec14a = createStateHoistBenchCanvas(3200, 3200);
+      const rc14a = rough.canvas(rec14a.canvas);
+      const renderConfig14a: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        scale: 2,
+        renderEnvironment: fastEnv14,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+      };
+      const appState14a: AppState = {
+        ...getDefaultAppState(),
+        offsetLeft: 0,
+        offsetTop: 0,
+        width: 1600,
+        height: 1600,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        shouldCacheIgnoreZoom: false,
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      };
+
+      // Pre-warm elementWithCanvasCache once before timing
+      renderStaticScene({
+        canvas: rec14a.canvas,
+        rc: rc14a,
+        elementsMap: elementsMap14a,
+        allElementsMap: allElementsMap14a,
+        visibleElements: ordered14a,
+        scale: 2,
+        appState: appState14a,
+        renderConfig: renderConfig14a,
+      });
+
+      let m14aGetTransform = 0;
+      let m14aSetTransform = 0;
+      let m14aSmoothGets = 0;
+      let m14aSmoothSets = 0;
+      let m14aAlphaGets = 0;
+      let m14aAlphaSets = 0;
+      let m14aDrawImages = 0;
+      let m14aChecksum = 0;
+
+      const bench14a = measureBenchmark(
+        "14a. StaticScene Batched Canvas2D State Hoisting (1,500 visible mixed els x 20 frames, scale=2)",
+        1,
+        3,
+        () => {
+          rec14a.resetMetrics();
+          for (let f = 0; f < 20; f++) {
+            renderStaticScene({
+              canvas: rec14a.canvas,
+              rc: rc14a,
+              elementsMap: elementsMap14a,
+              allElementsMap: allElementsMap14a,
+              visibleElements: ordered14a,
+              scale: 2,
+              appState: appState14a,
+              renderConfig: renderConfig14a,
+            });
+          }
+          const m = rec14a.getMetrics();
+          m14aGetTransform = m.getTransformCalls;
+          m14aSetTransform = m.setTransformCalls;
+          m14aSmoothGets = m.imageSmoothingGets;
+          m14aSmoothSets = m.imageSmoothingSets;
+          m14aAlphaGets = m.globalAlphaGets;
+          m14aAlphaSets = m.globalAlphaSets;
+          m14aDrawImages = m.drawImageCalls;
+          m14aChecksum = m.renderStateChecksum;
+        },
+      );
+
+      // -----------------------------------------------------------------------
+      // 14b. Steady-state Drag Backdrop Cache Hit (1,500 visible els across 10 unlocked frames, 60 drag frames)
+      // -----------------------------------------------------------------------
+      clearElementCanvasCache();
+
+      const elements14b: NonDeletedExcalidrawElement[] = [];
+      let nonce14b = 148_000;
+      const dragMidEl = newElement({
+        type: "rectangle",
+        x: 680,
+        y: 440,
+        width: 44,
+        height: 32,
+        strokeColor: STROKE_COLORS[1],
+        backgroundColor: BACKGROUND_COLORS[1],
+        fillStyle: "solid",
+        roughness: 1,
+        seed: 148_001,
+        version: 1,
+        versionNonce: ++nonce14b,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      dragMidEl.id = "b14b-drag-mid";
+
+      // 10 unlocked frames x 140 small children + 10 frames + 89 unframed + 1 dragged middle rect = 1,500 visible els
+      for (let fIdx = 0; fIdx < 10; fIdx++) {
+        if (fIdx === 5) {
+          elements14b.push(dragMidEl);
+        }
+        const fx = (fIdx % 5) * 310 + 16;
+        const fy = Math.floor(fIdx / 5) * 470 + 16;
+        const frame = newFrameElement({
+          x: fx,
+          y: fy,
+          width: 290,
+          height: 440,
+          name: `DF${fIdx}`,
+          seed: 148_100 + fIdx,
+          version: 1,
+          versionNonce: ++nonce14b,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        frame.id = `b14b-frame-${fIdx}`;
+
+        for (let cIdx = 0; cIdx < 140; cIdx++) {
+          const child = newElement({
+            type: cIdx % 2 === 0 ? "rectangle" : "ellipse",
+            x: fx + 6 + (cIdx % 10) * 27,
+            y: fy + 8 + Math.floor(cIdx / 10) * 30,
+            width: 22,
+            height: 20,
+            frameId: frame.id,
+            strokeColor: STROKE_COLORS[cIdx % STROKE_COLORS.length],
+            backgroundColor: BACKGROUND_COLORS[cIdx % BACKGROUND_COLORS.length],
+            fillStyle: "solid",
+            roughness: 1,
+            seed: 149_000 + fIdx * 200 + cIdx,
+            version: 1,
+            versionNonce: ++nonce14b,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          child.id = `b14b-f${fIdx}-c${cIdx}`;
+          elements14b.push(child);
+        }
+        elements14b.push(frame);
+      }
+
+      for (let u = 0; u < 89; u++) {
+        const el = newElement({
+          type: "rectangle",
+          x: (u % 30) * 50 + 10,
+          y: 940 + Math.floor(u / 30) * 18,
+          width: 24,
+          height: 14,
+          strokeColor: STROKE_COLORS[u % STROKE_COLORS.length],
+          backgroundColor: BACKGROUND_COLORS[u % BACKGROUND_COLORS.length],
+          fillStyle: "solid",
+          roughness: 1,
+          seed: 155_000 + u,
+          version: 1,
+          versionNonce: ++nonce14b,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = `b14b-un-${u}`;
+        elements14b.push(el);
+      }
+
+      expect(elements14b.length).toBe(1_500);
+      const ordered14b = syncInvalidIndices(elements14b);
+      const elementsMap14b = toBrandedType<RenderableElementsMap>(
+        arrayToMap(ordered14b),
+      );
+      const allElementsMap14b = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(ordered14b),
+      );
+
+      const rec14b = createStateHoistBenchCanvas(1600, 1000);
+      const rc14b = rough.canvas(rec14b.canvas);
+      const renderConfig14b: StaticCanvasRenderConfig = {
+        canvasBackgroundColor: "#ffffff",
+        scale: 1,
+        renderEnvironment: fastEnv14,
+        imageCache: new Map(),
+        renderGrid: false,
+        isExporting: false,
+        embedsValidationStatus: new Map(),
+        elementsPendingErasure: new Set(),
+        pendingFlowchartNodes: null,
+        theme: THEME.LIGHT,
+      };
+      const dragState14b: AppState = {
+        ...getDefaultAppState(),
+        offsetLeft: 0,
+        offsetTop: 0,
+        width: 1600,
+        height: 1000,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        selectedElementIds: { [dragMidEl.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameRendering: {
+          enabled: true,
+          clip: true,
+          outline: true,
+          name: true,
+        },
+      };
+
+      let m14bDrawImages = 0;
+      let m14bChecksum = 0;
+      let bench14b: ReturnType<typeof measureBenchmark>;
+
+      try {
+        // Warm Frame 1: bakes offscreen drag slabs + populates elementWithCanvasCache
+        renderStaticScene({
+          canvas: rec14b.canvas,
+          rc: rc14b,
+          elementsMap: elementsMap14b,
+          allElementsMap: allElementsMap14b,
+          visibleElements: ordered14b,
+          scale: 1,
+          appState: dragState14b,
+          renderConfig: renderConfig14b,
+        });
+
+        const baseDragX = dragMidEl.x;
+        bench14b = measureBenchmark(
+          "14b. StaticScene Steady-State Drag Backdrop Hit (1,500 els across 10 unlocked frames, 60 drag frames)",
+          1,
+          3,
+          () => {
+            rec14b.resetMetrics();
+            dragMidEl.x = baseDragX;
+            for (let f = 0; f < 60; f++) {
+              dragMidEl.x = baseDragX + (f + 1) * 2;
+              dragMidEl.version += 1;
+              dragMidEl.versionNonce = ++nonce14b;
+              renderStaticScene({
+                canvas: rec14b.canvas,
+                rc: rc14b,
+                elementsMap: elementsMap14b,
+                allElementsMap: allElementsMap14b,
+                visibleElements: ordered14b,
+                scale: 1,
+                appState: dragState14b,
+                renderConfig: renderConfig14b,
+              });
+            }
+            const m = rec14b.getMetrics();
+            m14bDrawImages = m.drawImageCalls;
+            m14bChecksum = m.renderStateChecksum;
+          },
+        );
+      } finally {
+        cancelStaticSceneThrottle(rec14b.canvas);
+      }
+
+      expect(bench14a.medianMs).toBeGreaterThanOrEqual(0);
+      expect(bench14b.medianMs).toBeGreaterThanOrEqual(0);
+      // 1,495 non-frame elements (incl. 150 bound texts) x 20 frames = 29,900 drawImages
+      expect(m14aDrawImages).toBe(29_900);
+      expect(rec14a.getMetrics().stackDepth).toBe(0);
+      expect(Number.isFinite(m14aChecksum)).toBe(true);
+      expect(m14aChecksum).not.toBe(0);
+
+      // 60 frames x (2+ cached slabs + 1 live dragged rect)
+      expect(m14bDrawImages).toBeGreaterThanOrEqual(180);
+      expect(rec14b.getMetrics().stackDepth).toBe(0);
+      expect(Number.isFinite(m14bChecksum)).toBe(true);
+      expect(m14bChecksum).not.toBe(0);
+
+      console.info(
+        `[BENCH-DETAIL] Perf Shot #6 Baseline: 14a(getTransform=${m14aGetTransform}, setTransform=${m14aSetTransform}, smoothGets=${m14aSmoothGets}, smoothSets=${m14aSmoothSets}, alphaGets=${m14aAlphaGets}, alphaSets=${m14aAlphaSets}, drawImages=${m14aDrawImages}, renderStateChecksum=${m14aChecksum.toFixed(
+          2,
+        )}), 14b(drawImages=${m14bDrawImages}, dragChecksum=${m14bChecksum.toFixed(
+          2,
+        )})`,
+      );
+    } finally {
+      clearElementCanvasCache();
+    }
   });
 });

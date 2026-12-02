@@ -6,22 +6,22 @@ import {
   throttleRAF,
 } from "@excalidraw/common";
 import {
+  createBatchRenderContextState,
   createPlaceholderEmbeddableLabel,
   elementWithCanvasCache,
+  flushBatchRenderContextState,
   getBoundTextElement,
   getElementAbsoluteCoords,
   getRenderElementWithPositionOverride,
   getTargetFrame,
-  isArrowElement,
+  invalidateBatchTransform,
   isElementLink,
   isEmbeddableElement,
   isFrameClippable,
-  isFrameLikeElement,
   isIframeLikeElement,
-  isImageElement,
-  isInitializedImageElement,
-  isTextElement,
+  recoverBatchRenderContextStateAfterError,
   renderElement,
+  resetBatchRenderContextStateAfterRestore,
   resolveElementRenderState,
   shouldApplyFrameClip,
 } from "@excalidraw/element";
@@ -534,7 +534,7 @@ const hasUnsupportedStaticSliceElement = (
         }
       }
     }
-    if (isInitializedImageElement(element)) {
+    if (element.type === "image" && element.fileId) {
       const cacheEntry = imageCache.get(element.fileId);
       if (!cacheEntry || cacheEntry.image instanceof Promise) {
         return true;
@@ -560,6 +560,11 @@ const isSliceSignatureValid = (
     return false;
   }
 
+  const canvasCache = elementWithCanvasCache;
+  const imageCache = renderConfig.imageCache;
+  let lastFrameId: string | null = null;
+  let lastFrame: ExcalidrawElement | undefined;
+
   for (let i = 0; i < length; i++) {
     const sig = signature[i];
     const element = paintable[startIdx + i];
@@ -567,7 +572,7 @@ const isSliceSignatureValid = (
       sig.element !== element ||
       sig.version !== element.version ||
       sig.versionNonce !== element.versionNonce ||
-      sig.elementCanvas !== elementWithCanvasCache.get(element)
+      sig.elementCanvas !== canvasCache.get(element)
     ) {
       return false;
     }
@@ -576,7 +581,7 @@ const isSliceSignatureValid = (
     let allBoundText: ExcalidrawElement | null = null;
     if (element.boundElements?.length) {
       boundText = getBoundTextElement(element, elementsMap);
-      if (isArrowElement(element)) {
+      if (element.type === "arrow") {
         allBoundText = getBoundTextElement(element, allElementsMap);
       }
     }
@@ -585,7 +590,7 @@ const isSliceSignatureValid = (
       (boundText !== null &&
         (sig.boundTextVersion !== boundText.version ||
           sig.boundTextVersionNonce !== boundText.versionNonce ||
-          sig.boundTextCanvas !== elementWithCanvasCache.get(boundText)))
+          sig.boundTextCanvas !== canvasCache.get(boundText)))
     ) {
       return false;
     }
@@ -598,8 +603,17 @@ const isSliceSignatureValid = (
       return false;
     }
 
-    const containingFrame =
-      element.frameId !== null ? elementsMap.get(element.frameId) : undefined;
+    let containingFrame: ExcalidrawElement | undefined;
+    const frameId = element.frameId;
+    if (frameId !== null) {
+      if (frameId === lastFrameId) {
+        containingFrame = lastFrame;
+      } else {
+        containingFrame = elementsMap.get(frameId);
+        lastFrameId = frameId;
+        lastFrame = containingFrame;
+      }
+    }
     if (
       sig.containingFrame !== containingFrame ||
       (containingFrame !== undefined &&
@@ -610,7 +624,7 @@ const isSliceSignatureValid = (
     }
 
     const orphanContainer =
-      isTextElement(element) && element.containerId !== null
+      element.type === "text" && element.containerId !== null
         ? allElementsMap.get(element.containerId)
         : undefined;
     if (
@@ -622,11 +636,9 @@ const isSliceSignatureValid = (
       return false;
     }
 
-    if (isImageElement(element)) {
+    if (element.type === "image") {
       const cacheEntry =
-        element.fileId !== null
-          ? renderConfig.imageCache.get(element.fileId)
-          : undefined;
+        element.fileId !== null ? imageCache.get(element.fileId) : undefined;
       if (
         sig.image !== cacheEntry?.image ||
         sig.imageMimeType !== cacheEntry?.mimeType
@@ -664,6 +676,10 @@ const buildSliceSignature = (
 ): DragBackdropSliceItemSignature[] => {
   const length = endIdx - startIdx;
   const signature = new Array<DragBackdropSliceItemSignature>(length);
+  const canvasCache = elementWithCanvasCache;
+  const imageCache = renderConfig.imageCache;
+  let lastFrameId: string | null = null;
+  let lastFrame: ExcalidrawElement | undefined;
 
   for (let i = 0; i < length; i++) {
     const element = paintable[startIdx + i];
@@ -671,22 +687,31 @@ const buildSliceSignature = (
     let allBoundText: ExcalidrawElement | null = null;
     if (element.boundElements?.length) {
       boundText = getBoundTextElement(element, elementsMap);
-      if (isArrowElement(element)) {
+      if (element.type === "arrow") {
         allBoundText = getBoundTextElement(element, allElementsMap);
       }
     }
 
-    const containingFrame =
-      element.frameId !== null ? elementsMap.get(element.frameId) : undefined;
+    let containingFrame: ExcalidrawElement | undefined;
+    const frameId = element.frameId;
+    if (frameId !== null) {
+      if (frameId === lastFrameId) {
+        containingFrame = lastFrame;
+      } else {
+        containingFrame = elementsMap.get(frameId);
+        lastFrameId = frameId;
+        lastFrame = containingFrame;
+      }
+    }
     const orphanContainer =
-      isTextElement(element) && element.containerId !== null
+      element.type === "text" && element.containerId !== null
         ? allElementsMap.get(element.containerId)
         : undefined;
 
     let image: HTMLImageElement | Promise<HTMLImageElement> | undefined;
     let imageMimeType: string | undefined;
-    if (isImageElement(element) && element.fileId !== null) {
-      const cacheEntry = renderConfig.imageCache.get(element.fileId);
+    if (element.type === "image" && element.fileId !== null) {
+      const cacheEntry = imageCache.get(element.fileId);
       image = cacheEntry?.image;
       imageMimeType = cacheEntry?.mimeType;
     }
@@ -703,13 +728,11 @@ const buildSliceSignature = (
       element,
       version: element.version,
       versionNonce: element.versionNonce,
-      elementCanvas: elementWithCanvasCache.get(element),
+      elementCanvas: canvasCache.get(element),
       boundText,
       boundTextVersion: boundText ? boundText.version : -1,
       boundTextVersionNonce: boundText ? boundText.versionNonce : -1,
-      boundTextCanvas: boundText
-        ? elementWithCanvasCache.get(boundText)
-        : undefined,
+      boundTextCanvas: boundText ? canvasCache.get(boundText) : undefined,
       allBoundText,
       allBoundTextVersion: allBoundText ? allBoundText.version : -1,
       allBoundTextVersionNonce: allBoundText ? allBoundText.versionNonce : -1,
@@ -738,17 +761,31 @@ const collectFrameInsertionBoundaries = (
   elementsMap: ElementsMap,
 ): number[] => {
   const boundaryByFrameId = new Map<string, number>();
+  let lastFrameId: string | null = null;
+  let lastFrame: ExcalidrawElement | undefined;
   for (let i = 0; i < paintable.length; i++) {
     if (isDynamicFlags[i]) {
       continue;
     }
     const el = paintable[i];
-    if (isFrameLikeElement(el) && !el.locked) {
+    if ((el.type === "frame" || el.type === "magicframe") && !el.locked) {
       boundaryByFrameId.set(el.id, i);
     } else if (el.frameId !== null) {
-      const frame = elementsMap.get(el.frameId);
-      if (frame && isFrameLikeElement(frame) && !frame.locked) {
-        boundaryByFrameId.set(el.frameId, i + 1);
+      const frameId = el.frameId;
+      let frame: ExcalidrawElement | undefined;
+      if (frameId === lastFrameId) {
+        frame = lastFrame;
+      } else {
+        frame = elementsMap.get(frameId);
+        lastFrameId = frameId;
+        lastFrame = frame;
+      }
+      if (
+        frame &&
+        (frame.type === "frame" || frame.type === "magicframe") &&
+        !frame.locked
+      ) {
+        boundaryByFrameId.set(frameId, i + 1);
       }
     }
   }
@@ -1121,6 +1158,9 @@ const _renderStaticScene = ({
     inFrameGroupsMap: Map<string, boolean>,
     iframeElementsOut: NonDeletedExcalidrawElement[] | null,
   ) => {
+    const batchState = !isExporting
+      ? createBatchRenderContextState(targetContext)
+      : null;
     let activeClipId: string | null = null;
     let activeClipX = 0;
     let activeClipY = 0;
@@ -1131,6 +1171,9 @@ const _renderStaticScene = ({
       if (activeClipId !== null) {
         activeClipId = null;
         targetContext.restore();
+        if (batchState) {
+          resetBatchRenderContextStateAfterRestore(batchState);
+        }
       }
     };
 
@@ -1149,12 +1192,21 @@ const _renderStaticScene = ({
         return;
       }
       closeActiveClip();
+      if (batchState) {
+        flushBatchRenderContextState(targetContext, batchState);
+      }
       targetContext.save();
       try {
         frameClip(nextFrame, targetContext, renderConfig, appState);
       } catch (error) {
         targetContext.restore();
+        if (batchState) {
+          resetBatchRenderContextStateAfterRestore(batchState);
+        }
         throw error;
+      }
+      if (batchState) {
+        invalidateBatchTransform(batchState);
       }
       activeClipId = nextFrame.id;
       activeClipX = nextFrame.x;
@@ -1203,6 +1255,7 @@ const _renderStaticScene = ({
             renderConfig,
             appState,
             renderState,
+            batchState ?? undefined,
           );
 
           if (boundTextElement) {
@@ -1214,6 +1267,8 @@ const _renderStaticScene = ({
               targetContext,
               renderConfig,
               appState,
+              getRenderState(boundTextElement),
+              batchState ?? undefined,
             );
           }
 
@@ -1224,6 +1279,9 @@ const _renderStaticScene = ({
             !appState.selectedElementIds[element.id]
           ) {
             closeActiveClip();
+            if (batchState) {
+              flushBatchRenderContextState(targetContext, batchState);
+            }
             renderLinkIcon(
               element,
               targetContext,
@@ -1235,12 +1293,19 @@ const _renderStaticScene = ({
             );
           }
         } catch (error) {
-          closeActiveClip();
+          if (activeClipId !== null) {
+            closeActiveClip();
+          } else if (batchState) {
+            recoverBatchRenderContextStateAfterError(targetContext, batchState);
+          }
           logElementRenderError(error, element);
         }
       }
     } finally {
       closeActiveClip();
+      if (batchState) {
+        flushBatchRenderContextState(targetContext, batchState);
+      }
     }
   };
 
@@ -1364,14 +1429,14 @@ const _renderStaticScene = ({
       return false;
     }
 
+    const selectedElementIds = appState.selectedElementIds;
     const isDirectlyMoving = (
       element: ExcalidrawElement | undefined,
     ): boolean =>
       Boolean(
         element &&
-          (appState.selectedElementIds[element.id] ||
-            (element.frameId !== null &&
-              appState.selectedElementIds[element.frameId])),
+          (selectedElementIds[element.id] ||
+            (element.frameId !== null && selectedElementIds[element.frameId])),
       );
 
     const paintable: NonDeletedExcalidrawElement[] = [];
@@ -1384,7 +1449,7 @@ const _renderStaticScene = ({
 
     for (let i = 0; i < visibleElements.length; i++) {
       const element = visibleElements[i];
-      if (isIframeLikeElement(element)) {
+      if (element.type === "iframe" || element.type === "embeddable") {
         iframeElements.push(element);
         if (isDirectlyMoving(element)) {
           selectedGroupIds = addElementGroupIds(selectedGroupIds, element);
@@ -1392,7 +1457,7 @@ const _renderStaticScene = ({
         continue;
       }
       if (
-        isTextElement(element) &&
+        element.type === "text" &&
         element.containerId &&
         elementsMap.has(element.containerId)
       ) {
@@ -1413,9 +1478,9 @@ const _renderStaticScene = ({
       if (isDirectlyMoving(element)) {
         isDynamic = true;
         if (
-          isFrameLikeElement(element) ||
-          (element.frameId !== null &&
-            appState.selectedElementIds[element.frameId])
+          element.type === "frame" ||
+          element.type === "magicframe" ||
+          (element.frameId !== null && selectedElementIds[element.frameId])
         ) {
           hasSelectedFrame = true;
         }
@@ -1433,7 +1498,7 @@ const _renderStaticScene = ({
       }
 
       if (!isDynamic) {
-        if (isArrowElement(element)) {
+        if (element.type === "arrow") {
           if (
             (element.startBinding &&
               isDirectlyMoving(
@@ -1446,7 +1511,7 @@ const _renderStaticScene = ({
           ) {
             isDynamic = true;
           }
-        } else if (isTextElement(element) && element.containerId !== null) {
+        } else if (element.type === "text" && element.containerId !== null) {
           if (isDirectlyMoving(allElementsMap.get(element.containerId))) {
             isDynamic = true;
           }
@@ -1779,6 +1844,7 @@ const _renderStaticScene = ({
     // Stage 3: Pre-split large uncovered static spans at unlocked visible frame
     // insertion boundaries, then allocate remaining slab budget to the largest
     // safe static spans.
+    let hasUncoveredPiece = false;
     let needBgBake = 0;
     let largeUncoveredOverlayCount = 0;
     for (let i = 0; i < pieces.length; i++) {
@@ -1786,6 +1852,7 @@ const _renderStaticScene = ({
       if (piece.kind !== "uncovered") {
         continue;
       }
+      hasUncoveredPiece = true;
       if (piece.hasBackground) {
         needBgBake = 1;
       } else if (
@@ -1796,74 +1863,88 @@ const _renderStaticScene = ({
       }
     }
 
-    const spareOverlaySlots = Math.max(0, maxSlabs - reusedCount - needBgBake);
-    const frameBoundaries =
-      !hasSelectedFrame && appState.frameRendering.enabled
-        ? collectFrameInsertionBoundaries(
-            paintable,
-            isDynamicFlags,
-            elementsMap,
-          )
-        : [];
-    const extraSplitsBudget = {
-      remaining: Math.max(0, spareOverlaySlots - largeUncoveredOverlayCount),
-    };
-
-    const expandedPieces: DragPlanPiece[] = [];
-    for (let i = 0; i < pieces.length; i++) {
-      const piece = pieces[i];
-      if (piece.kind !== "uncovered") {
-        expandedPieces.push(piece);
-        continue;
-      }
-      const splitSpans =
-        frameBoundaries.length > 0
-          ? splitSpanAtFrameBoundaries(
-              piece,
-              frameBoundaries,
-              extraSplitsBudget,
+    let expandedPieces: DragPlanPiece[];
+    let bakeOverlayPieceIndices: Set<number> | null = null;
+    if (!hasUncoveredPiece) {
+      expandedPieces = pieces;
+    } else {
+      const spareOverlaySlots = Math.max(
+        0,
+        maxSlabs - reusedCount - needBgBake,
+      );
+      const frameBoundaries =
+        !hasSelectedFrame && appState.frameRendering.enabled
+          ? collectFrameInsertionBoundaries(
+              paintable,
+              isDynamicFlags,
+              elementsMap,
             )
-          : [piece];
-      for (let s = 0; s < splitSpans.length; s++) {
-        expandedPieces.push({
-          kind: "uncovered",
-          hasBackground: splitSpans[s].hasBackground,
-          startIdx: splitSpans[s].startIdx,
-          endIdx: splitSpans[s].endIdx,
-        });
-      }
-    }
+          : [];
+      const extraSplitsBudget = {
+        remaining: Math.max(0, spareOverlaySlots - largeUncoveredOverlayCount),
+      };
 
-    // Select up to `spareOverlaySlots` largest safe non-background spans to
-    // bake as cached slabs; keep unsupported or smaller spans live.
-    const overlayCandidates: Array<{ pieceIdx: number; length: number }> = [];
-    for (let i = 0; i < expandedPieces.length; i++) {
-      const piece = expandedPieces[i];
-      if (piece.kind !== "uncovered" || piece.hasBackground) {
-        continue;
+      expandedPieces = [];
+      for (let i = 0; i < pieces.length; i++) {
+        const piece = pieces[i];
+        if (piece.kind !== "uncovered") {
+          expandedPieces.push(piece);
+          continue;
+        }
+        const splitSpans =
+          frameBoundaries.length > 0
+            ? splitSpanAtFrameBoundaries(
+                piece,
+                frameBoundaries,
+                extraSplitsBudget,
+              )
+            : [piece];
+        for (let s = 0; s < splitSpans.length; s++) {
+          expandedPieces.push({
+            kind: "uncovered",
+            hasBackground: splitSpans[s].hasBackground,
+            startIdx: splitSpans[s].startIdx,
+            endIdx: splitSpans[s].endIdx,
+          });
+        }
       }
-      const len = piece.endIdx - piece.startIdx;
-      if (
-        len >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
-        !hasUnsupportedStaticSliceElement(
-          paintable,
-          piece.startIdx,
-          piece.endIdx,
-          selectedGroupIds,
-          renderConfig.imageCache,
-        )
-      ) {
-        overlayCandidates.push({ pieceIdx: i, length: len });
+
+      // Select up to `spareOverlaySlots` largest safe non-background spans to
+      // bake as cached slabs; keep unsupported or smaller spans live.
+      if (spareOverlaySlots > 0) {
+        const overlayCandidates: Array<{ pieceIdx: number; length: number }> =
+          [];
+        for (let i = 0; i < expandedPieces.length; i++) {
+          const piece = expandedPieces[i];
+          if (piece.kind !== "uncovered" || piece.hasBackground) {
+            continue;
+          }
+          const len = piece.endIdx - piece.startIdx;
+          if (
+            len >= DRAG_BACKDROP_MIN_SLAB_ELEMENTS &&
+            !hasUnsupportedStaticSliceElement(
+              paintable,
+              piece.startIdx,
+              piece.endIdx,
+              selectedGroupIds,
+              renderConfig.imageCache,
+            )
+          ) {
+            overlayCandidates.push({ pieceIdx: i, length: len });
+          }
+        }
+        if (overlayCandidates.length > 0) {
+          overlayCandidates.sort((a, b) => b.length - a.length);
+          bakeOverlayPieceIndices = new Set<number>();
+          const overlayBakeLimit = Math.min(
+            spareOverlaySlots,
+            overlayCandidates.length,
+          );
+          for (let i = 0; i < overlayBakeLimit; i++) {
+            bakeOverlayPieceIndices.add(overlayCandidates[i].pieceIdx);
+          }
+        }
       }
-    }
-    overlayCandidates.sort((a, b) => b.length - a.length);
-    const bakeOverlayPieceIndices = new Set<number>();
-    const overlayBakeLimit = Math.min(
-      spareOverlaySlots,
-      overlayCandidates.length,
-    );
-    for (let i = 0; i < overlayBakeLimit; i++) {
-      bakeOverlayPieceIndices.add(overlayCandidates[i].pieceIdx);
     }
 
     const steps: DragRenderStep[] = [];
@@ -1911,7 +1992,7 @@ const _renderStaticScene = ({
           bakeCount++;
           totalCachedStaticElements += piece.endIdx - piece.startIdx;
         }
-      } else if (bakeOverlayPieceIndices.has(i)) {
+      } else if (bakeOverlayPieceIndices?.has(i)) {
         steps.push({
           kind: "bake-slab",
           hasBackground: false,
