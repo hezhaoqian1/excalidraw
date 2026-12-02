@@ -12,7 +12,10 @@ import { frameAndChildrenSelectedTogether } from "@excalidraw/element";
 
 import { elementsAreInSameGroup } from "@excalidraw/element";
 
-import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
+} from "@excalidraw/element/types";
 
 import { t } from "../../i18n";
 import { isGridModeEnabled } from "../../snapping";
@@ -176,19 +179,25 @@ export const StatsInner = memo(
 
     const throttledSetSceneDimension = useMemo(
       () =>
-        throttle((elements: readonly NonDeletedExcalidrawElement[]) => {
-          const boundingBox = getCommonBounds(elements);
-          setSceneDimension({
-            width: Math.round(boundingBox[2]) - Math.round(boundingBox[0]),
-            height: Math.round(boundingBox[3]) - Math.round(boundingBox[1]),
-          });
-        }, STATS_TIMEOUT),
+        throttle(
+          (
+            elements: readonly NonDeletedExcalidrawElement[],
+            elementsMap: NonDeletedSceneElementsMap,
+          ) => {
+            const boundingBox = getCommonBounds(elements, elementsMap);
+            setSceneDimension({
+              width: Math.round(boundingBox[2]) - Math.round(boundingBox[0]),
+              height: Math.round(boundingBox[3]) - Math.round(boundingBox[1]),
+            });
+          },
+          STATS_TIMEOUT,
+        ),
       [],
     );
 
     useEffect(() => {
-      throttledSetSceneDimension(elements);
-    }, [sceneNonce, elements, throttledSetSceneDimension]);
+      throttledSetSceneDimension(elements, elementsMap);
+    }, [sceneNonce, elements, elementsMap, throttledSetSceneDimension]);
 
     useEffect(
       () => () => throttledSetSceneDimension.cancel(),

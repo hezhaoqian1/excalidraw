@@ -175,7 +175,7 @@ export class MinimapController {
     }
 
     this.subscribe();
-    this.syncViewport();
+    this.syncViewportAndConfig();
     this.scheduleEncoding();
   }
 
@@ -187,10 +187,10 @@ export class MinimapController {
         this.isElementsDirty = true;
         this.scheduleEncoding();
       }),
-      app.onStateChange(
-        ["scrollX", "scrollY", "zoom", "width", "height"],
-        this.syncViewport,
-      ),
+      app.onStateChange(["scrollX", "scrollY", "zoom"], this.syncViewport),
+      // browser zoom, or moving the window to another screen (both resize the
+      // editor, in CSS pixels)
+      app.onStateChange(["width", "height"], this.syncViewportAndConfig),
       // the colors are theme-dependent
       app.onStateChange("theme", this.syncConfig),
     );
@@ -325,8 +325,17 @@ export class MinimapController {
   }
 
   private syncViewport = () => {
-    // browser zoom, or moving the window to another screen (both resize the
-    // editor, in CSS pixels)
+    const dpr = Math.min(
+      this.app.ownerWindow.devicePixelRatio || 1,
+      MAX_DEVICE_PIXEL_RATIO,
+    );
+    if (this.config && dpr !== this.config.devicePixelRatio) {
+      this.syncConfig();
+    }
+    this.send({ type: "viewport", viewport: this.getViewport() });
+  };
+
+  private syncViewportAndConfig = () => {
     this.syncConfig();
     this.send({ type: "viewport", viewport: this.getViewport() });
   };
@@ -382,19 +391,14 @@ export class MinimapController {
   private encodeElements(elements: readonly NonDeletedExcalidrawElement[]) {
     const { MinimapRecord } = this.shared!;
     let records = this.scratch;
+    const minCapacity = elements.length * 6;
+    if (records.length < minCapacity) {
+      records = new Float32Array(Math.max(records.length * 2, minCapacity));
+    }
     let length = 0;
 
-    const reserve = (size: number) => {
-      if (length + size > records.length) {
-        const grown = new Float32Array(
-          Math.max(records.length * 2, length + size),
-        );
-        grown.set(records);
-        records = grown;
-      }
-    };
-
-    for (const element of elements) {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
       if (
         element.type === "line" ||
         element.type === "arrow" ||
@@ -402,7 +406,12 @@ export class MinimapController {
       ) {
         const { points } = element;
         const count = Math.min(points.length, MAX_PATH_POINTS);
-        reserve(5 + count * 2);
+        const needed = length + 5 + count * 2;
+        if (needed > records.length) {
+          const grown = new Float32Array(Math.max(records.length * 2, needed));
+          grown.set(records.subarray(0, length));
+          records = grown;
+        }
         records[length++] = MinimapRecord.PATH;
         records[length++] = element.x;
         records[length++] = element.y;
@@ -418,7 +427,13 @@ export class MinimapController {
         // labels are covered by their containers
         !(element.type === "text" && element.containerId)
       ) {
-        reserve(6);
+        if (length + 6 > records.length) {
+          const grown = new Float32Array(
+            Math.max(records.length * 2, length + 6),
+          );
+          grown.set(records.subarray(0, length));
+          records = grown;
+        }
         records[length++] =
           element.type === "frame" || element.type === "magicframe"
             ? MinimapRecord.FRAME

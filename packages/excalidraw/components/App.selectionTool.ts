@@ -18,12 +18,10 @@ import {
   getCommonBounds,
   getCommonFrameId,
   getElementAbsoluteCoords,
-  getElementsInGroup,
   getElementsInResizingFrame,
   getElementWithTransformHandleType,
   getResizeArrowDirection,
   getResizeOffsetXY,
-  getSelectedElements,
   getTransformHandleTypeFromCoords,
   getUncroppedWidthAndHeight,
   handleFocusPointPointerDown,
@@ -1249,30 +1247,40 @@ export class AppSelectionTool {
               ? prevState
               : { ...prevState, selectedGroupIds: {}, editingGroupId: null };
             const editingGroupId = baseState.editingGroupId;
-            const targetIds = new Set<ExcalidrawElement["id"]>();
+            let targetElements: readonly NonDeletedExcalidrawElement[];
+            if (!isShiftSelection && nonDeletedElements === elements) {
+              targetElements = editingGroupId
+                ? elementsWithinSelection.filter((element) =>
+                    isElementInGroup(element, editingGroupId),
+                  )
+                : elementsWithinSelection;
+            } else {
+              const targetIds = new Set<ExcalidrawElement["id"]>();
 
-            if (isShiftSelection) {
-              for (const id of Object.keys(prevState.selectedElementIds)) {
-                if (prevState.selectedElementIds[id]) {
-                  targetIds.add(id);
+              if (isShiftSelection) {
+                for (const id of Object.keys(prevState.selectedElementIds)) {
+                  if (prevState.selectedElementIds[id]) {
+                    targetIds.add(id);
+                  }
                 }
               }
-            }
-            for (const element of elementsWithinSelection) {
-              if (
-                !editingGroupId ||
-                isElementInGroup(element, editingGroupId)
-              ) {
-                targetIds.add(element.id);
+              for (const element of elementsWithinSelection) {
+                if (
+                  !editingGroupId ||
+                  isElementInGroup(element, editingGroupId)
+                ) {
+                  targetIds.add(element.id);
+                }
               }
-            }
 
-            const targetElements: NonDeletedExcalidrawElement[] = [];
-            for (const id of targetIds) {
-              const element = nonDeletedElementsMap.get(id);
-              if (element) {
-                targetElements.push(element);
+              const resolvedTargets: NonDeletedExcalidrawElement[] = [];
+              for (const id of targetIds) {
+                const element = nonDeletedElementsMap.get(id);
+                if (element) {
+                  resolvedTargets.push(element);
+                }
               }
+              targetElements = resolvedTargets;
             }
 
             nextSelection = getSelectionStateForElements(
@@ -1282,17 +1290,32 @@ export class AppSelectionTool {
             );
           }
 
-          const finalSelectedElements = getSelectedElements(
-            nonDeletedElements,
-            nextSelection,
-          );
+          let soleSelectedElement: NonDeletedExcalidrawElement | null = null;
+          let liveSelectedCount = 0;
+          const nextSelectedIds = nextSelection.selectedElementIds;
+          for (const id in nextSelectedIds) {
+            if (
+              Object.prototype.hasOwnProperty.call(nextSelectedIds, id) &&
+              nextSelectedIds[id] === true
+            ) {
+              const el = nonDeletedElementsMap.get(id);
+              if (el) {
+                liveSelectedCount++;
+                if (liveSelectedCount > 1) {
+                  soleSelectedElement = null;
+                  break;
+                }
+                soleSelectedElement = el;
+              }
+            }
+          }
 
           return {
             ...nextSelection,
             showHyperlinkPopup:
-              finalSelectedElements.length === 1 &&
-              (finalSelectedElements[0].link ||
-                isEmbeddableElement(finalSelectedElements[0]))
+              soleSelectedElement &&
+              (soleSelectedElement.link ||
+                isEmbeddableElement(soleSelectedElement))
                 ? "info"
                 : false,
           };
@@ -1633,19 +1656,34 @@ export class AppSelectionTool {
             // deselect the frame
             delete nextSelectedElementIds[hitElement.frameId!];
 
-            // deselect groups containing the frame
-            (this.app.scene.getElement(hitElement.frameId!)?.groupIds ?? [])
-              .flatMap((gid) =>
-                getElementsInGroup(this.app.scene.getNonDeletedElements(), gid),
-              )
-              .forEach((element) => {
-                delete nextSelectedElementIds[element.id];
-              });
-
+            // deselect groups containing the frame and collect remaining selected
+            // elements in a single O(N) pass (replacing O(G * N) per-group scans)
+            const frameGroupIds =
+              this.app.scene.getElement(hitElement.frameId!)?.groupIds ?? [];
+            const frameGroupIdSet =
+              frameGroupIds.length > 0 ? new Set(frameGroupIds) : null;
             const nonDeletedElements = this.app.scene.getNonDeletedElements();
-            const remainingElements = nonDeletedElements.filter(
-              (el) => nextSelectedElementIds[el.id],
-            );
+            const remainingElements: NonDeletedExcalidrawElement[] = [];
+
+            for (let i = 0; i < nonDeletedElements.length; i++) {
+              const el = nonDeletedElements[i];
+              if (frameGroupIdSet && el.groupIds.length > 0) {
+                let inFrameGroup = false;
+                for (let g = 0; g < el.groupIds.length; g++) {
+                  if (frameGroupIdSet.has(el.groupIds[g])) {
+                    inFrameGroup = true;
+                    break;
+                  }
+                }
+                if (inFrameGroup) {
+                  delete nextSelectedElementIds[el.id];
+                  continue;
+                }
+              }
+              if (nextSelectedElementIds[el.id]) {
+                remainingElements.push(el);
+              }
+            }
             const selectionState = getSelectionStateForElements(
               remainingElements,
               nonDeletedElements,

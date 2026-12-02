@@ -156,6 +156,27 @@ export const getMinimapViewportRect = (
   };
 };
 
+const OPAQUE_HEX_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const OPAQUE_RGB_RE =
+  /^rgb\(\s*\d+(?:\.\d+)?%?(?:\s*,\s*\d+(?:\.\d+)?%?){2}\s*\)$/i;
+
+const isOpaqueCssColor = (color: string): boolean => {
+  const trimmed = color.trim();
+  if (OPAQUE_HEX_RE.test(trimmed)) {
+    if (trimmed.length === 5) {
+      return trimmed[4] === "f" || trimmed[4] === "F";
+    }
+    if (trimmed.length === 9) {
+      return (
+        (trimmed[7] === "f" || trimmed[7] === "F") &&
+        (trimmed[8] === "f" || trimmed[8] === "F")
+      );
+    }
+    return true;
+  }
+  return OPAQUE_RGB_RE.test(trimmed);
+};
+
 const getRecordsBounds = (records: Float32Array): Bounds | null => {
   let minX = Infinity;
   let minY = Infinity;
@@ -184,29 +205,68 @@ const getRecordsBounds = (records: Float32Array): Bounds | null => {
       y1 = cy - extentY;
       y2 = cy + extentY;
     }
-    minX = Math.min(minX, x1);
-    minY = Math.min(minY, y1);
-    maxX = Math.max(maxX, x2);
-    maxY = Math.max(maxY, y2);
+    if (x1 < minX) {
+      minX = x1;
+    }
+    if (y1 < minY) {
+      minY = y1;
+    }
+    if (x2 > maxX) {
+      maxX = x2;
+    }
+    if (y2 > maxY) {
+      maxY = y2;
+    }
   };
 
   let i = 0;
-  while (i < records.length) {
+  const len = records.length;
+  while (i < len) {
     if (records[i] === MinimapRecord.PATH) {
-      const [x1, y1, x2, y2] = getPathBounds(records, i);
-      extend(x1, y1, x2, y2, records[i + 3]);
-      i += MINIMAP_PATH_RECORD_HEADER_SIZE + records[i + 4] * 2;
+      const x = records[i + 1];
+      const y = records[i + 2];
+      const angle = records[i + 3];
+      const count = records[i + 4];
+      if (!count) {
+        extend(x, y, x, y, angle);
+      } else {
+        let pMinX = Infinity;
+        let pMinY = Infinity;
+        let pMaxX = -Infinity;
+        let pMaxY = -Infinity;
+        const ptsOffset = i + MINIMAP_PATH_RECORD_HEADER_SIZE;
+        for (let p = 0; p < count; p++) {
+          const px = records[ptsOffset + p * 2];
+          const py = records[ptsOffset + p * 2 + 1];
+          if (px < pMinX) {
+            pMinX = px;
+          }
+          if (py < pMinY) {
+            pMinY = py;
+          }
+          if (px > pMaxX) {
+            pMaxX = px;
+          }
+          if (py > pMaxY) {
+            pMaxY = py;
+          }
+        }
+        extend(x + pMinX, y + pMinY, x + pMaxX, y + pMaxY, angle);
+      }
+      i += MINIMAP_PATH_RECORD_HEADER_SIZE + count * 2;
     } else {
       const x = records[i + 1];
       const y = records[i + 2];
       const width = records[i + 3];
       const height = records[i + 4];
+      const x2 = x + width;
+      const y2 = y + height;
       // elements being drawn can have negative dimensions
       extend(
-        Math.min(x, x + width),
-        Math.min(y, y + height),
-        Math.max(x, x + width),
-        Math.max(y, y + height),
+        x < x2 ? x : x2,
+        y < y2 ? y : y2,
+        x > x2 ? x : x2,
+        y > y2 ? y : y2,
         records[i + 5],
       );
       i += MINIMAP_BOX_RECORD_SIZE;
@@ -214,29 +274,6 @@ const getRecordsBounds = (records: Float32Array): Bounds | null => {
   }
 
   return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
-};
-
-/** unrotated bounds of the PATH record at `offset` */
-const getPathBounds = (records: Float32Array, offset: number): Bounds => {
-  const x = records[offset + 1];
-  const y = records[offset + 2];
-  const count = records[offset + 4];
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (let p = 0; p < count; p++) {
-    const px = records[offset + MINIMAP_PATH_RECORD_HEADER_SIZE + p * 2];
-    const py = records[offset + MINIMAP_PATH_RECORD_HEADER_SIZE + p * 2 + 1];
-    minX = Math.min(minX, px);
-    minY = Math.min(minY, py);
-    maxX = Math.max(maxX, px);
-    maxY = Math.max(maxY, py);
-  }
-  if (!count) {
-    return [x, y, x, y];
-  }
-  return [x + minX, y + minY, x + maxX, y + maxY];
 };
 
 type Context2D =
@@ -354,51 +391,257 @@ class MinimapRenderer {
     context.lineJoin = "round";
     context.lineCap = "round";
 
+    const setRotatedTransform = (angle: number, cx: number, cy: number) => {
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const a = devicePixelRatio * cos;
+      const b = devicePixelRatio * sin;
+      context.setTransform(
+        a,
+        b,
+        -b,
+        a,
+        devicePixelRatio * (cx - cx * cos + cy * sin),
+        devicePixelRatio * (cy - cx * sin - cy * cos),
+      );
+    };
+    const drawRotatedPath = (offset: number, count: number, angle: number) => {
+      const recX = records[offset + 1];
+      const recY = records[offset + 2];
+      const originX = recX * scale + translateX;
+      const originY = recY * scale + translateY;
+      const points = offset + MINIMAP_PATH_RECORD_HEADER_SIZE;
+      let cx: number;
+      let cy: number;
+      if (!count) {
+        cx = originX;
+        cy = originY;
+      } else {
+        let pMinX = Infinity;
+        let pMinY = Infinity;
+        let pMaxX = -Infinity;
+        let pMaxY = -Infinity;
+        for (let p = 0; p < count; p++) {
+          const px = records[points + p * 2];
+          const py = records[points + p * 2 + 1];
+          if (px < pMinX) {
+            pMinX = px;
+          }
+          if (py < pMinY) {
+            pMinY = py;
+          }
+          if (px > pMaxX) {
+            pMaxX = px;
+          }
+          if (py > pMaxY) {
+            pMaxY = py;
+          }
+        }
+        cx = (recX + (pMinX + pMaxX) / 2) * scale + translateX;
+        cy = (recY + (pMinY + pMaxY) / 2) * scale + translateY;
+      }
+      setRotatedTransform(angle, cx, cy);
+      context.beginPath();
+      for (let p = 0; p < count; p++) {
+        const x = originX + records[points + p * 2] * scale;
+        const y = originY + records[points + p * 2 + 1] * scale;
+        if (p === 0) {
+          context.moveTo(x, y);
+        } else {
+          context.lineTo(x, y);
+        }
+      }
+      if (count === 1) {
+        context.lineTo(originX, originY);
+      }
+      context.stroke();
+    };
+
+    const len = records.length;
+    if (isOpaqueCssColor(colors.element)) {
+      // Opaque solid color: batch all unrotated filled boxes into one fill(),
+      // all unrotated frames + polylines into one stroke(), and draw only the
+      // minority of rotated elements individually (zero alpha-compositing drift,
+      // positive widths/heights keep consistent CW nonzero winding).
+      context.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+      let hasUnrotatedBox = false;
+      let hasUnrotatedStroke = false;
+      let hasRotated = false;
+
+      // Pass 1: unrotated BOX fills
+      context.beginPath();
+      let i = 0;
+      while (i < len) {
+        const kind = records[i];
+        if (kind === MinimapRecord.PATH) {
+          if (records[i + 3]) {
+            hasRotated = true;
+          } else {
+            hasUnrotatedStroke = true;
+          }
+          i += MINIMAP_PATH_RECORD_HEADER_SIZE + records[i + 4] * 2;
+          continue;
+        }
+        const angle = records[i + 5];
+        if (angle) {
+          hasRotated = true;
+        } else if (kind === MinimapRecord.FRAME) {
+          hasUnrotatedStroke = true;
+        } else {
+          const width = Math.max(
+            Math.abs(records[i + 3]) * scale,
+            MIN_BLOCK_SIZE,
+          );
+          const height = Math.max(
+            Math.abs(records[i + 4]) * scale,
+            MIN_BLOCK_SIZE,
+          );
+          const cx = (records[i + 1] + records[i + 3] / 2) * scale + translateX;
+          const cy = (records[i + 2] + records[i + 4] / 2) * scale + translateY;
+          context.rect(cx - width / 2, cy - height / 2, width, height);
+          hasUnrotatedBox = true;
+        }
+        i += MINIMAP_BOX_RECORD_SIZE;
+      }
+      if (hasUnrotatedBox) {
+        context.fill();
+      }
+
+      // Pass 2: unrotated FRAME & PATH strokes
+      if (hasUnrotatedStroke) {
+        context.beginPath();
+        let hasSubpath = false;
+        i = 0;
+        while (i < len) {
+          const kind = records[i];
+          if (kind === MinimapRecord.PATH) {
+            const count = records[i + 4];
+            if (!records[i + 3] && count > 0) {
+              const originX = records[i + 1] * scale + translateX;
+              const originY = records[i + 2] * scale + translateY;
+              const points = i + MINIMAP_PATH_RECORD_HEADER_SIZE;
+              for (let p = 0; p < count; p++) {
+                const x = originX + records[points + p * 2] * scale;
+                const y = originY + records[points + p * 2 + 1] * scale;
+                if (p === 0) {
+                  context.moveTo(x, y);
+                } else {
+                  context.lineTo(x, y);
+                }
+              }
+              if (count === 1) {
+                context.lineTo(originX, originY);
+              }
+              hasSubpath = true;
+            }
+            i += MINIMAP_PATH_RECORD_HEADER_SIZE + count * 2;
+            continue;
+          }
+          if (kind === MinimapRecord.FRAME && !records[i + 5]) {
+            const width = Math.max(
+              Math.abs(records[i + 3]) * scale,
+              MIN_BLOCK_SIZE,
+            );
+            const height = Math.max(
+              Math.abs(records[i + 4]) * scale,
+              MIN_BLOCK_SIZE,
+            );
+            const cx =
+              (records[i + 1] + records[i + 3] / 2) * scale + translateX;
+            const cy =
+              (records[i + 2] + records[i + 4] / 2) * scale + translateY;
+            context.rect(cx - width / 2, cy - height / 2, width, height);
+            hasSubpath = true;
+          }
+          i += MINIMAP_BOX_RECORD_SIZE;
+        }
+        if (hasSubpath) {
+          context.stroke();
+        }
+      }
+
+      // Pass 3: rotated elements
+      if (hasRotated) {
+        i = 0;
+        while (i < len) {
+          const kind = records[i];
+          if (kind === MinimapRecord.PATH) {
+            const count = records[i + 4];
+            const angle = records[i + 3];
+            if (angle) {
+              drawRotatedPath(i, count, angle);
+            }
+            i += MINIMAP_PATH_RECORD_HEADER_SIZE + count * 2;
+            continue;
+          }
+          const angle = records[i + 5];
+          if (angle) {
+            const width = Math.max(
+              Math.abs(records[i + 3]) * scale,
+              MIN_BLOCK_SIZE,
+            );
+            const height = Math.max(
+              Math.abs(records[i + 4]) * scale,
+              MIN_BLOCK_SIZE,
+            );
+            const cx =
+              (records[i + 1] + records[i + 3] / 2) * scale + translateX;
+            const cy =
+              (records[i + 2] + records[i + 4] / 2) * scale + translateY;
+            setRotatedTransform(angle, cx, cy);
+            if (kind === MinimapRecord.FRAME) {
+              context.strokeRect(
+                cx - width / 2,
+                cy - height / 2,
+                width,
+                height,
+              );
+            } else {
+              context.fillRect(cx - width / 2, cy - height / 2, width, height);
+            }
+          }
+          i += MINIMAP_BOX_RECORD_SIZE;
+        }
+      }
+
+      this.layerTransform = transform;
+      return;
+    }
+
     const resetTransform = () =>
       context.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-    const rotate = (angle: number, cx: number, cy: number) => {
-      context.translate(cx, cy);
-      context.rotate(angle);
-      context.translate(-cx, -cy);
-    };
     resetTransform();
 
     let i = 0;
-    while (i < records.length) {
+    while (i < len) {
       const kind = records[i];
 
       if (kind === MinimapRecord.PATH) {
         const count = records[i + 4];
         const angle = records[i + 3];
-        const originX = records[i + 1] * scale + translateX;
-        const originY = records[i + 2] * scale + translateY;
-        const points = i + MINIMAP_PATH_RECORD_HEADER_SIZE;
 
         if (angle) {
-          const [x1, y1, x2, y2] = getPathBounds(records, i);
-          rotate(
-            angle,
-            ((x1 + x2) / 2) * scale + translateX,
-            ((y1 + y2) / 2) * scale + translateY,
-          );
-        }
-        context.beginPath();
-        for (let p = 0; p < count; p++) {
-          const x = originX + records[points + p * 2] * scale;
-          const y = originY + records[points + p * 2 + 1] * scale;
-          if (p === 0) {
-            context.moveTo(x, y);
-          } else {
-            context.lineTo(x, y);
-          }
-        }
-        if (count === 1) {
-          // a dot
-          context.lineTo(originX, originY);
-        }
-        context.stroke();
-        if (angle) {
+          drawRotatedPath(i, count, angle);
           resetTransform();
+        } else {
+          const originX = records[i + 1] * scale + translateX;
+          const originY = records[i + 2] * scale + translateY;
+          const points = i + MINIMAP_PATH_RECORD_HEADER_SIZE;
+          context.beginPath();
+          for (let p = 0; p < count; p++) {
+            const x = originX + records[points + p * 2] * scale;
+            const y = originY + records[points + p * 2 + 1] * scale;
+            if (p === 0) {
+              context.moveTo(x, y);
+            } else {
+              context.lineTo(x, y);
+            }
+          }
+          if (count === 1) {
+            // a dot
+            context.lineTo(originX, originY);
+          }
+          context.stroke();
         }
 
         i += MINIMAP_PATH_RECORD_HEADER_SIZE + count * 2;
@@ -412,7 +655,7 @@ class MinimapRenderer {
       const cy = (records[i + 2] + records[i + 4] / 2) * scale + translateY;
 
       if (angle) {
-        rotate(angle, cx, cy);
+        setRotatedTransform(angle, cx, cy);
       }
       if (kind === MinimapRecord.FRAME) {
         context.strokeRect(cx - width / 2, cy - height / 2, width, height);

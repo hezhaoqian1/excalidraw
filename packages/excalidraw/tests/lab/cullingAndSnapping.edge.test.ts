@@ -282,6 +282,7 @@ import {
   actionCopyStyles,
   actionPasteStyles,
 } from "../../actions/actionStyles";
+import { actionTextAutoResize } from "../../actions/actionTextAutoResize";
 import {
   actionBringForward,
   actionBringToFront,
@@ -289,9 +290,16 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import * as AppModule from "../../components/App";
+import { AppFlowchart } from "../../components/App.flowchart";
+import { AppSelectionTool } from "../../components/App.selectionTool";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import ElementLinkDialog from "../../components/ElementLinkDialog";
+import { MinimapController } from "../../components/Minimap/minimap-controller.chunk";
+import {
+  MinimapRecord,
+  createMinimapEndpoint,
+} from "../../components/Minimap/minimap-shared.chunk";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
 import {
@@ -30310,6 +30318,640 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         cleanup();
         useAppSpy.mockRestore();
       }
+    });
+  });
+
+  describe("Suite 40: Phase-3 Shot #21 (MinimapRenderer opaque batching & controller 60Hz pan, actionTextAutoResize, AppSelectionTool, AppFlowchart & actionDeselect)", () => {
+    it("40a: MinimapRenderer opaque vs translucent batching, rotated/negative/single-point records & MinimapController zero getComputedStyle on 60Hz pan", async () => {
+      // 1. MinimapRenderer: opaque color batches unrotated boxes/frames/paths; translucent falls back per-element
+      const records = new Float32Array([
+        // 3 unrotated boxes (one with negative width/height)
+        MinimapRecord.BOX,
+        0,
+        0,
+        100,
+        60,
+        0,
+        MinimapRecord.BOX,
+        150,
+        20,
+        -80,
+        -40,
+        0,
+        MinimapRecord.BOX,
+        250,
+        10,
+        60,
+        40,
+        0,
+        // 1 rotated box
+        MinimapRecord.BOX,
+        350,
+        50,
+        80,
+        40,
+        0.5,
+        // 2 unrotated frames
+        MinimapRecord.FRAME,
+        0,
+        150,
+        200,
+        120,
+        0,
+        MinimapRecord.FRAME,
+        250,
+        150,
+        200,
+        120,
+        0,
+        // 1 unrotated 2-pt path, 1 unrotated 1-pt dot path, 1 empty 0-pt path, 1 rotated path
+        MinimapRecord.PATH,
+        10,
+        300,
+        0,
+        2,
+        0,
+        0,
+        80,
+        30,
+        MinimapRecord.PATH,
+        120,
+        300,
+        0,
+        1,
+        0,
+        0,
+        MinimapRecord.PATH,
+        200,
+        300,
+        0,
+        0,
+        MinimapRecord.PATH,
+        280,
+        300,
+        0.4,
+        2,
+        0,
+        0,
+        60,
+        20,
+      ]);
+
+      const runMinimapPass = (elementColor: string) => {
+        let layerFillRects = 0;
+        let layerStrokeRects = 0;
+        let layerFills = 0;
+        let layerStrokes = 0;
+        let layerTranslates = 0;
+        let layerRotates = 0;
+        let lastBounds: readonly number[] | null = null;
+
+        const layerCtx = {
+          setTransform: () => {},
+          clearRect: () => {},
+          translate: () => {
+            layerTranslates++;
+          },
+          rotate: () => {
+            layerRotates++;
+          },
+          beginPath: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          rect: () => {},
+          fillRect: () => {
+            layerFillRects++;
+          },
+          strokeRect: () => {
+            layerStrokeRects++;
+          },
+          fill: () => {
+            layerFills++;
+          },
+          stroke: () => {
+            layerStrokes++;
+          },
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 1,
+          lineJoin: "round",
+          lineCap: "round",
+          globalAlpha: 1,
+        };
+        const mainCtx = {
+          setTransform: () => {},
+          clearRect: () => {},
+          drawImage: () => {},
+          beginPath: () => {},
+          rect: () => {},
+          roundRect: () => {},
+          fill: () => {},
+          fillStyle: "",
+          globalAlpha: 1,
+        };
+        const mockCanvas = {
+          width: 400,
+          height: 280,
+          ownerDocument: {
+            createElement: () => ({
+              width: 1,
+              height: 1,
+              getContext: () => layerCtx,
+            }),
+          },
+          getContext: () => mainCtx,
+        } as unknown as HTMLCanvasElement;
+
+        let pending: (() => void) | null = null;
+        const flush = () => {
+          const cb = pending;
+          pending = null;
+          cb?.();
+        };
+        const endpoint = createMinimapEndpoint(
+          (msg) => {
+            lastBounds = msg.contentBounds;
+          },
+          {
+            requestFrame: (cb) => {
+              pending = cb;
+              return 1;
+            },
+            cancelFrame: () => {
+              pending = null;
+            },
+          },
+        );
+        endpoint.handle({
+          type: "init",
+          canvas: mockCanvas,
+          config: {
+            width: 200,
+            height: 140,
+            devicePixelRatio: 2,
+            colors: { element: elementColor, viewport: "#6965db" },
+          },
+        });
+        flush();
+        endpoint.handle({
+          type: "viewport",
+          viewport: { x: 0, y: 0, width: 600, height: 400 },
+        });
+        flush();
+        endpoint.handle({ type: "elements", seq: 1, records });
+        flush();
+        endpoint.destroy();
+        return {
+          layerFillRects,
+          layerStrokeRects,
+          layerFills,
+          layerStrokes,
+          layerTranslates,
+          layerRotates,
+          lastBounds,
+        };
+      };
+
+      const opaqueHex = runMinimapPass("#ced4da");
+      const opaqueRgb = runMinimapPass("rgb(206, 212, 218)");
+      const translucent = runMinimapPass("rgba(206, 212, 218, 0.5)");
+      const translucentHex8 = runMinimapPass("#ced4da80");
+
+      // Exact same bounds across all 4 modes
+      expect(opaqueHex.lastBounds).toEqual(translucent.lastBounds);
+      expect(opaqueRgb.lastBounds).toEqual(translucent.lastBounds);
+      expect(translucentHex8.lastBounds).toEqual(translucent.lastBounds);
+
+      // Opaque: 1 batched fill (3 unrotated boxes) + 1 batched stroke (2 frames + 2 paths) + 1 rotated fillRect + 1 rotated stroke = 4 calls!
+      expect(opaqueHex.layerFills).toBe(1);
+      expect(opaqueHex.layerFillRects).toBe(1);
+      expect(opaqueHex.layerStrokes).toBe(2); // 1 batched + 1 rotated path
+      expect(opaqueHex.layerStrokeRects).toBe(0);
+      expect(opaqueHex.layerTranslates).toBe(0);
+      expect(opaqueHex.layerRotates).toBe(0);
+      expect(opaqueRgb.layerFills).toBe(1);
+
+      // Translucent: per-element draws (4 box fillRects + 2 frame strokeRects + 4 path strokes)
+      expect(translucent.layerFillRects).toBe(4);
+      expect(translucent.layerStrokeRects).toBe(2);
+      expect(translucent.layerStrokes).toBe(4);
+      expect(translucentHex8.layerFillRects).toBe(4);
+
+      // 2. MinimapController: scrollX/scrollY/zoom pan triggers 0 extra getComputedStyle calls;
+      //    width/height or theme changes DO refresh config!
+      const stateListeners = new Map<string, Set<() => void>>();
+      const mockScene = new Scene(
+        syncInvalidIndices([
+          newElement({
+            type: "rectangle",
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 60,
+            seed: 40_001,
+          }),
+        ]),
+      );
+      const mockAppState = createAppState({
+        width: 1200,
+        height: 800,
+        scrollX: 0,
+        scrollY: 0,
+      });
+      const container = document.createElement("div");
+      let computedStyleCalls = 0;
+      const origGetComputedStyle = window.getComputedStyle.bind(window);
+      const mockOwnerWindow = {
+        devicePixelRatio: 1,
+        getComputedStyle: (el: Element) => {
+          computedStyleCalls++;
+          return origGetComputedStyle(el);
+        },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+        setTimeout: window.setTimeout.bind(window),
+        clearTimeout: window.clearTimeout.bind(window),
+      };
+      const mockApp = {
+        scene: mockScene,
+        state: mockAppState,
+        ownerWindow: mockOwnerWindow,
+        onStateChange: (keys: string | readonly string[], cb: () => void) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) {
+            let set = stateListeners.get(k);
+            if (!set) {
+              set = new Set();
+              stateListeners.set(k, set);
+            }
+            set.add(cb);
+          }
+          return () => {
+            for (const k of list) {
+              stateListeners.get(k)?.delete(cb);
+            }
+          };
+        },
+        isNavigationEnabled: () => true,
+      } as unknown as AppClassProperties;
+
+      const controller = new MinimapController(mockApp, container);
+      try {
+        // Wait for async init() dynamic import to finish subscribing
+        await waitFor(() => {
+          expect(stateListeners.get("scrollX")?.size ?? 0).toBeGreaterThan(0);
+        });
+        const callsAfterInit = computedStyleCalls;
+        // 10 pan/zoom ticks -> 0 extra getComputedStyle calls!
+        for (let t = 0; t < 10; t++) {
+          for (const cb of stateListeners.get("scrollX") ?? []) {
+            cb();
+          }
+          for (const cb of stateListeners.get("zoom") ?? []) {
+            cb();
+          }
+        }
+        expect(computedStyleCalls).toBe(callsAfterInit);
+
+        // Editor resize (width) and theme change DO trigger syncConfig
+        for (const cb of stateListeners.get("width") ?? []) {
+          cb();
+        }
+        expect(computedStyleCalls).toBe(callsAfterInit + 1);
+        for (const cb of stateListeners.get("theme") ?? []) {
+          cb();
+        }
+        expect(computedStyleCalls).toBe(callsAfterInit + 2);
+      } finally {
+        controller.destroy();
+      }
+    });
+
+    it("40b: actionTextAutoResize detached/bound-arrow parity, AppSelectionTool box-select/frame-group & AppFlowchart/actionDeselect parity", () => {
+      // 1. actionTextAutoResize: detached lock isolation + live bound-arrow re-routing without live mutation
+      const freeText = newTextElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 40,
+        text: "Hello\nwrapped world",
+        originalText: "Hello wrapped world",
+        autoResize: false,
+        seed: 40_100,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      const targetBox = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 80,
+        height: 60,
+        seed: 40_101,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boundArrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        seed: 40_102,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      boundArrow.startBinding = {
+        elementId: freeText.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      boundArrow.endBinding = {
+        elementId: targetBox.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      freeText.boundElements = [{ id: boundArrow.id, type: "arrow" }];
+      targetBox.boundElements = [{ id: boundArrow.id, type: "arrow" }];
+
+      const arScene = new Scene(
+        syncInvalidIndices([freeText, targetBox, boundArrow]),
+      );
+      const arSelState = createAppState({
+        selectedElementIds: { [freeText.id]: true },
+      });
+      const arApp = {
+        scene: arScene,
+        state: arSelState,
+        text: {
+          getTextViewportOffsets: () => ({
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+          }),
+          getMaxTextWidth: () => 800,
+        },
+      } as unknown as AppClassProperties;
+
+      const altWEvent = {
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        key: "w",
+        code: "KeyW",
+      } as unknown as KeyboardEvent;
+
+      // Detached array where freeText is LOCKED while live scene has it UNLOCKED -> MUST block!
+      const lockedText = newElementWith(freeText, { locked: true });
+      const detachedLocked = syncInvalidIndices([
+        lockedText,
+        targetBox,
+        boundArrow,
+      ]);
+      expect(
+        actionTextAutoResize.predicate!(
+          detachedLocked,
+          arSelState,
+          {} as AppClassProperties["props"],
+          arApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionTextAutoResize.keyTest!(
+          altWEvent,
+          arSelState,
+          detachedLocked,
+          arApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionTextAutoResize.perform(
+          detachedLocked,
+          arSelState,
+          undefined,
+          arApp,
+        ),
+      ).toBe(false);
+
+      // Live scene perform toggles autoResize & clones/routes boundArrow without mutating live arrow!
+      const prevArrowVersion = boundArrow.version;
+      const liveEls = arScene.getElementsIncludingDeleted();
+      expect(
+        actionTextAutoResize.predicate!(
+          liveEls,
+          arSelState,
+          {} as AppClassProperties["props"],
+          arApp,
+        ),
+      ).toBe(true);
+      const liveArRes = actionTextAutoResize.perform(
+        liveEls,
+        arSelState,
+        undefined,
+        arApp,
+      );
+      expect(
+        liveArRes &&
+          !("then" in liveArRes) &&
+          (liveArRes.elements?.[0] as ExcalidrawTextElement).autoResize,
+      ).toBe(true);
+      // Pre-action live arrow must remain untouched in place
+      expect(boundArrow.version).toBe(prevArrowVersion);
+
+      // 2. AppSelectionTool.handleBoxSelectionOnPointerMove: 1 linked rect -> "info", 2 rects -> false
+      const linkedRect = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 50,
+        height: 40,
+        link: "https://excalidraw.com",
+        seed: 40_110,
+      });
+      const plainRect = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 10,
+        width: 50,
+        height: 40,
+        seed: 40_111,
+      });
+      const boxScene = new Scene(syncInvalidIndices([linkedRect, plainRect]));
+      let boxPopup: AppState["showHyperlinkPopup"] = false;
+      const runBoxMove = (selW: number) => {
+        const boxState = createAppState({
+          activeTool: {
+            type: "selection",
+            customType: null,
+            locked: false,
+            fromSelection: false,
+            lastActiveTool: null,
+          },
+          selectionElement: newElement({
+            type: "selection",
+            x: 0,
+            y: 0,
+            width: selW,
+            height: 100,
+            seed: 40_112,
+          }),
+        });
+        const boxApp = {
+          scene: boxScene,
+          state: boxState,
+          setState: (
+            updater:
+              | Partial<AppState>
+              | ((prev: AppState) => Partial<AppState> | null),
+          ) => {
+            const patch =
+              typeof updater === "function" ? updater(boxState) : updater;
+            if (patch && "showHyperlinkPopup" in patch) {
+              boxPopup = patch.showHyperlinkPopup ?? false;
+            }
+          },
+        } as unknown as App;
+        const tool = new AppSelectionTool(boxApp);
+        tool.handleBoxSelectionOnPointerMove(
+          { shiftKey: false } as unknown as PointerEvent,
+          {
+            boxSelection: { hasOccurred: false },
+            withCmdOrCtrl: false,
+            hit: { element: null },
+          } as unknown as PointerDownState,
+        );
+      };
+      runBoxMove(80);
+      expect(boxPopup).toBe("info");
+      runBoxMove(300);
+      expect(boxPopup).toBe(false);
+
+      // 3. AppFlowchart & actionDeselect nested editingGroupId + keyTest
+      const gInnerA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 40,
+        groupIds: ["inner-g", "outer-g"],
+        seed: 40_120,
+      });
+      const gInnerB = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 0,
+        width: 60,
+        height: 40,
+        groupIds: ["inner-g", "outer-g"],
+        seed: 40_121,
+      });
+      const gScene = new Scene(syncInvalidIndices([gInnerA, gInnerB]));
+      const gApp = {
+        scene: gScene,
+        state: createAppState({ selectedElementIds: { [gInnerA.id]: true } }),
+        setState: () => {},
+        cursor: { applyForTool: () => {} },
+      } as unknown as App;
+
+      const fc = new AppFlowchart(gApp);
+      const navHandled = fc.handleKeyEvent({
+        type: "keydown",
+        key: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as unknown as KeyboardEvent);
+      expect(navHandled).toBe(true);
+
+      const escEv = { key: "Escape", target: null } as unknown as KeyboardEvent;
+      expect(
+        actionDeselect.keyTest!(
+          escEv,
+          createAppState({ selectedElementIds: { [gInnerA.id]: true } }),
+          gScene.getElementsIncludingDeleted(),
+          gApp as unknown as AppClassProperties,
+        ),
+      ).toBe(true);
+      expect(
+        actionDeselect.keyTest!(
+          escEv,
+          createAppState(),
+          gScene.getElementsIncludingDeleted(),
+          gApp as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+
+      // Detached elements diverging from app.scene MUST be honored by actionDeselect.keyTest
+      // (both directions: live selected but detached empty/deleted, and live unselected but detached selected)
+      const detachedOnlyRect = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 40_122,
+      });
+      const detachedDeletedA: ExcalidrawElement = {
+        ...gInnerA,
+        isDeleted: true,
+      };
+      expect(
+        actionDeselect.keyTest!(
+          escEv,
+          createAppState({ selectedElementIds: { [gInnerA.id]: true } }),
+          [detachedDeletedA, gInnerB],
+          gApp as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+      expect(
+        actionDeselect.keyTest!(
+          escEv,
+          createAppState({
+            selectedElementIds: { [detachedOnlyRect.id]: true },
+          }),
+          [detachedOnlyRect],
+          gApp as unknown as AppClassProperties,
+        ),
+      ).toBe(true);
+
+      // Escape inside inner-g with empty selectedElementIds steps out to outer-g & selects inner-g
+      const deselRes = actionDeselect.perform(
+        gScene.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: "inner-g",
+          selectedElementIds: {},
+        }),
+        undefined,
+        gApp as unknown as AppClassProperties,
+      );
+      expect(
+        deselRes && !("then" in deselRes) && deselRes.appState?.editingGroupId,
+      ).toBe("outer-g");
+      expect(
+        deselRes &&
+          !("then" in deselRes) &&
+          deselRes.appState?.selectedElementIds,
+      ).toEqual({ [gInnerA.id]: true, [gInnerB.id]: true });
+
+      // Escape inside inner-g with ONLY a stale/deleted ID in selectedElementIds MUST still
+      // fall back to inner-g's live members and step out to outer-g (never collapsing to null!)
+      const staleDeselRes = actionDeselect.perform(
+        gScene.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: "inner-g",
+          selectedElementIds: { "ghost-stale-id": true },
+        }),
+        undefined,
+        gApp as unknown as AppClassProperties,
+      );
+      expect(
+        staleDeselRes &&
+          !("then" in staleDeselRes) &&
+          staleDeselRes.appState?.editingGroupId,
+      ).toBe("outer-g");
+      expect(
+        staleDeselRes &&
+          !("then" in staleDeselRes) &&
+          staleDeselRes.appState?.selectedElementIds,
+      ).toEqual({ [gInnerA.id]: true, [gInnerB.id]: true });
     });
   });
 });
