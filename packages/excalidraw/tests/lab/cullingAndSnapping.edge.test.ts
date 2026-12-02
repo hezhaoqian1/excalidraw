@@ -25,6 +25,7 @@ import {
   bindBindingElement,
   clearElementCanvasCache,
   distributeElements,
+  duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   getBoundTextElement,
@@ -34,10 +35,13 @@ import {
   getElementAbsoluteCoords,
   getElementCanvasCacheStats,
   getElementsInGroup,
+  getElementsInNewFrame,
+  getElementsInResizingFrame,
   getLockedLinearCursorAlignSize,
   getMinMaxXYFromCurvePathOps,
   getPerfectElementSize,
   getSelectedElements,
+  getSelectedElementsByGroup,
   getSelectedGroupForElement,
   getSelectedGroupIds,
   hasBoundingBox,
@@ -51,6 +55,10 @@ import {
   isIframeLikeElement,
   isSelectedViaGroup,
   isTextElement,
+  moveAllLeft,
+  moveAllRight,
+  moveOneLeft,
+  moveOneRight,
   mutateElement,
   newArrowElement,
   newElement,
@@ -63,6 +71,8 @@ import {
   newStickyNoteElement,
   newTextElement,
   renderElement,
+  replaceAllElementsInFrame,
+  selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
   syncInvalidIndices,
   updateBoundArrow,
@@ -19423,6 +19433,1171 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       } finally {
         StaticScene.cancelStaticSceneThrottle(mainRec.canvas);
         clearElementCanvasCache();
+      }
+    });
+  });
+
+  describe("Suite 26: Perf Shot #7 — duplicateElements, zindex, groups, selection & frame linear-scaling edge parity", () => {
+    const makeS26Rect = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawRectangleElement>>,
+    ) => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width: w,
+        height: h,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      rect.id = id;
+      if (extra) {
+        Object.assign(rect, extra);
+      }
+      return rect;
+    };
+
+    const makeS26BoundText = (
+      id: string,
+      containerId: string,
+      x: number,
+      y: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawTextElementWithContainer>>,
+    ) => {
+      const txt = newTextElement({
+        x,
+        y,
+        text: id,
+        originalText: id,
+        containerId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      txt.id = id;
+      txt.width = 48;
+      txt.height = 20;
+      if (extra) {
+        Object.assign(txt, extra);
+      }
+      return txt;
+    };
+
+    const makeS26Frame = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawFrameElement>>,
+    ) => {
+      const frame = newFrameElement({
+        x,
+        y,
+        width: w,
+        height: h,
+        name: id,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frame.id = id;
+      if (extra) {
+        Object.assign(frame, extra);
+      }
+      return frame;
+    };
+
+    const canonicalDuplicateTags = (
+      elementsWithDuplicates: readonly ExcalidrawElement[],
+      dupToOrig: ReadonlyMap<string, string>,
+    ) =>
+      elementsWithDuplicates.map((el) => {
+        const orig = dupToOrig.get(el.id);
+        return orig !== undefined ? `D:${orig}` : `O:${el.id}`;
+      });
+
+    it("(a) duplicateElements edge parity: caller map immutability, false selectedGroupIds, framed arrow w/ frameId:null text, 3-level nested groups, deleted tombstones & in-place vs everything", () => {
+      const gInner = "s26a-g-inner" as GroupId;
+      const gMid = "s26a-g-mid" as GroupId;
+      const gOuter = "s26a-g-outer" as GroupId;
+      const gFalse = "s26a-g-false" as GroupId;
+      const gOther = "s26a-g-other" as GroupId;
+
+      const f1 = makeS26Frame("s26a-f1", 20, 20, 320, 220, 26_001);
+      const f1Child = makeS26Rect("s26a-f1-r", 40, 40, 60, 40, 26_002, {
+        frameId: f1.id,
+      });
+      const f1DelChild = makeS26Rect("s26a-f1-del", 120, 40, 40, 40, 26_003, {
+        frameId: f1.id,
+        isDeleted: true,
+      });
+      const f1Arrow = newArrowElement({
+        type: "arrow",
+        x: 40,
+        y: 120,
+        width: 180,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 10)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: f1.id,
+        boundElements: [{ id: "s26a-f1-arr-txt", type: "text" }],
+        seed: 26_004,
+        version: 1,
+        versionNonce: 26_004,
+        created: 1,
+      }) as Mutable<ExcalidrawArrowElement>;
+      f1Arrow.id = "s26a-f1-arr";
+      // Framed arrow bound text intentionally has frameId: null!
+      const f1ArrowTxt = makeS26BoundText(
+        "s26a-f1-arr-txt",
+        f1Arrow.id,
+        100,
+        112,
+        26_005,
+        { frameId: null },
+      );
+
+      // Interleaved groups + 3-level nested group + explicit-false group + deleted tombstone
+      const g1a = makeS26Rect("s26a-g1-a", 400, 20, 50, 40, 26_010, {
+        groupIds: [gInner, gMid, gOuter],
+      });
+      const gFalseA = makeS26Rect("s26a-gf-a", 470, 20, 50, 40, 26_011, {
+        groupIds: [gFalse],
+      });
+      const delMid = makeS26Rect("s26a-del-mid", 540, 20, 40, 40, 26_012, {
+        isDeleted: true,
+        groupIds: [gInner, gMid, gOuter],
+      });
+      const g1b = makeS26Rect("s26a-g1-b", 600, 20, 50, 40, 26_013, {
+        groupIds: [gInner, gMid, gOuter],
+      });
+      const gFalseB = makeS26Rect("s26a-gf-b", 670, 20, 50, 40, 26_014, {
+        groupIds: [gFalse],
+      });
+      const g1c = makeS26Rect("s26a-g1-c", 740, 20, 50, 40, 26_015, {
+        groupIds: [gMid, gOuter],
+      });
+
+      // Second interleaved group + standalone bound-text container
+      const gOtherA = makeS26Rect("s26a-go-a", 400, 100, 50, 40, 26_016, {
+        groupIds: [gOther],
+      });
+      const box = makeS26Rect("s26a-box", 480, 100, 90, 50, 26_017, {
+        boundElements: [{ id: "s26a-box-txt", type: "text" }],
+      });
+      const boxTxt = makeS26BoundText("s26a-box-txt", box.id, 495, 115, 26_018);
+      const gOtherB = makeS26Rect("s26a-go-b", 600, 100, 50, 40, 26_019, {
+        groupIds: [gOther],
+      });
+
+      const sceneEls = syncInvalidIndices([
+        f1Child,
+        f1DelChild,
+        f1Arrow,
+        f1ArrowTxt,
+        f1,
+        g1a,
+        gFalseA,
+        delMid,
+        g1b,
+        gFalseB,
+        g1c,
+        gOtherA,
+        box,
+        boxTxt,
+        gOtherB,
+      ]);
+
+      // 1. Caller's idsOfElementsToDuplicate Map must NOT be mutated (even when it contains a deleted element!)
+      const callerIdsMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>([
+        [f1.id, f1],
+        [delMid.id, delMid],
+        [box.id, box],
+      ]);
+      const callerSnapshotBefore = Array.from(callerIdsMap.entries());
+
+      const inPlaceRes = duplicateElements({
+        type: "in-place",
+        elements: sceneEls,
+        idsOfElementsToDuplicate: callerIdsMap,
+        appState: {
+          editingGroupId: null,
+          selectedGroupIds: {
+            [gOuter]: true,
+            [gFalse]: false,
+            [gOther]: true,
+          },
+        },
+        randomizeSeed: false,
+      });
+
+      // Caller Map is 100% untouched!
+      expect(Array.from(callerIdsMap.entries())).toEqual(callerSnapshotBefore);
+      expect(callerIdsMap.has(delMid.id)).toBe(true);
+      expect(callerIdsMap.size).toBe(3);
+
+      // Deleted elements & `false`-flagged group gFalse MUST NOT be duplicated!
+      expect(inPlaceRes.origIdToDuplicateId.has(delMid.id)).toBe(false);
+      expect(inPlaceRes.origIdToDuplicateId.has(f1DelChild.id)).toBe(false);
+      expect(inPlaceRes.origIdToDuplicateId.has(gFalseA.id)).toBe(false);
+      expect(inPlaceRes.origIdToDuplicateId.has(gFalseB.id)).toBe(false);
+
+      // Framed arrow AND its frameId:null bound text MUST both duplicate with intact linkage & frameId semantics!
+      const dupF1Id = inPlaceRes.origIdToDuplicateId.get(f1.id)!;
+      const dupArrId = inPlaceRes.origIdToDuplicateId.get(f1Arrow.id)!;
+      const dupArrTxtId = inPlaceRes.origIdToDuplicateId.get(f1ArrowTxt.id)!;
+      expect(dupF1Id).toBeDefined();
+      expect(dupArrId).toBeDefined();
+      expect(dupArrTxtId).toBeDefined();
+      const dupArr = inPlaceRes.duplicateElementsMap.get(
+        dupArrId,
+      ) as ExcalidrawArrowElement;
+      const dupArrTxt = inPlaceRes.duplicateElementsMap.get(
+        dupArrTxtId,
+      ) as ExcalidrawTextElementWithContainer;
+      expect(dupArr.frameId).toBe(dupF1Id);
+      expect(dupArr.boundElements).toEqual([{ id: dupArrTxtId, type: "text" }]);
+      expect(dupArrTxt.containerId).toBe(dupArrId);
+      expect(dupArrTxt.frameId).toBeNull();
+
+      // 3-level nested groups with editingGroupId=null: all 3 groupIds remapped consistently across g1a/g1b/g1c
+      const dupG1a = inPlaceRes.duplicateElementsMap.get(
+        inPlaceRes.origIdToDuplicateId.get(g1a.id)!,
+      )!;
+      const dupG1b = inPlaceRes.duplicateElementsMap.get(
+        inPlaceRes.origIdToDuplicateId.get(g1b.id)!,
+      )!;
+      const dupG1c = inPlaceRes.duplicateElementsMap.get(
+        inPlaceRes.origIdToDuplicateId.get(g1c.id)!,
+      )!;
+      expect(dupG1a.groupIds).toHaveLength(3);
+      expect(dupG1a.groupIds).toEqual(dupG1b.groupIds);
+      expect(dupG1a.groupIds[0]).not.toBe(gInner);
+      expect(dupG1a.groupIds[1]).not.toBe(gMid);
+      expect(dupG1a.groupIds[2]).not.toBe(gOuter);
+      expect(dupG1c.groupIds).toEqual([dupG1a.groupIds[1], dupG1a.groupIds[2]]);
+
+      // Exact canonical insertion sequence (after normalizeElementOrder groups interleaved siblings contiguously)
+      expect(
+        canonicalDuplicateTags(
+          inPlaceRes.elementsWithDuplicates,
+          inPlaceRes.duplicateIdToOrigId,
+        ),
+      ).toEqual([
+        "O:s26a-f1-r",
+        "O:s26a-f1-del",
+        "O:s26a-f1-arr",
+        "O:s26a-f1-arr-txt",
+        "O:s26a-f1",
+        "D:s26a-f1-r",
+        "D:s26a-f1-arr",
+        "D:s26a-f1-arr-txt",
+        "D:s26a-f1",
+        "O:s26a-g1-a",
+        "O:s26a-del-mid",
+        "O:s26a-g1-b",
+        "O:s26a-g1-c",
+        "D:s26a-g1-a",
+        "D:s26a-g1-b",
+        "D:s26a-g1-c",
+        "O:s26a-gf-a",
+        "O:s26a-gf-b",
+        "O:s26a-go-a",
+        "O:s26a-go-b",
+        "D:s26a-go-a",
+        "D:s26a-go-b",
+        "O:s26a-box",
+        "O:s26a-box-txt",
+        "D:s26a-box",
+        "D:s26a-box-txt",
+      ]);
+
+      // 2. 3-level nested group duplication while editing gMid: ONLY gInner remapped; gMid & gOuter preserved!
+      const editingMidRes = duplicateElements({
+        type: "in-place",
+        elements: sceneEls,
+        idsOfElementsToDuplicate: new Map([
+          [g1a.id, g1a],
+          [g1b.id, g1b],
+        ]),
+        appState: {
+          editingGroupId: gMid,
+          selectedGroupIds: { [gInner]: true, [gOuter]: false },
+        },
+        randomizeSeed: false,
+      });
+      const dupEditA = editingMidRes.duplicateElementsMap.get(
+        editingMidRes.origIdToDuplicateId.get(g1a.id)!,
+      )!;
+      const dupEditB = editingMidRes.duplicateElementsMap.get(
+        editingMidRes.origIdToDuplicateId.get(g1b.id)!,
+      )!;
+      expect(dupEditA.groupIds[0]).not.toBe(gInner);
+      expect(dupEditA.groupIds[0]).toBe(dupEditB.groupIds[0]);
+      expect(dupEditA.groupIds[1]).toBe(gMid);
+      expect(dupEditA.groupIds[2]).toBe(gOuter);
+      expect(editingMidRes.origIdToDuplicateId.has(g1c.id)).toBe(false);
+
+      // 2b. [P1 regression] editingGroupId listed as true in selectedGroupIds MUST NOT pull in unselected siblings
+      const editingSelfSelectedRes = duplicateElements({
+        type: "in-place",
+        elements: sceneEls,
+        idsOfElementsToDuplicate: new Map([[g1a.id, g1a]]),
+        appState: {
+          editingGroupId: gMid,
+          selectedGroupIds: { [gMid]: true },
+        },
+        randomizeSeed: false,
+      });
+      expect(
+        editingSelfSelectedRes.duplicatedElements.map((e) =>
+          editingSelfSelectedRes.duplicateIdToOrigId.get(e.id),
+        ),
+      ).toEqual([g1a.id]);
+      expect(editingSelfSelectedRes.origIdToDuplicateId.has(g1b.id)).toBe(
+        false,
+      );
+      expect(editingSelfSelectedRes.origIdToDuplicateId.has(g1c.id)).toBe(
+        false,
+      );
+
+      // 3. Selecting ONLY f1Arrow (not f1) duplicates [f1Arrow, f1ArrowTxt] with intact container linkage
+      const arrowOnlyRes = duplicateElements({
+        type: "in-place",
+        elements: sceneEls,
+        idsOfElementsToDuplicate: new Map([[f1Arrow.id, f1Arrow]]),
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        randomizeSeed: false,
+      });
+      expect(
+        arrowOnlyRes.duplicatedElements.map((e) =>
+          arrowOnlyRes.duplicateIdToOrigId.get(e.id),
+        ),
+      ).toEqual([f1Arrow.id, f1ArrowTxt.id]);
+      const soloDupArr = arrowOnlyRes
+        .duplicatedElements[0] as ExcalidrawArrowElement;
+      const soloDupTxt = arrowOnlyRes
+        .duplicatedElements[1] as ExcalidrawTextElementWithContainer;
+      expect(soloDupArr.boundElements).toEqual([
+        { id: soloDupTxt.id, type: "text" },
+      ]);
+      expect(soloDupTxt.containerId).toBe(soloDupArr.id);
+      expect(soloDupTxt.frameId).toBeNull();
+
+      // 4. type: "everything" (preserveFrameChildrenOrder: false vs true)
+      const everythingDefault = duplicateElements({
+        type: "everything",
+        elements: sceneEls,
+        preserveFrameChildrenOrder: false,
+        randomizeSeed: false,
+      });
+      expect(everythingDefault.duplicatedElements).toHaveLength(13);
+      expect(
+        canonicalDuplicateTags(
+          everythingDefault.elementsWithDuplicates,
+          everythingDefault.duplicateIdToOrigId,
+        ),
+      ).toEqual([
+        "O:s26a-f1-r",
+        "O:s26a-f1-del",
+        "O:s26a-f1-arr",
+        "O:s26a-f1-arr-txt",
+        "O:s26a-f1",
+        "D:s26a-f1-r",
+        "D:s26a-f1-arr",
+        "D:s26a-f1-arr-txt",
+        "D:s26a-f1",
+        "O:s26a-g1-a",
+        "D:s26a-g1-a",
+        "O:s26a-del-mid",
+        "O:s26a-g1-b",
+        "D:s26a-g1-b",
+        "O:s26a-g1-c",
+        "D:s26a-g1-c",
+        "O:s26a-gf-a",
+        "D:s26a-gf-a",
+        "O:s26a-gf-b",
+        "D:s26a-gf-b",
+        "O:s26a-go-a",
+        "D:s26a-go-a",
+        "O:s26a-go-b",
+        "D:s26a-go-b",
+        "O:s26a-box",
+        "O:s26a-box-txt",
+        "D:s26a-box",
+        "D:s26a-box-txt",
+      ]);
+
+      const everythingPreserve = duplicateElements({
+        type: "everything",
+        elements: sceneEls,
+        preserveFrameChildrenOrder: true,
+        randomizeSeed: false,
+      });
+      expect(everythingPreserve.duplicatedElements).toHaveLength(13);
+      expect(
+        canonicalDuplicateTags(
+          everythingPreserve.elementsWithDuplicates,
+          everythingPreserve.duplicateIdToOrigId,
+        ).slice(0, 9),
+      ).toEqual([
+        "O:s26a-f1-r",
+        "D:s26a-f1-r",
+        "O:s26a-f1-del",
+        "O:s26a-f1-arr",
+        "O:s26a-f1-arr-txt",
+        "D:s26a-f1-arr",
+        "D:s26a-f1-arr-txt",
+        "O:s26a-f1",
+        "D:s26a-f1",
+      ]);
+    });
+
+    it("(b) zindex.ts edge parity: moveOneLeft/Right & moveAllLeft/Right across nested groups, whole/partial frames, bound text, locked/deleted & boundaries", () => {
+      const idsOf = (els: readonly ExcalidrawElement[]) =>
+        els.map((el) => el.id);
+
+      const runZOps = (
+        rawEls: ExcalidrawElement[],
+        appStateOverrides: Partial<AppState>,
+      ) => {
+        const makeFresh = () => {
+          const clones = rawEls.map((el) => ({ ...el }));
+          const ordered = syncInvalidIndices(clones);
+          const scene = new Scene(ordered, { skipValidation: true });
+          const appState = createAppState(appStateOverrides);
+          return { ordered, scene, appState };
+        };
+        const a = makeFresh();
+        const oneLeft = idsOf(moveOneLeft(a.ordered, a.appState, a.scene));
+        const b = makeFresh();
+        const oneRight = idsOf(moveOneRight(b.ordered, b.appState, b.scene));
+        const c = makeFresh();
+        const allLeft = idsOf(moveAllLeft(c.ordered, c.appState));
+        const d = makeFresh();
+        const allRight = idsOf(moveAllRight(d.ordered, d.appState));
+
+        const expectedSortedIds = rawEls.map((e) => e.id).sort();
+        for (const out of [oneLeft, oneRight, allLeft, allRight]) {
+          expect(out.slice().sort()).toEqual(expectedSortedIds);
+        }
+        return { oneLeft, oneRight, allLeft, allRight };
+      };
+
+      // 1. Nested groups: jumping whole outer group vs editingGroupId scoped movement
+      {
+        const gInner = "s26b-gi" as GroupId;
+        const gOuter = "s26b-go" as GroupId;
+        const n0 = makeS26Rect("n0", 0, 0, 30, 30, 26_100);
+        const g1 = makeS26Rect("g1", 40, 0, 30, 30, 26_101, {
+          groupIds: [gInner, gOuter],
+        });
+        const g2 = makeS26Rect("g2", 80, 0, 30, 30, 26_102, {
+          groupIds: [gInner, gOuter],
+        });
+        const g3 = makeS26Rect("g3", 120, 0, 30, 30, 26_103, {
+          groupIds: [gOuter],
+        });
+        const n4 = makeS26Rect("n4", 160, 0, 30, 30, 26_104);
+
+        // Moving n4 left outside editing group jumps the ENTIRE outer group [g1, g2, g3]!
+        const outerJump = runZOps([n0, g1, g2, g3, n4], {
+          selectedElementIds: { n4: true },
+        });
+        expect(outerJump.oneLeft).toEqual(["n0", "n4", "g1", "g2", "g3"]);
+        expect(outerJump.oneRight).toEqual(["n0", "g1", "g2", "g3", "n4"]);
+        expect(outerJump.allLeft).toEqual(["n4", "n0", "g1", "g2", "g3"]);
+        expect(outerJump.allRight).toEqual(["n0", "g1", "g2", "g3", "n4"]);
+
+        // Inside editingGroupId = gOuter: moving g3 left jumps inner sub-group [g1, g2],
+        // and NEVER escapes gOuter past n0 or n4!
+        const scopedEdit = runZOps([n0, g1, g2, g3, n4], {
+          editingGroupId: gOuter,
+          selectedElementIds: { g3: true },
+        });
+        expect(scopedEdit.oneLeft).toEqual(["n0", "g3", "g1", "g2", "n4"]);
+        expect(scopedEdit.oneRight).toEqual(["n0", "g1", "g2", "g3", "n4"]);
+        expect(scopedEdit.allLeft).toEqual(["n0", "g3", "g1", "g2", "n4"]);
+        expect(scopedEdit.allRight).toEqual(["n0", "g1", "g2", "g3", "n4"]);
+      }
+
+      // 2. Whole frame selection vs partial frame child selection + framed arrow w/ frameId:null text
+      {
+        const pre = makeS26Rect("pre", 0, 0, 30, 30, 26_110);
+        const f1 = makeS26Frame("f1", 50, 0, 220, 160, 26_111);
+        const fc1 = makeS26Rect("fc1", 60, 20, 30, 30, 26_112, {
+          frameId: f1.id,
+        });
+        const fc2 = makeS26Rect("fc2", 100, 20, 30, 30, 26_113, {
+          frameId: f1.id,
+        });
+        const fArr = newArrowElement({
+          type: "arrow",
+          x: 60,
+          y: 80,
+          width: 120,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+          endArrowhead: "arrow",
+          elbowed: false,
+          frameId: f1.id,
+          boundElements: [{ id: "fArrTxt", type: "text" }],
+          seed: 26_114,
+          version: 1,
+          versionNonce: 26_114,
+          created: 1,
+        }) as Mutable<ExcalidrawArrowElement>;
+        fArr.id = "fArr";
+        const fArrTxt = makeS26BoundText("fArrTxt", fArr.id, 100, 72, 26_115, {
+          frameId: null,
+        });
+        const post = makeS26Rect("post", 300, 0, 30, 30, 26_116);
+
+        // Whole frame selected: moves [fc1, fc2, fArr, fArrTxt, f1] together across pre/post!
+        const wholeFrame = runZOps([pre, fc1, fc2, fArr, fArrTxt, f1, post], {
+          selectedElementIds: { f1: true },
+        });
+        expect(wholeFrame.oneLeft).toEqual([
+          "fc1",
+          "fc2",
+          "fArr",
+          "fArrTxt",
+          "f1",
+          "pre",
+          "post",
+        ]);
+        expect(wholeFrame.oneRight).toEqual([
+          "pre",
+          "post",
+          "fc1",
+          "fc2",
+          "fArr",
+          "fArrTxt",
+          "f1",
+        ]);
+        expect(wholeFrame.allLeft).toEqual([
+          "fc1",
+          "fc2",
+          "fArr",
+          "fArrTxt",
+          "f1",
+          "pre",
+          "post",
+        ]);
+        expect(wholeFrame.allRight).toEqual([
+          "pre",
+          "post",
+          "fc1",
+          "fc2",
+          "fArr",
+          "fArrTxt",
+          "f1",
+        ]);
+
+        // Partial frame selection (only fc2): stays strictly inside f1, never escapes past pre or f1!
+        const partialFrame = runZOps([pre, fc1, fc2, fArr, fArrTxt, f1, post], {
+          selectedElementIds: { fc2: true },
+        });
+        expect(partialFrame.oneLeft).toEqual([
+          "pre",
+          "fc2",
+          "fc1",
+          "fArr",
+          "fArrTxt",
+          "f1",
+          "post",
+        ]);
+        expect(partialFrame.oneRight).toEqual([
+          "pre",
+          "fc1",
+          "fArr",
+          "fArrTxt",
+          "fc2",
+          "f1",
+          "post",
+        ]);
+        expect(partialFrame.allLeft).toEqual([
+          "pre",
+          "fc2",
+          "fc1",
+          "fArr",
+          "fArrTxt",
+          "f1",
+          "post",
+        ]);
+        expect(partialFrame.allRight).toEqual([
+          "pre",
+          "fc1",
+          "fArr",
+          "fArrTxt",
+          "f1",
+          "fc2",
+          "post",
+        ]);
+      }
+
+      // 3. Bound text pair, locked element, and interleaved deleted tombstones
+      {
+        const b0 = makeS26Rect("b0", 0, 0, 50, 40, 26_120, {
+          boundElements: [{ id: "b0Txt", type: "text" }],
+        });
+        const b0Txt = makeS26BoundText("b0Txt", b0.id, 8, 8, 26_121);
+        const del1 = makeS26Rect("del1", 60, 0, 20, 20, 26_122, {
+          isDeleted: true,
+        });
+        const lockedEl = makeS26Rect("locked", 90, 0, 30, 30, 26_123, {
+          locked: true,
+        });
+        const selA = makeS26Rect("selA", 130, 0, 30, 30, 26_124);
+        const delBetween = makeS26Rect("delMid", 170, 0, 20, 20, 26_125, {
+          isDeleted: true,
+        });
+        const selB = makeS26Rect("selB", 200, 0, 30, 30, 26_126);
+        const tail = makeS26Rect("tail", 240, 0, 30, 30, 26_127);
+
+        // Moving selA + selB (with contiguous delMid between them): delMid travels with them!
+        const withDel = runZOps(
+          [b0, b0Txt, del1, lockedEl, selA, delBetween, selB, tail],
+          { selectedElementIds: { selA: true, selB: true } },
+        );
+        expect(withDel.oneLeft).toEqual([
+          "b0",
+          "b0Txt",
+          "del1",
+          "selA",
+          "delMid",
+          "selB",
+          "locked",
+          "tail",
+        ]);
+        expect(withDel.oneRight).toEqual([
+          "b0",
+          "b0Txt",
+          "del1",
+          "locked",
+          "tail",
+          "selA",
+          "delMid",
+          "selB",
+        ]);
+        expect(withDel.allLeft).toEqual([
+          "selA",
+          "delMid",
+          "selB",
+          "b0",
+          "b0Txt",
+          "del1",
+          "locked",
+          "tail",
+        ]);
+        expect(withDel.allRight).toEqual([
+          "b0",
+          "b0Txt",
+          "del1",
+          "locked",
+          "tail",
+          "selA",
+          "delMid",
+          "selB",
+        ]);
+
+        // Moving lockedEl left skips del1 AND jumps BOTH b0 and b0Txt together!
+        const jumpBoundPair = runZOps(
+          [b0, b0Txt, del1, lockedEl, selA, delBetween, selB, tail],
+          { selectedElementIds: { locked: true } },
+        );
+        expect(jumpBoundPair.oneLeft).toEqual([
+          "locked",
+          "b0",
+          "b0Txt",
+          "del1",
+          "selA",
+          "delMid",
+          "selB",
+          "tail",
+        ]);
+      }
+
+      // 4. Boundary & degenerate cases: index 0, index N-1, single element, all selected, empty selection
+      {
+        const e0 = makeS26Rect("e0", 0, 0, 20, 20, 26_130);
+        const e1 = makeS26Rect("e1", 30, 0, 20, 20, 26_131);
+        const e2 = makeS26Rect("e2", 60, 0, 20, 20, 26_132);
+
+        const atZero = runZOps([e0, e1, e2], {
+          selectedElementIds: { e0: true },
+        });
+        expect(atZero.oneLeft).toEqual(["e0", "e1", "e2"]);
+        expect(atZero.allLeft).toEqual(["e0", "e1", "e2"]);
+        expect(atZero.oneRight).toEqual(["e1", "e0", "e2"]);
+        expect(atZero.allRight).toEqual(["e1", "e2", "e0"]);
+
+        const atEnd = runZOps([e0, e1, e2], {
+          selectedElementIds: { e2: true },
+        });
+        expect(atEnd.oneRight).toEqual(["e0", "e1", "e2"]);
+        expect(atEnd.allRight).toEqual(["e0", "e1", "e2"]);
+        expect(atEnd.oneLeft).toEqual(["e0", "e2", "e1"]);
+        expect(atEnd.allLeft).toEqual(["e2", "e0", "e1"]);
+
+        const allSel = runZOps([e0, e1, e2], {
+          selectedElementIds: { e0: true, e1: true, e2: true },
+        });
+        expect(allSel.oneLeft).toEqual(["e0", "e1", "e2"]);
+        expect(allSel.oneRight).toEqual(["e0", "e1", "e2"]);
+        expect(allSel.allLeft).toEqual(["e0", "e1", "e2"]);
+        expect(allSel.allRight).toEqual(["e0", "e1", "e2"]);
+
+        const emptySel = runZOps([e0, e1, e2], { selectedElementIds: {} });
+        expect(emptySel.oneLeft).toEqual(["e0", "e1", "e2"]);
+        expect(emptySel.oneRight).toEqual(["e0", "e1", "e2"]);
+        expect(emptySel.allLeft).toEqual(["e0", "e1", "e2"]);
+        expect(emptySel.allRight).toEqual(["e0", "e1", "e2"]);
+
+        const singleEl = runZOps([e0], { selectedElementIds: { e0: true } });
+        expect(singleEl.oneLeft).toEqual(["e0"]);
+        expect(singleEl.oneRight).toEqual(["e0"]);
+        expect(singleEl.allLeft).toEqual(["e0"]);
+        expect(singleEl.allRight).toEqual(["e0"]);
+      }
+    });
+
+    it("(c) groups.ts, selection.ts & frame.ts edge parity: selectGroupsFromGivenElements, getSelectedElementsByGroup, getSelectedElements & replaceAllElementsInFrame", () => {
+      // 1. selectGroupsFromGivenElements: 3-level nested groups, editingGroupId scoping, single-member orphan, false flags & empty
+      {
+        const gInner = "s26c-gi" as GroupId;
+        const gMid = "s26c-gm" as GroupId;
+        const gOuter = "s26c-go" as GroupId;
+        const gOrphan = "s26c-gorphan" as GroupId;
+
+        const a1 = makeS26Rect("a1", 0, 0, 30, 30, 26_200, {
+          groupIds: [gInner, gMid, gOuter],
+        }) as NonDeletedExcalidrawElement;
+        const a2 = makeS26Rect("a2", 40, 0, 30, 30, 26_201, {
+          groupIds: [gInner, gMid, gOuter],
+        }) as NonDeletedExcalidrawElement;
+        const a3 = makeS26Rect("a3", 80, 0, 30, 30, 26_202, {
+          groupIds: [gMid, gOuter],
+        }) as NonDeletedExcalidrawElement;
+        const orphan = makeS26Rect("orphan", 120, 0, 30, 30, 26_203, {
+          groupIds: [gOrphan],
+        }) as NonDeletedExcalidrawElement;
+
+        // Empty input -> {}
+        expect(selectGroupsFromGivenElements([], createAppState())).toEqual({});
+
+        // editingGroupId = null -> selects outermost gOuter (orphan has <2 members, not selected)
+        expect(
+          selectGroupsFromGivenElements(
+            [a1, a2, a3, orphan],
+            createAppState({ selectedGroupIds: { [gMid]: false } }),
+          ),
+        ).toEqual({ [gOuter]: true });
+
+        // editingGroupId = gOuter -> slices before gOuter -> selects gMid
+        expect(
+          selectGroupsFromGivenElements(
+            [a1, a2, a3, orphan],
+            createAppState({ editingGroupId: gOuter }),
+          ),
+        ).toEqual({ [gMid]: true });
+
+        // editingGroupId = gMid -> slices before gMid -> selects gInner
+        expect(
+          selectGroupsFromGivenElements(
+            [a1, a2, a3],
+            createAppState({ editingGroupId: gMid }),
+          ),
+        ).toEqual({ [gInner]: true });
+
+        // Orphan group when editingGroupId === gOrphan -> sliced to [] before selectGroup -> {}
+        expect(
+          selectGroupsFromGivenElements(
+            [orphan],
+            createAppState({ editingGroupId: gOrphan }),
+          ),
+        ).toEqual({});
+      }
+
+      // 2. getSelectedElementsByGroup: multi-group, ungrouped, bound-text ordering & single-group inner drill-down
+      {
+        const gA = "s26c-ga" as GroupId;
+        const gAInner = "s26c-ga-in" as GroupId;
+        const gB = "s26c-gb" as GroupId;
+
+        const c1 = makeS26Rect("c1", 0, 0, 60, 40, 26_210, {
+          groupIds: [gAInner, gA],
+          boundElements: [{ id: "c1Txt", type: "text" }],
+        }) as NonDeletedExcalidrawElement;
+        const c1Txt = makeS26BoundText("c1Txt", c1.id, 8, 8, 26_211, {
+          groupIds: [gAInner, gA],
+        }) as NonDeletedExcalidrawElement;
+        const c2 = makeS26Rect("c2", 80, 0, 40, 40, 26_212, {
+          groupIds: [gAInner, gA],
+        }) as NonDeletedExcalidrawElement;
+        const c3 = makeS26Rect("c3", 140, 0, 40, 40, 26_213, {
+          groupIds: [gA],
+        }) as NonDeletedExcalidrawElement;
+        const b1 = makeS26Rect("b1", 200, 0, 40, 40, 26_214, {
+          groupIds: [gB],
+        }) as NonDeletedExcalidrawElement;
+        const b2 = makeS26Rect("b2", 260, 0, 40, 40, 26_215, {
+          groupIds: [gB],
+        }) as NonDeletedExcalidrawElement;
+        const solo = makeS26Rect(
+          "solo",
+          320,
+          0,
+          40,
+          40,
+          26_216,
+        ) as NonDeletedExcalidrawElement;
+
+        const allMap = arrayToMap([
+          c1,
+          c1Txt,
+          c2,
+          c3,
+          b1,
+          b2,
+          solo,
+        ]) as ElementsMap;
+
+        // Multi-group + ungrouped: bound text c1Txt placed directly after c1 inside gA bucket!
+        const multiBuckets = getSelectedElementsByGroup(
+          [c1, c1Txt, c2, c3, b1, b2, solo],
+          allMap,
+          {
+            editingGroupId: null,
+            selectedGroupIds: { [gA]: true, [gB]: true },
+          },
+        );
+        expect(multiBuckets.map((b) => b.map((e) => e.id))).toEqual([
+          ["c1", "c1Txt", "c2", "c3"],
+          ["b1", "b2"],
+          ["solo"],
+        ]);
+
+        // Single selected group case (only gA selected & all elements inside gA):
+        // drills down into inner group gAInner ([c1, c1Txt, c2]) and keeps c3 separate!
+        const singleGroupBuckets = getSelectedElementsByGroup(
+          [c1, c1Txt, c2, c3],
+          allMap,
+          {
+            editingGroupId: null,
+            selectedGroupIds: { [gA]: true, [gB]: false },
+          },
+        );
+        expect(singleGroupBuckets.map((b) => b.map((e) => e.id))).toEqual([
+          ["c1", "c1Txt", "c2"],
+          ["c3"],
+        ]);
+      }
+
+      // 3. getSelectedElements with includeElementsInFrames + includeBoundTextElement (Pass 2 framed arrow label)
+      {
+        const f1 = makeS26Frame("s26c-f1", 20, 20, 300, 200, 26_220);
+        const fRect = makeS26Rect("s26c-frect", 40, 40, 60, 40, 26_221, {
+          frameId: f1.id,
+        });
+        const fDelChild = makeS26Rect("s26c-fdel", 110, 40, 40, 40, 26_222, {
+          frameId: f1.id,
+          isDeleted: true,
+        });
+        const fArr = newArrowElement({
+          type: "arrow",
+          x: 40,
+          y: 120,
+          width: 150,
+          height: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 0)],
+          endArrowhead: "arrow",
+          elbowed: false,
+          frameId: f1.id,
+          boundElements: [{ id: "s26c-farr-txt", type: "text" }],
+          seed: 26_223,
+          version: 1,
+          versionNonce: 26_223,
+          created: 1,
+        }) as Mutable<ExcalidrawArrowElement>;
+        fArr.id = "s26c-farr";
+        // Framed arrow label has frameId: null!
+        const fArrTxt = makeS26BoundText(
+          "s26c-farr-txt",
+          fArr.id,
+          90,
+          112,
+          26_224,
+          { frameId: null },
+        );
+        const delSel = makeS26Rect("s26c-delsel", 400, 20, 40, 40, 26_225, {
+          isDeleted: true,
+        });
+        const soloBox = makeS26Rect("s26c-sbox", 460, 20, 60, 40, 26_226, {
+          boundElements: [{ id: "s26c-stxt", type: "text" }],
+        });
+        const soloTxt = makeS26BoundText(
+          "s26c-stxt",
+          soloBox.id,
+          470,
+          30,
+          26_227,
+        );
+
+        const elsArr = syncInvalidIndices([
+          fRect,
+          fDelChild,
+          fArr,
+          fArrTxt,
+          f1,
+          delSel,
+          soloBox,
+          soloTxt,
+        ]);
+        const elsMap = arrayToMap(elsArr) as ElementsMap;
+        const mapSnapshotBefore = Array.from(elsMap.entries());
+
+        const selState = createAppState({
+          selectedElementIds: { [f1.id]: true, [soloBox.id]: true },
+        });
+        const fromArr = getSelectedElements(elsArr, selState, {
+          includeElementsInFrames: true,
+          includeBoundTextElement: true,
+        });
+        const fromMap = getSelectedElements(elsMap, selState, {
+          includeElementsInFrames: true,
+          includeBoundTextElement: true,
+        });
+
+        // Caller elementsMap must NOT be mutated!
+        expect(Array.from(elsMap.entries())).toEqual(mapSnapshotBefore);
+
+        // Pass 2 pulls fArrTxt (frameId: null!) right after fArr, excludes fDelChild, and matches Array vs Map!
+        const expectedIds = [
+          fRect.id,
+          fArr.id,
+          fArrTxt.id,
+          f1.id,
+          soloBox.id,
+          soloTxt.id,
+        ];
+        expect(fromArr.map((e) => e.id)).toEqual(expectedIds);
+        expect(fromMap.map((e) => e.id)).toEqual(expectedIds);
+
+        // Selecting a deleted element logs invariant error and excludes it cleanly
+        const consoleErrSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        let errCallCount = 0;
+        try {
+          const withDeletedSel = getSelectedElements(
+            elsMap,
+            createAppState({ selectedElementIds: { [delSel.id]: true } }),
+          );
+          expect(withDeletedSel).toEqual([]);
+          errCallCount = consoleErrSpy.mock.calls.length;
+        } finally {
+          consoleErrSpy.mockRestore();
+        }
+        expect(errCallCount).toBe(1);
+
+        // Single-selected Map fast path (no flags) returns exact element
+        expect(
+          getSelectedElements(
+            elsMap,
+            createAppState({ selectedElementIds: { [soloBox.id]: true } }),
+          ).map((e) => e.id),
+        ).toEqual([soloBox.id]);
+      }
+
+      // 4. frame.ts: replaceAllElementsInFrame preserves retained child versions;
+      //    getElementsInNewFrame & getElementsInResizingFrame handle straddling groups & frame-containing groups
+      {
+        const frame = makeS26Frame("s26c-rf", 0, 0, 300, 200, 26_240);
+        const retained = makeS26Rect("s26c-ret", 20, 20, 50, 40, 26_241, {
+          frameId: frame.id,
+        });
+        const removed = makeS26Rect("s26c-rem", 90, 20, 50, 40, 26_242, {
+          frameId: frame.id,
+        });
+        const added = makeS26Rect("s26c-add", 160, 20, 50, 40, 26_243, {
+          frameId: null,
+        });
+        const lockedIn = makeS26Rect("s26c-lock", 20, 100, 50, 40, 26_244, {
+          locked: true,
+        });
+        const delIn = makeS26Rect("s26c-delin", 90, 100, 40, 40, 26_245, {
+          frameId: frame.id,
+          isDeleted: true,
+        });
+
+        // Order [removed, retained, frame, added, ...] so retained stays strictly ordered
+        // without changing fractional index when removed leaves or added joins!
+        const baseFrameEls = syncInvalidIndices([
+          removed,
+          retained,
+          frame,
+          added,
+          lockedIn,
+          delIn,
+        ]);
+        const retainedVersionBefore = retained.version;
+        const retainedNonceBefore = retained.versionNonce;
+
+        // First: remove `removed` while retaining `retained` -> retained version/nonce MUST NOT bump!
+        const afterRemoveOnly = replaceAllElementsInFrame(
+          baseFrameEls,
+          [retained],
+          frame,
+        );
+        const mapAfterRemove = arrayToMap(afterRemoveOnly);
+        expect(mapAfterRemove.get(retained.id)!.frameId).toBe(frame.id);
+        expect(mapAfterRemove.get(retained.id)!.version).toBe(
+          retainedVersionBefore,
+        );
+        expect(mapAfterRemove.get(retained.id)!.versionNonce).toBe(
+          retainedNonceBefore,
+        );
+        expect(mapAfterRemove.get(removed.id)!.frameId).toBeNull();
+
+        // No-op replace with identical retained set ALSO must not bump version/nonce!
+        const afterNoop = replaceAllElementsInFrame(
+          afterRemoveOnly,
+          [retained],
+          frame,
+        );
+        const mapAfterNoop = arrayToMap(afterNoop);
+        expect(mapAfterNoop.get(retained.id)!.version).toBe(
+          retainedVersionBefore,
+        );
+        expect(mapAfterNoop.get(retained.id)!.versionNonce).toBe(
+          retainedNonceBefore,
+        );
+
+        // Second: add `added` alongside `retained` -> added joins frame & reorders before frame
+        const replaced = replaceAllElementsInFrame(
+          afterNoop,
+          [retained, added],
+          frame,
+        );
+        const mapAfter = arrayToMap(replaced);
+        expect(mapAfter.get(retained.id)!.frameId).toBe(frame.id);
+        expect(mapAfter.get(removed.id)!.frameId).toBeNull();
+        expect(mapAfter.get(added.id)!.frameId).toBe(frame.id);
+        // Deleted tombstone child retains its historical frameId (Undo/Collab invariant)
+        expect(mapAfter.get(delIn.id)!.frameId).toBe(frame.id);
+        expect(replaced.findIndex((e) => e.id === added.id)).toBeLessThan(
+          replaced.findIndex((e) => e.id === frame.id),
+        );
+
+        // Straddling group vs completely-inside group vs group-containing-frame
+        const gInside = "s26c-g-in" as GroupId;
+        const gStraddle = "s26c-g-straddle" as GroupId;
+        const gHasFrame = "s26c-g-hasframe" as GroupId;
+
+        const targetF = makeS26Frame("s26c-tf", 0, 0, 300, 200, 26_250);
+        const gi1 = makeS26Rect("s26c-gi1", 20, 20, 40, 30, 26_251, {
+          groupIds: [gInside],
+        });
+        const gi2 = makeS26Rect("s26c-gi2", 80, 20, 40, 30, 26_252, {
+          groupIds: [gInside],
+        });
+        const gsIn = makeS26Rect("s26c-gs-in", 20, 80, 40, 30, 26_253, {
+          groupIds: [gStraddle],
+        });
+        const gsOut = makeS26Rect("s26c-gs-out", 500, 80, 40, 30, 26_254, {
+          groupIds: [gStraddle],
+        });
+        const gfRect = makeS26Rect("s26c-gf-r", 150, 20, 40, 30, 26_255, {
+          groupIds: [gHasFrame],
+        });
+        const gfOtherFrame = makeS26Frame(
+          "s26c-gf-f",
+          500,
+          200,
+          100,
+          80,
+          26_256,
+          { groupIds: [gHasFrame] },
+        );
+        const lockedEl = makeS26Rect("s26c-locked", 150, 80, 40, 30, 26_257, {
+          locked: true,
+        });
+        const deletedEl = makeS26Rect("s26c-deleted", 210, 80, 40, 30, 26_258, {
+          isDeleted: true,
+        });
+
+        const groupFrameEls = syncInvalidIndices([
+          targetF,
+          gi1,
+          gi2,
+          gsIn,
+          gsOut,
+          gfRect,
+          gfOtherFrame,
+          lockedEl,
+          deletedEl,
+        ]);
+        const gfMap = arrayToMap(groupFrameEls) as ElementsMap;
+
+        // Callers pass non-deleted elements into getElementsInNewFrame / getElementsInResizingFrame:
+        // locked elements, straddling groups (gStraddle) & frame-containing groups (gHasFrame) are excluded!
+        const nonDeletedGroupFrameEls = groupFrameEls.filter(
+          (e) => !e.isDeleted,
+        );
+        const nonDeletedGfMap = arrayToMap(
+          nonDeletedGroupFrameEls,
+        ) as ElementsMap;
+
+        const inNewFrame = getElementsInNewFrame(
+          nonDeletedGroupFrameEls,
+          targetF,
+          nonDeletedGfMap,
+        );
+        expect(inNewFrame.map((e) => e.id).sort()).toEqual([gi1.id, gi2.id]);
+
+        const inResizingFrame = getElementsInResizingFrame(
+          nonDeletedGroupFrameEls,
+          targetF,
+          createAppState(),
+          nonDeletedGfMap,
+        );
+        expect(inResizingFrame.map((e) => e.id).sort()).toEqual([
+          gi1.id,
+          gi2.id,
+        ]);
+
+        // Applying replaceAllElementsInFrame on full scene (incl. tombstones) assigns ONLY gi1 & gi2
+        const afterGroupReplace = replaceAllElementsInFrame(
+          groupFrameEls,
+          inNewFrame,
+          targetF,
+        );
+        const afterGroupMap = arrayToMap(afterGroupReplace);
+        expect(afterGroupMap.get(gi1.id)!.frameId).toBe(targetF.id);
+        expect(afterGroupMap.get(gi2.id)!.frameId).toBe(targetF.id);
+        expect(afterGroupMap.get(deletedEl.id)!.frameId).toBeNull();
+        expect(afterGroupMap.get(lockedEl.id)!.frameId).toBeNull();
+        expect(afterGroupMap.get(gsIn.id)!.frameId).toBeNull();
+        expect(afterGroupMap.get(gfRect.id)!.frameId).toBeNull();
+        // Verify gfMap wasn't needed for deletion; keep gfMap referenced cleanly
+        expect(gfMap.size).toBe(groupFrameEls.length);
       }
     });
   });

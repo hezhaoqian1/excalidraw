@@ -6,7 +6,6 @@ import type { AppState } from "@excalidraw/excalidraw/types";
 import type { GlobalPoint } from "@excalidraw/math";
 
 import { isFrameLikeElement, isTextElement } from "./typeChecks";
-import { getElementsInGroup } from "./groups";
 import { syncMovedIndices } from "./fractionalIndex";
 import { getSelectedElements } from "./selection";
 import { getBoundTextElement, getContainerElement } from "./textElement";
@@ -21,8 +20,76 @@ import type {
   OrderedExcalidrawElement,
 } from "./types";
 
+type ZIndexLookup = {
+  indexByElement: Map<ExcalidrawElement, number>;
+  liveElementById: Map<ExcalidrawElement["id"], ExcalidrawElement>;
+  liveFrameMembersByFrameId: Map<
+    ExcalidrawFrameLikeElement["id"],
+    ExcalidrawElement[]
+  >;
+  liveGroupMembersByGroupId: Map<string, ExcalidrawElement[]>;
+};
+
 const isOfTargetFrame = (element: ExcalidrawElement, frameId: string) => {
   return element.frameId === frameId || element.id === frameId;
+};
+
+const buildZIndexLookup = (
+  elements: readonly ExcalidrawElement[],
+): ZIndexLookup => {
+  const indexByElement = new Map<ExcalidrawElement, number>();
+  const liveElementById = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+  const liveFrameMembersByFrameId = new Map<
+    ExcalidrawFrameLikeElement["id"],
+    ExcalidrawElement[]
+  >();
+  const liveGroupMembersByGroupId = new Map<string, ExcalidrawElement[]>();
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    indexByElement.set(el, i);
+    if (el.isDeleted) {
+      continue;
+    }
+    if (!liveElementById.has(el.id)) {
+      liveElementById.set(el.id, el);
+    }
+    if (isFrameLikeElement(el)) {
+      let members = liveFrameMembersByFrameId.get(el.id);
+      if (!members) {
+        members = [];
+        liveFrameMembersByFrameId.set(el.id, members);
+      }
+      members.push(el);
+    }
+    if (el.frameId && el.frameId !== el.id) {
+      let members = liveFrameMembersByFrameId.get(el.frameId);
+      if (!members) {
+        members = [];
+        liveFrameMembersByFrameId.set(el.frameId, members);
+      }
+      members.push(el);
+    }
+    const groupIds = el.groupIds;
+    for (let g = 0; g < groupIds.length; g++) {
+      const gid = groupIds[g];
+      let members = liveGroupMembersByGroupId.get(gid);
+      if (!members) {
+        members = [];
+        liveGroupMembersByGroupId.set(gid, members);
+      }
+      if (members[members.length - 1] !== el) {
+        members.push(el);
+      }
+    }
+  }
+
+  return {
+    indexByElement,
+    liveElementById,
+    liveFrameMembersByFrameId,
+    liveGroupMembersByGroupId,
+  };
 };
 
 /**
@@ -38,46 +105,56 @@ const getIndicesToMove = (
   appState: AppState,
   elementsToBeMoved?: readonly ExcalidrawElement[],
 ) => {
-  let selectedIndices: number[] = [];
-  let deletedIndices: number[] = [];
-  let includeDeletedIndex = null;
-  let index = -1;
-  const selectedElementIds = arrayToMap(
-    elementsToBeMoved
-      ? elementsToBeMoved
-      : getSelectedElements(elements, appState, {
-          includeBoundTextElement: true,
-          includeElementsInFrames: true,
-        }),
-  );
-  while (++index < elements.length) {
+  const selectedIndices: number[] = [];
+  const deletedIndices: number[] = [];
+  let includeDeletedIndex: number | null = null;
+  const sourceElements =
+    elementsToBeMoved ??
+    getSelectedElements(elements, appState, {
+      includeBoundTextElement: true,
+      includeElementsInFrames: true,
+    });
+  if (sourceElements.length === 0) {
+    return selectedIndices;
+  }
+  const selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < sourceElements.length; i++) {
+    selectedElementIdSet.add(sourceElements[i].id);
+  }
+  for (let index = 0; index < elements.length; index++) {
     const element = elements[index];
-    if (selectedElementIds.get(element.id)) {
-      if (deletedIndices.length) {
-        selectedIndices = selectedIndices.concat(deletedIndices);
-        deletedIndices = [];
+    if (selectedElementIdSet.has(element.id)) {
+      if (deletedIndices.length > 0) {
+        for (let d = 0; d < deletedIndices.length; d++) {
+          selectedIndices.push(deletedIndices[d]);
+        }
+        deletedIndices.length = 0;
       }
       selectedIndices.push(index);
       includeDeletedIndex = index + 1;
     } else if (element.isDeleted && includeDeletedIndex === index) {
       includeDeletedIndex = index + 1;
       deletedIndices.push(index);
-    } else {
-      deletedIndices = [];
+    } else if (deletedIndices.length > 0) {
+      deletedIndices.length = 0;
     }
   }
   return selectedIndices;
 };
 
 const toContiguousGroups = (array: number[]) => {
-  let cursor = 0;
-  return array.reduce((acc, value, index) => {
-    if (index > 0 && array[index - 1] !== value - 1) {
-      cursor = ++cursor;
+  const groups: number[][] = [];
+  let currentGroup: number[] | null = null;
+  for (let i = 0; i < array.length; i++) {
+    const value = array[i];
+    if (currentGroup === null || array[i - 1] !== value - 1) {
+      currentGroup = [value];
+      groups.push(currentGroup);
+    } else {
+      currentGroup.push(value);
     }
-    (acc[cursor] || (acc[cursor] = [])).push(value);
-    return acc;
-  }, [] as number[][]);
+  }
+  return groups;
 };
 
 /**
@@ -87,23 +164,19 @@ const toContiguousGroups = (array: number[]) => {
  */
 const getTargetIndexAccountingForBinding = (
   nextElement: ExcalidrawElement,
-  elements: readonly ExcalidrawElement[],
   direction: "left" | "right",
   scene: Scene,
+  indexByElement: Map<ExcalidrawElement, number>,
 ) => {
   if ("containerId" in nextElement && nextElement.containerId) {
     // TODO: why not to get the container from the nextElements?
     const containerElement = scene.getElement(nextElement.containerId);
     if (containerElement) {
+      const containerIdx = indexByElement.get(containerElement) ?? -1;
+      const nextIdx = indexByElement.get(nextElement) ?? -1;
       return direction === "left"
-        ? Math.min(
-            elements.indexOf(containerElement),
-            elements.indexOf(nextElement),
-          )
-        : Math.max(
-            elements.indexOf(containerElement),
-            elements.indexOf(nextElement),
-          );
+        ? Math.min(containerIdx, nextIdx)
+        : Math.max(containerIdx, nextIdx);
     }
   } else {
     const boundElementId = nextElement.boundElements?.find(
@@ -112,50 +185,56 @@ const getTargetIndexAccountingForBinding = (
     if (boundElementId) {
       const boundTextElement = scene.getElement(boundElementId);
       if (boundTextElement) {
+        const boundIdx = indexByElement.get(boundTextElement) ?? -1;
+        const nextIdx = indexByElement.get(nextElement) ?? -1;
         return direction === "left"
-          ? Math.min(
-              elements.indexOf(boundTextElement),
-              elements.indexOf(nextElement),
-            )
-          : Math.max(
-              elements.indexOf(boundTextElement),
-              elements.indexOf(nextElement),
-            );
+          ? Math.min(boundIdx, nextIdx)
+          : Math.max(boundIdx, nextIdx);
       }
     }
   }
 };
 
-const getLiveFrameSpanBounds = (
-  elements: readonly ExcalidrawElement[],
+const getLiveFrameSpanBoundsFromLookup = (
+  lookup: ZIndexLookup,
   frameId: ExcalidrawFrameLikeElement["id"],
 ): { minIndex: number; maxIndex: number } | null => {
-  let minIndex = -1;
-  let maxIndex = -1;
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i];
-    if (!el.isDeleted && isOfTargetFrame(el, frameId)) {
-      if (minIndex === -1) {
-        minIndex = i;
-      }
-      maxIndex = i;
-    }
+  const members = lookup.liveFrameMembersByFrameId.get(frameId);
+  if (!members || members.length === 0) {
+    return null;
   }
-  return minIndex !== -1 ? { minIndex, maxIndex } : null;
-};
-
-const getGroupSpanBounds = (
-  elements: readonly ExcalidrawElement[],
-  groupElements: readonly ExcalidrawElement[],
-): { minIndex: number; maxIndex: number } | null => {
   let minIndex = Infinity;
   let maxIndex = -1;
-  for (const el of groupElements) {
-    if (el.isDeleted) {
-      continue;
+  const indexByElement = lookup.indexByElement;
+  for (let i = 0; i < members.length; i++) {
+    const idx = indexByElement.get(members[i]);
+    if (idx !== undefined) {
+      if (idx < minIndex) {
+        minIndex = idx;
+      }
+      if (idx > maxIndex) {
+        maxIndex = idx;
+      }
     }
-    const idx = elements.indexOf(el);
-    if (idx === -1) {
+  }
+  return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
+};
+
+const getGroupSpanBoundsFromLookup = (
+  lookup: ZIndexLookup,
+  groupId: string,
+): { minIndex: number; maxIndex: number } | null => {
+  const members = lookup.liveGroupMembersByGroupId.get(groupId);
+  if (!members || members.length === 0) {
+    return null;
+  }
+  let minIndex = Infinity;
+  let maxIndex = -1;
+  const indexByElement = lookup.indexByElement;
+  for (let i = 0; i < members.length; i++) {
+    const el = members[i];
+    const idx = indexByElement.get(el);
+    if (idx === undefined) {
       continue;
     }
     if (idx < minIndex) {
@@ -165,7 +244,7 @@ const getGroupSpanBounds = (
       maxIndex = idx;
     }
     if (isFrameLikeElement(el)) {
-      const frameBounds = getLiveFrameSpanBounds(elements, el.id);
+      const frameBounds = getLiveFrameSpanBoundsFromLookup(lookup, el.id);
       if (frameBounds) {
         if (frameBounds.minIndex < minIndex) {
           minIndex = frameBounds.minIndex;
@@ -176,6 +255,56 @@ const getGroupSpanBounds = (
       }
     }
   }
+  return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
+};
+
+const getGroupSpanBoundsLinear = (
+  elements: readonly ExcalidrawElement[],
+  groupId: string,
+): { minIndex: number; maxIndex: number } | null => {
+  let minIndex = Infinity;
+  let maxIndex = -1;
+  let frameIdsInGroup: Set<ExcalidrawFrameLikeElement["id"]> | null = null;
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.isDeleted || el.groupIds.length === 0) {
+      continue;
+    }
+    if (
+      el.groupIds.length === 1
+        ? el.groupIds[0] === groupId
+        : el.groupIds.includes(groupId)
+    ) {
+      if (i < minIndex) {
+        minIndex = i;
+      }
+      if (i > maxIndex) {
+        maxIndex = i;
+      }
+      if (isFrameLikeElement(el)) {
+        if (frameIdsInGroup === null) {
+          frameIdsInGroup = new Set();
+        }
+        frameIdsInGroup.add(el.id);
+      }
+    }
+  }
+
+  if (frameIdsInGroup !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (!el.isDeleted && el.frameId && frameIdsInGroup.has(el.frameId)) {
+        if (i < minIndex) {
+          minIndex = i;
+        }
+        if (i > maxIndex) {
+          maxIndex = i;
+        }
+      }
+    }
+  }
+
   return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
 };
 
@@ -326,8 +455,31 @@ const getTargetIndex = (
    */
   containingFrame: ExcalidrawFrameLikeElement["id"] | null,
   scene: Scene,
+  lookup: ZIndexLookup,
 ) => {
   const sourceElement = elements[boundaryIndex];
+  const editingGroupId = appState.editingGroupId;
+
+  let scanMin = 0;
+  let scanMax = elements.length - 1;
+  if (containingFrame) {
+    const frameBounds = getLiveFrameSpanBoundsFromLookup(
+      lookup,
+      containingFrame,
+    );
+    if (!frameBounds) {
+      return -1;
+    }
+    scanMin = frameBounds.minIndex;
+    scanMax = frameBounds.maxIndex;
+  } else if (editingGroupId) {
+    const editBounds = getGroupSpanBoundsFromLookup(lookup, editingGroupId);
+    if (!editBounds) {
+      return -1;
+    }
+    scanMin = editBounds.minIndex;
+    scanMax = editBounds.maxIndex;
+  }
 
   const indexFilter = (element: ExcalidrawElement) => {
     if (element.isDeleted) {
@@ -338,31 +490,39 @@ const getTargetIndex = (
     }
     // if we're editing group, find closest sibling irrespective of whether
     // there's a different-group element between them (for legacy reasons)
-    if (appState.editingGroupId) {
-      return element.groupIds.includes(appState.editingGroupId);
+    if (editingGroupId) {
+      return element.groupIds.includes(editingGroupId);
     }
     return true;
   };
 
-  const candidateIndex =
-    direction === "left"
-      ? findLastIndex(
-          elements,
-          (el) => indexFilter(el),
-          Math.max(0, boundaryIndex - 1),
-        )
-      : findIndex(elements, (el) => indexFilter(el), boundaryIndex + 1);
+  let candidateIndex = -1;
+  if (direction === "left") {
+    const startIdx = Math.min(Math.max(0, boundaryIndex - 1), scanMax);
+    for (let i = startIdx; i >= scanMin; i--) {
+      if (indexFilter(elements[i])) {
+        candidateIndex = i;
+        break;
+      }
+    }
+  } else {
+    const startIdx = Math.max(boundaryIndex + 1, scanMin);
+    for (let i = startIdx; i <= scanMax; i++) {
+      if (indexFilter(elements[i])) {
+        candidateIndex = i;
+        break;
+      }
+    }
+  }
 
-  const nextElement = elements[candidateIndex];
+  const nextElement = candidateIndex !== -1 ? elements[candidateIndex] : null;
 
   if (!nextElement) {
     return -1;
   }
 
-  if (appState.editingGroupId) {
-    const nextEditingIdx = nextElement.groupIds.indexOf(
-      appState.editingGroupId,
-    );
+  if (editingGroupId) {
+    const nextEditingIdx = nextElement.groupIds.indexOf(editingGroupId);
     if (nextEditingIdx === -1) {
       // candidate element is outside current editing group → prevent
       return -1;
@@ -376,8 +536,8 @@ const getTargetIndex = (
         !containingFrame &&
         (nextElement.frameId || isFrameLikeElement(nextElement))
       ) {
-        const frameBounds = getLiveFrameSpanBounds(
-          elements,
+        const frameBounds = getLiveFrameSpanBoundsFromLookup(
+          lookup,
           nextElement.frameId || nextElement.id,
         );
         if (frameBounds) {
@@ -389,9 +549,9 @@ const getTargetIndex = (
       return (
         getTargetIndexAccountingForBinding(
           nextElement,
-          elements,
           direction,
           scene,
+          lookup.indexByElement,
         ) ?? candidateIndex
       );
     }
@@ -404,11 +564,11 @@ const getTargetIndex = (
     const frameId = nextElement.frameId || nextElement.id;
     const frameOwner = isFrameLikeElement(nextElement)
       ? nextElement
-      : elements.find((el) => el.id === frameId && !el.isDeleted);
+      : lookup.liveElementById.get(frameId);
     let frameSiblingGroupId: string | undefined;
     if (frameOwner?.groupIds.length) {
-      if (appState.editingGroupId) {
-        const editingIdx = frameOwner.groupIds.indexOf(appState.editingGroupId);
+      if (editingGroupId) {
+        const editingIdx = frameOwner.groupIds.indexOf(editingGroupId);
         if (editingIdx > 0) {
           frameSiblingGroupId = frameOwner.groupIds[editingIdx - 1];
         }
@@ -418,9 +578,9 @@ const getTargetIndex = (
       }
     }
     if (frameSiblingGroupId) {
-      const groupBounds = getGroupSpanBounds(
-        elements,
-        getElementsInGroup(elements, frameSiblingGroupId),
+      const groupBounds = getGroupSpanBoundsFromLookup(
+        lookup,
+        frameSiblingGroupId,
       );
       if (groupBounds) {
         return direction === "left"
@@ -428,7 +588,7 @@ const getTargetIndex = (
           : groupBounds.maxIndex;
       }
     }
-    const frameBounds = getLiveFrameSpanBounds(elements, frameId);
+    const frameBounds = getLiveFrameSpanBoundsFromLookup(lookup, frameId);
     if (frameBounds) {
       return direction === "left" ? frameBounds.minIndex : frameBounds.maxIndex;
     }
@@ -439,26 +599,20 @@ const getTargetIndex = (
     return (
       getTargetIndexAccountingForBinding(
         nextElement,
-        elements,
         direction,
         scene,
+        lookup.indexByElement,
       ) ?? candidateIndex
     );
   }
 
-  const siblingGroupId = appState.editingGroupId
-    ? nextElement.groupIds[
-        nextElement.groupIds.indexOf(appState.editingGroupId) - 1
-      ]
+  const siblingGroupId = editingGroupId
+    ? nextElement.groupIds[nextElement.groupIds.indexOf(editingGroupId) - 1]
     : nextElement.groupIds[nextElement.groupIds.length - 1];
 
-  const elementsInSiblingGroup = getElementsInGroup(elements, siblingGroupId);
-
-  if (elementsInSiblingGroup.length) {
-    const groupBounds = getGroupSpanBounds(elements, elementsInSiblingGroup);
-    if (groupBounds) {
-      return direction === "left" ? groupBounds.minIndex : groupBounds.maxIndex;
-    }
+  const groupBounds = getGroupSpanBoundsFromLookup(lookup, siblingGroupId);
+  if (groupBounds) {
+    return direction === "left" ? groupBounds.minIndex : groupBounds.maxIndex;
   }
 
   return candidateIndex;
@@ -468,11 +622,12 @@ const getTargetElementsMap = <T extends ExcalidrawElement>(
   elements: readonly T[],
   indices: number[],
 ) => {
-  return indices.reduce((acc, index) => {
-    const element = elements[index];
-    acc.set(element.id, element);
-    return acc;
-  }, new Map<string, ExcalidrawElement>());
+  const map = new Map<string, ExcalidrawElement>();
+  for (let i = 0; i < indices.length; i++) {
+    const element = elements[indices[i]];
+    map.set(element.id, element);
+  }
+  return map;
 };
 
 const hasSameElementIds = (
@@ -487,22 +642,21 @@ const hasSameElementIds = (
   }
 
   const prevElementIdCounts = new Map<ExcalidrawElement["id"], number>();
-  for (const element of prevElements) {
-    prevElementIdCounts.set(
-      element.id,
-      (prevElementIdCounts.get(element.id) || 0) + 1,
-    );
+  for (let i = 0; i < prevElements.length; i++) {
+    const id = prevElements[i].id;
+    prevElementIdCounts.set(id, (prevElementIdCounts.get(id) || 0) + 1);
   }
 
-  for (const element of nextElements) {
-    const count = prevElementIdCounts.get(element.id);
+  for (let i = 0; i < nextElements.length; i++) {
+    const id = nextElements[i].id;
+    const count = prevElementIdCounts.get(id);
     if (!count) {
       console.error(
         "z-index reordering failed: element id mismatch / duplicate ids",
       );
       return false;
     }
-    prevElementIdCounts.set(element.id, count - 1);
+    prevElementIdCounts.set(id, count - 1);
   }
 
   return true;
@@ -516,6 +670,9 @@ const shiftElementsByOne = (
 ) => {
   const originalElements = elements;
   const indicesToMove = getIndicesToMove(elements, appState);
+  if (indicesToMove.length === 0) {
+    return originalElements;
+  }
   const targetElementsMap = getTargetElementsMap(elements, indicesToMove);
 
   let groupedIndices = toContiguousGroups(indicesToMove);
@@ -524,111 +681,197 @@ const shiftElementsByOne = (
     groupedIndices = groupedIndices.reverse();
   }
 
-  const selectedFrames = new Set<ExcalidrawFrameLikeElement["id"]>(
-    indicesToMove
-      .filter((idx) => isFrameLikeElement(elements[idx]))
-      .map((idx) => elements[idx].id),
-  );
+  const selectedFrames = new Set<ExcalidrawFrameLikeElement["id"]>();
+  for (let i = 0; i < indicesToMove.length; i++) {
+    const el = elements[indicesToMove[i]];
+    if (isFrameLikeElement(el)) {
+      selectedFrames.add(el.id);
+    }
+  }
 
-  groupedIndices.forEach((indices, i) => {
+  const nextElements = elements.slice();
+  const lookup = buildZIndexLookup(nextElements);
+  const indexByElement = lookup.indexByElement;
+
+  for (let g = 0; g < groupedIndices.length; g++) {
+    const indices = groupedIndices[g];
     const leadingIndex = indices[0];
     const trailingIndex = indices[indices.length - 1];
     const boundaryIndex = direction === "left" ? leadingIndex : trailingIndex;
 
-    const containingFrame = indices.some((idx) => {
-      const el = elements[idx];
-      return el.frameId && selectedFrames.has(el.frameId);
-    })
+    let hasSelectedFrameChild = false;
+    if (selectedFrames.size > 0) {
+      for (let j = 0; j < indices.length; j++) {
+        const el = nextElements[indices[j]];
+        if (el.frameId && selectedFrames.has(el.frameId)) {
+          hasSelectedFrameChild = true;
+          break;
+        }
+      }
+    }
+    const containingFrame = hasSelectedFrameChild
       ? null
-      : elements[boundaryIndex]?.frameId;
+      : nextElements[boundaryIndex]?.frameId;
 
     const targetIndex = getTargetIndex(
       appState,
-      elements,
+      nextElements,
       boundaryIndex,
       direction,
       containingFrame,
       scene,
+      lookup,
     );
 
     if (targetIndex === -1 || boundaryIndex === targetIndex) {
-      return;
+      continue;
     }
 
-    const leadingElements =
-      direction === "left"
-        ? elements.slice(0, targetIndex)
-        : elements.slice(0, leadingIndex);
-    const targetElements = elements.slice(leadingIndex, trailingIndex + 1);
-    const displacedElements =
-      direction === "left"
-        ? elements.slice(targetIndex, leadingIndex)
-        : elements.slice(trailingIndex + 1, targetIndex + 1);
-    const trailingElements =
-      direction === "left"
-        ? elements.slice(trailingIndex + 1)
-        : elements.slice(targetIndex + 1);
+    const runLen = trailingIndex - leadingIndex + 1;
+    if (direction === "left") {
+      if (targetIndex >= leadingIndex) {
+        continue;
+      }
+      const dispLen = leadingIndex - targetIndex;
+      if (dispLen <= runLen) {
+        const disp = nextElements.slice(targetIndex, leadingIndex);
+        for (let k = 0; k < runLen; k++) {
+          nextElements[targetIndex + k] = nextElements[leadingIndex + k];
+        }
+        for (let k = 0; k < dispLen; k++) {
+          nextElements[targetIndex + runLen + k] = disp[k];
+        }
+      } else {
+        const run = nextElements.slice(leadingIndex, trailingIndex + 1);
+        for (let k = dispLen - 1; k >= 0; k--) {
+          nextElements[targetIndex + runLen + k] =
+            nextElements[targetIndex + k];
+        }
+        for (let k = 0; k < runLen; k++) {
+          nextElements[targetIndex + k] = run[k];
+        }
+      }
+      for (let k = targetIndex; k <= trailingIndex; k++) {
+        indexByElement.set(nextElements[k], k);
+      }
+    } else {
+      if (targetIndex <= trailingIndex) {
+        continue;
+      }
+      const dispLen = targetIndex - trailingIndex;
+      if (dispLen <= runLen) {
+        const disp = nextElements.slice(trailingIndex + 1, targetIndex + 1);
+        for (let k = runLen - 1; k >= 0; k--) {
+          nextElements[leadingIndex + dispLen + k] =
+            nextElements[leadingIndex + k];
+        }
+        for (let k = 0; k < dispLen; k++) {
+          nextElements[leadingIndex + k] = disp[k];
+        }
+      } else {
+        const run = nextElements.slice(leadingIndex, trailingIndex + 1);
+        for (let k = 0; k < dispLen; k++) {
+          nextElements[leadingIndex + k] = nextElements[trailingIndex + 1 + k];
+        }
+        for (let k = 0; k < runLen; k++) {
+          nextElements[leadingIndex + dispLen + k] = run[k];
+        }
+      }
+      for (let k = leadingIndex; k <= targetIndex; k++) {
+        indexByElement.set(nextElements[k], k);
+      }
+    }
+  }
 
-    elements =
-      direction === "left"
-        ? [
-            ...leadingElements,
-            ...targetElements,
-            ...displacedElements,
-            ...trailingElements,
-          ]
-        : [
-            ...leadingElements,
-            ...displacedElements,
-            ...targetElements,
-            ...trailingElements,
-          ];
-  });
-
-  if (!hasSameElementIds(originalElements, elements)) {
+  if (!hasSameElementIds(originalElements, nextElements)) {
     return originalElements;
   }
 
-  syncMovedIndices(elements, targetElementsMap);
+  syncMovedIndices(nextElements, targetElementsMap);
 
-  return elements;
+  return nextElements;
 };
 
-const shiftElementsToEnd = (
+const getIndicesToMoveInRange = (
   elements: readonly ExcalidrawElement[],
+  selectedElementIdSet: ReadonlySet<ExcalidrawElement["id"]>,
+  rangeStart: number,
+  rangeEnd: number,
+) => {
+  const selectedIndices: number[] = [];
+  const deletedIndices: number[] = [];
+  let includeDeletedIndex: number | null = null;
+  for (let index = rangeStart; index <= rangeEnd; index++) {
+    const element = elements[index];
+    if (selectedElementIdSet.has(element.id)) {
+      if (deletedIndices.length > 0) {
+        for (let d = 0; d < deletedIndices.length; d++) {
+          selectedIndices.push(deletedIndices[d]);
+        }
+        deletedIndices.length = 0;
+      }
+      selectedIndices.push(index);
+      includeDeletedIndex = index + 1;
+    } else if (element.isDeleted && includeDeletedIndex === index) {
+      includeDeletedIndex = index + 1;
+      deletedIndices.push(index);
+    } else if (deletedIndices.length > 0) {
+      deletedIndices.length = 0;
+    }
+  }
+  return selectedIndices;
+};
+
+const shiftElementsToEndInPlace = (
+  elements: ExcalidrawElement[],
   appState: AppState,
   direction: "left" | "right",
   containingFrame: ExcalidrawFrameLikeElement["id"] | null,
-  elementsToBeMoved?: readonly ExcalidrawElement[],
+  elementsToBeMoved: readonly ExcalidrawElement[],
+  combinedMovedMap: Map<string, ExcalidrawElement>,
+  knownFrameSpan?: { minIndex: number; maxIndex: number },
 ) => {
-  const indicesToMove = getIndicesToMove(elements, appState, elementsToBeMoved);
+  if (elementsToBeMoved.length === 0) {
+    return;
+  }
 
-  // Nothing to move (e.g. `elementsToBeMoved` is empty because all selected
-  // elements were frame children handled in a prior pass). Bail out early —
-  // otherwise `leadingIndex`/`trailingIndex` below resolve to `undefined` and
-  // the resulting `slice()` calls overlap, duplicating elements.
+  const selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < elementsToBeMoved.length; i++) {
+    selectedElementIdSet.add(elementsToBeMoved[i].id);
+  }
+
+  const rangeStart = knownFrameSpan ? knownFrameSpan.minIndex : 0;
+  const rangeEnd = knownFrameSpan
+    ? knownFrameSpan.maxIndex
+    : elements.length - 1;
+
+  const indicesToMove = getIndicesToMoveInRange(
+    elements,
+    selectedElementIdSet,
+    rangeStart,
+    rangeEnd,
+  );
+
   if (indicesToMove.length === 0) {
-    return elements;
+    return;
   }
 
   const targetElementsMap = getTargetElementsMap(elements, indicesToMove);
-  const displacedElements: ExcalidrawElement[] = [];
 
   let leadingIndex: number | undefined;
   let trailingIndex: number | undefined;
   if (direction === "left") {
     if (containingFrame) {
-      leadingIndex = findIndex(elements, (el) =>
-        isOfTargetFrame(el, containingFrame),
-      );
+      leadingIndex = knownFrameSpan
+        ? knownFrameSpan.minIndex
+        : findIndex(elements, (el) => isOfTargetFrame(el, containingFrame));
     } else if (appState.editingGroupId) {
-      const groupElements = getElementsInGroup(
+      const groupBounds = getGroupSpanBoundsLinear(
         elements,
         appState.editingGroupId,
       );
-      const groupBounds = getGroupSpanBounds(elements, groupElements);
       if (!groupBounds) {
-        return elements;
+        return;
       }
       leadingIndex = groupBounds.minIndex;
     } else {
@@ -638,17 +881,16 @@ const shiftElementsToEnd = (
     trailingIndex = indicesToMove[indicesToMove.length - 1];
   } else {
     if (containingFrame) {
-      trailingIndex = findLastIndex(elements, (el) =>
-        isOfTargetFrame(el, containingFrame),
-      );
+      trailingIndex = knownFrameSpan
+        ? knownFrameSpan.maxIndex
+        : findLastIndex(elements, (el) => isOfTargetFrame(el, containingFrame));
     } else if (appState.editingGroupId) {
-      const groupElements = getElementsInGroup(
+      const groupBounds = getGroupSpanBoundsLinear(
         elements,
         appState.editingGroupId,
       );
-      const groupBounds = getGroupSpanBounds(elements, groupElements);
       if (!groupBounds) {
-        return elements;
+        return;
       }
       trailingIndex = groupBounds.maxIndex;
     } else {
@@ -670,122 +912,176 @@ const shiftElementsToEnd = (
     !isValidIndex(leadingIndex) ||
     !isValidIndex(trailingIndex) ||
     leadingIndex > trailingIndex ||
-    indicesToMove.some((index) => index < leadingIndex || index > trailingIndex)
+    indicesToMove[0] < leadingIndex ||
+    indicesToMove[indicesToMove.length - 1] > trailingIndex
   ) {
-    return elements;
+    return;
   }
 
-  for (let index = leadingIndex; index < trailingIndex + 1; index++) {
-    if (!indicesToMove.includes(index)) {
+  if (targetElementsMap.size !== indicesToMove.length) {
+    console.error(
+      "z-index reordering failed: resulting array have different lengths",
+    );
+    return;
+  }
+
+  const displacedElements: ExcalidrawElement[] = [];
+  let moveCursor = 0;
+  const moveLen = indicesToMove.length;
+  for (let index = leadingIndex; index <= trailingIndex; index++) {
+    if (moveCursor < moveLen && indicesToMove[moveCursor] === index) {
+      moveCursor++;
+    } else {
       displacedElements.push(elements[index]);
     }
   }
 
-  const targetElements = Array.from(targetElementsMap.values());
-  const leadingElements = elements.slice(0, leadingIndex);
-  const trailingElements = elements.slice(trailingIndex + 1);
-  const nextElements =
-    direction === "left"
-      ? [
-          ...leadingElements,
-          ...targetElements,
-          ...displacedElements,
-          ...trailingElements,
-        ]
-      : [
-          ...leadingElements,
-          ...displacedElements,
-          ...targetElements,
-          ...trailingElements,
-        ];
-
-  if (!hasSameElementIds(elements, nextElements)) {
-    return elements;
+  let out = leadingIndex;
+  if (direction === "left") {
+    for (const el of targetElementsMap.values()) {
+      elements[out++] = el;
+    }
+    for (let i = 0; i < displacedElements.length; i++) {
+      elements[out++] = displacedElements[i];
+    }
+  } else {
+    for (let i = 0; i < displacedElements.length; i++) {
+      elements[out++] = displacedElements[i];
+    }
+    for (const el of targetElementsMap.values()) {
+      elements[out++] = el;
+    }
   }
 
-  syncMovedIndices(nextElements, targetElementsMap);
-
-  return nextElements;
+  for (const [id, el] of targetElementsMap.entries()) {
+    combinedMovedMap.set(id, el);
+  }
 };
 
 function shiftElementsAccountingForFrames(
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
   direction: "left" | "right",
-  shiftFunction: (
-    elements: readonly ExcalidrawElement[],
-    appState: AppState,
-    direction: "left" | "right",
-    containingFrame: ExcalidrawFrameLikeElement["id"] | null,
-    elementsToBeMoved?: readonly ExcalidrawElement[],
-  ) => ExcalidrawElement[] | readonly ExcalidrawElement[],
 ) {
-  const elementsToMove = arrayToMap(
-    getSelectedElements(allElements, appState, {
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    }),
-  );
+  const selected = getSelectedElements(allElements, appState, {
+    includeBoundTextElement: true,
+    includeElementsInFrames: true,
+  });
+  if (selected.length === 0) {
+    return allElements;
+  }
 
-  const frameAwareContiguousElementsToMove: {
-    regularElements: ExcalidrawElement[];
-    frameChildren: Map<ExcalidrawFrameLikeElement["id"], ExcalidrawElement[]>;
-  } = { regularElements: [], frameChildren: new Map() };
-
+  const elementsToMoveIds = new Set<ExcalidrawElement["id"]>();
   const fullySelectedFrames = new Set<ExcalidrawFrameLikeElement["id"]>();
-
-  for (const element of allElements) {
-    if (elementsToMove.has(element.id) && isFrameLikeElement(element)) {
-      fullySelectedFrames.add(element.id);
+  for (let i = 0; i < selected.length; i++) {
+    const el = selected[i];
+    elementsToMoveIds.add(el.id);
+    if (isFrameLikeElement(el)) {
+      fullySelectedFrames.add(el.id);
     }
   }
 
-  for (const element of allElements) {
-    if (elementsToMove.has(element.id)) {
+  const regularElements: ExcalidrawElement[] = [];
+  const frameChildren = new Map<
+    ExcalidrawFrameLikeElement["id"],
+    ExcalidrawElement[]
+  >();
+
+  for (let i = 0; i < allElements.length; i++) {
+    const element = allElements[i];
+    if (elementsToMoveIds.has(element.id)) {
       if (
         isFrameLikeElement(element) ||
-        (element.frameId && fullySelectedFrames.has(element.frameId))
+        (element.frameId && fullySelectedFrames.has(element.frameId)) ||
+        !element.frameId
       ) {
-        frameAwareContiguousElementsToMove.regularElements.push(element);
-      } else if (!element.frameId) {
-        frameAwareContiguousElementsToMove.regularElements.push(element);
+        regularElements.push(element);
       } else {
-        const frameChildren =
-          frameAwareContiguousElementsToMove.frameChildren.get(
-            element.frameId,
-          ) || [];
-        frameChildren.push(element);
-        frameAwareContiguousElementsToMove.frameChildren.set(
-          element.frameId,
-          frameChildren,
-        );
+        let children = frameChildren.get(element.frameId);
+        if (!children) {
+          children = [];
+          frameChildren.set(element.frameId, children);
+        }
+        children.push(element);
       }
     }
   }
 
-  let nextElements = allElements;
+  const workElements = allElements.slice();
+  const combinedMovedMap = new Map<string, ExcalidrawElement>();
 
-  const frameChildrenSets = Array.from(
-    frameAwareContiguousElementsToMove.frameChildren.entries(),
-  );
+  if (frameChildren.size > 0) {
+    const frameSpans = new Map<
+      ExcalidrawFrameLikeElement["id"],
+      { minIndex: number; maxIndex: number }
+    >();
+    for (let i = 0; i < workElements.length; i++) {
+      const el = workElements[i];
+      if (frameChildren.has(el.id)) {
+        const span = frameSpans.get(el.id);
+        if (!span) {
+          frameSpans.set(el.id, { minIndex: i, maxIndex: i });
+        } else {
+          span.maxIndex = i;
+        }
+      }
+      if (el.frameId && el.frameId !== el.id && frameChildren.has(el.frameId)) {
+        const span = frameSpans.get(el.frameId);
+        if (!span) {
+          frameSpans.set(el.frameId, { minIndex: i, maxIndex: i });
+        } else {
+          span.maxIndex = i;
+        }
+      }
+    }
 
-  for (const [frameId, children] of frameChildrenSets) {
-    nextElements = shiftFunction(
-      nextElements,
+    let hasOverlappingFrameSpans = false;
+    if (frameSpans.size > 1) {
+      const spansList = Array.from(frameSpans.values());
+      spansList.sort((a, b) => a.minIndex - b.minIndex);
+      for (let i = 1; i < spansList.length; i++) {
+        if (spansList[i].minIndex <= spansList[i - 1].maxIndex) {
+          hasOverlappingFrameSpans = true;
+          break;
+        }
+      }
+    }
+
+    for (const [frameId, children] of frameChildren.entries()) {
+      shiftElementsToEndInPlace(
+        workElements,
+        appState,
+        direction,
+        frameId,
+        children,
+        combinedMovedMap,
+        hasOverlappingFrameSpans ? undefined : frameSpans.get(frameId),
+      );
+    }
+  }
+
+  if (regularElements.length > 0) {
+    shiftElementsToEndInPlace(
+      workElements,
       appState,
       direction,
-      frameId,
-      children,
+      null,
+      regularElements,
+      combinedMovedMap,
     );
   }
 
-  return shiftFunction(
-    nextElements,
-    appState,
-    direction,
-    null,
-    frameAwareContiguousElementsToMove.regularElements,
-  );
+  if (combinedMovedMap.size === 0) {
+    return allElements;
+  }
+
+  if (!hasSameElementIds(allElements, workElements)) {
+    return allElements;
+  }
+
+  syncMovedIndices(workElements, combinedMovedMap);
+
+  return workElements;
 }
 
 // public API
@@ -811,22 +1107,12 @@ export const moveAllLeft = (
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
 ) => {
-  return shiftElementsAccountingForFrames(
-    allElements,
-    appState,
-    "left",
-    shiftElementsToEnd,
-  );
+  return shiftElementsAccountingForFrames(allElements, appState, "left");
 };
 
 export const moveAllRight = (
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
 ) => {
-  return shiftElementsAccountingForFrames(
-    allElements,
-    appState,
-    "right",
-    shiftElementsToEnd,
-  );
+  return shiftElementsAccountingForFrames(allElements, appState, "right");
 };

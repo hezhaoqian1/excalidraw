@@ -116,32 +116,65 @@ export const selectGroupsFromGivenElements = (
   elements: readonly NonDeletedExcalidrawElement[],
   appState: InteractiveCanvasAppState,
 ) => {
-  let nextAppState: InteractiveCanvasAppState = {
-    ...appState,
-    selectedGroupIds: {},
-  };
+  const selectedGroupIds: { [groupId: string]: boolean } = {};
+  if (elements.length === 0) {
+    return selectedGroupIds;
+  }
 
-  for (const element of elements) {
-    let groupIds = element.groupIds;
-    if (appState.editingGroupId) {
-      const indexOfEditingGroup = groupIds.indexOf(appState.editingGroupId);
-      if (indexOfEditingGroup > -1) {
-        groupIds = groupIds.slice(0, indexOfEditingGroup);
+  const editingGroupId = appState.editingGroupId;
+  let activeEditingGroupId = editingGroupId;
+  const firstElementIdByGroup = new Map<string, string>();
+  const multiMemberGroups = new Set<string>();
+  const candidateGroupIds: string[] = [];
+  const seenCandidates = new Set<string>();
+
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const groupIds = element.groupIds;
+    const len = groupIds.length;
+    if (len === 0) {
+      continue;
+    }
+
+    for (let g = 0; g < len; g++) {
+      const gid = groupIds[g];
+      if (!multiMemberGroups.has(gid)) {
+        const firstId = firstElementIdByGroup.get(gid);
+        if (firstId === undefined) {
+          firstElementIdByGroup.set(gid, element.id);
+        } else if (firstId !== element.id) {
+          multiMemberGroups.add(gid);
+        }
       }
     }
-    if (groupIds.length > 0) {
-      const groupId = groupIds[groupIds.length - 1];
-      if (nextAppState.selectedGroupIds[groupId] === true) {
-        continue;
+
+    let candidateIdx = len - 1;
+    if (editingGroupId) {
+      const indexOfEditingGroup = groupIds.indexOf(editingGroupId);
+      if (indexOfEditingGroup > -1) {
+        candidateIdx = indexOfEditingGroup - 1;
       }
-      nextAppState = {
-        ...nextAppState,
-        ...selectGroup(groupId, nextAppState, elements),
-      };
+    }
+    if (candidateIdx >= 0) {
+      const groupId = groupIds[candidateIdx];
+      if (!seenCandidates.has(groupId)) {
+        seenCandidates.add(groupId);
+        candidateGroupIds.push(groupId);
+      }
     }
   }
 
-  return nextAppState.selectedGroupIds;
+  for (let i = 0; i < candidateGroupIds.length; i++) {
+    const groupId = candidateGroupIds[i];
+    if (multiMemberGroups.has(groupId)) {
+      selectedGroupIds[groupId] = true;
+    } else if (activeEditingGroupId === groupId) {
+      selectedGroupIds[groupId] = false;
+      activeEditingGroupId = null;
+    }
+  }
+
+  return selectedGroupIds;
 };
 
 export const editGroupForSelectedElement = (
@@ -325,48 +358,64 @@ export const getSelectedElementsByGroup = (
   elementsMap: ElementsMap,
   appState: Readonly<Pick<AppState, "selectedGroupIds" | "editingGroupId">>,
 ): NonDeletedExcalidrawElement[][] => {
-  const buckets: Map<string, NonDeletedExcalidrawElement[]> = new Map();
+  const buckets = new Map<string, NonDeletedExcalidrawElement[]>();
   const selectedGroupIds = getSelectedGroupIds(appState);
   const isSingleSelectedGroupCase =
     selectedGroupIds.length === 1 &&
     selectedElements.every((element) => isSelectedViaGroup(appState, element));
+  const selectedGroupFlags = appState.selectedGroupIds;
 
-  selectedElements.forEach((element) => {
+  for (let i = 0; i < selectedElements.length; i++) {
+    const element = selectedElements[i];
     // skip dependent boundTextElements, they are appended after their container
     if (isBoundToContainer(element)) {
-      return;
+      continue;
     }
 
     let bucketKey: string;
-    const selectedGroupId = getSelectedGroupIdForElement(
-      element,
-      appState.selectedGroupIds,
-    );
+    const groupIds = element.groupIds;
+    let selectedGroupIndex = -1;
+    for (let g = 0; g < groupIds.length; g++) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedGroupFlags, groupIds[g]) &&
+        selectedGroupFlags[groupIds[g]]
+      ) {
+        selectedGroupIndex = g;
+        break;
+      }
+    }
 
-    if (!selectedGroupId) {
+    if (selectedGroupIndex === -1) {
       bucketKey = `${element.id}_element`;
     } else {
       // if only one group is selected, grouping is based on inner hierarchy
       const keyIndex = isSingleSelectedGroupCase
-        ? element.groupIds.indexOf(selectedGroupId) - 1
-        : element.groupIds.indexOf(selectedGroupId);
+        ? selectedGroupIndex - 1
+        : selectedGroupIndex;
 
       // edge case: single selected group where element is non member of inner group
       bucketKey =
-        keyIndex < 0
-          ? `${element.id}_element`
-          : `${element.groupIds[keyIndex]}_group`;
+        keyIndex < 0 ? `${element.id}_element` : `${groupIds[keyIndex]}_group`;
     }
 
-    const currentBucketMembers = buckets.get(bucketKey) ?? [];
-    const boundTextElement = getBoundTextElement(element, elementsMap);
+    const boundTextElement =
+      element.boundElements && element.boundElements.length > 0
+        ? getBoundTextElement(element, elementsMap)
+        : null;
 
     // preserve boundtext after container ordering
-    buckets.set(bucketKey, [
-      ...currentBucketMembers,
-      element,
-      ...(boundTextElement ? [boundTextElement] : []),
-    ]);
-  });
-  return [...buckets.values()];
+    let currentBucketMembers = buckets.get(bucketKey);
+    if (!currentBucketMembers) {
+      currentBucketMembers = boundTextElement
+        ? [element, boundTextElement]
+        : [element];
+      buckets.set(bucketKey, currentBucketMembers);
+    } else {
+      currentBucketMembers.push(element);
+      if (boundTextElement) {
+        currentBucketMembers.push(boundTextElement);
+      }
+    }
+  }
+  return Array.from(buckets.values());
 };
