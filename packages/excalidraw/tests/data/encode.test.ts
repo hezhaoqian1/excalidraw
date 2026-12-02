@@ -13,7 +13,14 @@ import {
   stringToBase64,
   toByteString,
 } from "../../data/encode";
-import { generateEncryptionKey } from "../../data/encryption";
+import {
+  IV_LENGTH_BYTES,
+  createIV,
+  decryptData,
+  encryptData,
+  generateEncryptionKey,
+  getCryptoKey,
+} from "../../data/encryption";
 
 const makeConcatBuffer = (
   version: number,
@@ -273,5 +280,167 @@ describe("data/encode binary codec hardening (#105)", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("Wave 13 #122: data/encryption & data/encode hardening", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  describe("data/encryption Worker/SSR support & validation", () => {
+    it("supports createIV, generateEncryptionKey (string & cryptoKey), getCryptoKey, encryptData, and decryptData when window is undefined", async () => {
+      vi.stubGlobal("window", undefined);
+
+      const iv = createIV();
+      expect(iv).toBeInstanceOf(Uint8Array);
+      expect(iv.byteLength).toBe(IV_LENGTH_BYTES);
+
+      const stringKey = await generateEncryptionKey("string");
+      expect(typeof stringKey).toBe("string");
+      expect(stringKey.length).toBeGreaterThan(0);
+
+      const cryptoKey = await generateEncryptionKey("cryptoKey");
+      expect(cryptoKey).toBeDefined();
+
+      const imported = await getCryptoKey(stringKey, "encrypt");
+      expect(imported).toBeDefined();
+
+      // Roundtrip string payload via string key without window
+      const { encryptedBuffer, iv: encIv } = await encryptData(
+        stringKey,
+        "Worker secret payload 你好",
+      );
+      const decrypted = await decryptData(encIv, encryptedBuffer, stringKey);
+      expect(new TextDecoder().decode(decrypted)).toBe(
+        "Worker secret payload 你好",
+      );
+
+      // Roundtrip Uint8Array payload via CryptoKey without window
+      const rawBytes = new Uint8Array([1, 2, 3, 4, 5]);
+      const encryptedWithKeyObj = await encryptData(cryptoKey, rawBytes);
+      expect(encryptedWithKeyObj.encryptedBuffer.byteLength).toBeGreaterThan(0);
+    });
+
+    it("rejects cleanly when crypto.subtle is unavailable, exportKey omits jwk.k, or getCryptoKey receives an empty key", async () => {
+      // 1. Empty or non-string key rejects cleanly as Promise
+      await expect(getCryptoKey("", "encrypt")).rejects.toThrow(
+        /non-empty string/i,
+      );
+      await expect(
+        getCryptoKey(null as unknown as string, "decrypt"),
+      ).rejects.toThrow(/non-empty string/i);
+
+      // 2. exportKey returning jwk without `k` throws descriptive error
+      const exportSpy = vi
+        .spyOn(globalThis.crypto.subtle, "exportKey")
+        .mockResolvedValueOnce({ kty: "oct" } as JsonWebKey);
+      await expect(generateEncryptionKey("string")).rejects.toThrow(
+        /export encryption key/i,
+      );
+      exportSpy.mockRestore();
+
+      // 3. Missing crypto.subtle (e.g., insecure HTTP context) throws clear error
+      const realCrypto = globalThis.crypto;
+      vi.stubGlobal("crypto", {
+        getRandomValues: realCrypto.getRandomValues.bind(realCrypto),
+        subtle: undefined,
+      });
+      // createIV still works without subtle
+      expect(createIV().byteLength).toBe(IV_LENGTH_BYTES);
+      await expect(generateEncryptionKey("string")).rejects.toThrow(
+        /SubtleCrypto/i,
+      );
+      await expect(getCryptoKey("abc", "encrypt")).rejects.toThrow(
+        /SubtleCrypto/i,
+      );
+
+      // 4. globalThis.crypto === null throws clean Web Crypto error
+      vi.stubGlobal("crypto", null);
+      expect(() => createIV()).toThrow(/Web Crypto API is not available/i);
+      await expect(generateEncryptionKey("string")).rejects.toThrow(
+        /Web Crypto API is not available/i,
+      );
+    });
+  });
+
+  describe("data/encode base64urlToString, decode, and decompressData hardening", () => {
+    it("base64urlToString strips ASCII whitespace before computing padding and handles padded & unpadded base64url", () => {
+      expect(base64urlToString(" YQ==\n")).toBe("a");
+      expect(base64urlToString("YWJj\r\n")).toBe("abc");
+      expect(base64urlToString("  YQ \t\n ")).toBe("a");
+
+      // Unpadded base64url with `-`, `_`, and embedded whitespace
+      const ascii = "hello?world/test+ok>>";
+      const rawUrl = stringToBase64(ascii)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+      const withWhitespace = `  ${rawUrl.slice(0, 6)}\r\n ${rawUrl.slice(
+        6,
+      )}\t `;
+      expect(base64urlToString(withWhitespace)).toBe(ascii);
+
+      // Must reject non-ASCII whitespace, truncated padding, invalid length, and embedded `=`
+      expect(() => base64urlToString("YQ\u00A0==")).toThrow();
+      expect(() => base64urlToString("YQ\v==")).toThrow();
+      expect(() => base64urlToString("YQ=")).toThrow();
+      expect(() => base64urlToString("A")).toThrow();
+      expect(() => base64urlToString("Y=Q==")).toThrow();
+    });
+
+    it("decode rejects null/primitive data and non-string encoded payloads with descriptive errors", () => {
+      type DecodeArg = Parameters<typeof decode>[0];
+      expect(() => decode(null as unknown as DecodeArg)).toThrow(
+        /decode: invalid encoded data/i,
+      );
+      expect(() => decode("raw" as unknown as DecodeArg)).toThrow(
+        /decode: invalid encoded data/i,
+      );
+      expect(() =>
+        decode({
+          encoding: "bstring",
+          compressed: false,
+          encoded: 123,
+        } as unknown as DecodeArg),
+      ).toThrow(/decode: invalid encoded payload/i);
+      expect(() =>
+        decode({
+          encoding: "bstring",
+          compressed: true,
+          encoded: null,
+        } as unknown as DecodeArg),
+      ).toThrow(/decode: invalid encoded payload/i);
+    });
+
+    it("decompressData rejects malformed or non-object encoding metadata while preserving null contentsMetadata roundtrip", async () => {
+      const key = await generateEncryptionKey("string");
+      const dummyIv = new Uint8Array(IV_LENGTH_BYTES);
+      const dummyBody = new Uint8Array([1, 2, 3]);
+
+      for (const badMeta of ["{not-json", "null", "123", '"str"', "[]"]) {
+        const badBuffer = concatBuffers(
+          new TextEncoder().encode(badMeta),
+          dummyIv,
+          dummyBody,
+        );
+        await expect(
+          decompressData(badBuffer, { decryptionKey: key }),
+        ).rejects.toThrow("invalid encoding metadata");
+      }
+
+      // Valid compressData without metadata stores `null` for contentsMetadata -> MUST still roundtrip!
+      const payload = new TextEncoder().encode("no-metadata-payload");
+      const compressed = await compressData(payload, { encryptionKey: key });
+      const decompressed = await decompressData<Record<string, unknown>>(
+        compressed,
+        { decryptionKey: key },
+      );
+      expect(decompressed.metadata).toBeNull();
+      expect(new TextDecoder().decode(decompressed.data)).toBe(
+        "no-metadata-payload",
+      );
+    });
   });
 });

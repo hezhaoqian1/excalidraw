@@ -4,9 +4,26 @@ import { blobToArrayBuffer } from "./blob";
 
 export const IV_LENGTH_BYTES = 12;
 
+const getCrypto = (): Crypto => {
+  if (!globalThis.crypto) {
+    throw new Error("Web Crypto API is not available");
+  }
+  return globalThis.crypto;
+};
+
+const getSubtleCrypto = (): SubtleCrypto => {
+  const subtle = getCrypto().subtle;
+  if (!subtle) {
+    throw new Error(
+      "Web Crypto SubtleCrypto API is not available (requires a secure context)",
+    );
+  }
+  return subtle;
+};
+
 export const createIV = (): Uint8Array<ArrayBuffer> => {
   const arr = new Uint8Array(IV_LENGTH_BYTES);
-  return window.crypto.getRandomValues(arr);
+  return getCrypto().getRandomValues(arr);
 };
 
 export const generateEncryptionKey = async <
@@ -14,7 +31,8 @@ export const generateEncryptionKey = async <
 >(
   returnAs?: T,
 ): Promise<T extends "cryptoKey" ? CryptoKey : string> => {
-  const key = await window.crypto.subtle.generateKey(
+  const subtle = getSubtleCrypto();
+  const key = await subtle.generateKey(
     {
       name: "AES-GCM",
       length: ENCRYPTION_KEY_BITS,
@@ -22,15 +40,21 @@ export const generateEncryptionKey = async <
     true, // extractable
     ["encrypt", "decrypt"],
   );
-  return (
-    returnAs === "cryptoKey"
-      ? key
-      : (await window.crypto.subtle.exportKey("jwk", key)).k
-  ) as T extends "cryptoKey" ? CryptoKey : string;
+  if (returnAs === "cryptoKey") {
+    return key as T extends "cryptoKey" ? CryptoKey : string;
+  }
+  const { k } = await subtle.exportKey("jwk", key);
+  if (typeof k !== "string" || k.length === 0) {
+    throw new Error("Failed to export encryption key");
+  }
+  return k as T extends "cryptoKey" ? CryptoKey : string;
 };
 
-export const getCryptoKey = (key: string, usage: KeyUsage) =>
-  window.crypto.subtle.importKey(
+export const getCryptoKey = async (key: string, usage: KeyUsage) => {
+  if (typeof key !== "string" || key.length === 0) {
+    throw new Error("Encryption key must be a non-empty string");
+  }
+  return getSubtleCrypto().importKey(
     "jwk",
     {
       alg: "A128GCM",
@@ -46,6 +70,7 @@ export const getCryptoKey = (key: string, usage: KeyUsage) =>
     false, // extractable
     [usage],
   );
+};
 
 export const encryptData = async (
   key: string | CryptoKey,
@@ -65,7 +90,7 @@ export const encryptData = async (
 
   // We use symmetric encryption. AES-GCM is the recommended algorithm and
   // includes checks that the ciphertext has not been modified by an attacker.
-  const encryptedBuffer = await window.crypto.subtle.encrypt(
+  const encryptedBuffer = await getSubtleCrypto().encrypt(
     {
       name: "AES-GCM",
       iv,
@@ -83,7 +108,7 @@ export const decryptData = async (
   privateKey: string,
 ): Promise<ArrayBuffer> => {
   const key = await getCryptoKey(privateKey, "decrypt");
-  return window.crypto.subtle.decrypt(
+  return getSubtleCrypto().decrypt(
     {
       name: "AES-GCM",
       iv,
