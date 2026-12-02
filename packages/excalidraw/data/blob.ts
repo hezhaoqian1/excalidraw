@@ -31,10 +31,18 @@ import type { AppState, DataURL, LibraryItem } from "../types";
 
 import type { ImportedLibraryData } from "./types";
 
+const normalizeMimeType = (type: string | null | undefined): string => {
+  if (!type) {
+    return "";
+  }
+  return type.split(";")[0].trim().toLowerCase();
+};
+
 const parseFileContents = async (blob: Blob | File): Promise<string> => {
   let contents: string;
+  const mimeType = normalizeMimeType(blob.type);
 
-  if (blob.type === MIME_TYPES.png) {
+  if (mimeType === MIME_TYPES.png) {
     try {
       return await (await import("./image")).decodePngMetadata(blob);
     } catch (error: any) {
@@ -69,7 +77,7 @@ const parseFileContents = async (blob: Blob | File): Promise<string> => {
         reader.readAsText(blob, "utf8");
       });
     }
-    if (blob.type === MIME_TYPES.svg) {
+    if (mimeType === MIME_TYPES.svg) {
       try {
         return decodeSvgBase64Payload({
           svg: contents,
@@ -94,20 +102,21 @@ export const getMimeType = (blob: Blob | string): string => {
   if (typeof blob === "string") {
     name = blob;
   } else {
-    if (blob.type) {
-      return blob.type;
+    const normalizedType = normalizeMimeType(blob.type);
+    if (normalizedType) {
+      return normalizedType;
     }
     name = blob.name || "";
   }
-  if (/\.(excalidraw|json)$/.test(name)) {
+  if (/\.(excalidraw|json)$/i.test(name)) {
     return MIME_TYPES.json;
-  } else if (/\.png$/.test(name)) {
+  } else if (/\.png$/i.test(name)) {
     return MIME_TYPES.png;
-  } else if (/\.jpe?g$/.test(name)) {
+  } else if (/\.jpe?g$/i.test(name)) {
     return MIME_TYPES.jpg;
-  } else if (/\.svg$/.test(name)) {
+  } else if (/\.svg$/i.test(name)) {
     return MIME_TYPES.svg;
-  } else if (/\.excalidrawlib$/.test(name)) {
+  } else if (/\.excalidrawlib$/i.test(name)) {
     return MIME_TYPES.excalidrawlib;
   }
   return "";
@@ -118,7 +127,10 @@ export const getFileHandleType = (handle: FileSystemFileHandle | null) => {
     return null;
   }
 
-  return handle.name.match(/\.(json|excalidraw|png|svg)$/)?.[1] || null;
+  return (
+    handle.name.match(/\.(json|excalidraw|png|svg)$/i)?.[1].toLowerCase() ||
+    null
+  );
 };
 
 export const isImageFileHandleType = (
@@ -135,7 +147,11 @@ export const isImageFileHandle = (
 };
 
 export const isSupportedImageFileType = (type: string | null | undefined) => {
-  return !!type && (Object.values(IMAGE_MIME_TYPES) as string[]).includes(type);
+  const normalizedType = normalizeMimeType(type);
+  return (
+    !!normalizedType &&
+    (Object.values(IMAGE_MIME_TYPES) as string[]).includes(normalizedType)
+  );
 };
 
 export const isSupportedImageFile = (
@@ -291,6 +307,7 @@ export const getDataURL = async (file: Blob | File): Promise<DataURL> => {
       resolve(dataURL);
     };
     reader.onerror = (error) => reject(error);
+    reader.onabort = () => reject(new Error("Blob read aborted"));
     reader.readAsDataURL(file);
   });
 };
@@ -306,16 +323,48 @@ export const getDataURL_sync = (
 };
 
 export const dataURLToFile = (dataURL: DataURL, filename = "") => {
-  const dataIndexStart = dataURL.indexOf(",");
-  const byteString = atob(dataURL.slice(dataIndexStart + 1));
-  const mimeType = dataURL.slice(0, dataIndexStart).split(":")[1].split(";")[0];
-
-  const ab = new ArrayBuffer(byteString.length);
-  const ia = new Uint8Array(ab);
-  for (let i = 0; i < byteString.length; i++) {
-    ia[i] = byteString.charCodeAt(i);
+  if (typeof dataURL !== "string" || !/^data:/i.test(dataURL)) {
+    throw new Error("Invalid dataURL");
   }
-  return new File([ab], filename, { type: mimeType });
+  const dataIndexStart = dataURL.indexOf(",");
+  if (dataIndexStart === -1) {
+    throw new Error("Invalid dataURL");
+  }
+
+  const header = dataURL.slice(5, dataIndexStart);
+  const headerParts = header.split(";").map((part) => part.trim());
+  const isBase64 =
+    headerParts.length > 1 &&
+    headerParts[headerParts.length - 1].toLowerCase() === "base64";
+  const rawMimeType =
+    headerParts[0] && !headerParts[0].includes("=") ? headerParts[0] : "";
+  const mimeType = normalizeMimeType(rawMimeType);
+  const payload = dataURL.slice(dataIndexStart + 1);
+
+  if (isBase64) {
+    let byteString: string;
+    try {
+      byteString = globalThis.atob(payload);
+    } catch {
+      throw new Error("Invalid dataURL");
+    }
+    const ab = new ArrayBuffer(byteString.length);
+    const ia = new Uint8Array(ab);
+    for (let i = 0; i < byteString.length; i++) {
+      ia[i] = byteString.charCodeAt(i);
+    }
+    return new File([ab], filename, { type: mimeType });
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(payload);
+  } catch {
+    throw new Error("Invalid dataURL");
+  }
+  return new File([new TextEncoder().encode(decoded)], filename, {
+    type: mimeType,
+  });
 };
 
 export const dataURLToString = (dataURL: DataURL) => {
@@ -372,8 +421,10 @@ export const resizeImageFile = async (
     maxWidthOrHeight: number;
   },
 ): Promise<File> => {
+  const normalizedType = normalizeMimeType(file.type);
+
   // SVG files shouldn't a can't be resized
-  if (file.type === MIME_TYPES.svg) {
+  if (normalizedType === MIME_TYPES.svg) {
     return file;
   }
 
@@ -381,7 +432,7 @@ export const resizeImageFile = async (
     throw new Error("Error: unsupported file type", { cause: "UNSUPPORTED" });
   }
 
-  if (!opts.outputType || opts.outputType === file.type) {
+  if (!opts.outputType || opts.outputType === normalizedType) {
     const dimensions = await getImageFileDimensions(file);
 
     if (
@@ -418,7 +469,7 @@ export const resizeImageFile = async (
     [await reduce.toBlob(file, { max: opts.maxWidthOrHeight, alpha: true })],
     file.name,
     {
-      type: opts.outputType || file.type,
+      type: opts.outputType || normalizedType || file.type,
     },
   );
 };
@@ -445,10 +496,11 @@ export const ImageURLToFile = async (
   }
 
   const blob = await response.blob();
+  const normalizedType = normalizeMimeType(blob.type);
 
-  if (blob.type && isSupportedImageFile(blob)) {
+  if (normalizedType && isSupportedImageFileType(normalizedType)) {
     const name = filename || blob.name || "";
-    return new File([blob], name, { type: blob.type });
+    return new File([blob], name, { type: normalizedType });
   }
 
   throw new Error("Error: unsupported file type", { cause: "UNSUPPORTED" });
@@ -497,7 +549,7 @@ const getActualMimeTypeFromImage = async (file: Blob | File) => {
     // but may yield false positives. (https://stackoverflow.com/a/23360709/927631)
     jpg: /^255 216 255\b/,
     // https://en.wikipedia.org/wiki/GIF#Example_GIF_file
-    gif: /^71 73 70 56 57 97\b/,
+    gif: /^71 73 70 56 (?:55|57) 97\b/,
     // 4 bytes for RIFF + 4 bytes for chunk size + WEBP identifier
     webp: /^82 73 70 70 \d+ \d+ \d+ \d+ 87 69 66 80 86 80 56\b/,
   };
@@ -509,7 +561,7 @@ const getActualMimeTypeFromImage = async (file: Blob | File) => {
     }
   }
 
-  return mimeType || file.type || null;
+  return mimeType || normalizeMimeType(file.type) || null;
 };
 
 export const createFile = (
@@ -533,11 +585,12 @@ export const normalizeFile = async (file: File) => {
     return file;
   }
 
-  if (file?.name?.endsWith(".excalidrawlib")) {
+  const normalizedType = normalizeMimeType(file.type);
+  if (/\.excalidrawlib$/i.test(file?.name || "")) {
     file = createFile(file, MIME_TYPES.excalidrawlib, file.name);
-  } else if (file?.name?.endsWith(".excalidraw")) {
+  } else if (/\.excalidraw$/i.test(file?.name || "")) {
     file = createFile(file, MIME_TYPES.excalidraw, file.name);
-  } else if (!file.type || file.type?.startsWith("image/")) {
+  } else if (!normalizedType || normalizedType.startsWith("image/")) {
     // when the file is an image, make sure the extension corresponds to the
     // actual mimeType (this is an edge case, but happens - especially
     // with AI generated images)
@@ -553,7 +606,7 @@ export const normalizeFile = async (file: File) => {
 };
 
 export const blobToArrayBuffer = (blob: Blob): Promise<ArrayBuffer> => {
-  if ("arrayBuffer" in blob) {
+  if (typeof blob.arrayBuffer === "function") {
     return blob.arrayBuffer();
   }
   // Safari
@@ -564,6 +617,12 @@ export const blobToArrayBuffer = (blob: Blob): Promise<ArrayBuffer> => {
         return reject(new Error("Couldn't convert blob to ArrayBuffer"));
       }
       resolve(event.target.result as ArrayBuffer);
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error("Couldn't convert blob to ArrayBuffer"));
+    };
+    reader.onabort = () => {
+      reject(new Error("Blob read aborted"));
     };
     reader.readAsArrayBuffer(blob);
   });

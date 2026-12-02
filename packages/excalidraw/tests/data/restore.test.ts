@@ -2327,3 +2327,197 @@ describe("Wave 10 #100: invisible element sanitization and binding/frame repair 
     ]);
   });
 });
+
+describe("Wave 12 #113: malformed payload hardening in restoreElements, restoreAppState, and restoreLibraryItems", () => {
+  it("restoreElements safely skips null, primitive, array, missing-type, and non-array inputs while preserving valid elements", () => {
+    const validRect = API.createElement({
+      type: "rectangle",
+      id: "r113-valid-rect",
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 80,
+    });
+    const corruptSubfieldsText = {
+      ...API.createElement({
+        type: "text",
+        id: "r113-corrupt-text",
+        text: "hello",
+      }),
+      groupIds: "not-an-array",
+      link: 12345,
+      font: null,
+    };
+
+    expect(
+      restore.restoreElements(
+        "not-an-array" as unknown as readonly ExcalidrawElement[],
+        null,
+      ),
+    ).toEqual([]);
+    expect(
+      restore.restoreElements(
+        {} as unknown as readonly ExcalidrawElement[],
+        null,
+      ),
+    ).toEqual([]);
+
+    const mixed = [
+      null,
+      undefined,
+      42,
+      "bad",
+      [],
+      {},
+      { type: 123 },
+      validRect,
+      corruptSubfieldsText,
+    ] as unknown as readonly ExcalidrawElement[];
+
+    const restored = restore.restoreElements(mixed, null, {
+      repairBindings: true,
+      deleteInvisibleElements: true,
+    });
+
+    expect(restored.map((el) => el.id)).toEqual([
+      "r113-valid-rect",
+      "r113-corrupt-text",
+    ]);
+    expect(restored[1].groupIds).toEqual([]);
+    expect(restored[1].link).toBeNull();
+  });
+
+  it("restoreAppState guards against non-object appState and corrupt nested/primitive fields", () => {
+    const defaults = getDefaultAppState();
+
+    // Non-object top-level appState inputs must not throw
+    for (const badAppState of [42, "bad", true, []]) {
+      const restored = restore.restoreAppState(
+        badAppState as unknown as ImportedDataState["appState"],
+        null,
+      );
+      expect(restored.activeTool.type).toBe("selection");
+      expect(restored.zoom.value).toBe(defaults.zoom.value);
+    }
+
+    // Corrupt subfields fall back cleanly to valid defaults
+    const restored = restore.restoreAppState(
+      {
+        activeTool: null,
+        zoom: { value: Number.NaN },
+        frameRendering: "bad",
+        selectedElementIds: null,
+        previousSelectedElementIds: [],
+        hoveredElementIds: 123,
+        selectedGroupIds: "bad",
+        lockedMultiSelections: [],
+        preferredSelectionTool: null,
+        stats: "bad",
+        collaborators: {},
+        originSnapOffset: { x: Number.NaN, y: Number.POSITIVE_INFINITY },
+        snapLines: "bad",
+        editingGroupId: [],
+        openSidebar: {},
+        scrollX: Number.NaN,
+        scrollY: Number.POSITIVE_INFINITY,
+        exportScale: -2,
+        colorTopPicks: "bad",
+      } as unknown as ImportedDataState["appState"],
+      null,
+    );
+
+    expect(restored.activeTool.type).toBe("selection");
+    expect(restored.activeTool.locked).toBe(false);
+    expect(restored.zoom.value).toBe(defaults.zoom.value);
+    expect(restored.frameRendering).toEqual(defaults.frameRendering);
+    expect(restored.selectedElementIds).toEqual({});
+    expect(restored.previousSelectedElementIds).toEqual({});
+    expect(restored.hoveredElementIds).toEqual({});
+    expect(restored.selectedGroupIds).toEqual({});
+    expect(restored.lockedMultiSelections).toEqual({});
+    expect(restored.preferredSelectionTool).toEqual(
+      defaults.preferredSelectionTool,
+    );
+    expect(restored.stats).toEqual(defaults.stats);
+    expect(restored.collaborators).toBeInstanceOf(Map);
+    expect(restored.originSnapOffset).toEqual({ x: 0, y: 0 });
+    expect(restored.snapLines).toEqual([]);
+    expect(restored.editingGroupId).toBeNull();
+    expect(restored.openSidebar).toBeNull();
+    expect(restored.scrollX).toBe(defaults.scrollX);
+    expect(restored.scrollY).toBe(defaults.scrollY);
+    expect(restored.exportScale).toBe(defaults.exportScale);
+    expect(restored.colorTopPicks).toEqual(defaults.colorTopPicks);
+
+    // Prototype-key activeTool.type and invalid custom activeTool fall back to selection
+    const protoTool = restore.restoreAppState(
+      {
+        activeTool: { type: "toString", locked: "yes" },
+        zoom: { value: Number.POSITIVE_INFINITY },
+      } as unknown as ImportedDataState["appState"],
+      null,
+    );
+    expect(protoTool.activeTool.type).toBe("selection");
+    expect(protoTool.activeTool.locked).toBe(false);
+    expect(protoTool.zoom.value).toBe(defaults.zoom.value);
+
+    const badCustomTool = restore.restoreAppState(
+      {
+        activeTool: { type: "custom", customType: null },
+      } as unknown as ImportedDataState["appState"],
+      null,
+    );
+    expect(badCustomTool.activeTool.type).toBe("selection");
+  });
+
+  it("restoreLibraryItems returns [] for non-array input and skips corrupt v1/v2 entries", () => {
+    expect(
+      restore.restoreLibraryItems(
+        null as unknown as ImportedDataState["libraryItems"],
+        "unpublished",
+      ),
+    ).toEqual([]);
+    expect(
+      restore.restoreLibraryItems(
+        "not-an-array" as unknown as ImportedDataState["libraryItems"],
+        "unpublished",
+      ),
+    ).toEqual([]);
+    expect(
+      restore.restoreLibraryItems(
+        {} as unknown as ImportedDataState["libraryItems"],
+        "unpublished",
+      ),
+    ).toEqual([]);
+
+    const rectV1 = API.createElement({ type: "rectangle", id: "lib-v1-rect" });
+    const rectV2 = API.createElement({ type: "rectangle", id: "lib-v2-rect" });
+
+    const restored = restore.restoreLibraryItems(
+      [
+        null,
+        undefined,
+        42,
+        "bad",
+        {},
+        { elements: "bad" },
+        { elements: null },
+        [null, rectV1],
+        {
+          id: 999,
+          status: "corrupt",
+          created: Number.NaN,
+          elements: [null, rectV2],
+        },
+      ] as unknown as ImportedDataState["libraryItems"],
+      "unpublished",
+    );
+
+    expect(restored).toHaveLength(2);
+    expect(restored[0].elements.map((el) => el.id)).toEqual(["lib-v1-rect"]);
+    expect(restored[1].elements.map((el) => el.id)).toEqual(["lib-v2-rect"]);
+    expect(typeof restored[1].id).toBe("string");
+    expect(restored[1].status).toBe("unpublished");
+    expect(Number.isFinite(restored[1].created)).toBe(true);
+  });
+});
