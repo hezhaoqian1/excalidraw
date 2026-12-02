@@ -57,6 +57,8 @@ export const subsetToBinary = async (
   return compressedBinary.buffer;
 };
 
+const TO_BASE64_CHUNK_SIZE = 0x2000;
+
 /**
  * Util for isomoprhic browser (main thread), node and jsdom usage.
  *
@@ -73,8 +75,14 @@ export const toBase64 = async (arrayBuffer: ArrayBuffer) => {
     // it's perfectly fine to treat each byte independently,
     // as we care only about turning individual bytes into codepoints,
     // not about multi-byte unicode characters
-    const byteString = String.fromCharCode(...new Uint8Array(arrayBuffer));
-    base64 = btoa(byteString);
+    const bytes = new Uint8Array(arrayBuffer);
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += TO_BASE64_CHUNK_SIZE) {
+      chunks.push(
+        String.fromCharCode(...bytes.subarray(i, i + TO_BASE64_CHUNK_SIZE)),
+      );
+    }
+    base64 = globalThis.btoa(chunks.join(""));
   }
 
   return `data:font/woff2;base64,${base64}`;
