@@ -78,12 +78,18 @@ export const base64ToArrayBuffer = (base64: string): ArrayBuffer => {
 // -----------------------------------------------------------------------------
 
 export const base64urlToString = (str: string) => {
+  // strip ASCII whitespace (WHATWG forgiving-base64) and normalize base64URL to base64
+  const normalized = str
+    .replace(/[\t\n\f\r ]+/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
   return globalThis.atob(
-    // normalize base64URL to base64
-    str
-      .replace(/-/g, "+")
-      .replace(/_/g, "/")
-      .padEnd(str.length + ((4 - (str.length % 4)) % 4), "="),
+    normalized.includes("=")
+      ? normalized
+      : normalized.padEnd(
+          normalized.length + ((4 - (normalized.length % 4)) % 4),
+          "=",
+        ),
   );
 };
 
@@ -128,6 +134,13 @@ export const encode = ({
 };
 
 export const decode = (data: EncodedData): string => {
+  if (!data || typeof data !== "object") {
+    throw new Error("decode: invalid encoded data");
+  }
+  if (typeof data.encoded !== "string") {
+    throw new Error("decode: invalid encoded payload");
+  }
+
   let decoded: string;
 
   switch (data.encoding) {
@@ -422,9 +435,22 @@ export const decompressData = async <T extends Record<string, any>>(
   }
   const [encodingMetadataBuffer, iv, buffer] = chunks;
 
-  const encodingMetadata: FileEncodingInfo = JSON.parse(
-    new TextDecoder().decode(encodingMetadataBuffer),
-  );
+  let parsedEncodingMetadata: unknown;
+  try {
+    parsedEncodingMetadata = JSON.parse(
+      new TextDecoder().decode(encodingMetadataBuffer),
+    );
+  } catch {
+    throw new Error("invalid encoding metadata");
+  }
+  if (
+    !parsedEncodingMetadata ||
+    typeof parsedEncodingMetadata !== "object" ||
+    Array.isArray(parsedEncodingMetadata)
+  ) {
+    throw new Error("invalid encoding metadata");
+  }
+  const encodingMetadata = parsedEncodingMetadata as FileEncodingInfo;
 
   try {
     const innerChunks = splitBuffers(
