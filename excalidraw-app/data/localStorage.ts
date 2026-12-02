@@ -8,13 +8,17 @@ import type { AppState } from "@excalidraw/excalidraw/types";
 
 import { STORAGE_KEYS } from "../app_constants";
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+};
+
 export const saveUsernameToLocalStorage = (username: string) => {
   try {
     localStorage.setItem(
       STORAGE_KEYS.LOCAL_STORAGE_COLLAB,
       JSON.stringify({ username }),
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     // Unable to access window.localStorage
     console.error(error);
   }
@@ -24,9 +28,12 @@ export const importUsernameFromLocalStorage = (): string | null => {
   try {
     const data = localStorage.getItem(STORAGE_KEYS.LOCAL_STORAGE_COLLAB);
     if (data) {
-      return JSON.parse(data).username;
+      const parsed: unknown = JSON.parse(data);
+      if (isPlainObject(parsed) && typeof parsed.username === "string") {
+        return parsed.username;
+      }
     }
-  } catch (error: any) {
+  } catch (error: unknown) {
     // Unable to access localStorage
     console.error(error);
   }
@@ -41,7 +48,7 @@ export const importFromLocalStorage = () => {
   try {
     savedElements = localStorage.getItem(STORAGE_KEYS.LOCAL_STORAGE_ELEMENTS);
     savedState = localStorage.getItem(STORAGE_KEYS.LOCAL_STORAGE_APP_STATE);
-  } catch (error: any) {
+  } catch (error: unknown) {
     // Unable to access localStorage
     console.error(error);
   }
@@ -49,8 +56,11 @@ export const importFromLocalStorage = () => {
   let elements: ExcalidrawElement[] = [];
   if (savedElements) {
     try {
-      elements = JSON.parse(savedElements);
-    } catch (error: any) {
+      const parsed: unknown = JSON.parse(savedElements);
+      if (Array.isArray(parsed)) {
+        elements = parsed as ExcalidrawElement[];
+      }
+    } catch (error: unknown) {
       console.error(error);
       // Do nothing because elements array is already empty
     }
@@ -59,13 +69,14 @@ export const importFromLocalStorage = () => {
   let appState = null;
   if (savedState) {
     try {
-      appState = {
-        ...getDefaultAppState(),
-        ...clearAppStateForLocalStorage(
-          JSON.parse(savedState) as Partial<AppState>,
-        ),
-      };
-    } catch (error: any) {
+      const parsed: unknown = JSON.parse(savedState);
+      if (isPlainObject(parsed)) {
+        appState = {
+          ...getDefaultAppState(),
+          ...clearAppStateForLocalStorage(parsed as Partial<AppState>),
+        };
+      }
+    } catch (error: unknown) {
       console.error(error);
       // Do nothing because appState is already null
     }

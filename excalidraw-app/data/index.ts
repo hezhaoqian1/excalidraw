@@ -245,15 +245,40 @@ export type SocketUpdateData =
     _brand: "socketUpdateData";
   };
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+};
+
+const parseImportedBackendData = (decodedString: string): ImportedDataState => {
+  const parsed: unknown = JSON.parse(decodedString);
+  if (!isPlainObject(parsed)) {
+    throw new Error("Invalid backend scene payload");
+  }
+  const data = parsed as ImportedDataState;
+  return {
+    elements: Array.isArray(data.elements) ? data.elements : null,
+    appState: isPlainObject(data.appState) ? data.appState : null,
+  };
+};
+
 const RE_COLLAB_LINK = /^#room=([a-zA-Z0-9_-]+),([a-zA-Z0-9_-]+)$/;
 
 export const isCollaborationLink = (link: string) => {
-  const hash = new URL(link).hash;
-  return RE_COLLAB_LINK.test(hash);
+  try {
+    const hash = new URL(link).hash;
+    return RE_COLLAB_LINK.test(hash);
+  } catch {
+    return false;
+  }
 };
 
 export const getCollaborationLinkData = (link: string) => {
-  const hash = new URL(link).hash;
+  let hash: string;
+  try {
+    hash = new URL(link).hash;
+  } catch {
+    return null;
+  }
   const match = hash.match(RE_COLLAB_LINK);
   if (match && match[2].length !== 22) {
     window.alert(t("alerts.invalidEncryptionKey"));
@@ -305,15 +330,8 @@ const legacy_decodeFromBackend = async ({
   }
 
   // We need to convert the decrypted array buffer to a string
-  const string = new window.TextDecoder("utf-8").decode(
-    new Uint8Array(decrypted),
-  );
-  const data: ImportedDataState = JSON.parse(string);
-
-  return {
-    elements: data.elements || null,
-    appState: data.appState || null,
-  };
+  const string = new TextDecoder("utf-8").decode(new Uint8Array(decrypted));
+  return parseImportedBackendData(string);
 };
 
 export const importFromBackend = async (
@@ -321,7 +339,7 @@ export const importFromBackend = async (
   decryptionKey: string,
 ): Promise<ImportedDataState> => {
   try {
-    const response = await fetch(`${BACKEND_V2_GET}${id}`);
+    const response = await fetch(`${BACKEND_V2_GET}${encodeURIComponent(id)}`);
 
     if (!response.ok) {
       window.alert(t("alerts.importBackendFailed"));
@@ -336,22 +354,15 @@ export const importFromBackend = async (
           decryptionKey,
         },
       );
-      const data: ImportedDataState = JSON.parse(
-        new TextDecoder().decode(decodedBuffer),
-      );
-
-      return {
-        elements: data.elements || null,
-        appState: data.appState || null,
-      };
-    } catch (error: any) {
+      return parseImportedBackendData(new TextDecoder().decode(decodedBuffer));
+    } catch (error: unknown) {
       console.warn(
         "error when decoding shareLink data using the new format:",
         error,
       );
-      return legacy_decodeFromBackend({ buffer, decryptionKey });
+      return await legacy_decodeFromBackend({ buffer, decryptionKey });
     }
-  } catch (error: any) {
+  } catch (error: unknown) {
     window.alert(t("alerts.importBackendFailed"));
     console.error(error);
     return {};
@@ -379,7 +390,13 @@ export const exportToBackend = async (
   try {
     const filesMap = new Map<FileId, BinaryFileData>();
     for (const element of elements) {
-      if (isInitializedImageElement(element) && files[element.fileId]) {
+      if (
+        !element.isDeleted &&
+        isInitializedImageElement(element) &&
+        files &&
+        Object.prototype.hasOwnProperty.call(files, element.fileId) &&
+        files[element.fileId]
+      ) {
         filesMap.set(element.fileId, files[element.fileId]);
       }
     }
@@ -390,33 +407,54 @@ export const exportToBackend = async (
       maxBytes: FILE_UPLOAD_MAX_BYTES,
     });
 
+    const payloadBody =
+      payload.byteOffset === 0 &&
+      payload.byteLength === payload.buffer.byteLength
+        ? payload.buffer
+        : payload.slice().buffer;
+
     const response = await fetch(BACKEND_V2_POST, {
       method: "POST",
-      body: payload.buffer,
+      body: payloadBody,
     });
-    const json = await response.json();
-    if (json.id) {
-      const url = new URL(window.location.href);
-      // We need to store the key (and less importantly the id) as hash instead
-      // of queryParam in order to never send it to the server
-      url.hash = `json=${json.id},${encryptionKey}`;
-      const urlString = url.toString();
+    const json: unknown = await response.json();
+    if (isPlainObject(json)) {
+      if (json.error_class === "RequestTooLargeError") {
+        return {
+          url: null,
+          errorMessage: t("alerts.couldNotCreateShareableLinkTooBig"),
+        };
+      }
+      if (
+        response.ok !== false &&
+        (typeof json.id === "string" || typeof json.id === "number") &&
+        String(json.id)
+      ) {
+        const url = new URL(window.location.href);
+        // We need to store the key (and less importantly the id) as hash instead
+        // of queryParam in order to never send it to the server
+        url.hash = `json=${json.id},${encryptionKey}`;
+        const urlString = url.toString();
 
-      await saveFilesToFirebase({
-        prefix: `/files/shareLinks/${json.id}`,
-        files: filesToUpload,
-      });
+        if (filesToUpload.length > 0) {
+          const { erroredFiles } = await saveFilesToFirebase({
+            prefix: `/files/shareLinks/${json.id}`,
+            files: filesToUpload,
+          });
+          if (erroredFiles.length > 0) {
+            return {
+              url: null,
+              errorMessage: t("alerts.couldNotCreateShareableLink"),
+            };
+          }
+        }
 
-      return { url: urlString, errorMessage: null };
-    } else if (json.error_class === "RequestTooLargeError") {
-      return {
-        url: null,
-        errorMessage: t("alerts.couldNotCreateShareableLinkTooBig"),
-      };
+        return { url: urlString, errorMessage: null };
+      }
     }
 
     return { url: null, errorMessage: t("alerts.couldNotCreateShareableLink") };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(error);
 
     return { url: null, errorMessage: t("alerts.couldNotCreateShareableLink") };
