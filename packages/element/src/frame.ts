@@ -1092,18 +1092,26 @@ export const updateFrameMembershipOfSelectedElements = <
   appState: AppState,
   app: AppClassProperties,
 ) => {
-  const selectedElements = app.scene.getSelectedElements({
-    selectedElementIds: appState.selectedElementIds,
-    // supplying elements explicitly in case we're passed non-state elements
-    elements: allElements,
-  });
-  const elementsToFilter = new Set<ExcalidrawElement>(selectedElements);
+  const isSceneElements =
+    allElements === app.scene.getElementsIncludingDeleted();
+  const selectedElements = isSceneElements
+    ? app.scene.getSelectedElements({
+        selectedElementIds: appState.selectedElementIds,
+      })
+    : app.scene.getSelectedElements({
+        selectedElementIds: appState.selectedElementIds,
+        // supplying elements explicitly in case we're passed non-state elements
+        elements: allElements,
+      });
+
+  let elementsToFilter: Iterable<ExcalidrawElement> = selectedElements;
 
   if (appState.editingGroupId) {
+    const filterSet = new Set<ExcalidrawElement>(selectedElements);
     let targetGroupIds: Set<string> | null = null;
     for (const element of selectedElements) {
       if (element.groupIds.length === 0) {
-        elementsToFilter.add(element);
+        filterSet.add(element);
       } else {
         if (targetGroupIds === null) {
           targetGroupIds = new Set();
@@ -1117,29 +1125,38 @@ export const updateFrameMembershipOfSelectedElements = <
       for (const el of allElements.values()) {
         for (let g = 0; g < el.groupIds.length; g++) {
           if (targetGroupIds.has(el.groupIds[g])) {
-            elementsToFilter.add(el);
+            filterSet.add(el);
             break;
           }
         }
       }
     }
+    elementsToFilter = filterSet;
   }
 
-  const elementsToRemove = new Set<ExcalidrawElement>();
+  let elementsMap: ElementsMap | null = null;
+  let elementsToRemove: Set<ExcalidrawElement> | null = null;
 
-  const elementsMap = arrayToMap(allElements);
-
-  elementsToFilter.forEach((element) => {
-    if (
-      element.frameId &&
-      !isFrameLikeElement(element) &&
-      !isElementInFrame(element, elementsMap, appState)
-    ) {
-      elementsToRemove.add(element);
+  for (const element of elementsToFilter) {
+    if (element.frameId && !isFrameLikeElement(element)) {
+      if (elementsMap === null) {
+        elementsMap =
+          allElements instanceof Map
+            ? allElements
+            : isSceneElements
+            ? app.scene.getElementsMapIncludingDeleted()
+            : arrayToMap(allElements);
+      }
+      if (!isElementInFrame(element, elementsMap, appState)) {
+        if (elementsToRemove === null) {
+          elementsToRemove = new Set();
+        }
+        elementsToRemove.add(element);
+      }
     }
-  });
+  }
 
-  if (elementsToRemove.size > 0) {
+  if (elementsToRemove !== null && elementsMap !== null) {
     removeElementsFromFrame(elementsToRemove, elementsMap);
   }
   return allElements;

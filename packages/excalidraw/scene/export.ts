@@ -54,6 +54,7 @@ import type {
   NonDeleted,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
+  Ordered,
   Theme,
 } from "@excalidraw/element/types";
 
@@ -139,9 +140,13 @@ const addFrameLabelsAsTextElements = (
   elements: readonly NonDeletedExcalidrawElement[],
   opts: { theme: Theme; renderEnvironment: RenderEnvironment },
 ) => {
-  const nextElements: NonDeletedExcalidrawElement[] = [];
-  for (const element of elements) {
+  let nextElements: NonDeletedExcalidrawElement[] | null = null;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
     if (isFrameLikeElement(element)) {
+      if (!nextElements) {
+        nextElements = elements.slice(0, i);
+      }
       let textElement: Mutable<NonDeleted<ExcalidrawTextElement>> =
         newTextElement({
           x: element.x,
@@ -170,10 +175,12 @@ const addFrameLabelsAsTextElements = (
 
       nextElements.push(textElement);
     }
-    nextElements.push(element);
+    if (nextElements) {
+      nextElements.push(element);
+    }
   }
 
-  return nextElements;
+  return nextElements ?? elements;
 };
 
 const getFrameRenderingConfig = (
@@ -200,12 +207,17 @@ const prepareElementsForRender = ({
   renderEnvironment: RenderEnvironment;
 }) => {
   let nextElements: readonly NonDeletedExcalidrawElement[];
+  let elementsMap: Map<
+    ExcalidrawElement["id"],
+    NonDeletedExcalidrawElement
+  > | null = null;
 
   if (exportingFrame) {
+    elementsMap = arrayToMap(elements);
     nextElements = getElementsOverlappingFrame(
       elements,
       exportingFrame,
-      arrayToMap(elements),
+      elementsMap,
     );
   } else if (frameRendering.enabled && frameRendering.name) {
     nextElements = addFrameLabelsAsTextElements(elements, {
@@ -216,7 +228,7 @@ const prepareElementsForRender = ({
     nextElements = elements;
   }
 
-  return nextElements;
+  return { elementsForRender: nextElements, elementsMap };
 };
 
 // ---------------------------------------------------------------------------
@@ -613,13 +625,14 @@ const configExportDimension = async ({
     frameRendering.clip = false;
   }
 
-  const elementsForRender = prepareElementsForRender({
-    elements,
-    exportingFrame,
-    theme,
-    frameRendering,
-    renderEnvironment,
-  });
+  const { elementsForRender, elementsMap: preparedElementsMap } =
+    prepareElementsForRender({
+      elements,
+      exportingFrame,
+      theme,
+      frameRendering,
+      renderEnvironment,
+    });
 
   if (exportingFrame) {
     cfg.padding = 0;
@@ -713,8 +726,7 @@ const configExportDimension = async ({
   // scale the output further.
   let exportScale = 1;
 
-  const elementsForRenderMap: ElementsMap =
-    arrayToMap<ExcalidrawElement>(elementsForRender);
+  const elementsForRenderMap = arrayToMap(elementsForRender);
 
   const origCanvasSize = getCanvasSize(
     getElementsForExportBounds(
@@ -875,6 +887,10 @@ const configExportDimension = async ({
     x,
     y,
     elementsForRender,
+    elementsForRenderMap,
+    elementsMap:
+      preparedElementsMap ??
+      (elements === elementsForRender ? elementsForRenderMap : null),
     appState,
     frameRendering,
     backgroundColor,
@@ -908,6 +924,8 @@ export const exportToCanvasWithSceneData = async ({
     x,
     y,
     elementsForRender,
+    elementsForRenderMap,
+    elementsMap: precomputedElementsMap,
     appState,
     frameRendering,
     backgroundColor,
@@ -938,14 +956,19 @@ export const exportToCanvasWithSceneData = async ({
     createImage: renderEnvironment.createImage,
   });
 
+  const syncedElements = syncInvalidIndices(elements);
+
   renderStaticScene({
     canvas,
     rc: rough.canvas(canvas),
-    elementsMap: toBrandedType<RenderableElementsMap>(
-      arrayToMap(elementsForRender),
-    ),
+    elementsMap: toBrandedType<RenderableElementsMap>(elementsForRenderMap),
     allElementsMap: toBrandedType<NonDeletedSceneElementsMap>(
-      arrayToMap(syncInvalidIndices(elements)),
+      syncedElements === elements && precomputedElementsMap
+        ? (precomputedElementsMap as Map<
+            ExcalidrawElement["id"],
+            Ordered<NonDeletedExcalidrawElement>
+          >)
+        : arrayToMap(syncedElements),
     ),
     visibleElements: elementsForRender,
     scale: exportScale,
@@ -1056,6 +1079,8 @@ const exportToSvg = async ({
     x,
     y,
     elementsForRender,
+    elementsForRenderMap,
+    elementsMap: precomputedElementsMap,
     appState,
     frameRendering,
     backgroundColor,
@@ -1129,7 +1154,7 @@ const exportToSvg = async ({
   }
 
   if (frameElements.length) {
-    const elementsMap = arrayToMap(elements);
+    const elementsMap = precomputedElementsMap ?? arrayToMap(elements);
 
     for (const frame of frameElements) {
       const clipPath = ownerDocument.createElementNS(SVG_NS, "clipPath");
@@ -1216,9 +1241,19 @@ const exportToSvg = async ({
     svgRoot.appendChild(elementsRoot);
   }
 
+  const embedsValidationStatus = new Map<ExcalidrawElement["id"], boolean>();
+  if (renderEmbeddables) {
+    for (let i = 0; i < elementsForRender.length; i++) {
+      const element = elementsForRender[i];
+      if (isIframeLikeElement(element)) {
+        embedsValidationStatus.set(element.id, true);
+      }
+    }
+  }
+
   renderSceneToSvg(
     elementsForRender,
-    toBrandedType<RenderableElementsMap>(arrayToMap(elementsForRender)),
+    toBrandedType<RenderableElementsMap>(elementsForRenderMap),
     rsvg,
     elementsRoot,
     data.files || {},
@@ -1231,13 +1266,7 @@ const exportToSvg = async ({
       renderEmbeddables,
       frameRendering,
       canvasBackgroundColor: backgroundColor,
-      embedsValidationStatus: renderEmbeddables
-        ? new Map(
-            elementsForRender
-              .filter((element) => isIframeLikeElement(element))
-              .map((element) => [element.id, true]),
-          )
-        : new Map(),
+      embedsValidationStatus,
       reuseImages: config?.reuseImages ?? true,
       theme,
     },
@@ -1350,7 +1379,12 @@ const getElementsForExportBounds = (
     return elementsForRender;
   }
 
-  const frameElements = arrayToMap(getFrameLikeElements(elementsForRender));
+  const frameLikeElements = getFrameLikeElements(elementsForRender);
+  if (frameLikeElements.length === 0) {
+    return elementsForRender;
+  }
+
+  const frameElements = arrayToMap(frameLikeElements);
   return elementsForRender.filter(
     (element) =>
       frameElements.has(element.id) ||

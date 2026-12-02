@@ -35,6 +35,7 @@ import {
   elementWithCanvasCache,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
+  generateLinearCollisionShape,
   getAllHoveredElementAtPoint,
   getApproxMinLineWidth,
   getCommonBounds,
@@ -110,8 +111,11 @@ import {
   curveLengthAtParameter,
   curvePointAtLength,
   curvePointDistance,
+  distanceToLineSegment,
   lineSegment,
   pointFrom,
+  polygonIncludesPointNonZero,
+  polygonSignedArea,
   rangeInclusive,
   rangeIntersection,
   rangesOverlap,
@@ -173,11 +177,21 @@ import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import {
+  actionFlipHorizontal,
+  actionFlipVertical,
+} from "../../actions/actionFlip";
 import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  actionChangeFontSize,
+  changeProperty,
+  getFormValue,
+} from "../../actions/actionProperties";
 import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
+import { exportScene } from "../../scene/export";
 
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
@@ -13382,6 +13396,426 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #14 Baseline: 22a(curveHash=${curveHash22a}), 22b1(delHash=${delHash22b1}), 22b2(groupHash=${groupHash22b2}), 22c1(selHash=${selHash22c1}), 22c2(flowHash=${flowHash22c2})`,
+    );
+  }, 60_000);
+
+  it("23. Phase-3 Shot #15 Baseline (Bulk Flip + Segment/Polygon Math + Export Prep + Collision Shape + Styles Panel)", async () => {
+    const hashStr23 = (h: number, s: string | null | undefined): number => {
+      if (!s) {
+        return Math.imul(h ^ 0x9e3779b1, 16777619) >>> 0;
+      }
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum23 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e5) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 23a. actionFlip.ts: 10k scene single-el flip x 10 + 1,200-el bulk flip x 2
+    // -------------------------------------------------------------------------
+    const buildFlipScene23a = () => {
+      const els: Mutable<NonDeletedExcalidrawElement>[] = [];
+      const bulkSelIds: Record<string, true> = {};
+      for (let i = 0; i < 1_200; i++) {
+        if (i % 6 === 5) {
+          const elbow = newArrowElement({
+            type: "arrow",
+            x: (i % 40) * 120,
+            y: Math.floor(i / 40) * 90,
+            width: 80,
+            height: 40,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(40, 0),
+              pointFrom<LocalPoint>(40, 40),
+              pointFrom<LocalPoint>(80, 40),
+            ],
+            elbowed: true,
+            roundness: null,
+            seed: 310_000 + i,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          elbow.id = `s15-fe-${i}`;
+          els.push(elbow);
+          bulkSelIds[elbow.id] = true;
+        } else {
+          const rect = newElement({
+            type: "rectangle",
+            x: (i % 40) * 120,
+            y: Math.floor(i / 40) * 90,
+            width: 80,
+            height: 50,
+            angle: (i % 3 === 0 ? 0.2 : 0) as Radians,
+            seed: 310_000 + i,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          rect.id = `s15-fr-${i}`;
+          els.push(rect);
+          bulkSelIds[rect.id] = true;
+        }
+      }
+      for (let i = 0; i < 8_800; i++) {
+        const bg = newElement({
+          type: "rectangle",
+          x: (i % 100) * 120,
+          y: 3_500 + Math.floor(i / 100) * 80,
+          width: 70,
+          height: 40,
+          seed: 315_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        bg.id = `s15-fbg-${i}`;
+        els.push(bg);
+      }
+      const synced = syncInvalidIndices(els);
+      const scene = new Scene(synced, { skipValidation: true });
+      return { synced, scene, bulkSelIds };
+    };
+
+    const flipData23a = buildFlipScene23a();
+    const baseState23: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+    const flipApp23a = {
+      scene: flipData23a.scene,
+      state: baseState23,
+    } as unknown as AppClassProperties;
+    const singleFlipState23a: AppState = {
+      ...baseState23,
+      selectedElementIds: { [flipData23a.synced[0].id]: true },
+    };
+    const bulkFlipState23a: AppState = {
+      ...baseState23,
+      selectedElementIds: flipData23a.bulkSelIds,
+    };
+
+    let flipHash23a = 0;
+    const bench23a = measureBenchmark(
+      "23a. actionFlip.ts 10k scene (10x single-el flipH + 2x 1,200-el bulk flipV)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const els = flipData23a.scene.getElementsIncludingDeleted();
+        for (let r = 0; r < 10; r++) {
+          const res = actionFlipHorizontal.perform(
+            els,
+            singleFlipState23a,
+            null,
+            flipApp23a,
+          );
+          if (res && !("then" in res) && res.elements) {
+            h = hashNum23(h, res.elements[0].x);
+            h = hashNum23(h, res.elements[0].angle);
+          }
+        }
+        for (let r = 0; r < 2; r++) {
+          const res = actionFlipVertical.perform(
+            els,
+            bulkFlipState23a,
+            null,
+            flipApp23a,
+          );
+          if (res && !("then" in res) && res.elements) {
+            for (let i = 0; i < 1_200; i += 40) {
+              h = hashNum23(h, res.elements[i].x);
+              h = hashNum23(h, res.elements[i].y);
+              h = hashNum23(h, res.elements[i].angle);
+            }
+          }
+        }
+        flipHash23a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 23b. segment.ts + polygon.ts: 30,000 distanceToLineSegment + polygon ops
+    // -------------------------------------------------------------------------
+    const segs23b = Array.from({ length: 300 }, (_, i) =>
+      lineSegment<GlobalPoint>(
+        pointFrom<GlobalPoint>((i % 30) * 40, Math.floor(i / 30) * 35),
+        pointFrom<GlobalPoint>(
+          (i % 30) * 40 + 30 + (i % 7) * 5,
+          Math.floor(i / 30) * 35 + 15 - (i % 5) * 6,
+        ),
+      ),
+    );
+    const polyPts23b: GlobalPoint[] = [];
+    for (let i = 0; i < 120; i++) {
+      const a = (i / 120) * Math.PI * 2;
+      const r = 100 + (i % 5) * 12;
+      polyPts23b.push(pointFrom<GlobalPoint>(Math.cos(a) * r, Math.sin(a) * r));
+    }
+    polyPts23b.push(pointFrom<GlobalPoint>(polyPts23b[0][0], polyPts23b[0][1]));
+
+    let geomHash23b = 0;
+    const bench23b = measureBenchmark(
+      "23b. segment.ts + polygon.ts (30k distanceToLineSegment + 1k nonZero + 500 signedArea)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let p = 0; p < 100; p++) {
+          const pt = pointFrom<GlobalPoint>((p % 25) * 48 + 12, (p >> 2) * 14);
+          for (let i = 0; i < segs23b.length; i++) {
+            h = hashNum23(h, distanceToLineSegment(pt, segs23b[i]));
+          }
+        }
+        for (let p = 0; p < 1_000; p++) {
+          const pt = pointFrom<GlobalPoint>(
+            ((p % 40) - 20) * 8,
+            (Math.floor(p / 40) - 12) * 10,
+          );
+          h = hashNum23(h, polygonIncludesPointNonZero(pt, polyPts23b) ? 1 : 0);
+        }
+        for (let r = 0; r < 500; r++) {
+          h = hashNum23(h, polygonSignedArea(polyPts23b));
+        }
+        geomHash23b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 23c. scene/export.ts: exportScene(svg) prep on 2,000-el frameless scene x 2
+    // -------------------------------------------------------------------------
+    const exportEls23c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 2_000; i++) {
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "ellipse" : "diamond",
+        x: (i % 50) * 110,
+        y: Math.floor(i / 50) * 80,
+        width: 80,
+        height: 50,
+        seed: 320_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s15-exp-${i}`;
+      exportEls23c.push(el);
+    }
+    const syncedExport23c = syncInvalidIndices(exportEls23c);
+    // Warm RoughJS shapes so we isolate scene/export.ts overhead
+    await exportScene({
+      type: "svg",
+      data: { elements: syncedExport23c, appState: baseState23 },
+      config: { skipInliningFonts: true },
+    });
+
+    let exportHash23c = 0;
+    const exportSamples23c: number[] = [];
+    for (let m = 0; m < 3; m++) {
+      const t0 = performance.now();
+      let h = 2166136261;
+      for (let r = 0; r < 2; r++) {
+        const svg = await exportScene({
+          type: "svg",
+          data: { elements: syncedExport23c, appState: baseState23 },
+          config: { skipInliningFonts: true },
+        });
+        const html = svg.outerHTML;
+        h = hashNum23(h, html.length);
+        h = hashStr23(h, html.slice(0, 512));
+        h = hashStr23(h, html.slice(-512));
+      }
+      exportSamples23c.push(performance.now() - t0);
+      exportHash23c = h;
+    }
+    exportSamples23c.sort((a, b) => a - b);
+    console.info(
+      `[BENCH] | 23c. scene/export.ts exportScene(svg) 2,000-el frameless x 2 | median: ${exportSamples23c[1].toFixed(
+        2,
+      )} ms | min: ${exportSamples23c[0].toFixed(
+        2,
+      )} ms | max: ${exportSamples23c[2].toFixed(2)} ms | runs: 1w/3m |`,
+    );
+
+    // -------------------------------------------------------------------------
+    // 23d. shape.ts: generateLinearCollisionShape on unrotated lines & freedraws
+    // -------------------------------------------------------------------------
+    const collisionEls23d: Array<
+      ExcalidrawLineElement | ExcalidrawFreeDrawElement
+    > = [];
+    for (let i = 0; i < 150; i++) {
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < 20; p++) {
+        pts.push(pointFrom<LocalPoint>(p * 12, Math.sin(p + i) * 15));
+      }
+      const line = newLinearElement({
+        type: "line",
+        x: i * 10,
+        y: i * 5,
+        width: 240,
+        height: 30,
+        points: pts,
+        roundness: null,
+        angle: 0 as Radians,
+        seed: 330_000 + i,
+      }) as Mutable<ExcalidrawLineElement>;
+      line.id = `s15-cl-${i}`;
+      collisionEls23d.push(line);
+    }
+    for (let i = 0; i < 60; i++) {
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < 60; p++) {
+        pts.push(pointFrom<LocalPoint>(p * 3, Math.cos(p * 0.3 + i) * 20));
+      }
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x: i * 15,
+        y: 500 + i * 8,
+        points: pts,
+        simulatePressure: true,
+        angle: 0 as Radians,
+        strokeOptions:
+          i % 3 === 0
+            ? { variability: "constant", streamline: 0.5 }
+            : { variability: "variable", streamline: 0.5 },
+        seed: 331_000 + i,
+      }) as Mutable<ExcalidrawFreeDrawElement>;
+      fd.id = `s15-cfd-${i}`;
+      collisionEls23d.push(fd);
+    }
+    const collisionMap23d = arrayToMap(collisionEls23d) as ElementsMap;
+
+    let shapeHash23d = 0;
+    const bench23d = measureBenchmark(
+      "23d. shape.ts generateLinearCollisionShape (150 unrotated lines + 60 freedraws x 3)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 3; r++) {
+          for (let i = 0; i < collisionEls23d.length; i++) {
+            const ops = generateLinearCollisionShape(
+              collisionEls23d[i],
+              collisionMap23d,
+            );
+            h = hashNum23(h, ops.length);
+            if (ops.length > 0) {
+              const last = ops[ops.length - 1];
+              h = hashNum23(h, last.data[0] ?? 0);
+              h = hashNum23(h, last.data[1] ?? 0);
+            }
+          }
+        }
+        shapeHash23d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 23e. actionProperties.tsx: 40x getFormValue (5k sel) + 6x changeProperty + 3x changeFontSize in 10k
+    // -------------------------------------------------------------------------
+    const propEls23e: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const sel5kIds23e: Record<string, true> = {};
+    const sel50TextIds23e: Record<string, true> = {};
+    for (let i = 0; i < 300; i++) {
+      const txt = newTextElement({
+        x: (i % 30) * 140,
+        y: Math.floor(i / 30) * 70,
+        text: `Label ${i}`,
+        originalText: `Label ${i}`,
+        fontSize: 20,
+        fontFamily: DEFAULT_FONT_FAMILY,
+        seed: 340_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s15-pt-${i}`;
+      propEls23e.push(txt);
+      sel5kIds23e[txt.id] = true;
+      if (i < 50) {
+        sel50TextIds23e[txt.id] = true;
+      }
+    }
+    for (let i = 0; i < 9_700; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: (i % 100) * 110,
+        y: 1_000 + Math.floor(i / 100) * 70,
+        width: 75,
+        height: 45,
+        strokeColor: "#1e1e1e",
+        seed: 341_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s15-pr-${i}`;
+      propEls23e.push(el);
+      if (i < 4_700) {
+        sel5kIds23e[el.id] = true;
+      }
+    }
+    const syncedProp23e = syncInvalidIndices(propEls23e);
+    const propScene23e = new Scene(syncedProp23e, { skipValidation: true });
+    const sel5kState23e: AppState = {
+      ...baseState23,
+      selectedElementIds: sel5kIds23e,
+    };
+    const sel50TextState23e: AppState = {
+      ...baseState23,
+      selectedElementIds: sel50TextIds23e,
+    };
+    const propApp23e = {
+      scene: propScene23e,
+      state: sel5kState23e,
+    } as unknown as AppClassProperties;
+
+    let propsHash23e = 0;
+    const bench23e = measureBenchmark(
+      "23e. actionProperties.tsx (40x getFormValue 5k sel + 6x changeProperty + 3x changeFontSize in 10k)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const sceneEls = propScene23e.getElementsIncludingDeleted();
+        for (let r = 0; r < 40; r++) {
+          const val = getFormValue(
+            sceneEls,
+            propApp23e,
+            (el) => el.strokeColor,
+            true,
+            "#000000",
+          );
+          h = hashStr23(h, val);
+        }
+        for (let r = 0; r < 6; r++) {
+          const color = r % 2 === 0 ? "#e03131" : "#1971c2";
+          const next = changeProperty(sceneEls, sel5kState23e, (el) =>
+            newElementWith(el, { strokeColor: color }),
+          );
+          h = hashStr23(h, next[0].strokeColor);
+          h = hashStr23(h, next[4_999].strokeColor);
+          h = hashStr23(h, next[9_999].strokeColor);
+        }
+        for (let r = 0; r < 3; r++) {
+          const res = actionChangeFontSize.perform(
+            sceneEls,
+            sel50TextState23e,
+            28,
+            propApp23e,
+          );
+          if (res && !("then" in res) && res.elements) {
+            const firstTxt = res.elements[0] as ExcalidrawTextElement;
+            h = hashNum23(h, firstTxt.fontSize);
+            h = hashNum23(h, firstTxt.height);
+          }
+        }
+        propsHash23e = h;
+      },
+    );
+
+    expect(bench23a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench23b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench23d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench23e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(flipHash23a).not.toBe(0);
+    expect(geomHash23b).not.toBe(0);
+    expect(exportHash23c).not.toBe(0);
+    expect(shapeHash23d).not.toBe(0);
+    expect(propsHash23e).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #15 Baseline: 23a(flipHash=${flipHash23a}), 23b(geomHash=${geomHash23b}), 23c(exportHash=${exportHash23c}), 23d(shapeHash=${shapeHash23d}), 23e(propsHash=${propsHash23e})`,
     );
   }, 60_000);
 });

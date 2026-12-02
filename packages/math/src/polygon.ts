@@ -44,13 +44,21 @@ export const polygonIncludesPointNonZero = <Point extends [number, number]>(
   point: Point,
   polygon: Point[],
 ): boolean => {
-  const [x, y] = point;
+  const len = polygon.length;
+  if (len === 0) {
+    return false;
+  }
+  const x = point[0];
+  const y = point[1];
   let windingNumber = 0;
 
-  for (let i = 0; i < polygon.length; i++) {
-    const j = (i + 1) % polygon.length;
-    const [xi, yi] = polygon[i];
-    const [xj, yj] = polygon[j];
+  let xi = polygon[0][0];
+  let yi = polygon[0][1];
+
+  for (let i = 0; i < len; i++) {
+    const next = i + 1 < len ? polygon[i + 1] : polygon[0];
+    const xj = next[0];
+    const yj = next[1];
 
     if (yi <= y) {
       if (yj > y) {
@@ -63,6 +71,9 @@ export const polygonIncludesPointNonZero = <Point extends [number, number]>(
         windingNumber--;
       }
     }
+
+    xi = xj;
+    yi = yj;
   }
 
   return windingNumber !== 0;
@@ -102,15 +113,22 @@ export function polygonSignedArea<Point extends LocalPoint | GlobalPoint>(
   if (polygon.length < 3) {
     return 0;
   }
-  const pts = polygonIsClosed(polygon, tolerance)
-    ? polygon.slice(0, -1)
-    : polygon;
-  if (pts.length < 3) {
+  const len = polygonIsClosed(polygon, tolerance)
+    ? polygon.length - 1
+    : polygon.length;
+  if (len < 3) {
     return 0;
   }
   let sum = 0;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    sum += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1];
+  let xj = polygon[len - 1][0];
+  let yj = polygon[len - 1][1];
+  for (let i = 0; i < len; i++) {
+    const curr = polygon[i];
+    const xi = curr[0];
+    const yi = curr[1];
+    sum += xj * yi - xi * yj;
+    xj = xi;
+    yj = yi;
   }
   return sum / 2;
 }

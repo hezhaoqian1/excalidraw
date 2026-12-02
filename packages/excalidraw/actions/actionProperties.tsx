@@ -21,7 +21,6 @@ import {
   getSizeFromPoints,
   isTransparent,
   getStrokeWidthByKey,
-  reduceToCommonValue,
   invariant,
   FONT_SIZES,
   type StrokeWidthKey,
@@ -233,21 +232,44 @@ const hasOnlyLockedTextSelection = (
   appState: Pick<AppState, "selectedElementIds" | "editingTextElement">,
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
 ): boolean => {
-  if (hasOnlyLockedSelection(elements, appState, elementsMap, true)) {
-    return true;
-  }
   if (appState.editingTextElement) {
+    const editingElement = elementsMap.get(appState.editingTextElement.id);
+    if (!editingElement || editingElement.isDeleted) {
+      return true;
+    }
+    return isElementEffectivelyLocked(editingElement, elementsMap);
+  }
+
+  const selectedElements = getSelectedElements(elements, appState, {
+    includeBoundTextElement: true,
+  });
+  if (selectedElements.length === 0) {
     return false;
   }
-  const selectedTextElements = getSelectedElements(elements, appState, {
-    includeBoundTextElement: true,
-  }).filter(isTextElement);
-  return (
-    selectedTextElements.length > 0 &&
-    selectedTextElements.every((el) =>
-      isElementEffectivelyLocked(el, elementsMap),
-    )
-  );
+
+  let hasUnlockedAny = false;
+  let hasText = false;
+  let hasUnlockedText = false;
+  for (let i = 0; i < selectedElements.length; i++) {
+    const el = selectedElements[i];
+    const locked = isElementEffectivelyLocked(el, elementsMap);
+    if (!locked) {
+      hasUnlockedAny = true;
+    }
+    if (isTextElement(el)) {
+      hasText = true;
+      if (!locked) {
+        hasUnlockedText = true;
+      }
+    }
+    if (hasUnlockedAny && hasUnlockedText) {
+      return false;
+    }
+  }
+  if (!hasUnlockedAny) {
+    return true;
+  }
+  return hasText && !hasUnlockedText;
 };
 
 const isStrokeColorMutationBlocked = (
@@ -263,22 +285,36 @@ export const changeProperty = (
   appState: AppState,
   callback: (element: NonDeletedExcalidrawElement) => ExcalidrawElement,
   includeBoundText = false,
+  precomputedElementsMap?: ReadonlyMap<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  >,
 ): ExcalidrawElement[] => {
   if (appState.viewModeEnabled) {
     return elements.slice();
   }
 
-  const elementsMap = arrayToMap(elements);
-  const selectedElementIds = arrayToMap(
-    getSelectedElements(elements, appState, {
-      includeBoundTextElement: includeBoundText,
-    }),
-  );
+  const selectedIds = appState.selectedElementIds;
+  let elementsMap: ReadonlyMap<
+    ExcalidrawElement["id"],
+    ExcalidrawElement
+  > | null = precomputedElementsMap ?? null;
+  const editingTextId = appState.editingTextElement?.id;
+  const nextElements = new Array<ExcalidrawElement>(elements.length);
 
-  return elements.map((element) => {
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const isDirectlySelected = selectedIds[element.id] === true;
+    const isBoundTextOfSelected =
+      !isDirectlySelected &&
+      includeBoundText &&
+      isBoundToContainer(element) &&
+      isNonDeletedElement(element) &&
+      selectedIds[element.containerId] === true;
     if (
-      selectedElementIds.get(element.id) ||
-      element.id === appState.editingTextElement?.id
+      isDirectlySelected ||
+      isBoundTextOfSelected ||
+      element.id === editingTextId
     ) {
       // selected & editing elements are non-deleted
       if (!isNonDeletedElement(element)) {
@@ -286,21 +322,35 @@ export const changeProperty = (
         console.error(
           "[NONDELETED][INVARIANT] changeProperty(): skipping deleted selected/editing element",
         );
-        return element;
+        nextElements[i] = element;
+        continue;
       }
-      if (isElementEffectivelyLocked(element, elementsMap)) {
-        return element;
+      if (element.locked) {
+        nextElements[i] = element;
+        continue;
+      }
+      if (element.frameId || isBoundToContainer(element)) {
+        if (elementsMap === null) {
+          elementsMap = arrayToMap(elements);
+        }
+        if (isElementEffectivelyLocked(element, elementsMap)) {
+          nextElements[i] = element;
+          continue;
+        }
       }
       const nextElement = callback(element);
       // sticky notes keep their data invariants (never-transparent colors,
       // solid fill, minimum size) whatever property was written; a no-op
       // normalization returns the same object
-      return isStickyNoteElement(nextElement)
+      nextElements[i] = isStickyNoteElement(nextElement)
         ? normalizeStickyNote(nextElement)
         : nextElement;
+    } else {
+      nextElements[i] = element;
     }
-    return element;
-  });
+  }
+
+  return nextElements;
 };
 
 export const getFormValue = function <T extends Primitive>(
@@ -331,28 +381,71 @@ export const getFormValue = function <T extends Primitive>(
   }
 
   if (!ret) {
-    const hasSelection = isSomeElementSelected(nonDeletedElements, app.state);
+    const rawSelectedElements = isSceneElements
+      ? app.scene.getSelectedElements(app.state)
+      : isSomeElementSelected(nonDeletedElements, app.state)
+      ? getSelectedElements(nonDeletedElements, app.state)
+      : null;
 
-    if (hasSelection) {
+    if (rawSelectedElements && rawSelectedElements.length > 0) {
       const elementsMap = isSceneElements
         ? app.scene.getNonDeletedElementsMap()
         : arrayToMap(nonDeletedElements);
-      const rawSelectedElements = isSceneElements
-        ? app.scene.getSelectedElements(app.state)
-        : getSelectedElements(nonDeletedElements, app.state);
-      const unlockedSelectedElements = rawSelectedElements.filter(
-        (el) => !isElementEffectivelyLocked(el, elementsMap),
-      );
-      const selectedElements = unlockedSelectedElements.length
-        ? unlockedSelectedElements
-        : rawSelectedElements;
-      const targetElements =
-        elementPredicate === true
-          ? selectedElements
-          : selectedElements.filter((el) => elementPredicate(el));
+
+      // Single zero-allocation fused pass: computes the common value across
+      // unlocked predicate-matching elements (exiting early on first mismatch),
+      // falling back to locked elements only when every selected element is locked.
+      let hasUnlocked = false;
+      let unlockedCommon: T | null = null;
+      let unlockedFailed = false;
+      let lockedCommon: T | null = null;
+      let lockedFailed = false;
+
+      for (let i = 0; i < rawSelectedElements.length; i++) {
+        const el = rawSelectedElements[i];
+        const locked = isElementEffectivelyLocked(el, elementsMap);
+        if (!locked) {
+          hasUnlocked = true;
+          if (
+            !unlockedFailed &&
+            (elementPredicate === true || elementPredicate(el))
+          ) {
+            const val = getValue(el);
+            if (
+              (unlockedCommon === null || unlockedCommon === val) &&
+              val != null
+            ) {
+              unlockedCommon = val;
+            } else {
+              unlockedFailed = true;
+              break;
+            }
+          }
+        } else if (!hasUnlocked && !lockedFailed) {
+          if (elementPredicate === true || elementPredicate(el)) {
+            const val = getValue(el);
+            if (
+              (lockedCommon === null || lockedCommon === val) &&
+              val != null
+            ) {
+              lockedCommon = val;
+            } else {
+              lockedFailed = true;
+            }
+          }
+        }
+      }
+
+      const commonValue = hasUnlocked
+        ? unlockedFailed
+          ? null
+          : unlockedCommon
+        : lockedFailed
+        ? null
+        : lockedCommon;
 
       ret =
-        reduceToCommonValue(targetElements, getValue) ??
+        commonValue ??
         (typeof defaultValue === "function"
           ? defaultValue(true)
           : defaultValue);
@@ -376,19 +469,15 @@ const routeBoundArrowsForChangedBindables = (
     return;
   }
 
-  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
-  for (let i = 0; i < nextElements.length; i++) {
-    nextIndexById.set(nextElements[i].id, i);
-  }
-
+  // First locate resized bindables that actually have bound arrows without
+  // allocating a 10k `nextIndexById` Map when no arrows need re-routing.
   const resizedBindables: NonDeletedExcalidrawElement[] = [];
-  for (const id of candidateBindableIds) {
-    const idx = nextIndexById.get(id);
-    if (idx === undefined) {
+  for (let i = 0; i < nextElements.length; i++) {
+    const el = nextElements[i];
+    if (!candidateBindableIds.has(el.id)) {
       continue;
     }
-    const el = nextElements[idx];
-    const prev = prevElementsMap.get(id);
+    const prev = prevElementsMap.get(el.id);
     if (
       !isNonDeletedElement(el) ||
       !isBindableElement(el) ||
@@ -408,6 +497,7 @@ const routeBoundArrowsForChangedBindables = (
     return;
   }
 
+  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
   const nextElementsById = new Map<
     ExcalidrawElement["id"],
     ExcalidrawElement
@@ -418,6 +508,7 @@ const routeBoundArrowsForChangedBindables = (
   >();
   for (let i = 0; i < nextElements.length; i++) {
     const el = nextElements[i];
+    nextIndexById.set(el.id, i);
     nextElementsById.set(el.id, el);
     if (isNonDeletedElement(el)) {
       nonDeletedNextElementsMap.set(el.id, el);
@@ -549,133 +640,176 @@ const changeFontSize = (
   getNewFontSize: (element: ExcalidrawTextElement) => number,
   fallbackValue?: ExcalidrawTextElement["fontSize"],
 ) => {
-  const prevElementsMap = arrayToMap(elements);
-  if (
-    appState.viewModeEnabled ||
-    hasOnlyLockedTextSelection(elements, appState, prevElementsMap)
-  ) {
+  if (appState.viewModeEnabled) {
+    return false as const;
+  }
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const prevElementsMap: ElementsMap =
+    elements === app.scene.getNonDeletedElements() ||
+    (elements === app.scene.getElementsIncludingDeleted() &&
+      elements.length === elementsMap.size)
+      ? elementsMap
+      : arrayToMap(elements);
+  if (hasOnlyLockedTextSelection(elements, appState, prevElementsMap)) {
     return false as const;
   }
 
   const newFontSizes = new Set<number>();
-  const elementsMap = app.scene.getNonDeletedElementsMap();
   const changedTextIds = new Set<ExcalidrawElement["id"]>();
 
   // Pass 1: apply fontSize updates onto cloned target text elements (selected,
   // bound text of selected containers, and active `editingTextElement`).
-  const nextElements = [
-    ...changeProperty(
-      elements,
-      appState,
-      (oldElement) => {
-        if (isTextElement(oldElement)) {
-          const newFontSize = getNewFontSize(oldElement);
-          newFontSizes.add(newFontSize);
-          changedTextIds.add(oldElement.id);
-          return newElementWith(
-            oldElement,
-            getBaseFontSizeUpdate(oldElement, newFontSize, elementsMap),
-          );
+  const nextElements = changeProperty(
+    elements,
+    appState,
+    (oldElement) => {
+      if (isTextElement(oldElement)) {
+        const newFontSize = getNewFontSize(oldElement);
+        newFontSizes.add(newFontSize);
+        changedTextIds.add(oldElement.id);
+        return newElementWith(
+          oldElement,
+          getBaseFontSizeUpdate(oldElement, newFontSize, elementsMap),
+        );
+      }
+      return oldElement;
+    },
+    true,
+    prevElementsMap,
+  );
+
+  if (changedTextIds.size > 0) {
+    // Pass 2: redraw text & cloned containers without mutating live scene objects
+    // or firing premature mid-action scene.triggerUpdate() notifications.
+    // Check if any changed text needs container/arrow lookups before building
+    // full 10k index & element maps.
+    let needsFullSceneMaps = false;
+    for (const textId of changedTextIds) {
+      const oldEl = prevElementsMap.get(textId);
+      if (
+        oldEl &&
+        isTextElement(oldEl) &&
+        (oldEl.containerId !== null ||
+          (oldEl.boundElements && oldEl.boundElements.length > 0))
+      ) {
+        needsFullSceneMaps = true;
+        break;
+      }
+    }
+
+    const nextIndexById = new Map<ExcalidrawElement["id"], number>();
+    const nextNonDeletedElementsMap = new Map<
+      ExcalidrawElement["id"],
+      NonDeletedExcalidrawElement
+    >();
+    if (needsFullSceneMaps) {
+      for (let i = 0; i < nextElements.length; i++) {
+        const el = nextElements[i];
+        nextIndexById.set(el.id, i);
+        if (isNonDeletedElement(el)) {
+          nextNonDeletedElementsMap.set(el.id, el);
         }
-        return oldElement;
-      },
-      true,
-    ),
-  ];
-
-  // Pass 2: redraw text & cloned containers without mutating live scene objects
-  // or firing premature mid-action scene.triggerUpdate() notifications.
-  const nextIndexById = new Map<ExcalidrawElement["id"], number>();
-  const nextNonDeletedElementsMap = new Map<
-    ExcalidrawElement["id"],
-    NonDeletedExcalidrawElement
-  >();
-  for (let i = 0; i < nextElements.length; i++) {
-    const el = nextElements[i];
-    nextIndexById.set(el.id, i);
-    if (isNonDeletedElement(el)) {
-      nextNonDeletedElementsMap.set(el.id, el);
-    }
-  }
-
-  const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
-
-  for (const textId of changedTextIds) {
-    const textIdx = nextIndexById.get(textId);
-    const oldElement = prevElementsMap.get(textId);
-    if (textIdx === undefined || !oldElement || !isTextElement(oldElement)) {
-      continue;
-    }
-    const existingText = nextElements[textIdx];
-    if (!isTextElement(existingText) || !isNonDeletedElement(existingText)) {
-      continue;
-    }
-    let textElement = existingText;
-    if (existingText === prevElementsMap.get(existingText.id)) {
-      const clonedText = { ...existingText };
-      nextElements[textIdx] = clonedText;
-      nextNonDeletedElementsMap.set(clonedText.id, clonedText);
-      textElement = clonedText;
-    }
-
-    let container: NonDeletedExcalidrawElement | null = null;
-    if (textElement.containerId) {
-      const containerIdx = nextIndexById.get(textElement.containerId);
-      if (containerIdx !== undefined) {
-        const existingContainer = nextElements[containerIdx];
-        if (
-          isNonDeletedElement(existingContainer) &&
-          !isElementEffectivelyLocked(existingContainer, prevElementsMap)
-        ) {
-          let resolvedContainer = existingContainer;
-          if (existingContainer === prevElementsMap.get(existingContainer.id)) {
-            const clonedContainer = { ...existingContainer };
-            nextElements[containerIdx] = clonedContainer;
-            nextNonDeletedElementsMap.set(clonedContainer.id, clonedContainer);
-            resolvedContainer = clonedContainer;
+      }
+    } else {
+      for (let i = 0; i < nextElements.length; i++) {
+        const el = nextElements[i];
+        if (changedTextIds.has(el.id)) {
+          nextIndexById.set(el.id, i);
+          if (isNonDeletedElement(el)) {
+            nextNonDeletedElementsMap.set(el.id, el);
           }
-          container = resolvedContainer;
         }
       }
     }
 
-    if (container && isStickyNoteElement(container)) {
-      updateStickyNoteLayout(container, app.scene, {
-        text: textElement,
-        bindings: false,
-        renderEnvironment: app.renderEnvironment,
-        informMutation: false,
-      });
-    } else {
-      redrawTextBoundingBox(
-        textElement,
-        container,
-        app.scene,
-        app.renderEnvironment,
-        {
+    const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
+
+    for (const textId of changedTextIds) {
+      const textIdx = nextIndexById.get(textId);
+      const oldElement = prevElementsMap.get(textId);
+      if (textIdx === undefined || !oldElement || !isTextElement(oldElement)) {
+        continue;
+      }
+      const existingText = nextElements[textIdx];
+      if (!isTextElement(existingText) || !isNonDeletedElement(existingText)) {
+        continue;
+      }
+      let textElement = existingText;
+      if (existingText === prevElementsMap.get(existingText.id)) {
+        const clonedText = { ...existingText };
+        nextElements[textIdx] = clonedText;
+        nextNonDeletedElementsMap.set(clonedText.id, clonedText);
+        textElement = clonedText;
+      }
+
+      let container: NonDeletedExcalidrawElement | null = null;
+      if (textElement.containerId) {
+        const containerIdx = nextIndexById.get(textElement.containerId);
+        if (containerIdx !== undefined) {
+          const existingContainer = nextElements[containerIdx];
+          if (
+            isNonDeletedElement(existingContainer) &&
+            !isElementEffectivelyLocked(existingContainer, prevElementsMap)
+          ) {
+            let resolvedContainer = existingContainer;
+            if (
+              existingContainer === prevElementsMap.get(existingContainer.id)
+            ) {
+              const clonedContainer = { ...existingContainer };
+              nextElements[containerIdx] = clonedContainer;
+              nextNonDeletedElementsMap.set(
+                clonedContainer.id,
+                clonedContainer,
+              );
+              resolvedContainer = clonedContainer;
+            }
+            container = resolvedContainer;
+          }
+        }
+      }
+
+      if (container && isStickyNoteElement(container)) {
+        updateStickyNoteLayout(container, app.scene, {
+          text: textElement,
+          bindings: false,
+          renderEnvironment: app.renderEnvironment,
           informMutation: false,
-          elementsMap: nextNonDeletedElementsMap,
-        },
-      );
-      offsetElementAfterFontResize(
-        oldElement,
-        textElement,
-        app.scene,
-        nextNonDeletedElementsMap,
-      );
+        });
+      } else {
+        redrawTextBoundingBox(
+          textElement,
+          container,
+          app.scene,
+          app.renderEnvironment,
+          {
+            informMutation: false,
+            elementsMap: nextNonDeletedElementsMap,
+          },
+        );
+        offsetElementAfterFontResize(
+          oldElement,
+          textElement,
+          app.scene,
+          nextNonDeletedElementsMap,
+        );
+      }
+
+      if (needsFullSceneMaps) {
+        candidateBindableIds.add(container ? container.id : textElement.id);
+      }
     }
 
-    candidateBindableIds.add(container ? container.id : textElement.id);
+    // Pass 3: re-route all bound simple & elbow arrows against settled bounds.
+    if (candidateBindableIds.size > 0) {
+      routeBoundArrowsForChangedBindables(
+        prevElementsMap,
+        nextElements,
+        candidateBindableIds,
+        app,
+        changedTextIds,
+      );
+    }
   }
-
-  // Pass 3: re-route all bound simple & elbow arrows against settled bounds.
-  routeBoundArrowsForChangedBindables(
-    prevElementsMap,
-    nextElements,
-    candidateBindableIds,
-    app,
-    changedTextIds,
-  );
 
   return {
     elements: nextElements,
@@ -755,6 +889,7 @@ export const actionChangeStrokeColor = register<
                 )
               : el,
           true,
+          elementsMap,
         ),
         elementsMap,
       ),
