@@ -3,29 +3,51 @@ export class BinaryHeap<T> {
 
   constructor(private scoreFunction: (node: T) => number) {}
 
-  sinkDown(idx: number) {
+  private findIndex(node: T): number {
+    const idx = this.content.indexOf(node);
+    if (idx !== -1 || !Number.isNaN(node)) {
+      return idx;
+    }
+    return this.content.findIndex(Number.isNaN);
+  }
+
+  private siftUp(idx: number): boolean {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.content.length) {
+      return false;
+    }
+
+    const startIdx = idx;
     const node = this.content[idx];
     const nodeScore = this.scoreFunction(node);
     while (idx > 0) {
-      const parentN = ((idx + 1) >> 1) - 1;
+      const parentN = Math.floor((idx - 1) / 2);
       const parent = this.content[parentN];
       if (nodeScore < this.scoreFunction(parent)) {
         this.content[idx] = parent;
-        idx = parentN; // TODO: Optimize
+        idx = parentN;
       } else {
         break;
       }
     }
     this.content[idx] = node;
+    return idx !== startIdx;
+  }
+
+  sinkDown(idx: number) {
+    this.siftUp(idx);
   }
 
   bubbleUp(idx: number) {
     const length = this.content.length;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= length) {
+      return;
+    }
+
     const node = this.content[idx];
     const score = this.scoreFunction(node);
 
     while (true) {
-      const child1N = ((idx + 1) << 1) - 1;
+      const child1N = idx * 2 + 1;
       const child2N = child1N + 1;
       let smallestIdx = idx;
       let smallestScore = score;
@@ -82,19 +104,16 @@ export class BinaryHeap<T> {
   }
 
   remove(node: T) {
-    if (this.content.length === 0) {
+    const i = this.findIndex(node);
+    if (i === -1) {
       return;
     }
 
-    const i = this.content.indexOf(node);
     const end = this.content.pop()!;
 
     if (i < this.content.length) {
       this.content[i] = end;
-
-      if (this.scoreFunction(end) < this.scoreFunction(node)) {
-        this.sinkDown(i);
-      } else {
+      if (!this.siftUp(i)) {
         this.bubbleUp(i);
       }
     }
@@ -105,6 +124,13 @@ export class BinaryHeap<T> {
   }
 
   rescoreElement(node: T) {
-    this.sinkDown(this.content.indexOf(node));
+    const idx = this.findIndex(node);
+    if (idx === -1) {
+      return;
+    }
+
+    if (!this.siftUp(idx)) {
+      this.bubbleUp(idx);
+    }
   }
 }
