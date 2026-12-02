@@ -3,6 +3,7 @@ import { vi } from "vitest";
 
 import {
   DEFAULT_FONT_FAMILY,
+  IMAGE_MIME_TYPES,
   ROUNDNESS,
   THEME,
   arrayToMap,
@@ -14,9 +15,11 @@ import {
   Scene,
   ShapeCache,
   boundsContainBounds,
+  clearElementCanvasCache,
   doBoundsIntersect,
   dragSelectedElements,
   elementOverlapsWithFrame,
+  elementWithCanvasCache,
   elementsOverlappingBBox,
   getCommonBounds,
   getDraggedElementsBounds,
@@ -39,6 +42,7 @@ import {
   newElement,
   newFrameElement,
   newFreeDrawElement,
+  newImageElement,
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
@@ -71,11 +75,13 @@ import type {
   ExcalidrawFrameElement,
   ExcalidrawFrameLikeElement,
   ExcalidrawFreeDrawElement,
+  ExcalidrawImageElement,
   ExcalidrawLineElement,
   ExcalidrawRectangleElement,
   ExcalidrawStickyNoteElement,
   ExcalidrawTextElement,
   ExcalidrawTextElementWithContainer,
+  FileId,
   FillStyle,
   FontFamilyValues,
   GroupId,
@@ -6757,6 +6763,556 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}), 12b(strokes=${last12bStrokeCalls}, moveTos=${last12bMoveToCalls}, lineTos=${last12bLineToCalls}, segments=${last12bSegmentCount}, gridLineChecksum=${last12bGridChecksum.toFixed(
         2,
       )})`,
+    );
+  });
+
+  it("Bench #13: Element Canvas Cache Memory Footprint & Explicit Backing-Store Release (500 els x multi-zoom + mutations + crop)", () => {
+    const ownerDoc = document;
+    const ownerWin = ownerDoc.defaultView ?? window;
+
+    // Fast lightweight no-op 2D context for offscreen element canvases so
+    // canvas.width / canvas.height stay real DOM backing-store metrics without
+    // jest-canvas-mock _events overhead.
+    const attachLightweightNoopContext = (canvas: HTMLCanvasElement) => {
+      let strokeStyle = "#000000";
+      let fillStyle = "#000000";
+      let lineWidth = 1;
+      let globalAlpha = 1;
+      let filter = "none";
+      let imageSmoothingEnabled = true;
+      const noopCtx = {
+        canvas,
+        get strokeStyle() {
+          return strokeStyle;
+        },
+        set strokeStyle(v: string) {
+          strokeStyle = String(v);
+        },
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(v: string) {
+          fillStyle = String(v);
+        },
+        get lineWidth() {
+          return lineWidth;
+        },
+        set lineWidth(v: number) {
+          lineWidth = v;
+        },
+        get globalAlpha() {
+          return globalAlpha;
+        },
+        set globalAlpha(v: number) {
+          globalAlpha = v;
+        },
+        get filter() {
+          return filter;
+        },
+        set filter(v: string) {
+          filter = v;
+        },
+        get imageSmoothingEnabled() {
+          return imageSmoothingEnabled;
+        },
+        set imageSmoothingEnabled(v: boolean) {
+          imageSmoothingEnabled = v;
+        },
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save() {},
+        restore() {},
+        setTransform() {},
+        resetTransform() {},
+        getTransform() {
+          return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } as DOMMatrix;
+        },
+        translate() {},
+        scale() {},
+        rotate() {},
+        transform() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        roundRect() {},
+        clip() {},
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage() {},
+      } as unknown as CanvasRenderingContext2D;
+
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? noopCtx : null),
+      });
+    };
+
+    const createBlitIntegrityCanvas = () => {
+      const canvas = ownerDoc.createElement("canvas");
+      canvas.width = 2400;
+      canvas.height = 1600;
+      let a = 1;
+      let d = 1;
+      let e = 0;
+      let f = 0;
+      const stack: Array<[number, number, number, number]> = [];
+      let drawImageCalls = 0;
+      let zeroSizedSourceBlits = 0;
+      let checksum = 0;
+
+      const ctxImpl = {
+        canvas,
+        strokeStyle: "#000000",
+        fillStyle: "#000000",
+        lineWidth: 1,
+        globalAlpha: 1,
+        filter: "none",
+        imageSmoothingEnabled: true,
+        font: "16px sans-serif",
+        textAlign: "left" as CanvasTextAlign,
+        textBaseline: "alphabetic" as CanvasTextBaseline,
+        lineCap: "butt" as CanvasLineCap,
+        lineJoin: "miter" as CanvasLineJoin,
+        globalCompositeOperation: "source-over" as GlobalCompositeOperation,
+        save() {
+          stack.push([a, d, e, f]);
+        },
+        restore() {
+          const prev = stack.pop();
+          if (prev) {
+            [a, d, e, f] = prev;
+          }
+        },
+        setTransform(
+          na: number,
+          _nb: number,
+          _nc: number,
+          nd: number,
+          ne: number,
+          nf: number,
+        ) {
+          a = na;
+          d = nd;
+          e = ne;
+          f = nf;
+        },
+        resetTransform() {
+          a = 1;
+          d = 1;
+          e = 0;
+          f = 0;
+        },
+        getTransform() {
+          return { a, b: 0, c: 0, d, e, f } as DOMMatrix;
+        },
+        translate(tx: number, ty: number) {
+          e += a * tx;
+          f += d * ty;
+        },
+        scale(sx: number, sy: number) {
+          a *= sx;
+          d *= sy;
+        },
+        rotate() {},
+        transform() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        rect() {},
+        roundRect() {},
+        clip() {},
+        setLineDash() {},
+        getLineDash() {
+          return [] as number[];
+        },
+        stroke() {},
+        fill() {},
+        fillRect() {},
+        strokeRect() {},
+        clearRect() {},
+        fillText() {},
+        strokeText() {},
+        measureText(text: string) {
+          return { width: text.length * 8 } as TextMetrics;
+        },
+        arc() {},
+        ellipse() {},
+        quadraticCurveTo() {},
+        bezierCurveTo() {},
+        drawImage(
+          source: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw = 0,
+          dh = 0,
+        ) {
+          drawImageCalls++;
+          const srcCanvas = source as HTMLCanvasElement;
+          if (srcCanvas.width <= 0 || srcCanvas.height <= 0) {
+            zeroSizedSourceBlits++;
+          }
+          const val =
+            (a * dx + e) * 0.013 +
+            (d * dy + f) * 0.017 +
+            dw * 0.023 +
+            dh * 0.029;
+          checksum += Math.round(val * 1e2) / 1e2;
+        },
+      } as unknown as CanvasRenderingContext2D;
+
+      Object.defineProperty(canvas, "getContext", {
+        configurable: true,
+        value: (type: string) => (type === "2d" ? ctxImpl : null),
+      });
+
+      return {
+        canvas,
+        context: ctxImpl,
+        reset(scaleVal: number, zoomVal: number) {
+          a = scaleVal * zoomVal;
+          d = scaleVal * zoomVal;
+          e = 0;
+          f = 0;
+          stack.length = 0;
+        },
+        getMetrics() {
+          return { drawImageCalls, zeroSizedSourceBlits, checksum };
+        },
+      };
+    };
+
+    const buildFreshWorkloadScene = () => {
+      const rng = createMulberry32(13013);
+      const elements: NonDeletedExcalidrawElement[] = [];
+      const croppedImages: Mutable<NonDeleted<ExcalidrawImageElement>>[] = [];
+      const imageCache: StaticCanvasRenderConfig["imageCache"] = new Map();
+      let nonce = 130_000;
+
+      // 480 mixed shapes (rectangles, diamonds, ellipses, arrows, texts) ~220x160 scene units
+      for (let i = 0; i < 480; i++) {
+        const col = i % 24;
+        const row = Math.floor(i / 24);
+        const x = col * 260 + 20;
+        const y = row * 200 + 20;
+        const w = 210 + Math.floor(rng() * 30);
+        const h = 150 + Math.floor(rng() * 24);
+        const kind = i % 5;
+
+        if (kind === 0 || kind === 1 || kind === 2) {
+          const type =
+            kind === 0 ? "rectangle" : kind === 1 ? "diamond" : "ellipse";
+          const el = newElement({
+            type,
+            x,
+            y,
+            width: w,
+            height: h,
+            strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+            backgroundColor: BACKGROUND_COLORS[i % BACKGROUND_COLORS.length],
+            fillStyle: "solid",
+            roughness: 1,
+            seed: 131_000 + i,
+            version: 1,
+            versionNonce: ++nonce,
+            created: 1,
+          }) as Mutable<NonDeletedExcalidrawElement>;
+          el.id = `b13-shape-${i}`;
+          elements.push(el);
+        } else if (kind === 3) {
+          const arr = newArrowElement({
+            type: "arrow",
+            x,
+            y,
+            width: w,
+            height: h,
+            points: [
+              pointFrom<LocalPoint>(0, 0),
+              pointFrom<LocalPoint>(w * 0.5, h * 0.25),
+              pointFrom<LocalPoint>(w, h),
+            ],
+            roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+            endArrowhead: "arrow",
+            elbowed: false,
+            strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+            seed: 131_000 + i,
+            version: 1,
+            versionNonce: ++nonce,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+          arr.id = `b13-arrow-${i}`;
+          elements.push(arr);
+        } else {
+          const txt = newTextElement({
+            x,
+            y,
+            text: `Label ${i}\nMulti-line text block`,
+            originalText: `Label ${i}\nMulti-line text block`,
+            fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+            fontSize: 28,
+            strokeColor: STROKE_COLORS[i % STROKE_COLORS.length],
+            seed: 131_000 + i,
+            version: 1,
+            versionNonce: ++nonce,
+            created: 1,
+          }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+          txt.id = `b13-text-${i}`;
+          txt.width = w;
+          txt.height = h;
+          elements.push(txt);
+        }
+      }
+
+      // 20 saved cropped images (total = 500 elements) for uncroppedElementCanvas measurement
+      for (let imgIdx = 0; imgIdx < 20; imgIdx++) {
+        const fileId = `b13-file-${imgIdx}` as FileId;
+        const mockImg = new ownerWin.Image();
+        Object.defineProperties(mockImg, {
+          complete: { value: true, configurable: true },
+          naturalWidth: { value: 420, configurable: true },
+          naturalHeight: { value: 300, configurable: true },
+        });
+        imageCache.set(fileId, {
+          image: mockImg,
+          mimeType: IMAGE_MIME_TYPES.png,
+        });
+
+        const imgEl = newImageElement({
+          type: "image",
+          x: (imgIdx % 10) * 260 + 20,
+          y: 4100 + Math.floor(imgIdx / 10) * 200,
+          width: 220,
+          height: 160,
+          fileId,
+          status: "saved",
+          scale: [1, 1],
+          crop: {
+            x: 60,
+            y: 40,
+            width: 220,
+            height: 160,
+            naturalWidth: 420,
+            naturalHeight: 300,
+          },
+          seed: 132_000 + imgIdx,
+          version: 1,
+          versionNonce: ++nonce,
+          created: 1,
+        }) as Mutable<NonDeleted<ExcalidrawImageElement>>;
+        imgEl.id = `b13-img-${imgIdx}`;
+        elements.push(imgEl);
+        croppedImages.push(imgEl);
+      }
+
+      const ordered = syncInvalidIndices(elements);
+      const elementsMap = toBrandedType<RenderableElementsMap>(
+        arrayToMap(ordered),
+      );
+      const allElementsMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(ordered),
+      );
+      return {
+        ordered,
+        croppedImages,
+        elementsMap,
+        allElementsMap,
+        imageCache,
+      };
+    };
+
+    let totalCreatedCanvases = 0;
+    let liveNonZeroCanvases = 0;
+    let retainedCanvasPixels = 0;
+    let retainedCanvasMB = 0;
+    let cachedEntriesStillAlive = 0;
+    let totalDrawImageCalls = 0;
+    let zeroSizedSourceBlits = 0;
+    let renderIntegrityChecksum = 0;
+
+    const bench13 = measureBenchmark(
+      "13. Element Canvas Cache Memory Footprint (500 els x zoom 1/2/3 + 100 mutations + 20 crop renders)",
+      0,
+      1,
+      () => {
+        try {
+          const {
+            ordered,
+            croppedImages,
+            elementsMap,
+            allElementsMap,
+            imageCache,
+          } = buildFreshWorkloadScene();
+
+          const createdCanvases: HTMLCanvasElement[] = [];
+          const trackedEnv: RenderEnvironment = {
+            document: ownerDoc,
+            createCanvas: () => {
+              const c = ownerDoc.createElement("canvas");
+              attachLightweightNoopContext(c);
+              createdCanvases.push(c);
+              return c;
+            },
+            createImage: () => new ownerWin.Image(),
+          };
+
+          const dest = createBlitIntegrityCanvas();
+          const rc = rough.canvas(dest.canvas);
+          const renderConfig: StaticCanvasRenderConfig = {
+            canvasBackgroundColor: "#ffffff",
+            scale: 2,
+            renderEnvironment: trackedEnv,
+            imageCache,
+            renderGrid: false,
+            isExporting: false,
+            embedsValidationStatus: new Map(),
+            elementsPendingErasure: new Set(),
+            pendingFlowchartNodes: null,
+            theme: THEME.LIGHT,
+          };
+
+          const baseState = {
+            ...getDefaultAppState(),
+            offsetLeft: 0,
+            offsetTop: 0,
+            width: 1200,
+            height: 800,
+            scrollX: 0,
+            scrollY: 0,
+            shouldCacheIgnoreZoom: false,
+            croppingElementId: null,
+          };
+
+          // 1. Multi-zoom sweep: zoom = 1.0, 2.0, 3.0 at scale = 2 (500 elements each)
+          for (const zoomValue of [1, 2, 3] as NormalizedZoomValue[]) {
+            const state: AppState = {
+              ...baseState,
+              zoom: { value: zoomValue },
+            };
+            dest.reset(2, zoomValue);
+            for (let i = 0; i < ordered.length; i++) {
+              renderElement(
+                ordered[i],
+                elementsMap,
+                allElementsMap,
+                rc,
+                dest.context,
+                renderConfig,
+                state,
+              );
+            }
+          }
+
+          // 2. 100 element mutations: ShapeCache.delete(el) + re-render at zoom = 2.0
+          const zoom2State: AppState = {
+            ...baseState,
+            zoom: { value: 2 as NormalizedZoomValue },
+          };
+          dest.reset(2, 2);
+          for (let i = 0; i < 100; i++) {
+            const el = ordered[i];
+            ShapeCache.delete(el);
+            renderElement(
+              el,
+              elementsMap,
+              allElementsMap,
+              rc,
+              dest.context,
+              renderConfig,
+              zoom2State,
+            );
+          }
+
+          // 3. 20 crop-editor renders generating temporary uncroppedElementCanvas
+          for (let i = 0; i < croppedImages.length; i++) {
+            const imgEl = croppedImages[i];
+            const cropState: AppState = {
+              ...zoom2State,
+              croppingElementId: imgEl.id,
+            };
+            dest.reset(2, 2);
+            renderElement(
+              imgEl,
+              elementsMap,
+              allElementsMap,
+              rc,
+              dest.context,
+              renderConfig,
+              cropState,
+            );
+          }
+
+          // Measure backing-store footprint across ALL created canvases
+          let nonZeroCount = 0;
+          let pixelSum = 0;
+          for (let i = 0; i < createdCanvases.length; i++) {
+            const c = createdCanvases[i];
+            if (c.width > 0 && c.height > 0) {
+              nonZeroCount++;
+              pixelSum += c.width * c.height;
+            }
+          }
+
+          let aliveEntries = 0;
+          for (let i = 0; i < ordered.length; i++) {
+            if (elementWithCanvasCache.get(ordered[i]) !== undefined) {
+              aliveEntries++;
+            }
+          }
+
+          const blitMetrics = dest.getMetrics();
+          totalCreatedCanvases = createdCanvases.length;
+          liveNonZeroCanvases = nonZeroCount;
+          retainedCanvasPixels = pixelSum;
+          retainedCanvasMB = (pixelSum * 4) / (1024 * 1024);
+          cachedEntriesStillAlive = aliveEntries;
+          totalDrawImageCalls = blitMetrics.drawImageCalls;
+          zeroSizedSourceBlits = blitMetrics.zeroSizedSourceBlits;
+          renderIntegrityChecksum = blitMetrics.checksum;
+        } finally {
+          clearElementCanvasCache();
+        }
+      },
+    );
+
+    expect(bench13.medianMs).toBeGreaterThanOrEqual(0);
+    // 500x3 zoom sweeps + 100 mutations + 20x2 crop blits (faded uncropped + clipped uncropped) = 1,640 drawImages
+    expect(totalDrawImageCalls).toBe(1_640);
+    expect(zeroSizedSourceBlits).toBe(0);
+    expect(totalCreatedCanvases).toBeGreaterThanOrEqual(1_620);
+    expect(liveNonZeroCanvases).toBeGreaterThan(0);
+    expect(retainedCanvasPixels).toBeGreaterThan(0);
+    expect(cachedEntriesStillAlive).toBeGreaterThan(0);
+    expect(Number.isFinite(renderIntegrityChecksum)).toBe(true);
+    expect(renderIntegrityChecksum).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #5 Baseline: totalCreatedCanvases=${totalCreatedCanvases}, liveNonZeroCanvases=${liveNonZeroCanvases}, retainedCanvasPixels=${retainedCanvasPixels}, retainedCanvasMB=${retainedCanvasMB.toFixed(
+        2,
+      )} MB, cachedEntriesStillAlive=${cachedEntriesStillAlive}, drawImages=${totalDrawImageCalls}, zeroSizedSourceBlits=${zeroSizedSourceBlits}, renderIntegrityChecksum=${renderIntegrityChecksum.toFixed(
+        2,
+      )}`,
     );
   });
 });
