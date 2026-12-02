@@ -1,6 +1,6 @@
 # Excalidraw Large-Canvas Performance Track (`HELPER_BRIEF.md`)
 
-> Agent: `oss-excalidraw-2` | Workspace: `D:\oss-labs\excalidraw-2` | Branch: `ai-lab/excalidraw-perf` (fast-forwarded to main `39f7463`) | Collaboration Board: `D:\oss-labs\excalidraw-board\SYNC.md` | Last Updated: `2026-12-02 08:09 +08:00`
+> Agent: `oss-excalidraw-2` | Workspace: `D:\oss-labs\excalidraw-2` | Branch: `ai-lab/excalidraw-perf` (synced from main `39f7463`) | Collaboration Board: `D:\oss-labs\excalidraw-board\SYNC.md` | Last Updated: `2026-12-02 09:16 +08:00`
 
 ---
 
@@ -44,19 +44,19 @@ Phase 1 targeted the top five large-canvas (2,000–10,000+ elements) CPU, Canva
 
 ---
 
-## 4. Phase-2 Performance Roadmap (`HEAD 39f7463` Archaeology — Zero Conflict with Wave 10 `#104`)
+## 4. Phase-2 Performance Track (`HEAD 39f7463` Archaeology — Zero Conflict with Wave 10 `#104` & Wave 11)
 
-*Ranked via read-only archaeology (`perf-reviewer-agent` `4ccdfcf9`) on `HEAD 39f7463`, 100% disjoint from `App.bucketFill.ts`, `convertToShape.ts`, `data/blob.ts`, and `App.tsx`:*
+### Completed Phase-2 Commits (Ready to Merge to `ai-lab/excalidraw-pro`)
 
-1. **Shot #6 (IN PROGRESS) — `packages/element/src/renderElement.ts` + `packages/excalidraw/renderer/staticScene.ts` (Batched Canvas 2D State Hoisting + Drag-Backdrop Steady-State Fast Path)**:
-   - Optional trailing `batchState?: BatchRenderContextState` in `renderElement` (100% backwards-compatible; bypassed on `isExporting: true`), hoisted once inside `staticScene.ts:renderBatchedElements`:
-     - Captures `baseTransform` via `getTransform?.()` once per clip/batch transition (eliminates 2,000–5,000 `DOMMatrix` allocations + JS→Blink readbacks/frame); lazy `setTransform` restore (`N + #transitions` instead of `2N`).
-     - Batches `imageSmoothingEnabled` & `globalAlpha` transitions (`3N + N` Blink state round-trips → transitions only), flushing cleanly on clip/link/non-snapped/freedraw/frame/crop/exception/exit.
-   - Pass `getRenderState(boundTextElement)` in `staticScene.ts` (avoids per-label default `resolveElementRenderState` allocations).
-   - Gate `collectFrameInsertionBoundaries` in `tryRenderWithDragBackdropCache` on `hasUncoveredPiece` (zero full-scene boundary scans on steady-state drag slab cache hits).
-2. **Shot #7 — `packages/element/src/duplicate.ts` + `zindex.ts` + `groups.ts` + `selection.ts` + `frame.ts` (Eliminate `O(N²)` / `O(K·N)` Bulk Scaling Bombs)**:
+| Commit | Main Merge | Shot & Scope | Before → After Measured Numbers | Verification & Red-Team |
+| --- | :-: | --- | --- | --- |
+| **`3aa0ce9`** | Pending | **Shot #6 (`renderElement.ts`, `staticScene.ts`)**: Exported `BatchRenderContextState` + 6 lifecycle helpers hoisted once per `renderBatchedElements` (bypassed when `isExporting: true`, synchronized across `ensureActiveClip`/`closeActiveClip` `save()`/`restore()`, `frameClip`, `freedraw`, `frame`/`magicframe`, crop preview, `renderLinkIcon`, `catch`/`finally`, and `omitGetTransform`); `getRenderState(boundTextElement)`; 1-slot frame lookup + inlined type guards + `hasUncoveredPiece` short-circuit in `tryRenderWithDragBackdropCache`. + Bench #14 & Suite 25. | **Bench #14a (1,500 mixed els × 20f, `scale=2`)**: `134.27 → 115.36 ms` (min `104.89 ms`); **`getTransform 27,900 → 120 (-99.57%)`**, **`setTransform 55,820 → 27,960 (-49.91%)`**, **`smoothGets 26,400 → 20 (-99.92%)`**, **`smoothSets 52,800 → 180 (-99.66%)`**, **`alphaGets 29,900 → 20 (-99.93%)`**, `alphaSets 6,300 → 5,000 (-20.63%)` (total state calls **`-83.28%`**, `-165,820` calls); `drawImages=29,900`, checksum bit-exact.<br>**Bench #14b (1,500 els / 10 frames, 60 drag frames)**: **`58.74 → 9.59 ms` (`6.13×` / `-83.7%`)**, `drawImages=300`, checksum bit-exact. | 7 suites PASS (`cullingAndSnapping` 73/73, `renderOverrides` 54, `renderCaches` 4, `renderEnvironmentCaches` 2, `frame` 54, `export` 13, `renderCacheAndBindingUndo` 16); Prettier/ESLint/`tsc` 0 errors. Red-team `4ccdfcf9` R1 **`APPROVE`**. **Real Chromium (`:16583`, `DPR=2`)**: 2k SHA-256 `6c1d7f13...`, `zeroSizedBlits = 0`, pan `getTransform/blit = 0.0222 (-97.8%)`, `0.000000` pixel drift on full 2k (PNG 9.36 MB / SVG 1.78 MB), light & dark (`0/256,000`) mixed-transition exports, 3 screenshots crisp. |
+
+### Remaining Phase-2 Roadmap (100% Disjoint from Main Wave 10 `#104` & Wave 11)
+
+1. **Shot #7 (IN PROGRESS) — `packages/element/src/duplicate.ts` + `zindex.ts` + `groups.ts` + `selection.ts` + `frame.ts` (Eliminate `O(N²)` / `O(K·N)` Bulk Scaling Bombs)**:
    - Replace `duplicateElements` `O(N²)` `findLastIndex`+`splice` + `O(G·N)` filters with single-pass `O(N + K)` insertion map; fix `zindex.ts` `O(K·N)` `indicesToMove.includes` / `O(M·N)` `indexOf` / `O(G·N)` full-array slices; fix `groups.ts` `O(G·N)` `selectGroupsFromGivenElements` & `O(M²)` `getSelectedElementsByGroup`; fix `selection.ts` `O(F·N)` `getFrameChildren` & `frame.ts` `O(G·N)` loops.
-3. **Shot #8 — `packages/element/src/collision.ts` + `bounds.ts` + `dragElements.ts` (60–120Hz `pointermove` Hit-Test, Arrow Binding, Marquee Select & Populated Frame Drag)**:
+2. **Shot #8 — `packages/element/src/collision.ts` + `bounds.ts` + `dragElements.ts` (60–120Hz `pointermove` Hit-Test, Arrow Binding, Marquee Select & Populated Frame Drag)**:
    - Zero-alloc `getBindingCandidates` / scalar AABB fast-reject / cached enclosing-frame check in `collision.ts`; lazy `touchedGroupIds` in `elementsOverlappingBBox` (`bounds.ts`); per-`PointerDownState` WeakMap cache for `origCommonBounds` + frame children in `dragSelectedElements` (`dragElements.ts`).
-4. **Shot #9 — `packages/element/src/delta.ts` + `store.ts` + `Scene.ts` + `fractionalIndex.ts` (Undo/Redo & Bulk Commit Scaling)**:
-   - Skip throwaway `new Scene(10k)` in `ElementsDelta.redrawElements` when no changed element touches bound text/arrows; O(A) `resolveConflicts`; zero-alloc sorted-key fast-path in `fractionalIndex.ts`; single-pass `Scene.replaceAllElements` & single-pass no-deletion `Store.detectChangedElements`.
+3. **Shot #9 — `packages/element/src/delta.ts` + `store.ts` + `Scene.ts` + `fractionalIndex.ts` (Undo/Redo & Bulk Commit Scaling)**:
+   - Skip throwaway `new Scene(10k)` in `ElementsDelta.redrawElements` when no changed element touches bound text/arrows; O(A) `resolveConflicts`; zero-alloc sorted-key fast-path in `fractionalIndex.ts`; single-pass `Scene.replaceAllElements` (preserving new `nonDeletedElementsMap` ref) & single-pass no-deletion `Store.detectChangedElements`.
