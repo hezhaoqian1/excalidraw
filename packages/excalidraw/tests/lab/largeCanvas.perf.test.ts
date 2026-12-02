@@ -77,6 +77,7 @@ import {
   measureText,
   moveAllLeft,
   moveAllRight,
+  moveArrowAboveBindable,
   moveOneLeft,
   moveOneRight,
   newArrowElement,
@@ -193,6 +194,11 @@ import {
   alignActionsPredicate,
 } from "../../actions/actionAlign";
 import { wrapTextsInContainers } from "../../actions/actionBoundText";
+import {
+  actionZoomToFit,
+  actionZoomToFitSelection,
+  actionZoomToFitSelectionInViewport,
+} from "../../actions/actionCanvas";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
 import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
@@ -200,10 +206,12 @@ import {
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
+import { actionCopyElementLink } from "../../actions/actionElementLink";
 import {
   actionToggleElementLock,
   actionUnlockAllElements,
 } from "../../actions/actionElementLock";
+import { actionFinalize } from "../../actions/actionFinalize";
 import {
   actionRemoveAllElementsFromFrame,
   actionWrapSelectionInFrame,
@@ -219,7 +227,10 @@ import {
   createRedoAction,
   createUndoAction,
 } from "../../actions/actionHistory";
+import { actionLink } from "../../actions/actionLink";
 import {
+  actionChangeArrowType,
+  actionChangeArrowhead,
   actionChangeBackgroundColor,
   actionChangeFontSize,
   actionChangeOpacity,
@@ -15577,6 +15588,461 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #19 Baseline: 27a(cpHash=${cpHash27a}), 27b(wrapHash=${wrapHash27b}), 27c(propHash=${propHash27c}), 27d(convHash=${convHash27d}, triggerUpdates=${convTriggerCount27d})`,
+    );
+  }, 60_000);
+
+  it("28. Phase-3 Shot #20 Baseline (actionFinalize + moveArrowAboveBindable + actionCanvas/arrowProperties + actionLink/actionElementLink)", () => {
+    const hashNum28 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr28 = (h: number, s: string) => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState28: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      viewModeEnabled: false,
+    };
+
+    // -------------------------------------------------------------------------
+    // 28a. actionFinalize.tsx: 10k scene, 30x linear finalize + 30x non-linear w/ selectedLinearElement
+    // -------------------------------------------------------------------------
+    const finEls28: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const finArrow28 = newArrowElement({
+      type: "arrow",
+      x: 20,
+      y: 20,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 60)],
+      seed: 800_001,
+    }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+    finArrow28.id = "s20-fin-arrow";
+    finEls28.push(finArrow28);
+    const finSel500: Record<string, true> = {};
+    for (let i = 1; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 120 + Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        seed: 800_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s20-fin-r-${i}`;
+      finEls28.push(r);
+      if (i <= 500) {
+        finSel500[r.id] = true;
+      }
+    }
+    const finScene28 = new Scene(syncInvalidIndices(finEls28), {
+      skipValidation: true,
+    });
+    const finLiveEditor28 = new LinearElementEditor(
+      finArrow28,
+      finScene28.getNonDeletedElementsMap(),
+    );
+    const finApp28 = {
+      scene: finScene28,
+      state: baseState28,
+      focusContainer: () => {},
+      drawShape: { hasPendingGesture: () => false, finalize: () => {} },
+      isToolLocked: () => false,
+      cursor: { applyForTool: () => {} },
+    } as unknown as AppClassProperties;
+
+    const finLinearState28: AppState = {
+      ...baseState28,
+      newElement: finArrow28,
+      selectedElementIds: { [finArrow28.id]: true },
+    };
+    const finFallbackState28: AppState = {
+      ...baseState28,
+      selectedElementIds: finSel500,
+      selectedLinearElement: finLiveEditor28,
+    };
+
+    let finHash28a = 0;
+    const bench28a = measureBenchmark(
+      "28a. actionFinalize.tsx (10k scene: 30x linear finalize + 30x fallback finalize)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = finScene28.getElementsIncludingDeleted();
+        for (let r = 0; r < 30; r++) {
+          const res1 = actionFinalize.perform(
+            els,
+            finLinearState28,
+            undefined,
+            finApp28,
+          );
+          if (res1 && !("then" in res1) && res1.appState) {
+            h = hashStr28(
+              h,
+              res1.appState.selectedLinearElement?.elementId ?? "none",
+            );
+            h = hashNum28(
+              h,
+              res1.appState.selectedLinearElement?.isEditing ? 1 : 0,
+            );
+            h = hashNum28(h, res1.elements?.length ?? 0);
+          }
+          const res2 = actionFinalize.perform(
+            els,
+            finFallbackState28,
+            undefined,
+            finApp28,
+          );
+          if (res2 && !("then" in res2) && res2.appState) {
+            h = hashStr28(
+              h,
+              res2.appState.selectedLinearElement?.elementId ?? "none",
+            );
+            h = hashNum28(h, res2.elements?.length ?? 0);
+          }
+        }
+        finHash28a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 28b. zindex.ts moveArrowAboveBindable (10k scene: 40x no-op hover + 15x framed reorder)
+    // -------------------------------------------------------------------------
+    const zBaseEls28: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const zArrow28 = newArrowElement({
+      type: "arrow",
+      x: 10,
+      y: 10,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      seed: 810_001,
+    }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+    zArrow28.id = "s20-z-arrow";
+    const zArrowText28 = newTextElement({
+      x: 50,
+      y: 0,
+      text: "Edge",
+      originalText: "Edge",
+      containerId: zArrow28.id,
+      seed: 810_002,
+    }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+    zArrowText28.id = "s20-z-arrow-txt";
+    zArrow28.boundElements = [{ id: zArrowText28.id, type: "text" }];
+    const zLowerRect28 = newElement({
+      type: "rectangle",
+      x: 0,
+      y: 0,
+      width: 60,
+      height: 40,
+      seed: 810_003,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    zLowerRect28.id = "s20-z-lower";
+    zBaseEls28.push(zLowerRect28, zArrow28, zArrowText28);
+
+    const zTargetRects28: NonDeletedExcalidrawElement[] = [];
+    let zNextTargetSlot = 2_000;
+    for (let i = 3; i < 10_000; i++) {
+      if (zTargetRects28.length < 15 && i === zNextTargetSlot) {
+        const idx = zTargetRects28.length;
+        const fr = newFrameElement({
+          x: idx * 300,
+          y: 0,
+          width: 240,
+          height: 160,
+          seed: 815_000 + idx,
+        }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+        fr.id = `s20-z-fr-${idx}`;
+        const child = newElement({
+          type: "rectangle",
+          x: idx * 300 + 20,
+          y: 20,
+          width: 80,
+          height: 50,
+          frameId: fr.id,
+          seed: 816_000 + idx,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        child.id = `s20-z-ch-${idx}`;
+        const childTxt = newTextElement({
+          x: idx * 300 + 30,
+          y: 35,
+          text: `F${idx}`,
+          originalText: `F${idx}`,
+          containerId: child.id,
+          frameId: fr.id,
+          seed: 817_000 + idx,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        childTxt.id = `s20-z-ct-${idx}`;
+        child.boundElements = [{ id: childTxt.id, type: "text" }];
+        zBaseEls28.push(fr, child, childTxt);
+        zTargetRects28.push(child);
+        zNextTargetSlot += 500;
+        i += 2;
+      } else {
+        const r = newElement({
+          type: "rectangle",
+          x: (i % 100) * 100,
+          y: 300 + Math.floor(i / 100) * 70,
+          width: 60,
+          height: 40,
+          seed: 810_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s20-z-bg-${i}`;
+        zBaseEls28.push(r);
+      }
+    }
+    const zSynced28 = syncInvalidIndices(zBaseEls28);
+
+    let zMoveHash28b = 0;
+    const bench28b = measureBenchmark(
+      "28b. zindex.ts moveArrowAboveBindable (10k scene: 40x no-op hover + 15x framed reorder)",
+      1,
+      5,
+      () => {
+        const scene = new Scene(zSynced28.slice(), { skipValidation: true });
+        let h = 2166136261;
+        const pt = pointFrom<GlobalPoint>(10, 10);
+        // 40x no-op hover (arrow already above zLowerRect28)
+        for (let r = 0; r < 40; r++) {
+          const cur = scene.getElementsIncludingDeleted();
+          const res = moveArrowAboveBindable(
+            pt,
+            zArrow28,
+            cur,
+            scene.getNonDeletedElementsMap(),
+            scene,
+            zLowerRect28,
+          );
+          h = hashNum28(h, res === cur ? 1 : 0);
+        }
+        // 15x real framed target reorders monotonically up the 10k scene
+        for (let k = 0; k < zTargetRects28.length; k++) {
+          const res = moveArrowAboveBindable(
+            pt,
+            zArrow28,
+            scene.getElementsIncludingDeleted(),
+            scene.getNonDeletedElementsMap(),
+            scene,
+            zTargetRects28[k],
+          );
+          h = hashNum28(h, res.length);
+        }
+        const finalEls = scene.getElementsIncludingDeleted();
+        const finalArrowIdx = finalEls.findIndex((e) => e.id === zArrow28.id);
+        const finalTxtIdx = finalEls.findIndex((e) => e.id === zArrowText28.id);
+        h = hashNum28(h, finalArrowIdx);
+        h = hashNum28(h, finalTxtIdx);
+        zMoveHash28b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 28c. actionCanvas.tsx Zoom-to-Fit (Shift+1/2/3) + actionProperties arrowheads/arrowType (10k)
+    // -------------------------------------------------------------------------
+    const caEls28: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const caArrowSel28: Record<string, true> = {};
+    let caPrimaryArrow28!: Mutable<NonDeleted<ExcalidrawArrowElement>>;
+    for (let i = 0; i < 10_000; i++) {
+      if (i < 10) {
+        const a = newArrowElement({
+          type: "arrow",
+          x: i * 160,
+          y: 0,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(110, 30)],
+          seed: 820_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+        a.id = `s20-ca-a-${i}`;
+        caEls28.push(a);
+        caArrowSel28[a.id] = true;
+        if (i === 0) {
+          caPrimaryArrow28 = a;
+        }
+      } else {
+        const r = newElement({
+          type: "rectangle",
+          x: (i % 100) * 100,
+          y: 150 + Math.floor(i / 100) * 70,
+          width: 60,
+          height: 40,
+          seed: 820_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s20-ca-r-${i}`;
+        caEls28.push(r);
+      }
+    }
+    const caScene28 = new Scene(syncInvalidIndices(caEls28), {
+      skipValidation: true,
+    });
+    const caApp28 = {
+      scene: caScene28,
+      state: baseState28,
+      requestUnfollow: () => {},
+      isNavigationEnabled: () => true,
+      viewport: {
+        getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+      },
+    } as unknown as AppClassProperties;
+    const caArrowState28: AppState = {
+      ...baseState28,
+      selectedElementIds: caArrowSel28,
+      selectedLinearElement: new LinearElementEditor(
+        caPrimaryArrow28,
+        caScene28.getNonDeletedElementsMap(),
+      ),
+    };
+
+    let canvasArrowHash28c = 0;
+    const bench28c = measureBenchmark(
+      "28c. actionCanvas ZoomToFit (18x) + actionChangeArrowhead (10x) + actionChangeArrowType (6x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = caScene28.getElementsIncludingDeleted();
+        for (let r = 0; r < 6; r++) {
+          for (const zAct of [
+            actionZoomToFit,
+            actionZoomToFitSelection,
+            actionZoomToFitSelectionInViewport,
+          ]) {
+            const zRes = zAct.perform(els, baseState28, undefined, caApp28);
+            if (zRes && !("then" in zRes) && zRes.appState) {
+              h = hashNum28(h, zRes.appState.zoom?.value ?? 0);
+              h = hashNum28(h, zRes.appState.scrollX ?? 0);
+              h = hashNum28(h, zRes.appState.scrollY ?? 0);
+            }
+          }
+        }
+        for (let r = 0; r < 10; r++) {
+          const hRes = actionChangeArrowhead.perform(
+            els,
+            caArrowState28,
+            { position: "end", type: r % 2 === 0 ? "triangle" : "circle" },
+            caApp28,
+          );
+          if (hRes && !("then" in hRes) && hRes.elements) {
+            h = hashStr28(
+              h,
+              (hRes.elements[0] as ExcalidrawArrowElement).endArrowhead ?? "",
+            );
+          }
+        }
+        for (let r = 0; r < 6; r++) {
+          const tRes = actionChangeArrowType.perform(
+            els,
+            caArrowState28,
+            r % 2 === 0 ? "sharp" : "round",
+            caApp28,
+          );
+          if (tRes && !("then" in tRes) && tRes.appState) {
+            h = hashStr28(
+              h,
+              tRes.appState.selectedLinearElement?.elementId ?? "none",
+            );
+            h = hashStr28(
+              h,
+              String(
+                (tRes.elements?.[0] as ExcalidrawArrowElement)?.roundness
+                  ?.type ?? 0,
+              ),
+            );
+          }
+        }
+        canvasArrowHash28c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 28d. actionLink + actionElementLink (10k scene: 100x label + PanelComponent + predicate)
+    // -------------------------------------------------------------------------
+    const linkEls28: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const linkedRect28 = newElement({
+      type: "rectangle",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 60,
+      link: "https://excalidraw.com",
+      seed: 830_000,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    linkedRect28.id = "s20-link-0";
+    linkEls28.push(linkedRect28);
+    for (let i = 1; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 120 + Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        seed: 830_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s20-link-${i}`;
+      linkEls28.push(r);
+    }
+    const linkScene28 = new Scene(syncInvalidIndices(linkEls28), {
+      skipValidation: true,
+    });
+    const linkState28: AppState = {
+      ...baseState28,
+      selectedElementIds: { [linkedRect28.id]: true },
+    };
+    const linkApp28 = {
+      scene: linkScene28,
+      state: linkState28,
+      props: {} as AppClassProperties["props"],
+    } as unknown as AppClassProperties;
+
+    let linkHash28d = 0;
+    const bench28d = measureBenchmark(
+      "28d. actionLink + actionElementLink (10k scene: 100x label + PanelComponent + predicate)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = linkScene28.getElementsIncludingDeleted();
+        for (let r = 0; r < 100; r++) {
+          const lbl =
+            typeof actionLink.label === "function"
+              ? actionLink.label(els, linkState28, linkApp28)
+              : actionLink.label;
+          h = hashStr28(h, lbl);
+          const panel = actionLink.PanelComponent!({
+            elements: els,
+            appState: linkState28,
+            appProps: {} as AppClassProperties["props"],
+            updateData: () => {},
+            app: linkApp28,
+            renderAction: () => null,
+          }) as { props?: { "aria-label"?: string; checked?: boolean } } | null;
+          h = hashStr28(h, panel?.props?.["aria-label"] ?? "");
+          h = hashNum28(h, panel?.props?.checked ? 1 : 0);
+          const canCopyLink = actionCopyElementLink.predicate!(
+            els,
+            linkState28,
+            {} as AppClassProperties["props"],
+            linkApp28,
+          );
+          h = hashNum28(h, canCopyLink ? 1 : 0);
+        }
+        linkHash28d = h;
+      },
+    );
+
+    expect(bench28a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench28b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench28c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench28d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(finHash28a).not.toBe(0);
+    expect(zMoveHash28b).not.toBe(0);
+    expect(canvasArrowHash28c).not.toBe(0);
+    expect(linkHash28d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #20 Baseline: 28a(finHash=${finHash28a}), 28b(zMoveHash=${zMoveHash28b}), 28c(canvasArrowHash=${canvasArrowHash28c}), 28d(linkHash=${linkHash28d})`,
     );
   }, 60_000);
 });

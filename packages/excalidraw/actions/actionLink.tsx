@@ -8,7 +8,10 @@ import { KEYS, arrayToMap } from "@excalidraw/common";
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import { IconButton } from "../components/IconButton";
-import { getContextMenuLabel } from "../components/hyperlink/Hyperlink";
+import {
+  getContextMenuLabel,
+  getContextMenuLabelForElement,
+} from "../components/hyperlink/Hyperlink";
 import { LinkIcon } from "../components/icons";
 import { t } from "../i18n";
 import { getSelectedElements } from "../scene";
@@ -19,8 +22,12 @@ import { register } from "./register";
 
 export const actionLink = register({
   name: "hyperlink",
-  label: (elements, appState) =>
-    getContextMenuLabel(getNonDeletedElements(elements), appState),
+  label: (elements, appState, app) =>
+    Boolean(app) && elements === app.scene.getElementsIncludingDeleted()
+      ? getContextMenuLabelForElement(
+          app.scene.getSelectedElements(appState)[0],
+        )
+      : getContextMenuLabel(getNonDeletedElements(elements), appState),
   icon: LinkIcon,
   perform: (elements, appState, _, app) => {
     if (appState.viewModeEnabled || appState.showHyperlinkPopup === "editor") {
@@ -89,15 +96,11 @@ export const actionLink = register({
     ) {
       return null;
     }
-    const nonDeletedElements = isSceneElements
-      ? app.scene.getNonDeletedElements()
-      : getNonDeletedElements(elements);
-
     return (
       <IconButton
         type="toggle"
         icon={LinkIcon}
-        aria-label={t(getContextMenuLabel(nonDeletedElements, appState))}
+        aria-label={t(getContextMenuLabelForElement(selectedElements[0]))}
         title={`${
           isEmbeddableElement(selectedElements[0])
             ? t("labels.link.labelEmbed")

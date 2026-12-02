@@ -1,4 +1,4 @@
-import { arrayToMap, findIndex, findLastIndex } from "@excalidraw/common";
+import { findIndex, findLastIndex } from "@excalidraw/common";
 
 import { isFiniteNumber } from "@excalidraw/math";
 
@@ -330,7 +330,9 @@ export const moveArrowAboveBindable = (
   const sceneElements = scene.getElementsIncludingDeleted();
   const baseElements =
     sceneElements.length >= elements.length &&
-    sceneElements.some((el) => el.id === arrow.id)
+    (typeof scene.getElementsMapIncludingDeleted === "function"
+      ? scene.getElementsMapIncludingDeleted().has(arrow.id)
+      : sceneElements.some((el) => el.id === arrow.id))
       ? sceneElements
       : elements;
 
@@ -347,21 +349,6 @@ export const moveArrowAboveBindable = (
     return baseElements;
   }
 
-  const boundTextElement = getBoundTextElement(hoveredElement, elementsMap);
-
-  const bindableIds = new Set<NonDeletedExcalidrawElement["id"]>(
-    [hoveredElement.id, boundTextElement?.id, containerElement?.id].filter(
-      (id): id is NonDeletedExcalidrawElement["id"] => !!id,
-    ),
-  );
-
-  let targetIdx = findLastIndex(baseElements, (el) => bindableIds.has(el.id));
-  const arrowIdx = baseElements.findIndex((el) => el.id === arrow.id);
-
-  if (arrowIdx === -1 || targetIdx === -1) {
-    return baseElements;
-  }
-
   const targetFrameId =
     hoveredElement.frameId ||
     containerElement?.frameId ||
@@ -373,31 +360,70 @@ export const moveArrowAboveBindable = (
     return baseElements;
   }
 
-  if (targetFrameId) {
-    if (arrow.frameId !== targetFrameId) {
-      const frameEndIdx = findLastIndex(baseElements, (el) =>
-        isOfTargetFrame(el, targetFrameId),
-      );
-      if (frameEndIdx !== -1) {
-        targetIdx = Math.max(targetIdx, frameEndIdx);
-        const frameEndBoundText = getBoundTextElement(
-          baseElements[frameEndIdx],
-          elementsMap,
-        );
-        if (frameEndBoundText) {
-          const frameEndBoundTextIdx = baseElements.findIndex(
-            (el) => el.id === frameEndBoundText.id,
-          );
-          if (frameEndBoundTextIdx !== -1) {
-            targetIdx = Math.max(targetIdx, frameEndBoundTextIdx);
-          }
-        }
-      }
-    } else if (
-      isFrameLikeElement(hoveredElement) &&
-      hoveredElement.id === arrow.frameId
+  if (
+    targetFrameId &&
+    arrow.frameId === targetFrameId &&
+    isFrameLikeElement(hoveredElement) &&
+    hoveredElement.id === arrow.frameId
+  ) {
+    return baseElements;
+  }
+
+  const boundTextElement = getBoundTextElement(hoveredElement, elementsMap);
+
+  const id0 = hoveredElement.id;
+  const id1 = boundTextElement?.id;
+  const id2 = containerElement?.id;
+  const arrowId = arrow.id;
+  const arrowTextId = arrowBoundText?.id;
+  const scanFrameId =
+    targetFrameId && arrow.frameId !== targetFrameId ? targetFrameId : null;
+
+  let targetIdx = -1;
+  let arrowIdx = -1;
+  let frameEndIdx = -1;
+  let arrowTextIdx = -1;
+
+  for (let i = 0, len = baseElements.length; i < len; i++) {
+    const el = baseElements[i];
+    const elId = el.id;
+    if (elId === id0 || elId === id1 || elId === id2) {
+      targetIdx = i;
+    }
+    if (arrowIdx === -1 && elId === arrowId) {
+      arrowIdx = i;
+    }
+    if (
+      arrowTextId !== undefined &&
+      arrowTextIdx === -1 &&
+      elId === arrowTextId
     ) {
-      return baseElements;
+      arrowTextIdx = i;
+    }
+    if (scanFrameId !== null && isOfTargetFrame(el, scanFrameId)) {
+      frameEndIdx = i;
+    }
+  }
+
+  if (arrowIdx === -1 || targetIdx === -1) {
+    return baseElements;
+  }
+
+  if (frameEndIdx !== -1) {
+    if (frameEndIdx > targetIdx) {
+      targetIdx = frameEndIdx;
+    }
+    const frameEndBoundText = getBoundTextElement(
+      baseElements[frameEndIdx],
+      elementsMap,
+    );
+    if (frameEndBoundText) {
+      const frameEndBoundTextIdx = baseElements.findIndex(
+        (el) => el.id === frameEndBoundText.id,
+      );
+      if (frameEndBoundTextIdx > targetIdx) {
+        targetIdx = frameEndBoundTextIdx;
+      }
     }
   }
 
@@ -405,34 +431,34 @@ export const moveArrowAboveBindable = (
     return baseElements;
   }
 
-  const arrowTextIdx = arrowBoundText
-    ? baseElements.findIndex((el) => el.id === arrowBoundText.id)
-    : -1;
+  const hasArrowText = arrowTextIdx !== -1 && arrowTextIdx !== arrowIdx;
+  const len = baseElements.length;
+  const updatedElements = new Array<OrderedExcalidrawElement>(len);
+  let writeIdx = 0;
 
-  const movedElements: OrderedExcalidrawElement[] = [baseElements[arrowIdx]];
-  const removedIndices = new Set<number>([arrowIdx]);
-  if (arrowTextIdx !== -1 && arrowTextIdx !== arrowIdx) {
-    movedElements.push(baseElements[arrowTextIdx]);
-    removedIndices.add(arrowTextIdx);
-  }
-
-  const updatedElements: OrderedExcalidrawElement[] = [];
-  let insertIdx = 0;
-  for (let i = 0; i < baseElements.length; i++) {
-    if (!removedIndices.has(i)) {
-      updatedElements.push(baseElements[i]);
+  for (let i = 0; i < len; i++) {
+    if (i !== arrowIdx && i !== arrowTextIdx) {
+      updatedElements[writeIdx++] = baseElements[i];
     }
     if (i === targetIdx) {
-      insertIdx = updatedElements.length;
+      updatedElements[writeIdx++] = baseElements[arrowIdx];
+      if (hasArrowText) {
+        updatedElements[writeIdx++] = baseElements[arrowTextIdx];
+      }
     }
   }
-  updatedElements.splice(insertIdx, 0, ...movedElements);
 
-  if (!hasSameElementIds(baseElements, updatedElements)) {
-    return baseElements;
+  const movedElementsMap = new Map<
+    ExcalidrawElement["id"],
+    OrderedExcalidrawElement
+  >();
+  movedElementsMap.set(baseElements[arrowIdx].id, baseElements[arrowIdx]);
+  if (hasArrowText) {
+    movedElementsMap.set(
+      baseElements[arrowTextIdx].id,
+      baseElements[arrowTextIdx],
+    );
   }
-
-  const movedElementsMap = arrayToMap(movedElements);
   const syncedElements = syncMovedIndices(updatedElements, movedElementsMap);
 
   scene.replaceAllElements(syncedElements);
