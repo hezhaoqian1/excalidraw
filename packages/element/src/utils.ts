@@ -4,6 +4,7 @@ import {
   invariant,
   LINE_CONFIRM_THRESHOLD,
   ROUNDNESS,
+  type Bounds,
 } from "@excalidraw/common";
 
 import {
@@ -35,7 +36,11 @@ import type {
   Zoom,
 } from "@excalidraw/excalidraw/types";
 
-import { elementCenterPoint, getDiamondPoints } from "./bounds";
+import {
+  elementCenterPoint,
+  getCubicBezierCurveBound,
+  getDiamondPoints,
+} from "./bounds";
 
 import { generateLinearCollisionShape } from "./shape";
 
@@ -87,6 +92,89 @@ const ElementShapesCache = new WeakMap<
   ExcalidrawElement,
   ElementShapesCacheEntry
 >();
+
+export type LocalDeconstructedElementShape = {
+  readonly shape: ElementShape;
+  readonly curveBounds: readonly Bounds[];
+};
+
+// Bounded translation-invariant cache of origin-local unrotated shapes
+// (`deconstructRectanguloidElement` / `deconstructDiamondElement`) plus
+// precomputed per-curve AABBs so moving shapes during 60Hz drag, align,
+// distribute, or bound-arrow updates avoids recomputing `curveOffsetPoints`,
+// `curveCatmullRomCubicApproxPoints`, and per-curve `getCubicBezierCurveBound`.
+const MAX_LOCAL_SHAPE_CACHE_SIZE = 512;
+const localDeconstructedShapeCache = new Map<
+  string,
+  LocalDeconstructedElementShape
+>();
+
+const buildLocalShapeEntry = (
+  shape: ElementShape,
+): LocalDeconstructedElementShape => {
+  const curves = shape[1];
+  const curveBounds = new Array<Bounds>(curves.length);
+  for (let i = 0; i < curves.length; i++) {
+    const c = curves[i];
+    curveBounds[i] = getCubicBezierCurveBound(c[0], c[1], c[2], c[3]);
+  }
+  return { shape, curveBounds };
+};
+
+const getCachedLocalShape = (
+  key: string,
+): LocalDeconstructedElementShape | undefined => {
+  const hit = localDeconstructedShapeCache.get(key);
+  if (hit !== undefined) {
+    // Refresh LRU order only when cache is populated to keep lookup cheap.
+    if (localDeconstructedShapeCache.size > 64) {
+      localDeconstructedShapeCache.delete(key);
+      localDeconstructedShapeCache.set(key, hit);
+    }
+  }
+  return hit;
+};
+
+const setCachedLocalShape = (
+  key: string,
+  entry: LocalDeconstructedElementShape,
+): void => {
+  if (localDeconstructedShapeCache.size >= MAX_LOCAL_SHAPE_CACHE_SIZE) {
+    const oldestKey = localDeconstructedShapeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      localDeconstructedShapeCache.delete(oldestKey);
+    }
+  }
+  localDeconstructedShapeCache.set(key, entry);
+};
+
+const translateElementShape = (
+  localShape: ElementShape,
+  dx: number,
+  dy: number,
+): ElementShape => {
+  const localLines = localShape[0];
+  const localCurves = localShape[1];
+  const lines = new Array<LineSegment<GlobalPoint>>(localLines.length);
+  for (let i = 0; i < localLines.length; i++) {
+    const seg = localLines[i];
+    lines[i] = lineSegment<GlobalPoint>(
+      pointFrom<GlobalPoint>(seg[0][0] + dx, seg[0][1] + dy),
+      pointFrom<GlobalPoint>(seg[1][0] + dx, seg[1][1] + dy),
+    );
+  }
+  const curves = new Array<Curve<GlobalPoint>>(localCurves.length);
+  for (let i = 0; i < localCurves.length; i++) {
+    const c = localCurves[i];
+    curves[i] = curve<GlobalPoint>(
+      pointFrom<GlobalPoint>(c[0][0] + dx, c[0][1] + dy),
+      pointFrom<GlobalPoint>(c[1][0] + dx, c[1][1] + dy),
+      pointFrom<GlobalPoint>(c[2][0] + dx, c[2][1] + dy),
+      pointFrom<GlobalPoint>(c[3][0] + dx, c[3][1] + dy),
+    );
+  }
+  return [lines, curves];
+};
 
 const getElementPointsRef = (
   element: ExcalidrawElement,
@@ -279,29 +367,15 @@ export function getLinearElementPathSegments(
  * @param offset Optional offset to expand the rectanguloid shape
  * @returns Tuple of **unrotated** line segments (0) and curves (1)
  */
-export function deconstructRectanguloidElement(
-  element: ExcalidrawRectanguloidElement,
-  offset: number = 0,
-): ElementShape {
-  const cachedShape = getElementShapesCacheEntry(element, offset);
-
-  if (cachedShape) {
-    return cachedShape;
-  }
-
-  let radius =
-    element.type === "stickynote"
-      ? getStickyNoteCornerRadius(element)
-      : getCornerRadius(Math.min(element.width, element.height), element);
-
-  if (radius === 0) {
-    radius = 0.01;
-  }
-
-  const r = rectangle(
-    pointFrom(element.x, element.y),
-    pointFrom(element.x + element.width, element.y + element.height),
-  );
+const buildRectanguloidElementShape = (
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+  offset: number,
+): ElementShape => {
+  const r = rectangle(pointFrom(x, y), pointFrom(x + width, y + height));
 
   const top = lineSegment<GlobalPoint>(
     pointFrom<GlobalPoint>(r[0][0] + radius, r[0][1]),
@@ -404,7 +478,82 @@ export function deconstructRectanguloidElement(
       corners[0][0][0],
     ),
   ];
-  const shape = [sides, corners.flat()] as ElementShape;
+  return [sides, corners.flat()] as ElementShape;
+};
+
+export function getLocalDeconstructedRectanguloidElement(
+  element: ExcalidrawRectanguloidElement,
+  offset: number = 0,
+): LocalDeconstructedElementShape | null {
+  let radius =
+    element.type === "stickynote"
+      ? getStickyNoteCornerRadius(element)
+      : getCornerRadius(Math.min(element.width, element.height), element);
+
+  if (radius === 0) {
+    radius = 0.01;
+  }
+
+  if (
+    !Number.isFinite(element.x) ||
+    !Number.isFinite(element.y) ||
+    !Number.isFinite(element.width) ||
+    !Number.isFinite(element.height) ||
+    !Number.isFinite(radius) ||
+    !Number.isFinite(offset)
+  ) {
+    return null;
+  }
+
+  const cacheKey = `r:${element.width}:${element.height}:${radius}:${offset}`;
+  let entry = getCachedLocalShape(cacheKey);
+  if (!entry) {
+    entry = buildLocalShapeEntry(
+      buildRectanguloidElementShape(
+        0,
+        0,
+        element.width,
+        element.height,
+        radius,
+        offset,
+      ),
+    );
+    setCachedLocalShape(cacheKey, entry);
+  }
+  return entry;
+}
+
+export function deconstructRectanguloidElement(
+  element: ExcalidrawRectanguloidElement,
+  offset: number = 0,
+): ElementShape {
+  const cachedShape = getElementShapesCacheEntry(element, offset);
+
+  if (cachedShape) {
+    return cachedShape;
+  }
+
+  const localEntry = getLocalDeconstructedRectanguloidElement(element, offset);
+  let shape: ElementShape;
+  if (localEntry) {
+    shape = translateElementShape(localEntry.shape, element.x, element.y);
+  } else {
+    let radius =
+      element.type === "stickynote"
+        ? getStickyNoteCornerRadius(element)
+        : getCornerRadius(Math.min(element.width, element.height), element);
+    if (radius === 0) {
+      radius = 0.01;
+    }
+    shape = buildRectanguloidElementShape(
+      element.x,
+      element.y,
+      element.width,
+      element.height,
+      radius,
+      offset,
+    );
+  }
 
   setElementShapesCacheEntry(element, shape, offset);
 
@@ -491,18 +640,10 @@ export function getDiamondBaseCorners(
  * @param offset An optional offset
  * @returns Tuple of line **unrotated** segments (0) and curves (1)
  */
-export function deconstructDiamondElement(
-  element: ExcalidrawDiamondElement,
-  offset: number = 0,
-): ElementShape {
-  const cachedShape = getElementShapesCacheEntry(element, offset);
-
-  if (cachedShape) {
-    return cachedShape;
-  }
-
-  const baseCorners = getDiamondBaseCorners(element, offset);
-
+const buildDiamondElementShapeFromBaseCorners = (
+  baseCorners: Curve<GlobalPoint>[],
+  offset: number,
+): ElementShape => {
   const corners =
     offset > 0
       ? baseCorners.map(
@@ -537,7 +678,72 @@ export function deconstructDiamondElement(
     ),
   ];
 
-  const shape = [sides, corners.flat()] as ElementShape;
+  return [sides, corners.flat()] as ElementShape;
+};
+
+export function getLocalDeconstructedDiamondElement(
+  element: ExcalidrawDiamondElement,
+  offset: number = 0,
+): LocalDeconstructedElementShape | null {
+  if (
+    !Number.isFinite(element.x) ||
+    !Number.isFinite(element.y) ||
+    !Number.isFinite(element.width) ||
+    !Number.isFinite(element.height) ||
+    !Number.isFinite(offset)
+  ) {
+    return null;
+  }
+
+  const [topX, topY, rightX, rightY, bottomX, bottomY, leftX, leftY] =
+    getDiamondPoints(element);
+  const verticalRadius = element.roundness
+    ? getCornerRadius(Math.abs(topX - leftX), element)
+    : (topX - leftX) * 0.01;
+  const horizontalRadius = element.roundness
+    ? getCornerRadius(Math.abs(rightY - topY), element)
+    : (rightY - topY) * 0.01;
+
+  if (!Number.isFinite(verticalRadius) || !Number.isFinite(horizontalRadius)) {
+    return null;
+  }
+
+  const cacheKey = `d:${topX}:${topY}:${rightX}:${rightY}:${bottomX}:${bottomY}:${leftX}:${leftY}:${verticalRadius}:${horizontalRadius}:${offset}`;
+  let entry = getCachedLocalShape(cacheKey);
+  if (!entry) {
+    const originElement = {
+      ...element,
+      x: 0,
+      y: 0,
+    };
+    entry = buildLocalShapeEntry(
+      buildDiamondElementShapeFromBaseCorners(
+        getDiamondBaseCorners(originElement, offset),
+        offset,
+      ),
+    );
+    setCachedLocalShape(cacheKey, entry);
+  }
+  return entry;
+}
+
+export function deconstructDiamondElement(
+  element: ExcalidrawDiamondElement,
+  offset: number = 0,
+): ElementShape {
+  const cachedShape = getElementShapesCacheEntry(element, offset);
+
+  if (cachedShape) {
+    return cachedShape;
+  }
+
+  const localEntry = getLocalDeconstructedDiamondElement(element, offset);
+  const shape = localEntry
+    ? translateElementShape(localEntry.shape, element.x, element.y)
+    : buildDiamondElementShapeFromBaseCorners(
+        getDiamondBaseCorners(element, offset),
+        offset,
+      );
 
   setElementShapesCacheEntry(element, shape, offset);
 

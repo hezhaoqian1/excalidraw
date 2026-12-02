@@ -50,6 +50,8 @@ import {
   deconstructDiamondElement,
   deconstructLinearOrFreeDrawElement,
   deconstructRectanguloidElement,
+  getLocalDeconstructedDiamondElement,
+  getLocalDeconstructedRectanguloidElement,
 } from "./utils";
 
 import { getTextElementWithAccuratePosition } from "./textElement";
@@ -1064,6 +1066,77 @@ const intersectLinearOrFreeDrawWithLineSegment = (
   return intersections;
 };
 
+const intersectLocalDeconstructedShape = (
+  localLines: readonly LineSegment<GlobalPoint>[],
+  localCurves: readonly Curve<GlobalPoint>[],
+  localCurveBounds: readonly Bounds[],
+  rotatedIntersector: LineSegment<GlobalPoint>,
+  offsetX: number,
+  offsetY: number,
+  center: GlobalPoint,
+  angle: Radians,
+  onlyFirst: boolean,
+): GlobalPoint[] => {
+  const s0x = rotatedIntersector[0][0] - offsetX;
+  const s0y = rotatedIntersector[0][1] - offsetY;
+  const s1x = rotatedIntersector[1][0] - offsetX;
+  const s1y = rotatedIntersector[1][1] - offsetY;
+  const localSegment = lineSegment<GlobalPoint>(
+    pointFrom<GlobalPoint>(s0x, s0y),
+    pointFrom<GlobalPoint>(s1x, s1y),
+  );
+
+  const intersections: GlobalPoint[] = [];
+
+  for (let i = 0; i < localLines.length; i++) {
+    const hit = lineSegmentIntersectionPoints(localLines[i], localSegment);
+    if (hit) {
+      const worldHit = pointFrom<GlobalPoint>(
+        hit[0] + offsetX,
+        hit[1] + offsetY,
+      );
+      intersections.push(
+        angle === 0 ? worldHit : pointRotateRads(worldHit, center, angle),
+      );
+      if (onlyFirst) {
+        return intersections;
+      }
+    }
+  }
+
+  const b2MinX = Math.min(s0x, s1x) - CURVE_BOUNDS_EPSILON;
+  const b2MinY = Math.min(s0y, s1y) - CURVE_BOUNDS_EPSILON;
+  const b2MaxX = Math.max(s0x, s1x) + CURVE_BOUNDS_EPSILON;
+  const b2MaxY = Math.max(s0y, s1y) + CURVE_BOUNDS_EPSILON;
+
+  for (let i = 0; i < localCurves.length; i++) {
+    const b1 = localCurveBounds[i];
+    if (
+      !(b1[0] < b2MaxX && b1[2] > b2MinX && b1[1] < b2MaxY && b1[3] > b2MinY)
+    ) {
+      continue;
+    }
+
+    const hits = curveIntersectLineSegment(localCurves[i], localSegment);
+    if (hits.length > 0) {
+      for (let j = 0; j < hits.length; j++) {
+        const worldHit = pointFrom<GlobalPoint>(
+          hits[j][0] + offsetX,
+          hits[j][1] + offsetY,
+        );
+        intersections.push(
+          angle === 0 ? worldHit : pointRotateRads(worldHit, center, angle),
+        );
+      }
+      if (onlyFirst) {
+        return intersections;
+      }
+    }
+  }
+
+  return intersections;
+};
+
 const intersectRectanguloidWithLineSegment = (
   element: ExcalidrawRectanguloidElement,
   elementsMap: ElementsMap,
@@ -1094,7 +1167,22 @@ const intersectRectanguloidWithLineSegment = (
     rotatedIntersector = lineSegment(rotatedA, rotatedB);
   }
 
-  // Get the element's building components we can test against
+  const localEntry = getLocalDeconstructedRectanguloidElement(element, offset);
+  if (localEntry) {
+    return intersectLocalDeconstructedShape(
+      localEntry.shape[0],
+      localEntry.shape[1],
+      localEntry.curveBounds,
+      rotatedIntersector,
+      element.x,
+      element.y,
+      center,
+      angle,
+      onlyFirst,
+    );
+  }
+
+  // Fallback for non-finite coordinates/dimensions
   const [sides, corners] = deconstructRectanguloidElement(element, offset);
 
   const intersections: GlobalPoint[] = [];
@@ -1152,6 +1240,21 @@ const intersectDiamondWithLineSegment = (
     const rotatedA = pointRotateRads(l[0], center, -angle as Radians);
     const rotatedB = pointRotateRads(l[1], center, -angle as Radians);
     rotatedIntersector = lineSegment(rotatedA, rotatedB);
+  }
+
+  const localEntry = getLocalDeconstructedDiamondElement(element, offset);
+  if (localEntry) {
+    return intersectLocalDeconstructedShape(
+      localEntry.shape[0],
+      localEntry.shape[1],
+      localEntry.curveBounds,
+      rotatedIntersector,
+      element.x,
+      element.y,
+      center,
+      angle,
+      onlyFirst,
+    );
   }
 
   const [sides, corners] = deconstructDiamondElement(element, offset);

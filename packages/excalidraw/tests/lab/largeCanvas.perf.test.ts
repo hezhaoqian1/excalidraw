@@ -17,15 +17,18 @@ import {
   ShapeCache,
   StoreChange,
   StoreSnapshot,
+  alignElements,
   bindBindingElement,
   boundsContainBounds,
   clearElementCanvasCache,
+  distributeElements,
   doBoundsIntersect,
   dragSelectedElements,
   duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   elementsOverlappingBBox,
+  fixBindingsAfterDeletion,
   getAllHoveredElementAtPoint,
   getCommonBounds,
   getDraggedElementsBounds,
@@ -66,6 +69,7 @@ import {
   newLinearElement,
   newStickyNoteElement,
   newTextElement,
+  normalizeFixedPoint,
   omitGroupsContainingFrameLikes,
   redrawTextBoundingBox,
   renderElement,
@@ -75,6 +79,9 @@ import {
   syncInvalidIndicesDeterministic,
   syncMovedIndices,
   transformElements,
+  updateBindings,
+  updateBoundArrow,
+  updateBoundElements,
   updateElbowArrowPoints,
   validateFractionalIndices,
 } from "@excalidraw/element";
@@ -11272,4 +11279,710 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] Perf Shot #10 Baseline: 18a(updates=${triggerUpdates18a}, checksum=${resizeChecksum18a}), 18b(updates=${triggerUpdates18b}, checksum=${rotateChecksum18b}), 18c1(checksum=${shortCircuitChecksum18c1}), 18c2(routes=${routeCount18c2}, checksum=${routeChecksum18c2})`,
     );
   }, 30_000);
+
+  it("19. Phase-3 Shot #11 Baseline (10k Binding Updates/Deletes + 2.5k Bulk Align/Distribute)", () => {
+    const hashNum19 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 100) : 0;
+      return Math.imul(h ^ (q | 0), 16777619) >>> 0;
+    };
+    const hashStr19 = (h: number, s: string | null | undefined): number => {
+      if (!s) {
+        return Math.imul(h ^ 0x9e3779b9, 16777619) >>> 0;
+      }
+      let out = h;
+      for (let i = 0; i < s.length; i++) {
+        out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return out;
+    };
+
+    const appState19: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 19a. binding.ts: 10,000-element Scene updateBindings / updateBoundElements
+    // -------------------------------------------------------------------------
+    const elements19a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const plainTargets19a: Mutable<NonDeleted<ExcalidrawRectangleElement>>[] =
+      [];
+    const textLabeledTargets19a: Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >[] = [];
+    const arrowBoundBoxes19a: Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >[] = [];
+    const boundArrows19a: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+
+    for (let i = 0; i < 8_000; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 100) * 140,
+        y: Math.floor(i / 100) * 110,
+        width: 100,
+        height: 70,
+        seed: 190_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s11-plain-${i}`;
+      elements19a.push(rect);
+      if (i < 120) {
+        plainTargets19a.push(rect);
+      }
+    }
+
+    for (let i = 0; i < 800; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 40) * 180,
+        y: 9_000 + Math.floor(i / 40) * 110,
+        width: 120,
+        height: 70,
+        seed: 200_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s11-lblbox-${i}`;
+      const txt = newTextElement({
+        x: rect.x + 10,
+        y: rect.y + 20,
+        text: `Node ${i}`,
+        containerId: rect.id,
+        seed: 205_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s11-lbltxt-${i}`;
+      rect.boundElements = [{ id: txt.id, type: "text" }];
+      elements19a.push(rect, txt);
+      if (i < 120) {
+        textLabeledTargets19a.push(rect);
+      }
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const src = newElement({
+        type: "rectangle",
+        x: (i % 20) * 320,
+        y: 12_000 + Math.floor(i / 20) * 160,
+        width: 110,
+        height: 70,
+        seed: 210_000 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      src.id = `s11-src-${i}`;
+      const dst = newElement({
+        type: "rectangle",
+        x: src.x + 170,
+        y: src.y + 15,
+        width: 110,
+        height: 70,
+        seed: 210_001 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      dst.id = `s11-dst-${i}`;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: src.x + src.width,
+        y: src.y + src.height / 2,
+        width: 60,
+        height: 15,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 15)],
+        seed: 215_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = `s11-arr-${i}`;
+      arrow.startBinding = {
+        elementId: src.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      arrow.endBinding = {
+        elementId: dst.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      src.boundElements = [{ id: arrow.id, type: "arrow" }];
+      dst.boundElements = [{ id: arrow.id, type: "arrow" }];
+      elements19a.push(src, dst, arrow);
+      arrowBoundBoxes19a.push(src);
+      boundArrows19a.push(arrow);
+    }
+
+    const scene19a = new Scene(syncInvalidIndices(elements19a));
+    const simultaneousBatch19a: NonDeletedExcalidrawElement[] = [
+      ...arrowBoundBoxes19a.slice(100, 160),
+      ...boundArrows19a.slice(100, 160),
+    ];
+
+    const origSrcCoords19a = arrowBoundBoxes19a.map((b) => ({
+      x: b.x,
+      y: b.y,
+    }));
+    const origArrState19a = boundArrows19a.map((a) => ({
+      x: a.x,
+      y: a.y,
+      width: a.width,
+      height: a.height,
+      points: a.points.map((p) => pointFrom<LocalPoint>(p[0], p[1])),
+    }));
+
+    const reset19a = () => {
+      for (let i = 0; i < arrowBoundBoxes19a.length; i++) {
+        arrowBoundBoxes19a[i].x = origSrcCoords19a[i].x;
+        arrowBoundBoxes19a[i].y = origSrcCoords19a[i].y;
+      }
+      for (let i = 0; i < boundArrows19a.length; i++) {
+        const s = origArrState19a[i];
+        boundArrows19a[i].x = s.x;
+        boundArrows19a[i].y = s.y;
+        boundArrows19a[i].width = s.width;
+        boundArrows19a[i].height = s.height;
+        boundArrows19a[i].points = s.points.map((p) =>
+          pointFrom<LocalPoint>(p[0], p[1]),
+        );
+      }
+    };
+
+    let checksum19a = 0;
+    const bench19a = measureBenchmark(
+      "19a. binding.ts 10k scene updateBindings + updateBoundElements (340 edits + 60 simultaneous)",
+      1,
+      5,
+      () => {
+        reset19a();
+        let h = 2166136261;
+        // 120 plain + 120 text-labeled shapes edited via updateBindings on 10k scene
+        for (let i = 0; i < plainTargets19a.length; i++) {
+          updateBindings(plainTargets19a[i], scene19a, appState19);
+        }
+        for (let i = 0; i < textLabeledTargets19a.length; i++) {
+          updateBindings(textLabeledTargets19a[i], scene19a, appState19);
+        }
+        // 100 arrow-bound boxes moved via updateBindings on 10k scene
+        for (let i = 0; i < 100; i++) {
+          const box = arrowBoundBoxes19a[i];
+          box.x += 12;
+          box.y -= 7;
+          updateBindings(box, scene19a, appState19);
+          const arr = boundArrows19a[i];
+          h = hashNum19(h, arr.x);
+          h = hashNum19(h, arr.y);
+          h = hashNum19(h, arr.points[0][0]);
+          h = hashNum19(h, arr.points[arr.points.length - 1][0]);
+          h = hashNum19(h, arr.points[arr.points.length - 1][1]);
+        }
+        // 60 simultaneously-updated boxes (arrows already moved in batch)
+        const updatedArrowIds = new Set<string>();
+        for (let i = 100; i < 160; i++) {
+          const didMutate = updateBoundElements(
+            arrowBoundBoxes19a[i],
+            scene19a,
+            {
+              simultaneouslyUpdated: simultaneousBatch19a,
+              informMutation: false,
+              updatedArrowIds,
+            },
+          );
+          h = hashNum19(h, didMutate ? 1 : 0);
+        }
+        checksum19a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 19b1. binding.ts: fixBindingsAfterDeletion on 10,000-element scene
+    // -------------------------------------------------------------------------
+    const baseScene19b: Mutable<ExcalidrawElement>[] = [];
+    for (let i = 0; i < 9_650; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: (i % 100) * 120,
+        y: Math.floor(i / 100) * 90,
+        width: 80,
+        height: 50,
+        seed: 220_000 + i,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      rect.id = `s11-del-bg-${i}`;
+      baseScene19b.push(rect);
+    }
+
+    const hubStartIdx19b = baseScene19b.length;
+    const HUB_COUNT = 5;
+    const ARROWS_PER_HUB = 60;
+    for (let hIdx = 0; hIdx < HUB_COUNT; hIdx++) {
+      const hub = newElement({
+        type: "rectangle",
+        x: 500 + hIdx * 400,
+        y: 500,
+        width: 140,
+        height: 100,
+        seed: 230_000 + hIdx,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      hub.id = `s11-hub-${hIdx}`;
+      const boundEntries: { id: string; type: "arrow" }[] = [];
+      baseScene19b.push(hub);
+      for (let aIdx = 0; aIdx < ARROWS_PER_HUB; aIdx++) {
+        const arr = newArrowElement({
+          type: "arrow",
+          x: hub.x + 140,
+          y: hub.y + (aIdx % 10) * 8,
+          width: 90,
+          height: 20,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(90, 20)],
+          seed: 231_000 + hIdx * 100 + aIdx,
+        }) as Mutable<ExcalidrawArrowElement>;
+        arr.id = `s11-hub-${hIdx}-arr-${aIdx}`;
+        arr.startBinding = {
+          elementId: hub.id,
+          mode: "orbit",
+          fixedPoint: [1, 0.5001],
+        };
+        boundEntries.push({ id: arr.id, type: "arrow" });
+        baseScene19b.push(arr);
+      }
+      hub.boundElements = boundEntries;
+    }
+
+    const plainDeleteBatch19b = baseScene19b.slice(0, 40).map((el) => ({
+      ...el,
+      isDeleted: true,
+    }));
+
+    let checksum19b1 = 0;
+    const bench19b1 = measureBenchmark(
+      "19b1. binding.ts fixBindingsAfterDeletion (10k scene: 20x unbound batch + 5x 200-arrow hub delete)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        // 20x deleting 40 plain unbound elements from 10k scene
+        for (let r = 0; r < 20; r++) {
+          fixBindingsAfterDeletion(baseScene19b, plainDeleteBatch19b);
+        }
+        // 5x deleting 40 arrows per hub (200 bound arrows) + 1 hub with 60 arrows
+        for (let r = 0; r < 5; r++) {
+          const sceneCopy = baseScene19b.slice();
+          const deletedBatch: Mutable<ExcalidrawElement>[] = [];
+          for (let hIdx = 0; hIdx < HUB_COUNT; hIdx++) {
+            const hubIdx = hubStartIdx19b + hIdx * (1 + ARROWS_PER_HUB);
+            const origHub = baseScene19b[hubIdx] as ExcalidrawRectangleElement;
+            const hubClone: Mutable<ExcalidrawRectangleElement> = {
+              ...origHub,
+              boundElements: origHub.boundElements
+                ? origHub.boundElements.slice()
+                : null,
+            };
+            sceneCopy[hubIdx] = hubClone;
+            if (hIdx === HUB_COUNT - 1) {
+              hubClone.isDeleted = true;
+              deletedBatch.push(hubClone);
+              for (let aIdx = 0; aIdx < ARROWS_PER_HUB; aIdx++) {
+                const aPos = hubIdx + 1 + aIdx;
+                const origArr = baseScene19b[aPos] as ExcalidrawArrowElement;
+                sceneCopy[aPos] = { ...origArr };
+              }
+            } else {
+              for (let aIdx = 0; aIdx < 50; aIdx++) {
+                const aPos = hubIdx + 1 + aIdx;
+                const origArr = baseScene19b[aPos] as ExcalidrawArrowElement;
+                const arrClone: Mutable<ExcalidrawArrowElement> = {
+                  ...origArr,
+                  isDeleted: true,
+                };
+                sceneCopy[aPos] = arrClone;
+                deletedBatch.push(arrClone);
+              }
+            }
+          }
+          fixBindingsAfterDeletion(sceneCopy, deletedBatch);
+          for (let hIdx = 0; hIdx < HUB_COUNT - 1; hIdx++) {
+            const hubIdx = hubStartIdx19b + hIdx * (1 + ARROWS_PER_HUB);
+            const updatedHub = sceneCopy[hubIdx];
+            h = hashNum19(h, updatedHub.boundElements?.length ?? -1);
+            for (const be of updatedHub.boundElements ?? []) {
+              h = hashStr19(h, be.id);
+            }
+          }
+          const lastHubIdx =
+            hubStartIdx19b + (HUB_COUNT - 1) * (1 + ARROWS_PER_HUB);
+          for (let aIdx = 0; aIdx < ARROWS_PER_HUB; aIdx++) {
+            const arr = sceneCopy[
+              lastHubIdx + 1 + aIdx
+            ] as ExcalidrawArrowElement;
+            h = hashStr19(h, arr.startBinding?.elementId ?? null);
+          }
+        }
+        checksum19b1 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 19b2. binding.ts: normalizeFixedPoint + updateBoundArrow micro-hotpath
+    // -------------------------------------------------------------------------
+    const sceneMap19a = scene19a.getNonDeletedElementsMap();
+    let checksum19b2 = 0;
+    const bench19b2 = measureBenchmark(
+      "19b2. binding.ts normalizeFixedPoint (40k) + updateBoundArrow (200 arrows x 6 moves = 1,200)",
+      1,
+      5,
+      () => {
+        reset19a();
+        let h = 2166136261;
+        for (let i = 0; i < 40_000; i++) {
+          const rx = ((i % 200) - 100) / 80;
+          const ry = i % 17 === 0 ? 0.5 : ((i % 150) - 75) / 60;
+          const [nx, ny] = normalizeFixedPoint([rx, ry]);
+          h = hashNum19(h, nx);
+          h = hashNum19(h, ny);
+        }
+        for (let step = 0; step < 6; step++) {
+          for (let i = 0; i < boundArrows19a.length; i++) {
+            const box = arrowBoundBoxes19a[i];
+            box.x += step % 2 === 0 ? 9 : -5;
+            box.y += step % 3 === 0 ? 7 : -4;
+            updateBoundArrow(
+              boundArrows19a[i],
+              scene19a,
+              sceneMap19a,
+              undefined,
+              true,
+              false,
+            );
+            const arr = boundArrows19a[i];
+            h = hashNum19(h, arr.x);
+            h = hashNum19(h, arr.y);
+            h = hashNum19(h, arr.points[arr.points.length - 1][0]);
+          }
+        }
+        checksum19b2 = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 19c. align.ts + distribute.ts: 2,500 selected elements in 5,000-el scene
+    // -------------------------------------------------------------------------
+    const rand19c = createMulberry32(19_113);
+    const elements19c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const selected19c: Mutable<NonDeletedExcalidrawElement>[] = [];
+
+    // 2,500 unselected background elements
+    for (let i = 0; i < 2_500; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: 10_000 + (i % 50) * 140,
+        y: Math.floor(i / 50) * 100,
+        width: 90,
+        height: 60,
+        seed: 240_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s11-bg-${i}`;
+      elements19c.push(rect);
+    }
+
+    // Locked frame with 30 selected elements inside
+    const lockedFrame19c = newFrameElement({
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+      name: "LockedFrame",
+      locked: true,
+      seed: 245_000,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    lockedFrame19c.id = "s11-locked-frame";
+    elements19c.push(lockedFrame19c);
+
+    // 1,800 ungrouped selected shapes (incl. rotated, locked, frame-locked)
+    const ungroupedShapes19c: Mutable<
+      NonDeleted<ExcalidrawRectangleElement>
+    >[] = [];
+    for (let i = 0; i < 1_800; i++) {
+      const kind = i % 3;
+      const el = newElement({
+        type: kind === 0 ? "rectangle" : kind === 1 ? "ellipse" : "diamond",
+        x: Math.floor(rand19c() * 4_000),
+        y: Math.floor(rand19c() * 3_000),
+        width: 40 + Math.floor(rand19c() * 120),
+        height: 30 + Math.floor(rand19c() * 90),
+        angle: (i % 5 === 0 ? 0.35 : 0) as Radians,
+        locked: i % 30 === 0,
+        frameId: i < 30 ? lockedFrame19c.id : null,
+        seed: 250_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      el.id = `s11-sel-u-${i}`;
+      elements19c.push(el);
+      selected19c.push(el);
+      ungroupedShapes19c.push(el);
+    }
+
+    // 100 groups x 5 elements = 500 grouped selected elements
+    for (let g = 0; g < 100; g++) {
+      const gid = `s11-grp-${g}` as GroupId;
+      const gx = (g % 10) * 350;
+      const gy = Math.floor(g / 10) * 280;
+      for (let m = 0; m < 5; m++) {
+        const el = newElement({
+          type: m % 2 === 0 ? "rectangle" : "ellipse",
+          x: gx + m * 45,
+          y: gy + (m % 2) * 35,
+          width: 60,
+          height: 45,
+          groupIds: [gid],
+          locked: g % 20 === 0 && m === 0,
+          seed: 260_000 + g * 10 + m,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        el.id = `s11-sel-g-${g}-${m}`;
+        elements19c.push(el);
+        selected19c.push(el);
+      }
+    }
+
+    // 100 dependent bound arrows between selected shapes + 50 bound labels
+    const arrows19c: Mutable<NonDeleted<ExcalidrawArrowElement>>[] = [];
+    for (let i = 0; i < 100; i++) {
+      const src = ungroupedShapes19c[100 + i * 2];
+      const dst = ungroupedShapes19c[101 + i * 2];
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: src.x + src.width,
+        y: src.y + src.height / 2,
+        width: Math.max(20, Math.abs(dst.x - (src.x + src.width))),
+        height: Math.max(10, Math.abs(dst.y - src.y)),
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(dst.x - (src.x + src.width), dst.y - src.y),
+        ],
+        seed: 270_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = `s11-dep-arr-${i}`;
+      arrow.startBinding = {
+        elementId: src.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      arrow.endBinding = {
+        elementId: dst.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      src.boundElements = [
+        ...(src.boundElements ?? []),
+        { id: arrow.id, type: "arrow" },
+      ];
+      dst.boundElements = [
+        ...(dst.boundElements ?? []),
+        { id: arrow.id, type: "arrow" },
+      ];
+      elements19c.push(arrow);
+      selected19c.push(arrow);
+      arrows19c.push(arrow);
+
+      if (i < 50) {
+        const lbl = newTextElement({
+          x: arrow.x + 10,
+          y: arrow.y + 10,
+          text: `Edge ${i}`,
+          containerId: arrow.id,
+          seed: 275_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        lbl.id = `s11-dep-lbl-${i}`;
+        arrow.boundElements = [{ id: lbl.id, type: "text" }];
+        elements19c.push(lbl);
+        selected19c.push(lbl);
+      }
+    }
+
+    // 50 arrows bound to UNSELECTED background boxes (unbind-on-move)
+    for (let i = 0; i < 50; i++) {
+      const bg = elements19c[i] as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 400 + i * 30,
+        y: 300 + (i % 10) * 40,
+        width: 80,
+        height: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 20)],
+        seed: 280_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arrow.id = `s11-ext-arr-${i}`;
+      arrow.startBinding = {
+        elementId: bg.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      bg.boundElements = [{ id: arrow.id, type: "arrow" }];
+      elements19c.push(arrow);
+      selected19c.push(arrow);
+      arrows19c.push(arrow);
+    }
+
+    const scene19c = new Scene(syncInvalidIndices(elements19c));
+    const selectedIds19c: Record<string, true> = {};
+    for (const el of selected19c) {
+      selectedIds19c[el.id] = true;
+    }
+    const appState19c = {
+      ...appState19,
+      selectedElementIds: selectedIds19c,
+    };
+
+    const snap19c = elements19c.map((el) => ({
+      x: el.x,
+      y: el.y,
+      width: el.width,
+      height: el.height,
+      points:
+        "points" in el && Array.isArray(el.points)
+          ? el.points.map((p) => pointFrom<LocalPoint>(p[0], p[1]))
+          : null,
+      boundElements: el.boundElements
+        ? el.boundElements.map((b) => ({ ...b }))
+        : null,
+      startBinding:
+        isArrowElement(el) && el.startBinding
+          ? {
+              ...el.startBinding,
+              fixedPoint: [
+                el.startBinding.fixedPoint[0],
+                el.startBinding.fixedPoint[1],
+              ] as [number, number],
+            }
+          : null,
+      endBinding:
+        isArrowElement(el) && el.endBinding
+          ? {
+              ...el.endBinding,
+              fixedPoint: [
+                el.endBinding.fixedPoint[0],
+                el.endBinding.fixedPoint[1],
+              ] as [number, number],
+            }
+          : null,
+    }));
+
+    const reset19c = () => {
+      for (let i = 0; i < elements19c.length; i++) {
+        const el = elements19c[i];
+        const s = snap19c[i];
+        el.x = s.x;
+        el.y = s.y;
+        el.width = s.width;
+        el.height = s.height;
+        if (s.points && "points" in el) {
+          (el as Mutable<ExcalidrawArrowElement>).points = s.points.map((p) =>
+            pointFrom<LocalPoint>(p[0], p[1]),
+          );
+        }
+        el.boundElements = s.boundElements
+          ? s.boundElements.map((b) => ({ ...b }))
+          : null;
+        if (isArrowElement(el)) {
+          (el as Mutable<ExcalidrawArrowElement>).startBinding = s.startBinding
+            ? {
+                ...s.startBinding,
+                fixedPoint: [
+                  s.startBinding.fixedPoint[0],
+                  s.startBinding.fixedPoint[1],
+                ],
+              }
+            : null;
+          (el as Mutable<ExcalidrawArrowElement>).endBinding = s.endBinding
+            ? {
+                ...s.endBinding,
+                fixedPoint: [
+                  s.endBinding.fixedPoint[0],
+                  s.endBinding.fixedPoint[1],
+                ],
+              }
+            : null;
+        }
+      }
+    };
+
+    const alignments19c: {
+      axis: "x" | "y";
+      position: "start" | "center" | "end";
+    }[] = [
+      { axis: "x", position: "start" },
+      { axis: "x", position: "center" },
+      { axis: "x", position: "end" },
+      { axis: "y", position: "start" },
+      { axis: "y", position: "center" },
+      { axis: "y", position: "end" },
+    ];
+
+    let triggerUpdates19c = 0;
+    let checksum19c = 0;
+    const bench19c = measureBenchmark(
+      "19c. align.ts + distribute.ts (2,500 sel in 5k scene: 6 alignments + 2 distributions)",
+      1,
+      3,
+      () => {
+        let updates = 0;
+        const unsub = scene19c.onUpdate(() => {
+          updates++;
+        });
+        let h = 2166136261;
+        const map19c = scene19c.getNonDeletedElementsMap();
+
+        for (const alignment of alignments19c) {
+          reset19c();
+          const res = alignElements(
+            selected19c,
+            alignment,
+            scene19c,
+            appState19c,
+          );
+          h = hashNum19(h, res.length);
+          for (let i = 0; i < selected19c.length; i += 5) {
+            h = hashNum19(h, selected19c[i].x);
+            h = hashNum19(h, selected19c[i].y);
+          }
+          for (let i = 0; i < arrows19c.length; i++) {
+            h = hashStr19(h, arrows19c[i].startBinding?.elementId ?? null);
+            h = hashStr19(h, arrows19c[i].endBinding?.elementId ?? null);
+          }
+        }
+
+        for (const axis of ["x", "y"] as const) {
+          reset19c();
+          const res = distributeElements(
+            selected19c,
+            map19c,
+            { space: "between", axis },
+            appState19c,
+            scene19c,
+          );
+          h = hashNum19(h, res.length);
+          for (let i = 0; i < selected19c.length; i += 5) {
+            h = hashNum19(h, selected19c[i].x);
+            h = hashNum19(h, selected19c[i].y);
+          }
+          for (let i = 0; i < arrows19c.length; i++) {
+            h = hashStr19(h, arrows19c[i].startBinding?.elementId ?? null);
+            h = hashStr19(h, arrows19c[i].endBinding?.elementId ?? null);
+          }
+        }
+
+        unsub();
+        triggerUpdates19c = updates;
+        checksum19c = h;
+      },
+    );
+
+    expect(bench19a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench19b1.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench19b2.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench19c.medianMs).toBeGreaterThanOrEqual(0);
+
+    expect(checksum19a).not.toBe(0);
+    expect(checksum19b1).not.toBe(0);
+    expect(checksum19b2).not.toBe(0);
+    expect(triggerUpdates19c).toBe(8);
+    expect(checksum19c).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #11 Baseline: 19a(checksum=${checksum19a}), 19b1(checksum=${checksum19b1}), 19b2(checksum=${checksum19b2}), 19c(updates=${triggerUpdates19c}, checksum=${checksum19c})`,
+    );
+  }, 60_000);
 });
