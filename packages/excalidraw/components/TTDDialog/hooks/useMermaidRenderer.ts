@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
+import { isDevEnv } from "@excalidraw/common";
+
 import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
 
 import { useAtom } from "../../../editor-jotai";
@@ -7,7 +9,7 @@ import { useAtom } from "../../../editor-jotai";
 import { useApp } from "../../App";
 
 import { chatHistoryAtom, errorAtom, showPreviewAtom } from "../TTDContext";
-import { convertMermaidToExcalidraw } from "../common";
+import { convertMermaidToExcalidraw, resetPreview } from "../common";
 import { isValidMermaidSyntax } from "../utils/mermaidValidation";
 
 import { getLastAssistantMessage } from "../utils/chat";
@@ -36,17 +38,13 @@ export const useMermaidRenderer = ({
 
   const [showPreview, setShowPreview] = useAtom(showPreviewAtom);
   const isRenderingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const renderSeqRef = useRef(0);
 
   const lastAssistantMessage = useMemo(
     () => getLastAssistantMessage(chatHistory),
     [chatHistory],
   );
-
-  // Keeping lastAssistantMesssage in ref, so I can access it in useEffect hooks
-  const lastAssistantMessageRef = useRef(lastAssistantMessage);
-  useEffect(() => {
-    lastAssistantMessageRef.current = lastAssistantMessage;
-  }, [lastAssistantMessage]);
 
   const data = useRef<{
     elements: readonly NonDeletedExcalidrawElement[];
@@ -65,7 +63,10 @@ export const useMermaidRenderer = ({
   const { theme } = useUIAppState();
 
   const renderMermaid = useCallback(
-    async (mermaidDefinition: string): Promise<boolean> => {
+    async (
+      mermaidDefinition: string,
+      options?: { force?: boolean },
+    ): Promise<boolean> => {
       if (
         !mermaidDefinition.trim() ||
         mermaidToExcalidrawLib.status !== "loaded"
@@ -73,34 +74,53 @@ export const useMermaidRenderer = ({
         return false;
       }
 
-      if (isRenderingRef.current) {
+      if (isRenderingRef.current && !options?.force) {
         return false;
       }
 
+      const seq = ++renderSeqRef.current;
       isRenderingRef.current = true;
 
       const renderStartTime = performance.now();
 
-      const result = await convertMermaidToExcalidraw({
-        canvasRef,
-        data,
-        mermaidToExcalidrawLib,
-        setError,
-        mermaidDefinition,
-        theme,
-        renderEnvironment: app.renderEnvironment,
-      });
+      try {
+        const result = await convertMermaidToExcalidraw({
+          canvasRef,
+          data,
+          mermaidToExcalidrawLib,
+          setError,
+          mermaidDefinition,
+          theme,
+          renderEnvironment: app.renderEnvironment,
+          shouldCommit: () =>
+            isMountedRef.current && renderSeqRef.current === seq,
+        });
 
-      const renderDuration = performance.now() - renderStartTime;
+        if (isMountedRef.current && renderSeqRef.current === seq) {
+          const renderDuration = performance.now() - renderStartTime;
 
-      if (renderDuration < RENDER_SPEED_THRESHOLD) {
-        currentThrottleDelayRef.current = FAST_THROTTLE_DELAY;
-      } else {
-        currentThrottleDelayRef.current = SLOW_THROTTLE_DELAY;
+          if (renderDuration < RENDER_SPEED_THRESHOLD) {
+            currentThrottleDelayRef.current = FAST_THROTTLE_DELAY;
+          } else {
+            currentThrottleDelayRef.current = SLOW_THROTTLE_DELAY;
+          }
+
+          if (!result.success && options?.force) {
+            data.current = { elements: [], files: null };
+          }
+        }
+
+        return result.success;
+      } catch (error) {
+        if (isDevEnv()) {
+          console.error("Failed to render mermaid diagram", error);
+        }
+        return false;
+      } finally {
+        if (renderSeqRef.current === seq) {
+          isRenderingRef.current = false;
+        }
       }
-
-      isRenderingRef.current = false;
-      return result.success;
     },
     [app, canvasRef, mermaidToExcalidrawLib, setError, theme],
   );
@@ -132,6 +152,9 @@ export const useMermaidRenderer = ({
 
       pendingContentRef.current = null;
       const success = await renderMermaid(content);
+      if (!isMountedRef.current) {
+        return;
+      }
       lastRenderTimeRef.current = Date.now();
 
       if (!success) {
@@ -146,6 +169,9 @@ export const useMermaidRenderer = ({
         const content = pendingContentRef.current;
         pendingContentRef.current = null;
         await renderMermaid(content);
+        if (!isMountedRef.current) {
+          return;
+        }
         lastRenderTimeRef.current = Date.now();
       }
     };
@@ -164,55 +190,74 @@ export const useMermaidRenderer = ({
     currentThrottleDelayRef.current = FAST_THROTTLE_DELAY;
   }, []);
 
-  // this hook is responsible for keep rendering during streaming
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      renderSeqRef.current += 1;
+      isRenderingRef.current = false;
+      pendingContentRef.current = null;
+    };
+  }, []);
+
+  // Keep rendering during streaming, on completion, and when switching chats
   useEffect(() => {
     if (lastAssistantMessage?.content && lastAssistantMessage?.isGenerating) {
-      throttledRenderMermaid(lastAssistantMessage.content);
-    } else if (!lastAssistantMessage?.isGenerating) {
-      throttledRenderMermaid.flush();
-      resetThrottleState();
-      if (lastAssistantMessage?.content) {
+      if (showPreview) {
         throttledRenderMermaid(lastAssistantMessage.content);
+      }
+      return;
+    }
+
+    throttledRenderMermaid.cancel();
+    resetThrottleState();
+
+    if (
+      lastAssistantMessage?.content &&
+      !lastAssistantMessage.error &&
+      showPreview
+    ) {
+      renderMermaid(lastAssistantMessage.content, { force: true });
+    } else {
+      renderSeqRef.current += 1;
+      isRenderingRef.current = false;
+      if (!lastAssistantMessage?.content || lastAssistantMessage.error) {
+        data.current = { elements: [], files: null };
       }
     }
   }, [
-    resetThrottleState,
-    throttledRenderMermaid,
+    chatHistory?.id,
     lastAssistantMessage?.isGenerating,
     lastAssistantMessage?.content,
+    lastAssistantMessage?.error,
+    showPreview,
+    renderMermaid,
+    throttledRenderMermaid,
+    resetThrottleState,
   ]);
-
-  // render the last message if the user navigates between the existing chats
-  useEffect(() => {
-    const msg = lastAssistantMessageRef.current;
-    if (!msg?.content || msg.error) {
-      return;
-    }
-
-    if (!showPreview) {
-      return;
-    }
-
-    renderMermaid(msg.content);
-  }, [chatHistory?.id, renderMermaid, showPreview]);
 
   useEffect(() => {
     if (
       !chatHistory.messages?.filter((msg) => msg.type === "assistant").length
     ) {
-      const canvasNode = canvasRef.current;
-      if (canvasNode) {
-        const parent = canvasNode.parentElement;
-        if (parent) {
-          parent.style.background = "";
-          canvasNode.replaceChildren();
-        }
-      }
+      renderSeqRef.current += 1;
+      isRenderingRef.current = false;
+      throttledRenderMermaid.cancel();
+      resetThrottleState();
+      resetPreview({ canvasRef, setError, data });
       setShowPreview(false);
     } else if (!showPreview) {
       setShowPreview(true);
     }
-  }, [chatHistory.messages, setShowPreview, canvasRef, showPreview]);
+  }, [
+    chatHistory.messages,
+    setShowPreview,
+    canvasRef,
+    showPreview,
+    throttledRenderMermaid,
+    resetThrottleState,
+    setError,
+  ]);
 
   return {
     data,

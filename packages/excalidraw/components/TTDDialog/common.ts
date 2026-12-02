@@ -19,10 +19,20 @@ import type { AppClassProperties, BinaryFiles } from "../../types";
 export const resetPreview = ({
   canvasRef,
   setError,
+  data,
 }: {
   canvasRef: React.RefObject<HTMLDivElement | null>;
   setError: (error: Error | null) => void;
+  data?: React.MutableRefObject<{
+    elements: readonly NonDeletedExcalidrawElement[];
+    files: BinaryFiles | null;
+  }>;
 }) => {
+  if (data) {
+    data.current = { elements: [], files: null };
+  }
+  setError(null);
+
   const canvasNode = canvasRef.current;
 
   if (!canvasNode) {
@@ -33,7 +43,6 @@ export const resetPreview = ({
     return;
   }
   parent.style.background = "";
-  setError(null);
   canvasNode.replaceChildren();
 };
 
@@ -45,6 +54,7 @@ export const convertMermaidToExcalidraw = async ({
   data,
   theme,
   renderEnvironment,
+  shouldCommit = () => true,
 }: {
   canvasRef: React.RefObject<HTMLDivElement | null>;
   mermaidToExcalidrawLib: MermaidToExcalidrawLibProps;
@@ -57,6 +67,8 @@ export const convertMermaidToExcalidraw = async ({
   theme: Theme;
   /** the host's environment (`app.renderEnvironment`), to measure labels with */
   renderEnvironment?: RenderEnvironment;
+  /** returns false when this async render has been superseded or unmounted */
+  shouldCommit?: () => boolean;
 }): Promise<{ success: true } | { success: false; error?: Error }> => {
   const canvasNode = canvasRef.current;
   const parent = canvasNode?.parentElement;
@@ -66,18 +78,27 @@ export const convertMermaidToExcalidraw = async ({
   }
 
   if (!mermaidDefinition) {
-    resetPreview({ canvasRef, setError });
+    if (shouldCommit()) {
+      resetPreview({ canvasRef, setError, data });
+    }
     return { success: false };
   }
 
   let ret;
   try {
     const api = await mermaidToExcalidrawLib.api;
+    if (!shouldCommit()) {
+      return { success: false };
+    }
 
     try {
       ret = await api.parseMermaidToExcalidraw(mermaidDefinition);
     } catch (err: unknown) {
       const originalParseError = err as Error;
+
+      if (!shouldCommit()) {
+        return { success: false };
+      }
 
       if (!mermaidDefinition.includes('"')) {
         return { success: false, error: originalParseError };
@@ -88,28 +109,30 @@ export const convertMermaidToExcalidraw = async ({
           mermaidDefinition.replace(/"/g, "'"),
         );
       } catch {
+        if (!shouldCommit()) {
+          return { success: false };
+        }
         // Keep the original error so line/column references stay aligned with
         // the user's unmodified input.
         return { success: false, error: originalParseError };
       }
     }
 
-    const { elements, files = {} } = ret;
-    setError(null);
+    if (!shouldCommit()) {
+      return { success: false };
+    }
 
-    data.current = {
-      elements: convertToExcalidrawElements(elements, {
-        regenerateIds: true,
-        renderEnvironment,
-      }),
-      files,
-    };
+    const { elements, files = {} } = ret;
+    const convertedElements = convertToExcalidrawElements(elements, {
+      regenerateIds: true,
+      renderEnvironment,
+    });
 
     const canvas = await exportScene({
       type: "canvas",
       data: {
-        elements: data.current.elements,
-        files: data.current.files,
+        elements: convertedElements,
+        files,
       },
       config: {
         padding: DEFAULT_EXPORT_PADDING,
@@ -117,20 +140,34 @@ export const convertMermaidToExcalidraw = async ({
           Math.max(parent.offsetWidth, parent.offsetHeight) *
           (parent.ownerDocument.defaultView?.devicePixelRatio ?? 1),
         theme,
+        ...(renderEnvironment ? { environment: renderEnvironment } : {}),
       },
     });
 
+    if (!shouldCommit()) {
+      return { success: false };
+    }
+
+    setError(null);
+    data.current = {
+      elements: convertedElements,
+      files,
+    };
     parent.style.background = "var(--default-bg-color)";
     canvasNode.replaceChildren(canvas);
     return { success: true };
-  } catch (err: any) {
+  } catch (err: unknown) {
+    if (!shouldCommit()) {
+      return { success: false };
+    }
+    const error = err instanceof Error ? err : new Error(String(err));
     parent.style.background = "var(--default-bg-color)";
     if (mermaidDefinition) {
-      setError(err);
+      setError(error);
     }
 
     // Return error so caller can display meaningful error message
-    return { success: false, error: err };
+    return { success: false, error };
   }
 };
 export const saveMermaidDataToStorage = (mermaidDefinition: string) => {
@@ -154,6 +191,10 @@ export const insertToEditor = ({
   text?: string;
   shouldSaveMermaidDataToStorage?: boolean;
 }) => {
+  if (app.state.viewModeEnabled) {
+    return;
+  }
+
   const { elements: newElements, files } = data.current;
 
   if (!newElements.length) {

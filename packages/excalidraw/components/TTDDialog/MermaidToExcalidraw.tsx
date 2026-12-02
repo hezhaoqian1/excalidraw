@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useDeferredValue } from "react";
+import { useState, useRef, useEffect, useDeferredValue, useMemo } from "react";
 
 import {
   EDITOR_LS_KEYS,
@@ -43,7 +43,6 @@ import type { MermaidToExcalidrawLibProps } from "./types";
 const MERMAID_EXAMPLE =
   "flowchart TD\n A[Christmas] -->|Get money| B(Go shopping)\n B --> C{Let me think}\n C -->|One| D[Laptop]\n C -->|Two| E[iPhone]\n C -->|Three| F[Car]";
 
-const debouncedSaveMermaidDefinition = debounce(saveMermaidDataToStorage, 300);
 const AUTO_FIX_DEBOUNCE_MS = 500;
 const AUTO_FIX_MAX_DEPTH = 4;
 const AUTO_FIX_MAX_CANDIDATES = 30;
@@ -111,15 +110,22 @@ const MermaidToExcalidraw = ({
 
   const app = useApp();
   const { theme } = useUIAppState();
+  const debouncedSaveMermaidDefinition = useMemo(
+    () => debounce(saveMermaidDataToStorage, 300),
+    [],
+  );
 
   useEffect(() => {
+    let cancelled = false;
+    const shouldCommit = () => !cancelled;
+
     const doRender = async () => {
       if (mermaidToExcalidrawLib.status !== "loaded") {
         return;
       }
       try {
         if (!deferredText.trim()) {
-          resetPreview({ canvasRef, setError });
+          resetPreview({ canvasRef, setError, data });
           return;
         }
         const result = await convertMermaidToExcalidraw({
@@ -130,14 +136,20 @@ const MermaidToExcalidraw = ({
           mermaidDefinition: deferredText,
           theme,
           renderEnvironment: app.renderEnvironment,
+          shouldCommit,
         });
 
+        if (cancelled) {
+          return;
+        }
+
         if (!result.success) {
+          data.current = { elements: [], files: null };
           const err = result.error ?? new Error("Invalid mermaid definition");
           setError(err);
         }
       } catch (err) {
-        if (isDevEnv()) {
+        if (!cancelled && isDevEnv()) {
           console.error("Failed to parse mermaid definition", err);
         }
       }
@@ -147,7 +159,18 @@ const MermaidToExcalidraw = ({
       doRender();
       debouncedSaveMermaidDefinition(deferredText);
     }
-  }, [deferredText, mermaidToExcalidrawLib, isActive, theme, app]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    deferredText,
+    mermaidToExcalidrawLib,
+    isActive,
+    theme,
+    app,
+    debouncedSaveMermaidDefinition,
+  ]);
 
   useEffect(() => {
     const flush = () => debouncedSaveMermaidDefinition.flush();
@@ -160,7 +183,7 @@ const MermaidToExcalidraw = ({
       unsubscribe();
       flush();
     };
-  }, [app]);
+  }, [app, debouncedSaveMermaidDefinition]);
 
   useEffect(() => {
     const errorMessage = error?.message ?? "";

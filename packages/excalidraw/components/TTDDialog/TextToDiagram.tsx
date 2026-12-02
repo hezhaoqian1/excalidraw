@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 import type { NonDeletedExcalidrawElement } from "@excalidraw/element/types";
 
@@ -54,6 +54,13 @@ const TextToDiagramContent = ({
   const setAppState = useExcalidrawSetAppState();
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const [error, setError] = useAtom(errorAtom);
   const [chatHistory, setChatHistory] = useAtom(chatHistoryAtom);
   const showPreview = useAtomValue(showPreviewAtom);
@@ -103,6 +110,10 @@ const TextToDiagramContent = ({
   };
 
   const handleInsertMessage = async (message: TChat.ChatMessage) => {
+    if (app.state.viewModeEnabled) {
+      return;
+    }
+
     const mermaidContent = message.content || "";
     if (!mermaidContent.trim()) {
       return;
@@ -137,7 +148,12 @@ const TextToDiagramContent = ({
       mermaidDefinition: mermaidContent,
       theme: app.state.theme,
       renderEnvironment: app.renderEnvironment,
+      shouldCommit: () => isMountedRef.current && !app.state.viewModeEnabled,
     });
+
+    if (!isMountedRef.current || app.state.viewModeEnabled) {
+      return;
+    }
 
     if (result.success) {
       insertToEditor({
@@ -187,18 +203,25 @@ const TextToDiagramContent = ({
   };
 
   const handleDeleteMessage = (messageId: string) => {
-    const assistantMessageIndex = chatHistory.messages.findIndex(
-      (msg) => msg.id === messageId && msg.type === "assistant",
-    );
+    setChatHistory((prev) => {
+      const assistantMessageIndex = prev.messages.findIndex(
+        (msg) => msg.id === messageId && msg.type === "assistant",
+      );
 
-    const remainingMessages = chatHistory.messages.slice(
-      0,
-      assistantMessageIndex - 1,
-    );
+      if (assistantMessageIndex === -1) {
+        return prev;
+      }
 
-    setChatHistory({
-      ...chatHistory,
-      messages: remainingMessages,
+      const sliceEnd =
+        assistantMessageIndex > 0 &&
+        prev.messages[assistantMessageIndex - 1].type === "user"
+          ? assistantMessageIndex - 1
+          : assistantMessageIndex;
+
+      return {
+        ...prev,
+        messages: prev.messages.slice(0, sliceEnd),
+      };
     });
   };
 
