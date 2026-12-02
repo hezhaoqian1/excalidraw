@@ -41,6 +41,7 @@ import {
   isStickyNoteElement,
   LinearElementEditor,
   makeNextSelectedElementIds,
+  resizeTest,
   transformElements,
   uncropElementSides,
   updateBoundElements,
@@ -1287,6 +1288,8 @@ export class AppSelectionTool {
               targetElements,
               nonDeletedElements,
               baseState,
+              false,
+              nonDeletedElementsMap,
             );
           }
 
@@ -1554,6 +1557,45 @@ export class AppSelectionTool {
       ) {
         return null;
       }
+      let soleLiveSelected: NonDeletedExcalidrawElement | null = null;
+      let hasMultipleLiveSelected = false;
+      for (const id in state.selectedElementIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(state.selectedElementIds, id) &&
+          state.selectedElementIds[id]
+        ) {
+          const liveEl = elementsMap.get(id);
+          if (liveEl) {
+            if (soleLiveSelected !== null) {
+              hasMultipleLiveSelected = true;
+              break;
+            }
+            soleLiveSelected = liveEl;
+          }
+        }
+      }
+      if (!hasMultipleLiveSelected) {
+        if (!soleLiveSelected) {
+          return null;
+        }
+        const transformHandleType = resizeTest(
+          soleLiveSelected,
+          elementsMap,
+          state,
+          sceneX,
+          sceneY,
+          state.zoom,
+          pointerType,
+          editorInterface,
+        );
+        return transformHandleType
+          ? {
+              element: soleLiveSelected,
+              transformHandleType,
+            }
+          : null;
+      }
+
       const elementWithTransformHandleType = getElementWithTransformHandleType(
         this.app.scene.getNonDeletedElements(),
         state,
@@ -1561,7 +1603,7 @@ export class AppSelectionTool {
         sceneY,
         state.zoom,
         pointerType,
-        this.app.scene.getNonDeletedElementsMap(),
+        elementsMap,
         editorInterface,
       );
       return elementWithTransformHandleType?.transformHandleType

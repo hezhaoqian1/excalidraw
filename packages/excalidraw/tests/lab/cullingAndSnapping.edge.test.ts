@@ -67,6 +67,7 @@ import {
   getContainerElement,
   getElementAbsoluteCoords,
   getElementCanvasCacheStats,
+  getElementWithTransformHandleType,
   getElementsInGroup,
   getElementsInNewFrame,
   getElementsInResizingFrame,
@@ -85,6 +86,7 @@ import {
   getSelectedGroupIds,
   getTextHeight,
   getTextWidth,
+  getTransformHandleTypeFromCoords,
   getWrappedTextLines,
   handleBindTextResize,
   hasBoundingBox,
@@ -130,6 +132,7 @@ import {
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
+  resizeTest,
   selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
   shouldIgnoreElementFromSelection,
@@ -290,6 +293,8 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import * as AppModule from "../../components/App";
+import { resolveBucketFillInsertionIndex } from "../../components/App.bucketFill";
+import { AppDuplicate } from "../../components/App.duplicate";
 import { AppFlowchart } from "../../components/App.flowchart";
 import { AppSelectionTool } from "../../components/App.selectionTool";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
@@ -317,7 +322,9 @@ import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
 import { getLassoSelectedElementIds } from "../../lasso/utils";
 import {
+  getSelectionStateAddingElements,
   getSelectionStateForElements,
+  getSelectionStateRemovingElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
 import { getDefaultAppState } from "../../appState";
@@ -30952,6 +30959,1112 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
           !("then" in staleDeselRes) &&
           staleDeselRes.appState?.selectedElementIds,
       ).toEqual({ [gInnerA.id]: true, [gInnerB.id]: true });
+    });
+  });
+
+  describe("Suite 41: Shot #22 Transform-Handle Hover, AppSelection O(S), Interactive Multi-Select, BucketFill & Alt-Drag Parity", () => {
+    it("41a: resizeTest/getTransformHandleAt prototype/stale/multi-selection fallback & AppSelection elementsMap parity", () => {
+      const desktopInterface: EditorInterface = {
+        formFactor: "desktop",
+        desktopUIMode: "full",
+        userAgent: {
+          isMobileDevice: false,
+          platform: "other",
+        },
+        isTouchScreen: false,
+        canFitSidebar: true,
+        isLandscape: true,
+      };
+      const zoom1 = { value: 1 as NormalizedZoomValue };
+
+      // 1. resizeTest / getElementWithTransformHandleType / getTransformHandleAt parity
+      const rectA = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 80,
+        height: 60,
+        seed: 41_001,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const rectRot = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 100,
+        width: 80,
+        height: 60,
+        angle: (Math.PI / 4) as Radians,
+        seed: 41_002,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const protoRect = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 100,
+        width: 80,
+        height: 60,
+        seed: 41_003,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      protoRect.id = "toString";
+
+      const hScene = new Scene(
+        syncInvalidIndices([rectA, rectRot, protoRect]),
+        { skipValidation: true },
+      );
+      const hNonDel = hScene.getNonDeletedElements();
+      const hMap = hScene.getNonDeletedElementsMap();
+
+      // Empty selectedElementIds -> prototype key "toString" MUST NOT match!
+      const emptyState = createAppState({ selectedElementIds: {} });
+      expect(
+        resizeTest(
+          protoRect,
+          hMap,
+          emptyState,
+          500,
+          100,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe(false);
+      expect(
+        getElementWithTransformHandleType(
+          hNonDel,
+          emptyState,
+          500,
+          100,
+          zoom1,
+          "mouse",
+          hMap,
+          desktopInterface,
+        ),
+      ).toBeNull();
+
+      // Single selection + stale/deleted ghost ID -> O(1) path matches getElementWithTransformHandleType
+      const singleWithGhostState = createAppState({
+        selectedElementIds: { [rectA.id]: true, "deleted-ghost": true },
+      });
+      const hTool = new AppSelectionTool({
+        scene: hScene,
+        state: singleWithGhostState,
+        editorInterface: desktopInterface,
+      } as unknown as App);
+      const probes: Array<[number, number]> = [
+        [rectA.x - 4, rectA.y - 4], // nw
+        [rectA.x + rectA.width / 2, rectA.y - 20], // rotation
+        [rectA.x + rectA.width / 2, rectA.y - 4], // n side
+        [rectA.x + rectA.width + 4, rectA.y + rectA.height / 2], // e side
+        [rectA.x + 40, rectA.y + 30], // interior miss
+        [0, 0], // far away miss
+        [Number.NaN, 100], // NaN guard
+      ];
+      for (const [px, py] of probes) {
+        const viaTool = hTool.getTransformHandleAt([rectA], px, py, "mouse");
+        const viaScan = getElementWithTransformHandleType(
+          hNonDel,
+          singleWithGhostState,
+          px,
+          py,
+          zoom1,
+          "mouse",
+          hMap,
+          desktopInterface,
+        );
+        expect(viaTool?.transformHandleType ?? null).toBe(
+          viaScan?.transformHandleType ?? null,
+        );
+        expect(viaTool?.element?.id ?? null).toBe(viaScan?.element?.id ?? null);
+      }
+
+      // Cropping hides rotation handle on unrotated element; rotated element still detects handles
+      const cropState = createAppState({
+        selectedElementIds: { [rectA.id]: true },
+        croppingElementId: rectA.id,
+      });
+      expect(
+        resizeTest(
+          rectA,
+          hMap,
+          cropState,
+          rectA.x + rectA.width / 2,
+          rectA.y - 20,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe(false);
+      expect(
+        resizeTest(
+          rectRot,
+          hMap,
+          createAppState({ selectedElementIds: { [rectRot.id]: true } }),
+          rectRot.x + rectRot.width / 2,
+          rectRot.y - 20,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe("n");
+
+      // Synthetic caller passes [rectA] while selectedElementIds has BOTH rectA & rectRot ->
+      // exercises hasMultipleLiveSelected fallback to hit rectRot!
+      const multiSelState = createAppState({
+        selectedElementIds: { [rectA.id]: true, [rectRot.id]: true },
+      });
+      const multiTool = new AppSelectionTool({
+        scene: hScene,
+        state: multiSelState,
+        editorInterface: desktopInterface,
+      } as unknown as App);
+      const expectedRotHit = getElementWithTransformHandleType(
+        hNonDel,
+        multiSelState,
+        rectRot.x + rectRot.width / 2,
+        rectRot.y - 20,
+        zoom1,
+        "mouse",
+        hMap,
+        desktopInterface,
+      );
+      const actualMultiHit = multiTool.getTransformHandleAt(
+        [rectA],
+        rectRot.x + rectRot.width / 2,
+        rectRot.y - 20,
+        "mouse",
+      );
+      expect(actualMultiHit?.element?.id).toBe(expectedRotHit?.element?.id);
+      expect(actualMultiHit?.transformHandleType).toBe(
+        expectedRotHit?.transformHandleType,
+      );
+
+      // getTransformHandleTypeFromCoords corner, side, and miss parity
+      expect(
+        getTransformHandleTypeFromCoords(
+          [100, 100, 200, 200],
+          96,
+          96,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe("nw");
+      expect(
+        getTransformHandleTypeFromCoords(
+          [100, 100, 200, 200],
+          150,
+          96,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe("n");
+      expect(
+        getTransformHandleTypeFromCoords(
+          [100, 100, 200, 200],
+          500,
+          500,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe(false);
+
+      // Negative width/height (unrotated) & inverted bounds MUST NOT be rejected by AABB pre-reject
+      const negRect = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 100,
+        width: -100,
+        height: 60,
+        angle: 0 as Radians,
+        seed: 41_004,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const negScene = new Scene(syncInvalidIndices([negRect]), {
+        skipValidation: true,
+      });
+      const negState = createAppState({
+        selectedElementIds: { [negRect.id]: true },
+      });
+      expect(
+        resizeTest(
+          negRect,
+          negScene.getNonDeletedElementsMap(),
+          negState,
+          150,
+          96,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe("n");
+      expect(
+        getTransformHandleTypeFromCoords(
+          [200, 100, 100, 160],
+          150,
+          96,
+          zoom1,
+          "mouse",
+          desktopInterface,
+        ),
+      ).toBe("n");
+
+      // 2. AppSelection functions: with elementsMap vs without elementsMap exact parity
+      const arr = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 41_010,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const arrLabel = newTextElement({
+        x: 40,
+        y: -10,
+        width: 40,
+        height: 20,
+        text: "lbl",
+        containerId: arr.id,
+        seed: 41_011,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      arr.boundElements = [{ id: arrLabel.id, type: "text" }];
+      const arr2 = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 80,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 41_012,
+      });
+      const grp1 = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 60,
+        height: 40,
+        groupIds: ["g41"],
+        seed: 41_013,
+      });
+      const grp2 = newElement({
+        type: "rectangle",
+        x: 280,
+        y: 0,
+        width: 60,
+        height: 40,
+        groupIds: ["g41"],
+        seed: 41_014,
+      });
+      const selScene = new Scene(
+        syncInvalidIndices([arr, arrLabel, arr2, grp1, grp2]),
+        { skipValidation: true },
+      );
+      const selNonDel = selScene.getNonDeletedElements();
+      const selMap = selScene.getNonDeletedElementsMap();
+      const baseSelState = createAppState();
+
+      const compareSelectionState = (
+        a: ReturnType<typeof getSelectionStateForElements>,
+        b: ReturnType<typeof getSelectionStateForElements>,
+      ) => {
+        expect(a.selectedElementIds).toEqual(b.selectedElementIds);
+        expect(a.selectedGroupIds).toEqual(b.selectedGroupIds);
+        expect(a.editingGroupId).toEqual(b.editingGroupId);
+        expect(a.selectedLinearElement?.elementId ?? null).toBe(
+          b.selectedLinearElement?.elementId ?? null,
+        );
+      };
+
+      // Lone arrow -> gets LinearElementEditor
+      compareSelectionState(
+        getSelectionStateForElements([arr], selNonDel, baseSelState),
+        getSelectionStateForElements(
+          [arr],
+          selNonDel,
+          baseSelState,
+          false,
+          selMap,
+        ),
+      );
+      expect(
+        getSelectionStateForElements(
+          [arr],
+          selNonDel,
+          baseSelState,
+          false,
+          selMap,
+        ).selectedLinearElement?.elementId,
+      ).toBe(arr.id);
+
+      // 2 arrows -> selectedLinearElement is null
+      compareSelectionState(
+        getSelectionStateForElements([arr, arr2], selNonDel, baseSelState),
+        getSelectionStateForElements(
+          [arr, arr2],
+          selNonDel,
+          baseSelState,
+          false,
+          selMap,
+        ),
+      );
+      expect(
+        getSelectionStateForElements(
+          [arr, arr2],
+          selNonDel,
+          baseSelState,
+          false,
+          selMap,
+        ).selectedLinearElement,
+      ).toBeNull();
+
+      // Grouped element -> expands to full group; deep=true -> edits g41 with only grp1
+      compareSelectionState(
+        getSelectionStateForElements([grp1], selNonDel, baseSelState),
+        getSelectionStateForElements(
+          [grp1],
+          selNonDel,
+          baseSelState,
+          false,
+          selMap,
+        ),
+      );
+      compareSelectionState(
+        getSelectionStateForElements([grp1], selNonDel, baseSelState, true),
+        getSelectionStateForElements(
+          [grp1],
+          selNonDel,
+          baseSelState,
+          true,
+          selMap,
+        ),
+      );
+
+      // Adding & removing elements with stale ID in prevState
+      const prevWithArrAndGhost = createAppState({
+        selectedElementIds: { [arr.id]: true, "ghost-41": true },
+      });
+      compareSelectionState(
+        getSelectionStateAddingElements([grp1], selNonDel, prevWithArrAndGhost),
+        getSelectionStateAddingElements(
+          [grp1],
+          selNonDel,
+          prevWithArrAndGhost,
+          selMap,
+        ),
+      );
+      compareSelectionState(
+        getSelectionStateRemovingElements(
+          [grp1],
+          selNonDel,
+          createAppState({
+            selectedElementIds: {
+              [arr.id]: true,
+              [grp1.id]: true,
+              [grp2.id]: true,
+            },
+            selectedGroupIds: { g41: true },
+          }),
+        ),
+        getSelectionStateRemovingElements(
+          [grp1],
+          selNonDel,
+          createAppState({
+            selectedElementIds: {
+              [arr.id]: true,
+              [grp1.id]: true,
+              [grp2.id]: true,
+            },
+            selectedGroupIds: { g41: true },
+          }),
+          selMap,
+        ),
+      );
+
+      // selectGroupsForSelectedElements with app: honors detached array diverging from app.scene!
+      const detachedOnlyArr = [arr];
+      const mockSelApp = {
+        scene: selScene,
+      } as unknown as AppClassProperties;
+      const detachedGrpRes = selectGroupsForSelectedElements(
+        { editingGroupId: null, selectedElementIds: { [grp1.id]: true } },
+        detachedOnlyArr,
+        baseSelState,
+        mockSelApp,
+      );
+      expect(detachedGrpRes.selectedGroupIds).toEqual({});
+      const liveGrpRes = selectGroupsForSelectedElements(
+        { editingGroupId: null, selectedElementIds: { [grp1.id]: true } },
+        selNonDel,
+        baseSelState,
+        mockSelApp,
+      );
+      expect(liveGrpRes.selectedGroupIds).toEqual({ g41: true });
+    });
+
+    it("41b: Scene.isCachedSelectedElements + interactiveScene multi-select z-order/dedup, resolveBucketFillInsertionIndex oracle & duplicateDraggedSelection", () => {
+      // 1. Scene.isCachedSelectedElements + interactiveScene multi-select z-order & dedup parity
+      const rects = Array.from({ length: 6 }, (_, i) => {
+        const r = newElement({
+          type: "rectangle",
+          x: i * 100,
+          y: 20,
+          width: 70,
+          height: 50,
+          locked: i % 2 === 1,
+          seed: 41_100 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s41-r-${i}`;
+        return r;
+      });
+      const iScene = new Scene(syncInvalidIndices(rects), {
+        skipValidation: true,
+      });
+      const iMap = toBrandedType<RenderableElementsMap>(
+        iScene.getNonDeletedElementsMap(),
+      );
+      const iState = createAppState({
+        selectedElementIds: {
+          [rects[0].id]: true,
+          [rects[1].id]: true,
+          [rects[3].id]: true,
+          [rects[4].id]: true,
+        },
+        selectedGroupIds: {},
+        editingGroupId: null,
+        zoom: { value: 1 as NormalizedZoomValue },
+      });
+      const cachedSel = iScene.getSelectedElements(iState);
+      expect(iScene.isCachedSelectedElements(cachedSel)).toBe(true);
+      expect(iScene.isCachedSelectedElements([...cachedSel])).toBe(false);
+
+      const captureBorders = (
+        elementsMap: RenderableElementsMap,
+        selectedElements: readonly NonDeletedExcalidrawElement[],
+      ) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 900;
+        canvas.height = 400;
+        const calls: Array<{ x: number; y: number; w: number; h: number }> = [];
+        const orig = RendererHelpers.strokeRectWithRotation_simple;
+        const spy = vi
+          .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+          .mockImplementation(
+            (ctx, x, y, w, h, cx, cy, angle, fill = false, radius = 0) => {
+              if (!fill) {
+                calls.push({ x, y, w, h });
+              }
+              orig(ctx, x, y, w, h, cx, cy, angle, fill, radius);
+            },
+          );
+        try {
+          InteractiveScene.renderInteractiveScene({
+            app: {
+              scene: iScene,
+              state: iState,
+            } as unknown as AppClassProperties,
+            canvas,
+            elementsMap,
+            visibleElements: selectedElements,
+            selectedElements,
+            allElementsMap: iScene.getNonDeletedElementsMap(),
+            scale: 1,
+            appState: iState,
+            renderConfig: {
+              remoteSelectedElementIds: new Map(),
+              remotePointerViewportCoords: new Map(),
+              remotePointerUserStates: new Map(),
+              remotePointerUsernames: new Map(),
+              remotePointerButton: new Map(),
+              selectionColor: "#6965db",
+              lastViewportPosition: { x: 0, y: 0 },
+              renderScrollbars: false,
+            },
+            editorInterface: {
+              formFactor: "desktop",
+              desktopUIMode: "full",
+              userAgent: { isMobileDevice: false, platform: "other" },
+              isTouchScreen: false,
+              canFitSidebar: true,
+              isLandscape: true,
+            },
+            callback: () => {},
+            deltaTime: 16,
+          });
+        } finally {
+          spy.mockRestore();
+        }
+        return calls;
+      };
+
+      const directCalls = captureBorders(iMap, cachedSel);
+      const reversedFallbackCalls = captureBorders(
+        iMap,
+        [...cachedSel].reverse(),
+      );
+      const dupFallbackCalls = captureBorders(iMap, [
+        cachedSel[0],
+        cachedSel[0],
+        cachedSel[1],
+        cachedSel[2],
+        cachedSel[3],
+      ]);
+      expect(directCalls).toHaveLength(4);
+      expect(reversedFallbackCalls).toEqual(directCalls);
+      expect(dupFallbackCalls).toEqual(directCalls);
+
+      // Reordered custom map MUST NOT use cached direct path; preserves custom map order
+      const reversedMap = toBrandedType<RenderableElementsMap>(
+        new Map([...iMap.entries()].reverse()),
+      );
+      const customMapCalls = captureBorders(reversedMap, cachedSel);
+      expect(customMapCalls).toEqual([...directCalls].reverse());
+
+      // cache[2]/cache[3] (includeElementsInFrames: true) reorder frame children before frame,
+      // so isCachedSelectedElements MUST reject them and interactiveScene MUST fall back to exact elementsMap z-order!
+      const zFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 140,
+        seed: 41_150,
+      });
+      const zChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: zFrame.id,
+        seed: 41_151,
+      });
+      const zOutside = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 20,
+        width: 60,
+        height: 40,
+        seed: 41_152,
+      });
+      const zExtra = newElement({
+        type: "rectangle",
+        x: 450,
+        y: 20,
+        width: 50,
+        height: 40,
+        seed: 41_153,
+      });
+      const zScene = new Scene(
+        syncInvalidIndices([zChild, zOutside, zFrame, zExtra]),
+        { skipValidation: true },
+      );
+      const zState = createAppState({
+        selectedElementIds: { [zOutside.id]: true, [zFrame.id]: true },
+        selectedGroupIds: {},
+        editingGroupId: null,
+        zoom: { value: 1 as NormalizedZoomValue },
+      });
+      const cache2Sel = zScene.getSelectedElements({
+        selectedElementIds: zState.selectedElementIds,
+        includeElementsInFrames: true,
+      });
+      const cache3Sel = zScene.getSelectedElements({
+        selectedElementIds: zState.selectedElementIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      });
+      // cache[2] puts zOutside BEFORE zChild, unlike elementsMap [zChild, zOutside, zFrame]
+      expect(cache2Sel.map((el) => el.id)).toEqual([
+        zOutside.id,
+        zChild.id,
+        zFrame.id,
+      ]);
+      expect(zScene.isCachedSelectedElements(cache2Sel)).toBe(false);
+      expect(zScene.isCachedSelectedElements(cache3Sel)).toBe(false);
+
+      const zCanvas = document.createElement("canvas");
+      zCanvas.width = 900;
+      zCanvas.height = 400;
+      const zOrderXs: number[] = [];
+      const origStrokeZ = RendererHelpers.strokeRectWithRotation_simple;
+      const zSpy = vi
+        .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+        .mockImplementation(
+          (ctx, x, y, w, h, cx, cy, angle, fill = false, radius = 0) => {
+            if (!fill) {
+              zOrderXs.push(Math.round(x));
+            }
+            origStrokeZ(ctx, x, y, w, h, cx, cy, angle, fill, radius);
+          },
+        );
+      try {
+        InteractiveScene.renderInteractiveScene({
+          app: {
+            scene: zScene,
+            state: zState,
+          } as unknown as AppClassProperties,
+          canvas: zCanvas,
+          elementsMap: toBrandedType<RenderableElementsMap>(
+            zScene.getNonDeletedElementsMap(),
+          ),
+          visibleElements: cache2Sel,
+          selectedElements: cache2Sel,
+          allElementsMap: zScene.getNonDeletedElementsMap(),
+          scale: 1,
+          appState: zState,
+          renderConfig: {
+            remoteSelectedElementIds: new Map(),
+            remotePointerViewportCoords: new Map(),
+            remotePointerUserStates: new Map(),
+            remotePointerUsernames: new Map(),
+            remotePointerButton: new Map(),
+            selectionColor: "#6965db",
+            lastViewportPosition: { x: 0, y: 0 },
+            renderScrollbars: false,
+          },
+          editorInterface: {
+            formFactor: "desktop",
+            desktopUIMode: "full",
+            userAgent: { isMobileDevice: false, platform: "other" },
+            isTouchScreen: false,
+            canFitSidebar: true,
+            isLandscape: true,
+          },
+          callback: () => {},
+          deltaTime: 16,
+        });
+      } finally {
+        zSpy.mockRestore();
+      }
+      // Exact elementsMap order: zChild (x=20->16) -> zOutside (x=320->316) -> zFrame (x=0->-4),
+      // followed by the multi-selection outer common bounding box (x=0->-4).
+      expect(zOrderXs).toEqual([16, 316, -4, -4]);
+      zScene.destroy();
+
+      // destroy() invalidates isCachedSelectedElements
+      iScene.destroy();
+      expect(iScene.isCachedSelectedElements(cachedSel)).toBe(false);
+
+      // 2. resolveBucketFillInsertionIndex oracle parity across adversarial topologies
+      const oracleResolveBucketFill = (
+        allElements: readonly ExcalidrawElement[],
+        insertion: {
+          elementId: ExcalidrawElement["id"];
+          placement: "above" | "below";
+        },
+        frameId: ExcalidrawFrameElement["id"] | null,
+      ): number | null => {
+        const anchorIndex = allElements.findIndex(
+          (el) => el.id === insertion.elementId,
+        );
+        let ownMin = 0;
+        let ownMax = allElements.length;
+        let ownFrameIndex = -1;
+        if (frameId !== null) {
+          let firstOwn = -1;
+          let lastOwnChild = -1;
+          for (let i = 0; i < allElements.length; i++) {
+            const el = allElements[i];
+            if (el.isDeleted) {
+              continue;
+            }
+            if (el.id === frameId) {
+              ownFrameIndex = i;
+              if (firstOwn === -1) {
+                firstOwn = i;
+              }
+            } else if (el.frameId === frameId) {
+              if (firstOwn === -1) {
+                firstOwn = i;
+              }
+              lastOwnChild = i;
+            }
+          }
+          if (ownFrameIndex !== -1) {
+            ownMin = firstOwn;
+            ownMax = Math.max(ownFrameIndex, lastOwnChild + 1);
+          }
+        }
+        if (anchorIndex < 0) {
+          return ownFrameIndex !== -1 ? ownMax : null;
+        }
+        const rawIndex =
+          insertion.placement === "above" ? anchorIndex + 1 : anchorIndex;
+        const clampedBase = Math.max(ownMin, Math.min(ownMax, rawIndex));
+        const liveIdx = new Map<string, number>();
+        const liveOrd = new Map<string, number>();
+        const otherFrames = new Map<string, { min: number; max: number }>();
+        let ord = 0;
+        for (let i = 0; i < allElements.length; i++) {
+          const el = allElements[i];
+          if (el.isDeleted) {
+            continue;
+          }
+          liveIdx.set(el.id, i);
+          liveOrd.set(el.id, ord++);
+          if (isFrameLikeElement(el) && el.id !== frameId) {
+            const cur = otherFrames.get(el.id);
+            otherFrames.set(
+              el.id,
+              cur
+                ? { min: Math.min(cur.min, i), max: Math.max(cur.max, i) }
+                : { min: i, max: i },
+            );
+          } else if (el.frameId && el.frameId !== frameId) {
+            const cur = otherFrames.get(el.frameId);
+            otherFrames.set(
+              el.frameId,
+              cur
+                ? { min: Math.min(cur.min, i), max: Math.max(cur.max, i) }
+                : { min: i, max: i },
+            );
+          }
+        }
+        const forbidden: Array<{ start: number; end: number }> = [];
+        for (const [fId, sp] of otherFrames) {
+          if (liveIdx.has(fId) && sp.min < sp.max) {
+            forbidden.push({ start: sp.min, end: sp.max });
+          }
+        }
+        for (let i = 0; i < allElements.length; i++) {
+          const el = allElements[i];
+          if (
+            el.isDeleted ||
+            !el.type ||
+            el.type !== "text" ||
+            !el.containerId
+          ) {
+            continue;
+          }
+          const cIdx = liveIdx.get(el.containerId);
+          const cOrd = liveOrd.get(el.containerId);
+          const tOrd = liveOrd.get(el.id);
+          if (
+            cIdx !== undefined &&
+            cOrd !== undefined &&
+            tOrd !== undefined &&
+            Math.abs(cOrd - tOrd) === 1
+          ) {
+            forbidden.push({
+              start: Math.min(cIdx, i),
+              end: Math.max(cIdx, i),
+            });
+          }
+        }
+        if (!forbidden.length) {
+          return clampedBase;
+        }
+        const resolveDir = (
+          startIdx: number,
+          dir: "above" | "below",
+        ): number | null => {
+          let idx = startIdx;
+          let changed = true;
+          while (changed) {
+            changed = false;
+            for (const sp of forbidden) {
+              if (sp.start < idx && idx <= sp.end) {
+                idx = dir === "above" ? sp.end + 1 : sp.start;
+                changed = true;
+                break;
+              }
+            }
+            if (idx < ownMin || idx > ownMax) {
+              return null;
+            }
+          }
+          return idx;
+        };
+        const pDir = insertion.placement;
+        const fDir = pDir === "above" ? "below" : "above";
+        return (
+          resolveDir(clampedBase, pDir) ??
+          resolveDir(clampedBase, fDir) ??
+          clampedBase
+        );
+      };
+
+      const ownFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+        seed: 41_200,
+      });
+      const ownChild = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 40,
+        height: 40,
+        frameId: ownFrame.id,
+        seed: 41_201,
+      });
+      const otherFrame = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 200,
+        height: 200,
+        seed: 41_202,
+      });
+      const otherChild = newElement({
+        type: "rectangle",
+        x: 310,
+        y: 10,
+        width: 40,
+        height: 40,
+        frameId: otherFrame.id,
+        seed: 41_203,
+      });
+      const deletedFrame: ExcalidrawElement = {
+        ...newFrameElement({
+          x: 600,
+          y: 0,
+          width: 100,
+          height: 100,
+          seed: 41_204,
+        }),
+        isDeleted: true,
+      };
+      const orphanChildA = newElement({
+        type: "rectangle",
+        x: 610,
+        y: 10,
+        width: 30,
+        height: 30,
+        frameId: deletedFrame.id,
+        seed: 41_205,
+      });
+      const orphanChildB = newElement({
+        type: "rectangle",
+        x: 650,
+        y: 10,
+        width: 30,
+        height: 30,
+        frameId: deletedFrame.id,
+        seed: 41_206,
+      });
+      const c1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 300,
+        width: 60,
+        height: 40,
+        seed: 41_207,
+      });
+      const delMid: ExcalidrawElement = {
+        ...newElement({
+          type: "rectangle",
+          x: 0,
+          y: 350,
+          width: 20,
+          height: 20,
+          seed: 41_208,
+        }),
+        isDeleted: true,
+      };
+      const t1 = newTextElement({
+        x: 10,
+        y: 310,
+        width: 40,
+        height: 20,
+        text: "t1",
+        containerId: c1.id,
+        seed: 41_209,
+      });
+      const t2Rev = newTextElement({
+        x: 110,
+        y: 310,
+        width: 40,
+        height: 20,
+        text: "t2",
+        containerId: "c2-rev-id",
+        seed: 41_210,
+      });
+      const c2Rev = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 300,
+        width: 60,
+        height: 40,
+        seed: 41_211,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      c2Rev.id = "c2-rev-id";
+      const c3Sep = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 300,
+        width: 60,
+        height: 40,
+        seed: 41_212,
+      });
+      const middleLive = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 300,
+        width: 20,
+        height: 20,
+        seed: 41_213,
+      });
+      const t3Sep = newTextElement({
+        x: 210,
+        y: 310,
+        width: 40,
+        height: 20,
+        text: "t3",
+        containerId: c3Sep.id,
+        seed: 41_214,
+      });
+
+      const bfAll: ExcalidrawElement[] = [
+        ownChild,
+        ownFrame,
+        otherChild,
+        otherFrame,
+        orphanChildA,
+        orphanChildB,
+        deletedFrame,
+        c1,
+        delMid,
+        t1,
+        t2Rev,
+        c2Rev,
+        c3Sep,
+        middleLive,
+        t3Sep,
+      ];
+      const bfTests: Array<{
+        elementId: ExcalidrawElement["id"];
+        placement: "above" | "below";
+        frameId: ExcalidrawFrameElement["id"] | null;
+      }> = [
+        { elementId: "missing-id", placement: "above", frameId: null },
+        { elementId: "missing-id", placement: "above", frameId: ownFrame.id },
+        { elementId: ownChild.id, placement: "above", frameId: ownFrame.id },
+        { elementId: otherChild.id, placement: "above", frameId: null },
+        { elementId: otherFrame.id, placement: "below", frameId: null },
+        { elementId: orphanChildA.id, placement: "above", frameId: null },
+        { elementId: c1.id, placement: "above", frameId: null },
+        { elementId: delMid.id, placement: "above", frameId: null },
+        { elementId: t1.id, placement: "below", frameId: null },
+        { elementId: t2Rev.id, placement: "above", frameId: null },
+        { elementId: c2Rev.id, placement: "below", frameId: null },
+        { elementId: c3Sep.id, placement: "above", frameId: null },
+      ];
+      for (const tc of bfTests) {
+        const expected = oracleResolveBucketFill(
+          bfAll,
+          { elementId: tc.elementId, placement: tc.placement },
+          tc.frameId,
+        );
+        const actual = resolveBucketFillInsertionIndex(
+          bfAll,
+          { elementId: tc.elementId, placement: tc.placement },
+          tc.frameId,
+        );
+        expect(actual).toBe(expected);
+      }
+
+      // 3. duplicateDraggedSelection: restores live binding, drops deleted binding, re-links missing target boundElements
+      const liveTarget = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+        seed: 41_300,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const deletedTarget: ExcalidrawElement = {
+        ...newElement({
+          type: "rectangle",
+          x: 300,
+          y: 0,
+          width: 80,
+          height: 60,
+          seed: 41_301,
+        }),
+        isDeleted: true,
+      };
+      const dragArrow = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 30,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(220, 0)],
+        seed: 41_302,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      // Simulate mid-drag unbinding before Alt is pressed: originalElements still has startBinding (liveTarget) + endBinding (deletedTarget)
+      const origArrowSnapshot = {
+        ...dragArrow,
+        x: 70,
+        startBinding: {
+          elementId: liveTarget.id,
+          fixedPoint: [1, 0.5] as [number, number],
+          mode: "orbit" as const,
+        },
+        endBinding: {
+          elementId: deletedTarget.id,
+          fixedPoint: [0, 0.5] as [number, number],
+          mode: "orbit" as const,
+        },
+      };
+      dragArrow.startBinding = null;
+      dragArrow.endBinding = null;
+      liveTarget.boundElements = null;
+
+      const dScene = new Scene(
+        syncInvalidIndices([liveTarget, deletedTarget, dragArrow]),
+        { skipValidation: true },
+      );
+      let dState = createAppState({
+        selectedElementIds: { [dragArrow.id]: true },
+      });
+      const dApp = {
+        scene: dScene,
+        props: {},
+        renderEnvironment: undefined,
+        get state() {
+          return dState;
+        },
+        setState: (
+          updater:
+            | Partial<AppState>
+            | ((prev: AppState) => Partial<AppState> | null),
+        ) => {
+          const patch =
+            typeof updater === "function" ? updater(dState) : updater;
+          if (patch) {
+            dState = { ...dState, ...patch };
+          }
+        },
+        maybeCacheSnapData: () => {},
+      } as unknown as App;
+      const dupCtrl = new AppDuplicate(dApp, { getPointerCount: () => 1 });
+      const pds = {
+        originalElements: new Map<string, NonDeletedExcalidrawElement>([
+          [dragArrow.id, origArrowSnapshot],
+        ]),
+        hit: {
+          element: dragArrow,
+          hasBeenDuplicated: false,
+          wasAddedToSelection: false,
+          editedTextId: null,
+          allHitElements: [dragArrow],
+          advancedListMarkers: [],
+        },
+        drag: { origin: { x: 0, y: 0 } },
+      } as unknown as PointerDownState;
+      dupCtrl.duplicateDraggedSelection(pds, {
+        clientX: 50,
+        clientY: 50,
+      } as unknown as PointerEvent);
+
+      const postOrigArrow = dScene.getNonDeletedElement(
+        dragArrow.id,
+      ) as ExcalidrawArrowElement;
+      const postLiveTarget = dScene.getNonDeletedElement(
+        liveTarget.id,
+      ) as ExcalidrawRectangleElement;
+      expect(postOrigArrow.x).toBe(70);
+      expect(postOrigArrow.startBinding?.elementId).toBe(liveTarget.id);
+      expect(postOrigArrow.endBinding).toBeNull();
+      expect(
+        postLiveTarget.boundElements?.some((b) => b.id === dragArrow.id),
+      ).toBe(true);
+      expect(dScene.getNonDeletedElements()).toHaveLength(3); // liveTarget + origArrow + dupArrow
     });
   });
 });

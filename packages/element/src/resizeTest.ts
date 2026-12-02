@@ -46,6 +46,51 @@ const isInsideTransformHandle = (
   y >= transformHandle[1] &&
   y <= transformHandle[1] + transformHandle[3];
 
+const testSideSegments = <Point extends GlobalPoint | LocalPoint>(
+  x: number,
+  y: number,
+  topLeft: Point,
+  topRight: Point,
+  bottomRight: Point,
+  bottomLeft: Point,
+  threshold: number,
+): TransformHandleType | false => {
+  const pt = pointFrom<Point>(x, y);
+  if (
+    pointOnLineSegment(pt, [topLeft, topRight] as LineSegment<Point>, threshold)
+  ) {
+    return "n";
+  }
+  if (
+    pointOnLineSegment(
+      pt,
+      [topRight, bottomRight] as LineSegment<Point>,
+      threshold,
+    )
+  ) {
+    return "e";
+  }
+  if (
+    pointOnLineSegment(
+      pt,
+      [bottomRight, bottomLeft] as LineSegment<Point>,
+      threshold,
+    )
+  ) {
+    return "s";
+  }
+  if (
+    pointOnLineSegment(
+      pt,
+      [bottomLeft, topLeft] as LineSegment<Point>,
+      threshold,
+    )
+  ) {
+    return "w";
+  }
+  return false;
+};
+
 export const resizeTest = <Point extends GlobalPoint | LocalPoint>(
   element: NonDeletedExcalidrawElement,
   elementsMap: ElementsMap,
@@ -56,7 +101,13 @@ export const resizeTest = <Point extends GlobalPoint | LocalPoint>(
   pointerType: PointerType,
   editorInterface: EditorInterface,
 ): MaybeTransformHandleType => {
-  if (!appState.selectedElementIds[element.id]) {
+  if (
+    !Object.prototype.hasOwnProperty.call(
+      appState.selectedElementIds,
+      element.id,
+    ) ||
+    !appState.selectedElementIds[element.id]
+  ) {
     return false;
   }
 
@@ -78,17 +129,15 @@ export const resizeTest = <Point extends GlobalPoint | LocalPoint>(
     return "rotation" as TransformHandleType;
   }
 
-  const filter = Object.keys(transformHandles).filter((key) => {
-    const transformHandle =
-      transformHandles[key as Exclude<TransformHandleType, "rotation">]!;
-    if (!transformHandle) {
-      return false;
+  for (const key in transformHandles) {
+    if (!Object.prototype.hasOwnProperty.call(transformHandles, key)) {
+      continue;
     }
-    return isInsideTransformHandle(transformHandle, x, y);
-  });
-
-  if (filter.length > 0) {
-    return filter[0] as TransformHandleType;
+    const transformHandle =
+      transformHandles[key as Exclude<TransformHandleType, "rotation">];
+    if (transformHandle && isInsideTransformHandle(transformHandle, x, y)) {
+      return key as TransformHandleType;
+    }
   }
 
   if (canResizeFromSides(editorInterface)) {
@@ -104,25 +153,63 @@ export const resizeTest = <Point extends GlobalPoint | LocalPoint>(
         : SIDE_RESIZING_THRESHOLD / zoom.value;
       const ZOOMED_SIDE_RESIZING_THRESHOLD =
         SIDE_RESIZING_THRESHOLD / zoom.value;
-      const sides = getSelectionBorders(
-        pointFrom(x1 - SPACING, y1 - SPACING),
-        pointFrom(x2 + SPACING, y2 + SPACING),
-        pointFrom(cx, cy),
+      const minX = x1 - SPACING;
+      const minY = y1 - SPACING;
+      const maxX = x2 + SPACING;
+      const maxY = y2 + SPACING;
+
+      if (element.angle === 0) {
+        if (
+          minX <= maxX &&
+          minY <= maxY &&
+          (x < minX - ZOOMED_SIDE_RESIZING_THRESHOLD ||
+            x > maxX + ZOOMED_SIDE_RESIZING_THRESHOLD ||
+            y < minY - ZOOMED_SIDE_RESIZING_THRESHOLD ||
+            y > maxY + ZOOMED_SIDE_RESIZING_THRESHOLD)
+        ) {
+          return false;
+        }
+        return testSideSegments<Point>(
+          x,
+          y,
+          pointFrom<Point>(minX, minY),
+          pointFrom<Point>(maxX, minY),
+          pointFrom<Point>(maxX, maxY),
+          pointFrom<Point>(minX, maxY),
+          ZOOMED_SIDE_RESIZING_THRESHOLD,
+        );
+      }
+
+      const center = pointFrom<Point>(cx, cy);
+      const topLeft = pointRotateRads(
+        pointFrom<Point>(minX, minY),
+        center,
         element.angle,
       );
-
-      for (const [dir, side] of Object.entries(sides)) {
-        // test to see if x, y are on the line segment
-        if (
-          pointOnLineSegment(
-            pointFrom(x, y),
-            side as LineSegment<Point>,
-            ZOOMED_SIDE_RESIZING_THRESHOLD,
-          )
-        ) {
-          return dir as TransformHandleType;
-        }
-      }
+      const topRight = pointRotateRads(
+        pointFrom<Point>(maxX, minY),
+        center,
+        element.angle,
+      );
+      const bottomLeft = pointRotateRads(
+        pointFrom<Point>(minX, maxY),
+        center,
+        element.angle,
+      );
+      const bottomRight = pointRotateRads(
+        pointFrom<Point>(maxX, maxY),
+        center,
+        element.angle,
+      );
+      return testSideSegments<Point>(
+        x,
+        y,
+        topLeft,
+        topRight,
+        bottomRight,
+        bottomLeft,
+        ZOOMED_SIDE_RESIZING_THRESHOLD,
+      );
     }
   }
 
@@ -139,9 +226,54 @@ export const getElementWithTransformHandleType = (
   elementsMap: ElementsMap,
   editorInterface: EditorInterface,
 ) => {
-  return elements.reduce((result, element) => {
-    if (result) {
-      return result;
+  const selectedElementIds = appState.selectedElementIds;
+  let soleSelectedId: string | null = null;
+  let selectedCount = 0;
+  for (const id in selectedElementIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+      selectedElementIds[id]
+    ) {
+      selectedCount++;
+      if (selectedCount === 1) {
+        soleSelectedId = id;
+      } else {
+        soleSelectedId = null;
+        break;
+      }
+    }
+  }
+  if (selectedCount === 0) {
+    return null;
+  }
+
+  if (soleSelectedId !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      if (element.id === soleSelectedId) {
+        const transformHandleType = resizeTest(
+          element,
+          elementsMap,
+          appState,
+          scenePointerX,
+          scenePointerY,
+          zoom,
+          pointerType,
+          editorInterface,
+        );
+        return transformHandleType ? { element, transformHandleType } : null;
+      }
+    }
+    return null;
+  }
+
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (
+      !selectedElementIds[element.id] ||
+      !Object.prototype.hasOwnProperty.call(selectedElementIds, element.id)
+    ) {
+      continue;
     }
     const transformHandleType = resizeTest(
       element,
@@ -153,8 +285,12 @@ export const getElementWithTransformHandleType = (
       pointerType,
       editorInterface,
     );
-    return transformHandleType ? { element, transformHandleType } : null;
-  }, null as { element: NonDeletedExcalidrawElement; transformHandleType: MaybeTransformHandleType } | null);
+    if (transformHandleType) {
+      return { element, transformHandleType };
+    }
+  }
+
+  return null;
 };
 
 export const getTransformHandleTypeFromCoords = <
@@ -175,44 +311,46 @@ export const getTransformHandleTypeFromCoords = <
     getOmitSidesForEditorInterface(editorInterface),
   );
 
-  const found = Object.keys(transformHandles).find((key) => {
-    const transformHandle =
-      transformHandles[key as Exclude<TransformHandleType, "rotation">]!;
-    return (
+  for (const key in transformHandles) {
+    if (!Object.prototype.hasOwnProperty.call(transformHandles, key)) {
+      continue;
+    }
+    const transformHandle = transformHandles[key as TransformHandleType];
+    if (
       transformHandle &&
       isInsideTransformHandle(transformHandle, scenePointerX, scenePointerY)
-    );
-  });
-
-  if (found) {
-    return found as MaybeTransformHandleType;
+    ) {
+      return key as MaybeTransformHandleType;
+    }
   }
 
   if (canResizeFromSides(editorInterface)) {
-    const cx = (x1 + x2) / 2;
-    const cy = (y1 + y2) / 2;
-
     const SPACING = SIDE_RESIZING_THRESHOLD / zoom.value;
+    const minX = x1 - SPACING;
+    const minY = y1 - SPACING;
+    const maxX = x2 + SPACING;
+    const maxY = y2 + SPACING;
 
-    const sides = getSelectionBorders(
-      pointFrom(x1 - SPACING, y1 - SPACING),
-      pointFrom(x2 + SPACING, y2 + SPACING),
-      pointFrom(cx, cy),
-      0 as Radians,
-    );
-
-    for (const [dir, side] of Object.entries(sides)) {
-      // test to see if x, y are on the line segment
-      if (
-        pointOnLineSegment(
-          pointFrom(scenePointerX, scenePointerY),
-          side as LineSegment<Point>,
-          SPACING,
-        )
-      ) {
-        return dir as TransformHandleType;
-      }
+    if (
+      minX <= maxX &&
+      minY <= maxY &&
+      (scenePointerX < minX - SPACING ||
+        scenePointerX > maxX + SPACING ||
+        scenePointerY < minY - SPACING ||
+        scenePointerY > maxY + SPACING)
+    ) {
+      return false;
     }
+
+    return testSideSegments<Point>(
+      scenePointerX,
+      scenePointerY,
+      pointFrom<Point>(minX, minY),
+      pointFrom<Point>(maxX, minY),
+      pointFrom<Point>(maxX, maxY),
+      pointFrom<Point>(minX, maxY),
+      SPACING,
+    );
   }
 
   return false;
@@ -274,23 +412,4 @@ export const getCursorForResizingElement = (resizingElement: {
   }
 
   return cursor ? `${cursor}-resize` : "";
-};
-
-const getSelectionBorders = <Point extends LocalPoint | GlobalPoint>(
-  [x1, y1]: Point,
-  [x2, y2]: Point,
-  center: Point,
-  angle: Radians,
-) => {
-  const topLeft = pointRotateRads(pointFrom(x1, y1), center, angle);
-  const topRight = pointRotateRads(pointFrom(x2, y1), center, angle);
-  const bottomLeft = pointRotateRads(pointFrom(x1, y2), center, angle);
-  const bottomRight = pointRotateRads(pointFrom(x2, y2), center, angle);
-
-  return {
-    n: [topLeft, topRight],
-    e: [topRight, bottomRight],
-    s: [bottomRight, bottomLeft],
-    w: [bottomLeft, topLeft],
-  };
 };

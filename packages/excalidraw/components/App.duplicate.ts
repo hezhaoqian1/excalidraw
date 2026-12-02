@@ -423,16 +423,14 @@ export class AppDuplicate {
     });
     const { origElementsMap, origIdToDuplicateId } = duplication;
 
-    const liveBindableIds = new Set<ExcalidrawElement["id"]>();
-    for (const el of duplication.elementsWithDuplicates) {
-      if (
-        !duplication.duplicateElementsMap.has(el.id) &&
-        !el.isDeleted &&
-        isBindableElement(el)
-      ) {
-        liveBindableIds.add(el.id);
+    const sceneNonDeletedMap = this.app.scene.getNonDeletedElementsMap();
+    const isLiveBindableTarget = (id: ExcalidrawElement["id"]): boolean => {
+      if (duplication.duplicateElementsMap.has(id)) {
+        return false;
       }
-    }
+      const target = sceneNonDeletedMap.get(id);
+      return Boolean(target && !target.isDeleted && isBindableElement(target));
+    };
 
     const restoredArrowBindingsByTarget = new Map<
       ExcalidrawElement["id"],
@@ -452,117 +450,130 @@ export class AppDuplicate {
       arrowIds.add(arrowId);
     };
 
-    const mappedClonedElements = duplication.elementsWithDuplicates.map(
-      (el) => {
-        if (origElementsMap.has(el.id)) {
-          const origEl = pointerDownState.originalElements.get(el.id);
+    // `duplication.elementsWithDuplicates` is freshly allocated by
+    // `duplicateElements()` and is never read via `duplication` again, so
+    // reset originals in place instead of cloning the full 10k scene array.
+    const mappedClonedElements = duplication.elementsWithDuplicates;
+    let remainingOrigs = origElementsMap.size;
+    if (remainingOrigs > 0) {
+      for (let i = 0; i < mappedClonedElements.length; i++) {
+        const el = mappedClonedElements[i];
+        if (!origElementsMap.has(el.id)) {
+          continue;
+        }
+        const origEl = pointerDownState.originalElements.get(el.id);
 
-          if (origEl) {
-            let resetElement: ExcalidrawElement;
-            if (isLinearElement(el) && isLinearElement(origEl)) {
-              const origCopy = deepCopyElement(origEl);
-              if (isArrowElement(el) && isArrowElement(origCopy)) {
-                const startBinding =
-                  origCopy.startBinding &&
-                  liveBindableIds.has(origCopy.startBinding.elementId)
-                    ? origCopy.startBinding
-                    : null;
-                const endBinding =
-                  origCopy.endBinding &&
-                  liveBindableIds.has(origCopy.endBinding.elementId)
-                    ? origCopy.endBinding
-                    : null;
-                if (startBinding) {
-                  recordRestoredTarget(startBinding.elementId, el.id);
-                }
-                if (endBinding) {
-                  recordRestoredTarget(endBinding.elementId, el.id);
-                }
-                restoredOriginalArrowIds.add(el.id);
-                resetElement = newElementWith(el, {
-                  x: origCopy.x,
-                  y: origCopy.y,
-                  width: origCopy.width,
-                  height: origCopy.height,
-                  angle: origCopy.angle,
-                  points: origCopy.points,
-                  startBinding,
-                  endBinding,
-                  ...(isElbowArrow(el) && isElbowArrow(origCopy)
-                    ? {
-                        fixedSegments: origCopy.fixedSegments,
-                        startIsSpecial: origCopy.startIsSpecial,
-                        endIsSpecial: origCopy.endIsSpecial,
-                      }
-                    : null),
-                });
-              } else {
-                resetElement = newElementWith(el, {
-                  x: origCopy.x,
-                  y: origCopy.y,
-                  width: origCopy.width,
-                  height: origCopy.height,
-                  angle: origCopy.angle,
-                  points: origCopy.points,
-                });
+        if (origEl) {
+          let resetElement: ExcalidrawElement;
+          if (isLinearElement(el) && isLinearElement(origEl)) {
+            const origCopy = deepCopyElement(origEl);
+            if (isArrowElement(el) && isArrowElement(origCopy)) {
+              const startBinding =
+                origCopy.startBinding &&
+                isLiveBindableTarget(origCopy.startBinding.elementId)
+                  ? origCopy.startBinding
+                  : null;
+              const endBinding =
+                origCopy.endBinding &&
+                isLiveBindableTarget(origCopy.endBinding.elementId)
+                  ? origCopy.endBinding
+                  : null;
+              if (startBinding) {
+                recordRestoredTarget(startBinding.elementId, el.id);
               }
-            } else if (
-              isTextElement(el) &&
-              isBoundToContainer(el) &&
-              isTextElement(origEl)
-            ) {
+              if (endBinding) {
+                recordRestoredTarget(endBinding.elementId, el.id);
+              }
+              restoredOriginalArrowIds.add(el.id);
               resetElement = newElementWith(el, {
-                x: origEl.x,
-                y: origEl.y,
-                width: origEl.width,
-                height: origEl.height,
-                text: origEl.text,
+                x: origCopy.x,
+                y: origCopy.y,
+                width: origCopy.width,
+                height: origCopy.height,
+                angle: origCopy.angle,
+                points: origCopy.points,
+                startBinding,
+                endBinding,
+                ...(isElbowArrow(el) && isElbowArrow(origCopy)
+                  ? {
+                      fixedSegments: origCopy.fixedSegments,
+                      startIsSpecial: origCopy.startIsSpecial,
+                      endIsSpecial: origCopy.endIsSpecial,
+                    }
+                  : null),
               });
             } else {
               resetElement = newElementWith(el, {
-                x: origEl.x,
-                y: origEl.y,
+                x: origCopy.x,
+                y: origCopy.y,
+                width: origCopy.width,
+                height: origCopy.height,
+                angle: origCopy.angle,
+                points: origCopy.points,
               });
             }
-            // so that the host gets the originals as they are in the
-            // next elements
-            if (origElementsMap.has(el.id)) {
-              origElementsMap.set(el.id, resetElement);
-            }
-            return resetElement;
+          } else if (
+            isTextElement(el) &&
+            isBoundToContainer(el) &&
+            isTextElement(origEl)
+          ) {
+            resetElement = newElementWith(el, {
+              x: origEl.x,
+              y: origEl.y,
+              width: origEl.width,
+              height: origEl.height,
+              text: origEl.text,
+            });
+          } else {
+            resetElement = newElementWith(el, {
+              x: origEl.x,
+              y: origEl.y,
+            });
           }
+          // so that the host gets the originals as they are in the
+          // next elements
+          origElementsMap.set(el.id, resetElement);
+          mappedClonedElements[i] = resetElement;
         }
-        return el;
-      },
-    );
+        if (--remainingOrigs === 0) {
+          break;
+        }
+      }
+    }
 
     if (restoredArrowBindingsByTarget.size > 0) {
+      let remainingTargets = restoredArrowBindingsByTarget.size;
       for (let i = 0; i < mappedClonedElements.length; i++) {
         const el = mappedClonedElements[i];
         const arrowIds = restoredArrowBindingsByTarget.get(el.id);
-        if (!arrowIds || el.isDeleted || !isBindableElement(el)) {
+        if (!arrowIds) {
           continue;
         }
-        const existingBoundIds = new Set(
-          (el.boundElements ?? []).map((binding) => binding.id),
-        );
-        const missingBindings: {
-          id: ExcalidrawElement["id"];
-          type: "arrow";
-        }[] = [];
-        for (const arrowId of arrowIds) {
-          if (!existingBoundIds.has(arrowId)) {
-            missingBindings.push({ id: arrowId, type: "arrow" });
+        if (!el.isDeleted && isBindableElement(el)) {
+          const existingBoundIds = new Set(
+            (el.boundElements ?? []).map((binding) => binding.id),
+          );
+          const missingBindings: {
+            id: ExcalidrawElement["id"];
+            type: "arrow";
+          }[] = [];
+          for (const arrowId of arrowIds) {
+            if (!existingBoundIds.has(arrowId)) {
+              missingBindings.push({ id: arrowId, type: "arrow" });
+            }
+          }
+          if (missingBindings.length > 0) {
+            const relinked = newElementWith(el, {
+              boundElements: [...(el.boundElements ?? []), ...missingBindings],
+            });
+            mappedClonedElements[i] = relinked;
+            if (origElementsMap.has(el.id)) {
+              origElementsMap.set(el.id, relinked);
+            }
           }
         }
-        if (missingBindings.length > 0) {
-          const relinked = newElementWith(el, {
-            boundElements: [...(el.boundElements ?? []), ...missingBindings],
-          });
-          mappedClonedElements[i] = relinked;
-          if (origElementsMap.has(el.id)) {
-            origElementsMap.set(el.id, relinked);
-          }
+        if (--remainingTargets === 0) {
+          break;
         }
       }
     }
@@ -634,6 +645,8 @@ export class AppDuplicate {
           duplicatedElements,
           this.app.scene.getNonDeletedElements(),
           prevState,
+          false,
+          this.app.scene.getNonDeletedElementsMap(),
         ),
       }));
 

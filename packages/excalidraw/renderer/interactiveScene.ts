@@ -1955,10 +1955,20 @@ const _renderInteractiveScene = ({
       const remoteSelectedElementIds = renderConfig.remoteSelectedElementIds;
       const remoteSize = remoteSelectedElementIds.size;
 
+      const isDirectLocalMultiSelect =
+        !needGroupScan &&
+        remoteSize === 0 &&
+        localCount > 1 &&
+        localCount <= elementsMap.size &&
+        Boolean(app?.scene?.isCachedSelectedElements) &&
+        (elementsMap as unknown) === app.scene.getNonDeletedElementsMap() &&
+        app.scene.isCachedSelectedElements(selectedElements);
+
       if (
         !needGroupScan &&
         ((localCount <= 1 && remoteSize === 0) ||
-          (localCount === 0 && remoteSize === 1))
+          (localCount === 0 && remoteSize === 1) ||
+          isDirectLocalMultiSelect)
       ) {
         if (localCount === 1) {
           const element = elementsMap.get(selectedElements[0].id);
@@ -1974,6 +1984,23 @@ const _renderInteractiveScene = ({
               lockedSelectionColor,
               selections,
             );
+          }
+        } else if (isDirectLocalMultiSelect) {
+          for (let i = 0; i < localCount; i++) {
+            const element = elementsMap.get(selectedElements[i].id);
+            if (element) {
+              appendElementSelectionBorder(
+                element,
+                true,
+                undefined,
+                isSingleLinearElementSelected,
+                appState,
+                elementsMap,
+                selectionColor,
+                lockedSelectionColor,
+                selections,
+              );
+            }
           }
         } else if (remoteSize === 1) {
           const firstRemote = remoteSelectedElementIds.entries().next();

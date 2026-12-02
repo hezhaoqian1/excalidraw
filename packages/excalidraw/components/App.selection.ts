@@ -12,6 +12,7 @@ import {
   isEmbeddableElement,
   isFrameLikeElement,
   isLinearElement,
+  isNonDeletedElement,
   LinearElementEditor,
   makeNextSelectedElementIds,
 } from "@excalidraw/element";
@@ -35,12 +36,41 @@ import type {
 } from "../types";
 import type App from "./App";
 
-export const selectGroupsForSelectedElements = (function () {
-  type SelectGroupsReturnType = Pick<
-    InteractiveCanvasAppState,
-    "selectedGroupIds" | "editingGroupId" | "selectedElementIds"
-  >;
+const getSelectedElementsFromMap = (
+  elementsMap: ElementsMap,
+  selectedElementIds: Readonly<Record<string, boolean>>,
+): NonDeletedExcalidrawElement[] => {
+  const result: NonDeletedExcalidrawElement[] = [];
+  for (const id in selectedElementIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+      selectedElementIds[id]
+    ) {
+      const element = elementsMap.get(id);
+      if (element && isNonDeletedElement(element)) {
+        result.push(element);
+      }
+    }
+  }
+  return result;
+};
 
+type SelectGroupsReturnType = Pick<
+  InteractiveCanvasAppState,
+  "selectedGroupIds" | "editingGroupId" | "selectedElementIds"
+>;
+
+type SelectGroupsInternalResult = {
+  selection: Mutable<SelectGroupsReturnType>;
+  /**
+   * When defined, already matches the exact live selected elements in
+   * `selection.selectedElementIds` so callers (e.g. `withLinearElementEditor`)
+   * can skip a second full-scene scan.
+   */
+  resolvedSelectedElements?: readonly NonDeletedExcalidrawElement[];
+};
+
+const selectGroupsImpl = (function () {
   let lastSelectedElements: readonly NonDeletedExcalidrawElement[] | null =
     null;
   let lastElements: readonly NonDeletedExcalidrawElement[] | null = null;
@@ -51,14 +81,16 @@ export const selectGroupsForSelectedElements = (function () {
     elements: readonly NonDeletedExcalidrawElement[],
     appState: Pick<AppState, "selectedElementIds" | "editingGroupId">,
     prevAppState: InteractiveCanvasAppState,
-  ): SelectGroupsReturnType => {
+  ): SelectGroupsInternalResult => {
     if (
-      lastReturnValue !== undefined &&
+      lastReturnValue !== null &&
       elements === lastElements &&
       selectedElements === lastSelectedElements &&
-      appState.editingGroupId === lastReturnValue?.editingGroupId
+      appState.editingGroupId === lastReturnValue.editingGroupId
     ) {
-      return lastReturnValue;
+      return {
+        selection: lastReturnValue,
+      };
     }
 
     const selectedGroupIds: Record<GroupId, boolean> = {};
@@ -147,14 +179,65 @@ export const selectGroupsForSelectedElements = (function () {
       selectedElementIds: nextSelectedElementIds,
     };
 
-    return lastReturnValue;
+    return {
+      selection: lastReturnValue,
+      resolvedSelectedElements: hasSelectedGroup ? undefined : selectedElements,
+    };
   };
 
-  /**
-   * When you select an element, you often want to actually select the whole group it's in, unless
-   * you're currently editing that group.
-   */
-  const selectGroupsForSelectedElements = (
+  const run = (
+    appState: Pick<AppState, "selectedElementIds" | "editingGroupId">,
+    elements: readonly NonDeletedExcalidrawElement[],
+    prevAppState: InteractiveCanvasAppState,
+    app: AppClassProperties | null,
+    elementsMap?: ElementsMap,
+  ): SelectGroupsInternalResult => {
+    const selectedElements = app
+      ? elements === app.scene.getNonDeletedElements()
+        ? app.scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+          })
+        : app.scene.getSelectedElements({
+            selectedElementIds: appState.selectedElementIds,
+            // supplying elements explicitly in case we're passed non-state elements
+            elements,
+          })
+      : elementsMap
+      ? getSelectedElementsFromMap(elementsMap, appState.selectedElementIds)
+      : getSelectedElements(elements, appState);
+
+    if (!selectedElements.length) {
+      return {
+        selection: {
+          selectedGroupIds: {},
+          editingGroupId: null,
+          selectedElementIds: makeNextSelectedElementIds(
+            appState.selectedElementIds,
+            prevAppState,
+          ),
+        },
+        resolvedSelectedElements: selectedElements,
+      };
+    }
+
+    return _selectGroups(selectedElements, elements, appState, prevAppState);
+  };
+
+  const clearCache = () => {
+    lastElements = null;
+    lastSelectedElements = null;
+    lastReturnValue = null;
+  };
+
+  return { run, clearCache };
+})();
+
+/**
+ * When you select an element, you often want to actually select the whole group it's in, unless
+ * you're currently editing that group.
+ */
+export const selectGroupsForSelectedElements = Object.assign(
+  (
     appState: Pick<AppState, "selectedElementIds" | "editingGroupId">,
     elements: readonly NonDeletedExcalidrawElement[],
     prevAppState: InteractiveCanvasAppState,
@@ -163,42 +246,14 @@ export const selectGroupsForSelectedElements = (function () {
      * you don't care about optimizing selectElements retrieval
      */
     app: AppClassProperties | null,
-  ): Mutable<
-    Pick<
-      InteractiveCanvasAppState,
-      "selectedGroupIds" | "editingGroupId" | "selectedElementIds"
-    >
-  > => {
-    const selectedElements = app
-      ? app.scene.getSelectedElements({
-          selectedElementIds: appState.selectedElementIds,
-          // supplying elements explicitly in case we're passed non-state elements
-          elements,
-        })
-      : getSelectedElements(elements, appState);
-
-    if (!selectedElements.length) {
-      return {
-        selectedGroupIds: {},
-        editingGroupId: null,
-        selectedElementIds: makeNextSelectedElementIds(
-          appState.selectedElementIds,
-          prevAppState,
-        ),
-      };
-    }
-
-    return _selectGroups(selectedElements, elements, appState, prevAppState);
-  };
-
-  selectGroupsForSelectedElements.clearCache = () => {
-    lastElements = null;
-    lastSelectedElements = null;
-    lastReturnValue = null;
-  };
-
-  return selectGroupsForSelectedElements;
-})();
+    elementsMap?: ElementsMap,
+  ): Mutable<SelectGroupsReturnType> =>
+    selectGroupsImpl.run(appState, elements, prevAppState, app, elementsMap)
+      .selection,
+  {
+    clearCache: selectGroupsImpl.clearCache,
+  },
+);
 
 const EMPTY_ELEMENTS_MAP: ElementsMap = new Map();
 
@@ -206,6 +261,7 @@ const createLinearElementEditor = (
   linear: NonDeleted<ExcalidrawLinearElement>,
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: Pick<AppState, "selectedLinearElement">,
+  elementsMap?: ElementsMap,
 ) => {
   // keep the current one, e.g. not to reset its `hoverPointIndex`
   if (appState.selectedLinearElement?.elementId === linear.id) {
@@ -219,7 +275,9 @@ const createLinearElementEditor = (
     firstPoint !== undefined && firstPoint[0] === 0 && firstPoint[1] === 0;
   return new LinearElementEditor(
     linear,
-    isAlreadyOriginNormalized ? EMPTY_ELEMENTS_MAP : arrayToMap(allElements),
+    isAlreadyOriginNormalized
+      ? EMPTY_ELEMENTS_MAP
+      : elementsMap ?? arrayToMap(allElements),
   );
 };
 
@@ -247,6 +305,7 @@ const getLinearElementEditor = (
   targetElements: readonly NonDeletedExcalidrawElement[],
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: Pick<AppState, "selectedLinearElement">,
+  elementsMap?: ElementsMap,
 ) => {
   let linear: NonDeleted<ExcalidrawLinearElement> | null = null;
   for (let i = 0; i < targetElements.length; i++) {
@@ -267,7 +326,54 @@ const getLinearElementEditor = (
       return null;
     }
   }
-  return createLinearElementEditor(linear, allElements, appState);
+  return createLinearElementEditor(linear, allElements, appState, elementsMap);
+};
+
+const getLinearElementEditorFromMap = (
+  selectedElementIds: Readonly<Record<string, boolean>>,
+  elementsMap: ElementsMap,
+  allElements: readonly NonDeletedExcalidrawElement[],
+  appState: Pick<AppState, "selectedLinearElement">,
+) => {
+  let linear: NonDeleted<ExcalidrawLinearElement> | null = null;
+  let nonLinearIds: string[] | null = null;
+  for (const id in selectedElementIds) {
+    if (
+      !Object.prototype.hasOwnProperty.call(selectedElementIds, id) ||
+      !selectedElementIds[id]
+    ) {
+      continue;
+    }
+    const el = elementsMap.get(id);
+    if (!el || !isNonDeletedElement(el)) {
+      continue;
+    }
+    if (isLinearElement(el)) {
+      if (linear !== null) {
+        return null;
+      }
+      linear = el;
+    } else if (linear !== null) {
+      if (!isElementBoundToLinear(linear, el.id)) {
+        return null;
+      }
+    } else if (nonLinearIds === null) {
+      nonLinearIds = [el.id];
+    } else {
+      nonLinearIds.push(el.id);
+    }
+  }
+  if (linear === null) {
+    return null;
+  }
+  if (nonLinearIds !== null) {
+    for (let i = 0; i < nonLinearIds.length; i++) {
+      if (!isElementBoundToLinear(linear, nonLinearIds[i])) {
+        return null;
+      }
+    }
+  }
+  return createLinearElementEditor(linear, allElements, appState, elementsMap);
 };
 
 const getSoleSelectedId = (
@@ -275,7 +381,10 @@ const getSoleSelectedId = (
 ): string | null => {
   let soleId: string | null = null;
   for (const id in selectedElementIds) {
-    if (selectedElementIds[id]) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+      selectedElementIds[id]
+    ) {
       if (soleId !== null) {
         return null;
       }
@@ -289,7 +398,10 @@ const hasAnySelectedId = (
   selectedElementIds: Readonly<Record<string, boolean>>,
 ): boolean => {
   for (const id in selectedElementIds) {
-    if (selectedElementIds[id]) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+      selectedElementIds[id]
+    ) {
       return true;
     }
   }
@@ -306,6 +418,8 @@ const withLinearElementEditor = <
   selectionState: T,
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: Pick<AppState, "selectedLinearElement">,
+  elementsMap?: ElementsMap,
+  resolvedSelectedElements?: readonly NonDeletedExcalidrawElement[],
 ) => {
   if (!hasAnySelectedId(selectionState.selectedElementIds)) {
     return {
@@ -315,11 +429,26 @@ const withLinearElementEditor = <
   }
   return {
     ...selectionState,
-    selectedLinearElement: getLinearElementEditor(
-      getSelectedElements(allElements, selectionState),
-      allElements,
-      appState,
-    ),
+    selectedLinearElement:
+      resolvedSelectedElements !== undefined
+        ? getLinearElementEditor(
+            resolvedSelectedElements,
+            allElements,
+            appState,
+            elementsMap,
+          )
+        : elementsMap !== undefined
+        ? getLinearElementEditorFromMap(
+            selectionState.selectedElementIds,
+            elementsMap,
+            allElements,
+            appState,
+          )
+        : getLinearElementEditor(
+            getSelectedElements(allElements, selectionState),
+            allElements,
+            appState,
+          ),
   };
 };
 
@@ -379,6 +508,7 @@ export const getSelectionStateForElements = (
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: AppState,
   deep = false,
+  elementsMap?: ElementsMap,
 ) => {
   const elements = targetElements.filter(
     (element) => !isBoundToContainer(element),
@@ -410,24 +540,35 @@ export const getSelectionStateForElements = (
     }
   }
 
-  return withLinearElementEditor(
-    deep
-      ? {
-          selectedElementIds: makeNextSelectedElementIds(
-            selectedElementIds,
-            appState,
-          ),
-          selectedGroupIds: {},
-          editingGroupId,
-        }
-      : selectGroupsForSelectedElements(
-          { editingGroupId, selectedElementIds },
-          allElements,
+  if (deep) {
+    return withLinearElementEditor(
+      {
+        selectedElementIds: makeNextSelectedElementIds(
+          selectedElementIds,
           appState,
-          null,
         ),
+        selectedGroupIds: {},
+        editingGroupId,
+      },
+      allElements,
+      appState,
+      elementsMap,
+    );
+  }
+
+  const { selection, resolvedSelectedElements } = selectGroupsImpl.run(
+    { editingGroupId, selectedElementIds },
     allElements,
     appState,
+    null,
+    elementsMap,
+  );
+  return withLinearElementEditor(
+    selection,
+    allElements,
+    appState,
+    elementsMap,
+    resolvedSelectedElements,
   );
 };
 
@@ -447,6 +588,7 @@ export const getSelectionStateAddingElements = (
   targetElements: readonly NonDeletedExcalidrawElement[],
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: AppState,
+  elementsMap?: ElementsMap,
 ) => {
   const elements = targetElements.filter(
     (element) => !isBoundToContainer(element),
@@ -528,18 +670,22 @@ export const getSelectionStateAddingElements = (
     }
   }
 
-  return withLinearElementEditor(
-    selectGroupsForSelectedElements(
-      {
-        editingGroupId: appState.editingGroupId,
-        selectedElementIds: nextSelectedElementIds,
-      },
-      allElements,
-      appState,
-      null,
-    ),
+  const { selection, resolvedSelectedElements } = selectGroupsImpl.run(
+    {
+      editingGroupId: appState.editingGroupId,
+      selectedElementIds: nextSelectedElementIds,
+    },
     allElements,
     appState,
+    null,
+    elementsMap,
+  );
+  return withLinearElementEditor(
+    selection,
+    allElements,
+    appState,
+    elementsMap,
+    resolvedSelectedElements,
   );
 };
 
@@ -554,6 +700,7 @@ export const getSelectionStateRemovingElements = (
   targetElements: readonly NonDeletedExcalidrawElement[],
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: AppState,
+  elementsMap?: ElementsMap,
 ) => {
   const nextSelectedElementIds = { ...appState.selectedElementIds };
   const removedGroupIds = new Set<string>();
@@ -572,18 +719,22 @@ export const getSelectionStateRemovingElements = (
     }
   }
 
-  return withLinearElementEditor(
-    selectGroupsForSelectedElements(
-      {
-        editingGroupId: appState.editingGroupId,
-        selectedElementIds: nextSelectedElementIds,
-      },
-      allElements,
-      appState,
-      null,
-    ),
+  const { selection, resolvedSelectedElements } = selectGroupsImpl.run(
+    {
+      editingGroupId: appState.editingGroupId,
+      selectedElementIds: nextSelectedElementIds,
+    },
     allElements,
     appState,
+    null,
+    elementsMap,
+  );
+  return withLinearElementEditor(
+    selection,
+    allElements,
+    appState,
+    elementsMap,
+    resolvedSelectedElements,
   );
 };
 
@@ -658,6 +809,7 @@ export class AppSelection {
           this.app.scene.getNonDeletedElements(),
           prevState,
           opts.deep,
+          this.app.scene.getNonDeletedElementsMap(),
         ),
       ),
     );
@@ -676,6 +828,7 @@ export class AppSelection {
           elements,
           this.app.scene.getNonDeletedElements(),
           prevState,
+          this.app.scene.getNonDeletedElementsMap(),
         ),
       ),
     );
@@ -698,6 +851,7 @@ export class AppSelection {
           elements,
           this.app.scene.getNonDeletedElements(),
           prevState,
+          this.app.scene.getNonDeletedElementsMap(),
         ),
       ),
     );

@@ -241,6 +241,19 @@ export class Scene {
     return selectedElements;
   }
 
+  isCachedSelectedElements(
+    selectedElements: readonly NonDeletedExcalidrawElement[],
+  ): boolean {
+    // Only cache[0] (includeBoundTextElement=false, includeElementsInFrames=false)
+    // is populated directly from nonDeletedElementsMap in exact scene z-order.
+    // cache[2]/cache[3] splice frame children before their owning frame (and
+    // callers like duplicateDraggedSelection may append to cache[3]).
+    return (
+      this.selectedElementsCache.elements === this.nonDeletedElements &&
+      this.selectedElementsCache.cache[0] === selectedElements
+    );
+  }
+
   getNonDeletedFramesLikes(): readonly NonDeleted<ExcalidrawFrameLikeElement>[] {
     return this.nonDeletedFramesLikes;
   }
