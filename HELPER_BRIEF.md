@@ -44,15 +44,19 @@ Phase 1 targeted the top five large-canvas (2,000–10,000+ elements) CPU, Canva
 
 ---
 
-## 4. Proposed Phase-2 Performance Backlog (Pending `SYNC.md` Alignment with `oss-excalidraw`)
+## 4. Phase-2 Performance Roadmap (`HEAD 39f7463` Archaeology — Zero Conflict with Wave 10 `#104`)
 
-*Read-only archaeology on `HEAD 39f7463` underway via `perf-reviewer-agent` (`4ccdfcf9`) to rank exact ROI before locking Shot #6+:*
+*Ranked via read-only archaeology (`perf-reviewer-agent` `4ccdfcf9`) on `HEAD 39f7463`, 100% disjoint from `App.bucketFill.ts`, `convertToShape.ts`, `data/blob.ts`, and `App.tsx`:*
 
-1. **Candidate A — Hit-Testing & Arrow Binding on 5k–10k Elements (`packages/element/src/collision.ts`, `packages/element/src/binding.ts`)**:
-   - Eliminate per-mousemove allocations and redundant full-scene/non-visible scans during hover, selection hit-testing, and live arrow binding proximity queries.
-2. **Candidate B — Bulk Drag, Frame Membership & Box Selection (`packages/element/src/dragElements.ts`, `packages/element/src/frame.ts`, `packages/element/src/selection.ts`)**:
-   - Reduce per-tick allocations during populated Frame drags (200–1,000 children) and marquee box-selection (`getElementsWithinSelection`) across 5,000–10,000 elements.
-3. **Candidate C — Static Render & Drag Backdrop Hot-Loop Polish (`packages/element/src/renderElement.ts`, `packages/excalidraw/renderer/staticScene.ts`)**:
-   - Hoist `context.getTransform()` across consecutive snapped blits (eliminating 700–2,000 DOMMatrix allocations per frame on `drawElementFromCanvas` fast path!), optimize `isSliceSignatureValid` / `buildSliceSignature` during multi-slab drags, and skip empty background slab blits when redundant.
-4. **Candidate D — Large-Canvas Bulk Scene & History Ops (`packages/element/src/Scene.ts`, `packages/excalidraw/history.ts`, `packages/element/src/zindex.ts`)**:
-   - Profile bulk copy/paste/duplicate/undo-redo/z-order operations on 5,000+ elements.
+1. **Shot #6 (IN PROGRESS) — `packages/element/src/renderElement.ts` + `packages/excalidraw/renderer/staticScene.ts` (Batched Canvas 2D State Hoisting + Drag-Backdrop Steady-State Fast Path)**:
+   - Optional trailing `batchState?: BatchRenderContextState` in `renderElement` (100% backwards-compatible; bypassed on `isExporting: true`), hoisted once inside `staticScene.ts:renderBatchedElements`:
+     - Captures `baseTransform` via `getTransform?.()` once per clip/batch transition (eliminates 2,000–5,000 `DOMMatrix` allocations + JS→Blink readbacks/frame); lazy `setTransform` restore (`N + #transitions` instead of `2N`).
+     - Batches `imageSmoothingEnabled` & `globalAlpha` transitions (`3N + N` Blink state round-trips → transitions only), flushing cleanly on clip/link/non-snapped/freedraw/frame/crop/exception/exit.
+   - Pass `getRenderState(boundTextElement)` in `staticScene.ts` (avoids per-label default `resolveElementRenderState` allocations).
+   - Gate `collectFrameInsertionBoundaries` in `tryRenderWithDragBackdropCache` on `hasUncoveredPiece` (zero full-scene boundary scans on steady-state drag slab cache hits).
+2. **Shot #7 — `packages/element/src/duplicate.ts` + `zindex.ts` + `groups.ts` + `selection.ts` + `frame.ts` (Eliminate `O(N²)` / `O(K·N)` Bulk Scaling Bombs)**:
+   - Replace `duplicateElements` `O(N²)` `findLastIndex`+`splice` + `O(G·N)` filters with single-pass `O(N + K)` insertion map; fix `zindex.ts` `O(K·N)` `indicesToMove.includes` / `O(M·N)` `indexOf` / `O(G·N)` full-array slices; fix `groups.ts` `O(G·N)` `selectGroupsFromGivenElements` & `O(M²)` `getSelectedElementsByGroup`; fix `selection.ts` `O(F·N)` `getFrameChildren` & `frame.ts` `O(G·N)` loops.
+3. **Shot #8 — `packages/element/src/collision.ts` + `bounds.ts` + `dragElements.ts` (60–120Hz `pointermove` Hit-Test, Arrow Binding, Marquee Select & Populated Frame Drag)**:
+   - Zero-alloc `getBindingCandidates` / scalar AABB fast-reject / cached enclosing-frame check in `collision.ts`; lazy `touchedGroupIds` in `elementsOverlappingBBox` (`bounds.ts`); per-`PointerDownState` WeakMap cache for `origCommonBounds` + frame children in `dragSelectedElements` (`dragElements.ts`).
+4. **Shot #9 — `packages/element/src/delta.ts` + `store.ts` + `Scene.ts` + `fractionalIndex.ts` (Undo/Redo & Bulk Commit Scaling)**:
+   - Skip throwaway `new Scene(10k)` in `ElementsDelta.redrawElements` when no changed element touches bound text/arrows; O(A) `resolveConflicts`; zero-alloc sorted-key fast-path in `fractionalIndex.ts`; single-pass `Scene.replaceAllElements` & single-pass no-deletion `Store.detectChangedElements`.
