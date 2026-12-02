@@ -113,8 +113,15 @@ export class History {
   constructor(private readonly store: Store) {}
 
   public clear() {
+    const wasEmpty = this.isUndoStackEmpty && this.isRedoStackEmpty;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+
+    if (!wasEmpty) {
+      this.onHistoryChangedEmitter.trigger(
+        new HistoryChangedEvent(this.isUndoStackEmpty, this.isRedoStackEmpty),
+      );
+    }
   }
 
   /**
@@ -180,13 +187,13 @@ export class History {
     push: (entry: HistoryDelta) => void,
     renderEnvironment: RenderEnvironment | undefined,
   ): [SceneElementsMap, AppState] | void {
+    let historyDelta = pop();
+
+    if (historyDelta === null) {
+      return;
+    }
+
     try {
-      let historyDelta = pop();
-
-      if (historyDelta === null) {
-        return;
-      }
-
       const action = CaptureUpdateAction.IMMEDIATELY;
 
       let prevSnapshot = this.store.snapshot;
@@ -194,6 +201,11 @@ export class History {
       let nextElements = elements;
       let nextAppState = appState;
       let containsVisibleChange = false;
+      const pendingMicroActions: Array<{
+        action: typeof CaptureUpdateAction.IMMEDIATELY;
+        change: StoreChange;
+        delta: HistoryDelta;
+      }> = [];
 
       // iterate through the history entries in case they result in no visible changes
       while (historyDelta) {
@@ -221,8 +233,9 @@ export class History {
           );
 
           if (!delta.isEmpty()) {
-            // schedule immediate capture, so that it's emitted for the sync purposes
-            this.store.scheduleMicroAction({
+            // buffer immediate capture until the full perform() loop succeeds,
+            // so a throw on a later entry never leaks unapplied micro-actions
+            pendingMicroActions.push({
               action,
               change,
               delta,
@@ -241,6 +254,10 @@ export class History {
         }
 
         historyDelta = pop();
+      }
+
+      for (const microAction of pendingMicroActions) {
+        this.store.scheduleMicroAction(microAction);
       }
 
       return [nextElements, nextAppState];
