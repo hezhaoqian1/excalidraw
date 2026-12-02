@@ -300,4 +300,11 @@ sequenceDiagram
     expect(getMermaidDiagramType("stateDiagram-v2\n  [*] --> A")).toBe("state");
     expect(getMermaidDiagramType('pie\n  "A": 1')).toBeNull();
   });
+
+  it("returns null for Object.prototype property names", () => {
+    expect(getMermaidDiagramType("constructor\n  A --> B")).toBeNull();
+    expect(getMermaidDiagramType("__proto__\n  A --> B")).toBeNull();
+    expect(getMermaidDiagramType("toString\n  A --> B")).toBeNull();
+    expect(getMermaidDiagramType("hasOwnProperty\n  A --> B")).toBeNull();
+  });
 });

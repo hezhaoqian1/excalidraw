@@ -17,15 +17,31 @@ import { EditorLocalStorage } from "../../data/EditorLocalStorage";
 import { EditorJotaiProvider, editorJotaiStore } from "../../editor-jotai";
 
 import * as commonModule from "./common";
+import { useChatManagement } from "./hooks/useChatManagement";
 import { useMermaidRenderer } from "./hooks/useMermaidRenderer";
+import { useTextGeneration } from "./hooks/useTextGeneration";
 import MermaidToExcalidraw from "./MermaidToExcalidraw";
 import TextToDiagram from "./TextToDiagram";
-import { chatHistoryAtom, errorAtom, showPreviewAtom } from "./TTDContext";
+import {
+  chatHistoryAtom,
+  errorAtom,
+  rateLimitsAtom,
+  showPreviewAtom,
+} from "./TTDContext";
+import {
+  chatsLoadedAtom,
+  isLoadingChatsAtom,
+  savedChatsAtom,
+  useTTDChatStorage,
+} from "./useTTDChatStorage";
 
 import type {
   MermaidToExcalidrawLibProps,
+  SavedChat,
+  SavedChats,
   TChat,
   TTDPersistenceAdapter,
+  TTTDDialog,
 } from "./types";
 import type { AppClassProperties, BinaryFiles } from "../../types";
 
@@ -725,6 +741,711 @@ describe("Wave 12 #116: TTDDialog hardening", () => {
       });
 
       unmount();
+    });
+  });
+
+  describe("Wave 13 #119: TTDDialog hooks & storage hardening", () => {
+    beforeEach(() => {
+      editorJotaiStore.set(rateLimitsAtom, null);
+      editorJotaiStore.set(savedChatsAtom, []);
+      editorJotaiStore.set(isLoadingChatsAtom, false);
+      editorJotaiStore.set(chatsLoadedAtom, false);
+    });
+
+    describe("useTextGeneration", () => {
+      const TextGenHarness = ({
+        onTextSubmit,
+        mermaidToExcalidrawLib,
+        onHook,
+      }: {
+        onTextSubmit: (
+          props: TTTDDialog.OnTextSubmitProps,
+        ) => Promise<TTTDDialog.OnTextSubmitRetValue>;
+        mermaidToExcalidrawLib: MermaidToExcalidrawLibProps;
+        onHook: (hook: ReturnType<typeof useTextGeneration>) => void;
+      }) => {
+        const hook = useTextGeneration({
+          onTextSubmit,
+          mermaidToExcalidrawLib,
+        });
+        onHook(hook);
+        return null;
+      };
+
+      it("ignores mid-stream chunks and completion errors after switching to an empty chat or a different chat", async () => {
+        const deferred = createDeferred<TTTDDialog.OnTextSubmitRetValue>();
+        let capturedProps: TTTDDialog.OnTextSubmitProps | null = null;
+        const onTextSubmit = vi.fn((props: TTTDDialog.OnTextSubmitProps) => {
+          capturedProps = props;
+          return deferred.promise;
+        });
+        const lib: MermaidToExcalidrawLibProps = {
+          status: "loaded",
+          api: Promise.resolve({
+            parseMermaidToExcalidraw: vi.fn(async () => ({ elements: [] })),
+          }),
+        };
+
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: "chat-A",
+          messages: [],
+          currentPrompt: "",
+        });
+
+        let hookApi: ReturnType<typeof useTextGeneration> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <TextGenHarness
+              onTextSubmit={onTextSubmit}
+              mermaidToExcalidrawLib={lib}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        let genPromise: Promise<void> | undefined;
+        act(() => {
+          genPromise = hookApi?.onGenerate({ prompt: "draw a flowchart" });
+        });
+
+        expect(capturedProps).not.toBeNull();
+
+        // 1. Switch to an empty chat mid-stream -> onChunk MUST NOT throw TypeError!
+        act(() => {
+          editorJotaiStore.set(chatHistoryAtom, {
+            id: "chat-empty",
+            messages: [],
+            currentPrompt: "",
+          });
+        });
+        expect(() => {
+          act(() => {
+            capturedProps?.onChunk?.("flowchart TD\nA-->B");
+          });
+        }).not.toThrow();
+        expect(editorJotaiStore.get(chatHistoryAtom).messages).toEqual([]);
+
+        // 2. Switch to Chat B with an existing assistant message -> Chat A's chunk & error MUST NOT corrupt Chat B!
+        act(() => {
+          editorJotaiStore.set(chatHistoryAtom, {
+            id: "chat-B",
+            messages: [
+              {
+                id: "b-a1",
+                type: "assistant",
+                content: "flowchart TD\nB-->End",
+                timestamp: new Date(10),
+              },
+            ],
+            currentPrompt: "",
+          });
+        });
+        act(() => {
+          capturedProps?.onChunk?.("\nSTALE_FROM_A");
+        });
+        expect(editorJotaiStore.get(chatHistoryAtom).messages[0].content).toBe(
+          "flowchart TD\nB-->End",
+        );
+
+        await act(async () => {
+          deferred.reject(new Error("Chat A network boom"));
+          await genPromise;
+        });
+
+        const chatB = editorJotaiStore.get(chatHistoryAtom);
+        expect(chatB.id).toBe("chat-B");
+        expect(chatB.messages[0].content).toBe("flowchart TD\nB-->End");
+        expect(chatB.messages[0].error).toBeUndefined();
+        expect(editorJotaiStore.get(errorAtom)).toBeNull();
+
+        unmount();
+      });
+
+      it("aborts on unmount, does not clobber a newer AbortController, suppresses bogus AbortError messages, and guards stale validation", async () => {
+        const gen1Deferred = createDeferred<TTTDDialog.OnTextSubmitRetValue>();
+        const gen2Deferred = createDeferred<TTTDDialog.OnTextSubmitRetValue>();
+        const signals: Array<AbortSignal | undefined> = [];
+        let callIndex = 0;
+
+        const onTextSubmit = vi.fn((props: TTTDDialog.OnTextSubmitProps) => {
+          signals.push(props.signal);
+          const idx = callIndex++;
+          if (idx === 0) {
+            return gen1Deferred.promise;
+          }
+          return gen2Deferred.promise;
+        });
+
+        const parseDeferred = createDeferred<{
+          elements: readonly Record<string, unknown>[];
+        }>();
+        const lib: MermaidToExcalidrawLibProps = {
+          status: "loaded",
+          api: Promise.resolve({
+            parseMermaidToExcalidraw: vi.fn(
+              () =>
+                parseDeferred.promise as ReturnType<
+                  Awaited<
+                    MermaidToExcalidrawLibProps["api"]
+                  >["parseMermaidToExcalidraw"]
+                >,
+            ),
+          }),
+        };
+
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: "chat-ctrl",
+          messages: [],
+          currentPrompt: "",
+        });
+
+        let hookApi: ReturnType<typeof useTextGeneration> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <TextGenHarness
+              onTextSubmit={onTextSubmit}
+              mermaidToExcalidrawLib={lib}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        // Start Gen #1, then supersede with Gen #2 before Gen #1 finishes
+        let gen1Promise: Promise<void> | undefined;
+        let gen2Promise: Promise<void> | undefined;
+        act(() => {
+          gen1Promise = hookApi?.onGenerate({ prompt: "first diagram" });
+        });
+        act(() => {
+          gen2Promise = hookApi?.onGenerate({ prompt: "second diagram" });
+        });
+
+        expect(signals[0]?.aborted).toBe(true);
+        expect(signals[1]?.aborted).toBe(false);
+
+        // Reject Gen #1 with AbortError -> must NOT clear Gen #2's controller or set error!
+        const abortErr = Object.assign(new Error("The operation was aborted"), {
+          name: "AbortError",
+        });
+        await act(async () => {
+          gen1Deferred.reject(abortErr);
+          await gen1Promise;
+        });
+
+        expect(editorJotaiStore.get(errorAtom)).toBeNull();
+        const afterGen1Settle = editorJotaiStore.get(chatHistoryAtom).messages;
+        const gen1Msg = afterGen1Settle[1];
+        const gen2Msg = afterGen1Settle[afterGen1Settle.length - 1];
+        expect(gen1Msg.isGenerating).toBe(false);
+        expect(gen2Msg.isGenerating).toBe(true);
+        expect(gen2Msg.error).toBeUndefined();
+
+        // handleAbort() must STILL abort Gen #2 (proving Gen #1's finally didn't clobber the ref)
+        // AND immediately clear isGenerating: false even before onTextSubmit settles
+        act(() => {
+          hookApi?.handleAbort();
+        });
+        expect(signals[1]?.aborted).toBe(true);
+        const gen2AfterImmediateAbort =
+          editorJotaiStore.get(chatHistoryAtom).messages;
+        expect(
+          gen2AfterImmediateAbort[gen2AfterImmediateAbort.length - 1]
+            .isGenerating,
+        ).toBe(false);
+
+        // Rejecting Gen #2 with AbortError must clear isGenerating without writing a bogus "other" error
+        await act(async () => {
+          gen2Deferred.reject(abortErr);
+          await gen2Promise;
+        });
+        const afterGen2Abort = editorJotaiStore.get(chatHistoryAtom).messages;
+        const gen2MsgAfterAbort = afterGen2Abort[afterGen2Abort.length - 1];
+        expect(gen2MsgAfterAbort.isGenerating).toBe(false);
+        expect(gen2MsgAfterAbort.error).toBeUndefined();
+        expect(gen2MsgAfterAbort.errorType).toBeUndefined();
+        expect(editorJotaiStore.get(errorAtom)).toBeNull();
+
+        // Start Gen #3 that resolves, starts parseMermaidToExcalidraw, then user switches to Chat D before validation fails
+        const gen3Deferred = createDeferred<TTTDDialog.OnTextSubmitRetValue>();
+        onTextSubmit.mockImplementationOnce((props) => {
+          signals.push(props.signal);
+          return gen3Deferred.promise;
+        });
+        let gen3Promise: Promise<void> | undefined;
+        act(() => {
+          gen3Promise = hookApi?.onGenerate({ prompt: "third diagram" });
+        });
+
+        await act(async () => {
+          gen3Deferred.resolve({
+            generatedResponse: "bad mermaid",
+            error: null,
+          });
+          await Promise.resolve();
+        });
+
+        // Switch to Chat D while validateMermaid is still awaiting parseDeferred
+        act(() => {
+          editorJotaiStore.set(chatHistoryAtom, {
+            id: "chat-D",
+            messages: [
+              {
+                id: "d-a1",
+                type: "assistant",
+                content: "flowchart TD\nD-->1",
+                timestamp: new Date(20),
+              },
+            ],
+            currentPrompt: "",
+          });
+        });
+
+        await act(async () => {
+          parseDeferred.reject(new Error("Parse error on line 1"));
+          await gen3Promise;
+        });
+
+        // Chat D must NOT receive Chat C's parse error
+        expect(
+          editorJotaiStore.get(chatHistoryAtom).messages[0].error,
+        ).toBeUndefined();
+        expect(editorJotaiStore.get(errorAtom)).toBeNull();
+
+        // Start Gen #4 and unmount mid-flight -> signal MUST abort on unmount
+        const gen4Deferred = createDeferred<TTTDDialog.OnTextSubmitRetValue>();
+        let gen4Signal: AbortSignal | undefined;
+        onTextSubmit.mockImplementationOnce((props) => {
+          gen4Signal = props.signal;
+          return gen4Deferred.promise;
+        });
+        let gen4Promise: Promise<void> | undefined;
+        act(() => {
+          gen4Promise = hookApi?.onGenerate({ prompt: "fourth diagram" });
+        });
+        expect(gen4Signal?.aborted).toBe(false);
+
+        unmount();
+        expect(gen4Signal?.aborted).toBe(true);
+        const gen4MessagesAfterUnmount =
+          editorJotaiStore.get(chatHistoryAtom).messages;
+        expect(
+          gen4MessagesAfterUnmount[gen4MessagesAfterUnmount.length - 1]
+            .isGenerating,
+        ).toBe(false);
+
+        await act(async () => {
+          gen4Deferred.reject(new Error("late failure after unmount"));
+          await gen4Promise;
+        });
+        expect(editorJotaiStore.get(errorAtom)).toBeNull();
+      });
+    });
+
+    describe("useTTDChatStorage", () => {
+      const StorageHarness = ({
+        persistenceAdapter,
+        onHook,
+      }: {
+        persistenceAdapter: TTDPersistenceAdapter;
+        onHook: (hook: ReturnType<typeof useTTDChatStorage>) => void;
+      }) => {
+        const hook = useTTDChatStorage({ persistenceAdapter });
+        onHook(hook);
+        return null;
+      };
+
+      it("blocks pre-load save/delete from wiping existing storage, merges after load, and guards unmount mid-load", async () => {
+        const loadDeferred = createDeferred<SavedChats>();
+        const saveChats = vi.fn(async () => {});
+        const adapter: TTDPersistenceAdapter = {
+          loadChats: vi.fn(() => loadDeferred.promise),
+          saveChats,
+        };
+
+        const existingSavedChat: SavedChat = {
+          id: "saved-1",
+          title: "Existing Saved Chat",
+          messages: [
+            {
+              id: "s-u1",
+              type: "user",
+              content: "Existing Saved Chat",
+              timestamp: new Date(100),
+            },
+            {
+              id: "s-a1",
+              type: "assistant",
+              content: "flowchart TD\nS-->1",
+              timestamp: new Date(101),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 1000,
+        };
+
+        // Pre-populate an active chat BEFORE initial load finishes
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: "active-unsaved",
+          messages: [
+            {
+              id: "a-u1",
+              type: "user",
+              content: "Active Chat Before Load",
+              timestamp: new Date(200),
+            },
+          ],
+          currentPrompt: "",
+        });
+
+        let hookApi: ReturnType<typeof useTTDChatStorage> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <StorageHarness
+              persistenceAdapter={adapter}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        // Auto-save effect on mount MUST NOT wipe storage before loadChats resolves
+        expect(saveChats).not.toHaveBeenCalled();
+
+        // Explicit saveCurrentChat & deleteChat before loadChats resolves MUST NOT wipe storage
+        await act(async () => {
+          await hookApi?.saveCurrentChat();
+          await hookApi?.deleteChat("saved-1");
+        });
+        expect(saveChats).not.toHaveBeenCalled();
+
+        // Now resolve loadChats -> existing chat is preserved AND active-unsaved is merged & saved
+        await act(async () => {
+          loadDeferred.resolve([existingSavedChat]);
+          await Promise.resolve();
+        });
+
+        await waitFor(() => expect(saveChats).toHaveBeenCalledTimes(1));
+        const savedPayload = (
+          saveChats.mock.calls[0] as unknown as [SavedChats]
+        )[0];
+        expect(savedPayload.map((c) => c.id).sort()).toEqual([
+          "active-unsaved",
+          "saved-1",
+        ]);
+        unmount();
+
+        // Unmount mid-load must NOT update atoms after unmount and must NOT leave isLoadingChatsAtom wedged
+        editorJotaiStore.set(savedChatsAtom, []);
+        editorJotaiStore.set(chatsLoadedAtom, false);
+        editorJotaiStore.set(isLoadingChatsAtom, false);
+        const unmountLoadDeferred = createDeferred<SavedChats>();
+        const unmountAdapter: TTDPersistenceAdapter = {
+          loadChats: vi.fn(() => unmountLoadDeferred.promise),
+          saveChats: vi.fn(async () => {}),
+        };
+
+        const rendered = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <StorageHarness
+              persistenceAdapter={unmountAdapter}
+              onHook={() => {}}
+            />
+          </EditorJotaiProvider>,
+        );
+        rendered.unmount();
+
+        await act(async () => {
+          unmountLoadDeferred.resolve([existingSavedChat]);
+          await Promise.resolve();
+        });
+
+        expect(editorJotaiStore.get(savedChatsAtom)).toEqual([]);
+        expect(editorJotaiStore.get(chatsLoadedAtom)).toBe(false);
+        expect(editorJotaiStore.get(isLoadingChatsAtom)).toBe(false);
+      });
+
+      it("does not trigger false-positive writes or timestamp churn when warning messages are present", async () => {
+        const savedChat: SavedChat = {
+          id: "chat-warn",
+          title: "Warn chat",
+          messages: [
+            {
+              id: "w-u1",
+              type: "user",
+              content: "Warn chat",
+              timestamp: new Date(100),
+            },
+            {
+              id: "w-a1",
+              type: "assistant",
+              content: "flowchart TD\nA-->B",
+              timestamp: new Date(101),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 123456,
+        };
+
+        editorJotaiStore.set(savedChatsAtom, [savedChat]);
+        editorJotaiStore.set(chatsLoadedAtom, true);
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: "chat-warn",
+          messages: [
+            ...savedChat.messages,
+            {
+              id: "w-warn1",
+              type: "warning",
+              warningType: "rateLimitExceeded",
+              timestamp: new Date(102),
+            },
+          ],
+          currentPrompt: "",
+        });
+
+        const saveChats = vi.fn(async () => {});
+        const adapter: TTDPersistenceAdapter = {
+          loadChats: vi.fn(async () => [savedChat]),
+          saveChats,
+        };
+
+        let hookApi: ReturnType<typeof useTTDChatStorage> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <StorageHarness
+              persistenceAdapter={adapter}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        await act(async () => {
+          await hookApi?.saveCurrentChat();
+        });
+
+        expect(saveChats).not.toHaveBeenCalled();
+        expect(editorJotaiStore.get(savedChatsAtom)[0].timestamp).toBe(123456);
+        unmount();
+      });
+    });
+
+    describe("useChatManagement", () => {
+      const ChatMgmtHarness = ({
+        persistenceAdapter,
+        onHook,
+      }: {
+        persistenceAdapter: TTDPersistenceAdapter;
+        onHook: (hook: ReturnType<typeof useChatManagement>) => void;
+      }) => {
+        const hook = useChatManagement({ persistenceAdapter });
+        onHook(hook);
+        return null;
+      };
+
+      it("re-checks active chat id and mount state after await deleteChat so switching chats or unmounting is not clobbered", async () => {
+        const chatA: SavedChat = {
+          id: "mgmt-A",
+          title: "Chat A",
+          messages: [
+            {
+              id: "ma-u1",
+              type: "user",
+              content: "Chat A",
+              timestamp: new Date(1),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 300,
+        };
+        const chatB: SavedChat = {
+          id: "mgmt-B",
+          title: "Chat B",
+          messages: [
+            {
+              id: "mb-u1",
+              type: "user",
+              content: "Chat B",
+              timestamp: new Date(2),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 200,
+        };
+        const chatC: SavedChat = {
+          id: "mgmt-C",
+          title: "Chat C",
+          messages: [
+            {
+              id: "mc-u1",
+              type: "user",
+              content: "Chat C",
+              timestamp: new Date(3),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 100,
+        };
+
+        const deleteSaveDeferred = createDeferred<void>();
+        const adapter: TTDPersistenceAdapter = {
+          loadChats: vi.fn(async () => [chatA, chatB, chatC]),
+          saveChats: vi.fn(() => deleteSaveDeferred.promise),
+        };
+
+        editorJotaiStore.set(savedChatsAtom, [chatA, chatB, chatC]);
+        editorJotaiStore.set(chatsLoadedAtom, true);
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: chatA.id,
+          messages: chatA.messages,
+          currentPrompt: "",
+        });
+
+        let hookApi: ReturnType<typeof useChatManagement> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <ChatMgmtHarness
+              persistenceAdapter={adapter}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        const fakeEvent = {
+          stopPropagation: vi.fn(),
+        } as unknown as React.MouseEvent;
+
+        // Start deleting active Chat A
+        let deletePromise: Promise<void> | undefined;
+        act(() => {
+          deletePromise = hookApi?.handleDeleteChat(chatA.id, fakeEvent);
+        });
+
+        // Before deleteChat resolves, user switches to Chat C!
+        act(() => {
+          hookApi?.onRestoreChat(chatC);
+        });
+        expect(editorJotaiStore.get(chatHistoryAtom).id).toBe("mgmt-C");
+
+        // Now resolve deleteChat -> active chat MUST stay Chat C (NOT overwritten with Chat B!)
+        await act(async () => {
+          deleteSaveDeferred.resolve();
+          await deletePromise;
+        });
+        expect(editorJotaiStore.get(chatHistoryAtom).id).toBe("mgmt-C");
+
+        // Unmount while deleteChat is pending -> must NOT overwrite active chat post-unmount
+        const unmountSaveDeferred = createDeferred<void>();
+        (adapter.saveChats as ReturnType<typeof vi.fn>).mockImplementationOnce(
+          () => unmountSaveDeferred.promise,
+        );
+        let unmountDeletePromise: Promise<void> | undefined;
+        act(() => {
+          unmountDeletePromise = hookApi?.handleDeleteChat(chatC.id, fakeEvent);
+        });
+        unmount();
+
+        await act(async () => {
+          unmountSaveDeferred.resolve();
+          await unmountDeletePromise;
+        });
+        expect(editorJotaiStore.get(chatHistoryAtom).id).toBe("mgmt-C");
+      });
+
+      it("normalizes stale isGenerating: true on restore and ignores pre-load handleDeleteChat without resetting active chat", async () => {
+        const loadDeferred = createDeferred<SavedChats>();
+        const adapter: TTDPersistenceAdapter = {
+          loadChats: vi.fn(() => loadDeferred.promise),
+          saveChats: vi.fn(async () => {}),
+        };
+
+        const activeChat: SavedChat = {
+          id: "mgmt-preload-active",
+          title: "Active Before Load",
+          messages: [
+            {
+              id: "mp-u1",
+              type: "user",
+              content: "Active Before Load",
+              timestamp: new Date(1),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 500,
+        };
+
+        editorJotaiStore.set(savedChatsAtom, []);
+        editorJotaiStore.set(chatsLoadedAtom, false);
+        editorJotaiStore.set(isLoadingChatsAtom, false);
+        editorJotaiStore.set(chatHistoryAtom, {
+          id: activeChat.id,
+          messages: activeChat.messages,
+          currentPrompt: "",
+        });
+
+        let hookApi: ReturnType<typeof useChatManagement> | null = null;
+        const { unmount } = render(
+          <EditorJotaiProvider store={editorJotaiStore}>
+            <ChatMgmtHarness
+              persistenceAdapter={adapter}
+              onHook={(h) => {
+                hookApi = h;
+              }}
+            />
+          </EditorJotaiProvider>,
+        );
+
+        const fakeEvent = {
+          stopPropagation: vi.fn(),
+        } as unknown as React.MouseEvent;
+
+        // Pre-load handleDeleteChat on active chat must NOT reset chatHistoryAtom!
+        await act(async () => {
+          await hookApi?.handleDeleteChat(activeChat.id, fakeEvent);
+        });
+        expect(editorJotaiStore.get(chatHistoryAtom).id).toBe(activeChat.id);
+        expect(editorJotaiStore.get(chatHistoryAtom).messages).toHaveLength(1);
+
+        // Restoring a chat saved mid-stream must clear stale isGenerating: true -> false
+        const midStreamSavedChat: SavedChat = {
+          id: "mgmt-midstream",
+          title: "Mid-stream Chat",
+          messages: [
+            {
+              id: "ms-u1",
+              type: "user",
+              content: "Mid-stream Chat",
+              timestamp: new Date(10),
+            },
+            {
+              id: "ms-a1",
+              type: "assistant",
+              content: "flowchart TD\nA-->B",
+              isGenerating: true,
+              timestamp: new Date(11),
+            },
+          ],
+          currentPrompt: "",
+          timestamp: 600,
+        };
+
+        act(() => {
+          hookApi?.onRestoreChat(midStreamSavedChat);
+        });
+
+        const restored = editorJotaiStore.get(chatHistoryAtom);
+        expect(restored.id).toBe("mgmt-midstream");
+        expect(restored.messages[1].isGenerating).toBe(false);
+
+        unmount();
+      });
     });
   });
 });

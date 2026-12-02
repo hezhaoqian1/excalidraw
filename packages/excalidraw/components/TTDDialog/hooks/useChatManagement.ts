@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { randomId } from "@excalidraw/common";
 
-import { useAtom, useSetAtom } from "../../../editor-jotai";
+import { useSetAtom, useStore } from "../../../editor-jotai";
 
 import { errorAtom, chatHistoryAtom } from "../TTDContext";
 
-import { useTTDChatStorage } from "../useTTDChatStorage";
+import { chatsLoadedAtom, useTTDChatStorage } from "../useTTDChatStorage";
 
 import { getLastAssistantMessage } from "../utils/chat";
 
@@ -17,9 +18,18 @@ interface UseChatManagementProps {
 export const useChatManagement = ({
   persistenceAdapter,
 }: UseChatManagementProps) => {
+  const store = useStore();
   const setError = useSetAtom(errorAtom);
-  const [chatHistory, setChatHistory] = useAtom(chatHistoryAtom);
+  const setChatHistory = useSetAtom(chatHistoryAtom);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const { restoreChat, deleteChat, createNewChatId } = useTTDChatStorage({
     persistenceAdapter,
@@ -29,6 +39,7 @@ export const useChatManagement = ({
     (chat: SavedChat) => {
       const restoredMessages = chat.messages.map((msg) => ({
         ...msg,
+        ...(msg.isGenerating ? { isGenerating: false } : {}),
         timestamp:
           msg.timestamp instanceof Date
             ? msg.timestamp
@@ -52,14 +63,21 @@ export const useChatManagement = ({
   );
 
   const resetChatState = useCallback(async () => {
+    const activeChatIdBeforeReset = store.get(chatHistoryAtom).id;
     const newSessionId = await createNewChatId();
+    if (
+      !isMountedRef.current ||
+      store.get(chatHistoryAtom).id !== activeChatIdBeforeReset
+    ) {
+      return;
+    }
     setChatHistory({
       id: newSessionId,
       messages: [],
       currentPrompt: "",
     });
     setError(null);
-  }, [createNewChatId, setChatHistory, setError]);
+  }, [store, createNewChatId, setChatHistory, setError]);
 
   const onRestoreChat = useCallback(
     (chat: SavedChat) => {
@@ -75,24 +93,36 @@ export const useChatManagement = ({
     async (chatId: string, event: React.MouseEvent) => {
       event.stopPropagation();
 
-      const isDeletingActiveChat = chatId === chatHistory.id;
+      if (!store.get(chatsLoadedAtom)) {
+        return;
+      }
+
       const updatedChats = await deleteChat(chatId);
 
-      if (isDeletingActiveChat) {
-        if (updatedChats.length > 0) {
-          const nextChat = updatedChats[0];
-          applyChatToState(nextChat);
-        } else {
-          await resetChatState();
-        }
+      if (!isMountedRef.current || store.get(chatHistoryAtom).id !== chatId) {
+        return;
+      }
+
+      if (updatedChats.length > 0) {
+        const nextChat = updatedChats[0];
+        applyChatToState(nextChat);
+      } else {
+        setChatHistory({
+          id: randomId(),
+          messages: [],
+          currentPrompt: "",
+        });
+        setError(null);
       }
     },
-    [chatHistory.id, deleteChat, applyChatToState, resetChatState],
+    [store, deleteChat, applyChatToState, setChatHistory, setError],
   );
 
   const handleNewChat = useCallback(async () => {
     await resetChatState();
-    setIsMenuOpen(false);
+    if (isMountedRef.current) {
+      setIsMenuOpen(false);
+    }
   }, [resetChatState]);
 
   const handleMenuToggle = useCallback(() => {

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect } from "react";
 import { randomId } from "@excalidraw/common";
 
-import { atom, useAtom } from "../../editor-jotai";
+import { atom, useAtom, useStore } from "../../editor-jotai";
 
 import { chatHistoryAtom } from "./TTDContext";
 
@@ -35,57 +35,67 @@ export const chatsLoadedAtom = atom<boolean>(false);
 export const useTTDChatStorage = ({
   persistenceAdapter,
 }: UseTTDChatStorageProps): UseTTDChatStorageReturn => {
+  const store = useStore();
   const [chatHistory] = useAtom(chatHistoryAtom);
   const [savedChats, setSavedChats] = useAtom(savedChatsAtom);
-  const [isLoading, setIsLoading] = useAtom(isLoadingChatsAtom);
+  const [, setIsLoading] = useAtom(isLoadingChatsAtom);
   const [chatsLoaded, setChatsLoaded] = useAtom(chatsLoadedAtom);
-
-  // Ref to track latest savedChats for async operations
-  const savedChatsRef = useRef(savedChats);
-  savedChatsRef.current = savedChats;
 
   const lastMessageInHistory =
     chatHistory?.messages[chatHistory?.messages.length - 1];
 
-  // Load chats on-demand
-  const loadChats = useCallback(async () => {
-    if (chatsLoaded || isLoading) {
-      return;
-    }
-
-    setIsLoading(true);
-    try {
-      const chats = await persistenceAdapter.loadChats();
-      setSavedChats(chats);
-      setChatsLoaded(true);
-    } catch (error) {
-      console.warn("Failed to load chats:", error);
-      setSavedChats([]);
-      setChatsLoaded(true);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [
-    chatsLoaded,
-    isLoading,
-    setSavedChats,
-    setIsLoading,
-    setChatsLoaded,
-    persistenceAdapter,
-  ]);
-
   // INITIAL LOAD
   useEffect(() => {
-    loadChats();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const saveCurrentChat = useCallback(async () => {
-    if (chatHistory.messages.length === 0) {
+    if (store.get(chatsLoadedAtom) || store.get(isLoadingChatsAtom)) {
       return;
     }
 
-    const firstUserMessage = chatHistory.messages.find(
+    let cancelled = false;
+    let finished = false;
+    setIsLoading(true);
+
+    (async () => {
+      try {
+        const chats = await persistenceAdapter.loadChats();
+        if (cancelled) {
+          return;
+        }
+        setSavedChats(chats);
+        setChatsLoaded(true);
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        console.warn("Failed to load chats:", error);
+        setSavedChats([]);
+        setChatsLoaded(true);
+      } finally {
+        if (!cancelled) {
+          finished = true;
+          setIsLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (!finished) {
+        setIsLoading(false);
+      }
+    };
+  }, [store, setSavedChats, setIsLoading, setChatsLoaded, persistenceAdapter]);
+
+  const saveCurrentChat = useCallback(async () => {
+    if (!store.get(chatsLoadedAtom)) {
+      return;
+    }
+
+    const currentChatHistory = store.get(chatHistoryAtom);
+    if (currentChatHistory.messages.length === 0) {
+      return;
+    }
+
+    const firstUserMessage = currentChatHistory.messages.find(
       (msg) => msg.type === "user",
     );
     if (!firstUserMessage || typeof firstUserMessage.content !== "string") {
@@ -93,41 +103,58 @@ export const useTTDChatStorage = ({
     }
 
     const title = generateChatTitle(firstUserMessage.content);
+    const filteredMessages = currentChatHistory.messages.filter(
+      (msg) => msg.type === "user" || msg.type === "assistant",
+    );
 
-    const currentSavedChats = savedChatsRef.current;
+    const currentSavedChats = store.get(savedChatsAtom);
     const existingChat = currentSavedChats.find(
-      (chat) => chat.id === chatHistory.id,
+      (chat) => chat.id === currentChatHistory.id,
     );
 
     const messagesChanged =
       !existingChat ||
-      existingChat.messages.length !== chatHistory.messages.length ||
+      existingChat.messages.length !== filteredMessages.length ||
       existingChat.messages.some(
         (msg, i) =>
-          msg.id !== chatHistory.messages[i]?.id ||
-          msg.content !== chatHistory.messages[i]?.content,
+          msg.id !== filteredMessages[i]?.id ||
+          msg.content !== filteredMessages[i]?.content,
       );
 
+    const hasPersistedChanges =
+      messagesChanged ||
+      existingChat.title !== title ||
+      existingChat.currentPrompt !== currentChatHistory.currentPrompt ||
+      existingChat.messages.some(
+        (msg, i) =>
+          msg.error !== filteredMessages[i]?.error ||
+          msg.errorType !== filteredMessages[i]?.errorType ||
+          Boolean(msg.isGenerating) !==
+            Boolean(filteredMessages[i]?.isGenerating),
+      );
+
+    if (!hasPersistedChanges) {
+      return;
+    }
+
     const chatToSave: SavedChat = {
-      id: chatHistory.id,
+      id: currentChatHistory.id,
       title,
-      messages: chatHistory.messages
-        .filter((msg) => msg.type === "user" || msg.type === "assistant")
-        .map((msg) => ({
-          ...msg,
-          timestamp:
-            msg.timestamp instanceof Date
-              ? msg.timestamp
-              : new Date(msg.timestamp),
-        })),
-      currentPrompt: chatHistory.currentPrompt,
+      messages: filteredMessages.map((msg) => ({
+        ...msg,
+        timestamp:
+          msg.timestamp instanceof Date
+            ? msg.timestamp
+            : new Date(msg.timestamp),
+      })),
+      currentPrompt: currentChatHistory.currentPrompt,
       timestamp: messagesChanged
         ? Date.now()
         : existingChat?.timestamp ?? Date.now(),
     };
 
     const updatedChats = [
-      ...currentSavedChats.filter((chat) => chat.id !== chatHistory.id),
+      ...currentSavedChats.filter((chat) => chat.id !== currentChatHistory.id),
       chatToSave,
     ]
       .sort((a, b) => b.timestamp - a.timestamp)
@@ -140,25 +167,33 @@ export const useTTDChatStorage = ({
     } catch (error) {
       console.warn("Failed to save chats:", error);
     }
-  }, [chatHistory, setSavedChats, persistenceAdapter]);
+  }, [store, setSavedChats, persistenceAdapter]);
 
-  // Auto-save when generation completes
+  // Auto-save when generation completes (and once initial chats have loaded)
   useEffect(() => {
-    if (!lastMessageInHistory?.isGenerating) {
-      saveCurrentChat();
+    if (!chatsLoaded || lastMessageInHistory?.isGenerating) {
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    saveCurrentChat();
   }, [
+    chatsLoaded,
+    chatHistory.id,
     chatHistory.messages?.length,
     lastMessageInHistory?.id,
     lastMessageInHistory?.isGenerating,
+    lastMessageInHistory?.error,
+    saveCurrentChat,
   ]);
 
   const deleteChat = useCallback(
     async (chatId: string): Promise<SavedChats> => {
-      const updatedChats = savedChatsRef.current.filter(
-        (chat) => chat.id !== chatId,
-      );
+      if (!store.get(chatsLoadedAtom)) {
+        return store.get(savedChatsAtom);
+      }
+
+      const updatedChats = store
+        .get(savedChatsAtom)
+        .filter((chat) => chat.id !== chatId);
       setSavedChats(updatedChats);
 
       try {
@@ -169,7 +204,7 @@ export const useTTDChatStorage = ({
 
       return updatedChats;
     },
-    [setSavedChats, persistenceAdapter],
+    [store, setSavedChats, persistenceAdapter],
   );
 
   const restoreChat = useCallback((chat: SavedChat): SavedChat => {

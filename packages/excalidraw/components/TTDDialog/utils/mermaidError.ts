@@ -81,7 +81,9 @@ export const getMermaidDiagramType = (
     [headerIndex].trim()
     .split(/\s/)[0]
     .toLowerCase();
-  return MERMAID_DIAGRAM_TYPES[keyword] ?? null;
+  return Object.prototype.hasOwnProperty.call(MERMAID_DIAGRAM_TYPES, keyword)
+    ? MERMAID_DIAGRAM_TYPES[keyword]
+    : null;
 };
 
 export const isMermaidCaretLine = (line: string) =>

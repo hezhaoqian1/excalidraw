@@ -1,31 +1,93 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isFiniteNumber } from "@excalidraw/math";
 
-import { useAtom } from "../../../editor-jotai";
+import { useAtom, useStore } from "../../../editor-jotai";
 
 import { trackEvent } from "../../../analytics";
 import { t } from "../../../i18n";
 
 import { errorAtom, rateLimitsAtom, chatHistoryAtom } from "../TTDContext";
-import { useChatAgent } from "../Chat";
 
 import {
   addMessages,
   getLastAssistantMessage,
   getMessagesForLLM,
-  removeLastAssistantMessage,
-  updateAssistantContent,
 } from "../utils/chat";
 import { isModuleLoadError } from "../utils/mermaidError";
 
 import type {
   LLMMessage,
   MermaidToExcalidrawLibProps,
+  TChat,
   TTTDDialog,
 } from "../types";
 
 const MIN_PROMPT_LENGTH = 3;
 const MAX_PROMPT_LENGTH = 10000;
+
+type PendingValidation = {
+  chatId: string;
+  messageId: string;
+  mermaidDefinition: string;
+};
+
+type ActiveGeneration = {
+  abortController: AbortController;
+  chatId: string;
+  messageId: string;
+};
+
+const getErrorName = (error: unknown): string | undefined => {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    typeof error.name === "string"
+  ) {
+    return error.name;
+  }
+  return undefined;
+};
+
+const getErrorMessage = (error: unknown): string | undefined => {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string" &&
+    error.message.length > 0
+  ) {
+    return error.message;
+  }
+  return undefined;
+};
+
+const updateTargetAssistantMessage = (
+  chatHistory: TChat.ChatHistory,
+  targetChatId: string,
+  assistantMessageId: string | null,
+  updater: (message: TChat.ChatMessage) => Partial<TChat.ChatMessage>,
+): TChat.ChatHistory => {
+  if (chatHistory.id !== targetChatId || !assistantMessageId) {
+    return chatHistory;
+  }
+  const targetIndex = chatHistory.messages.findIndex(
+    (msg) => msg.id === assistantMessageId && msg.type === "assistant",
+  );
+  if (targetIndex === -1) {
+    return chatHistory;
+  }
+  const targetMessage = chatHistory.messages[targetIndex];
+  const updatedMessages = chatHistory.messages.slice();
+  updatedMessages[targetIndex] = {
+    ...targetMessage,
+    ...updater(targetMessage),
+  };
+  return {
+    ...chatHistory,
+    messages: updatedMessages,
+  };
+};
 
 export const useTextGeneration = ({
   onTextSubmit,
@@ -36,14 +98,42 @@ export const useTextGeneration = ({
   ) => Promise<TTTDDialog.OnTextSubmitRetValue>;
   mermaidToExcalidrawLib: MermaidToExcalidrawLibProps;
 }) => {
+  const store = useStore();
   const [, setError] = useAtom(errorAtom);
   const [rateLimits, setRateLimits] = useAtom(rateLimitsAtom);
   const [chatHistory, setChatHistory] = useAtom(chatHistoryAtom);
 
-  const { addUserMessage, addAssistantMessage, setAssistantError } =
-    useChatAgent();
+  const isMountedRef = useRef(true);
+  const activeGenerationRef = useRef<ActiveGeneration | null>(null);
 
-  const streamingAbortControllerRef = useRef<AbortController | null>(null);
+  const clearActiveGenerationFlag = useCallback(
+    (active: ActiveGeneration) => {
+      store.set(chatHistoryAtom, (prev) =>
+        updateTargetAssistantMessage(
+          prev,
+          active.chatId,
+          active.messageId,
+          () => ({
+            isGenerating: false,
+          }),
+        ),
+      );
+    },
+    [store],
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const active = activeGenerationRef.current;
+      if (active) {
+        active.abortController.abort();
+        clearActiveGenerationFlag(active);
+        activeGenerationRef.current = null;
+      }
+    };
+  }, [clearActiveGenerationFlag]);
 
   // the lib may get reloaded (retry) while a generation is in flight, so
   // always validate against the latest one
@@ -52,31 +142,77 @@ export const useTextGeneration = ({
 
   // generated mermaid that couldn't be validated because the lib failed to
   // load (e.g. offline) -> validated once the lib loads
-  const [pendingValidation, setPendingValidation] = useState<string | null>(
-    null,
-  );
+  const [pendingValidation, setPendingValidation] =
+    useState<PendingValidation | null>(null);
 
-  const validateMermaid = async (
-    { parseMermaidToExcalidraw }: Awaited<MermaidToExcalidrawLibProps["api"]>,
-    mermaidDefinition: string,
-  ) => {
-    try {
-      await parseMermaidToExcalidraw(mermaidDefinition);
-      trackEvent("ai", "mermaid parse success", "ttd");
-    } catch (error: any) {
-      if (isModuleLoadError(error)) {
-        // not a syntax error, but a diagram chunk failing to load
-        setPendingValidation(mermaidDefinition);
+  const validateMermaid = useCallback(
+    async (
+      { parseMermaidToExcalidraw }: Awaited<MermaidToExcalidrawLibProps["api"]>,
+      mermaidDefinition: string,
+      targetChatId: string,
+      assistantMessageId: string | null,
+    ) => {
+      if (
+        !isMountedRef.current ||
+        !assistantMessageId ||
+        store.get(chatHistoryAtom).id !== targetChatId
+      ) {
         return;
       }
-      trackEvent("ai", "mermaid parse failed", "ttd");
-      const _error = new Error(
-        error.message || t("chat.errors.mermaidParseError"),
-      );
-      setAssistantError(_error.message, "parse");
-      setError(_error);
-    }
-  };
+
+      try {
+        await parseMermaidToExcalidraw(mermaidDefinition);
+        if (!isMountedRef.current) {
+          return;
+        }
+        trackEvent("ai", "mermaid parse success", "ttd");
+      } catch (error: unknown) {
+        if (!isMountedRef.current) {
+          return;
+        }
+        const currentHistory = store.get(chatHistoryAtom);
+        if (currentHistory.id !== targetChatId) {
+          return;
+        }
+        const lastAssistantMessage = getLastAssistantMessage(currentHistory);
+        if (
+          !lastAssistantMessage ||
+          lastAssistantMessage.id !== assistantMessageId ||
+          lastAssistantMessage.isGenerating
+        ) {
+          return;
+        }
+        if (isModuleLoadError(error)) {
+          // not a syntax error, but a diagram chunk failing to load
+          setPendingValidation({
+            chatId: targetChatId,
+            messageId: assistantMessageId,
+            mermaidDefinition,
+          });
+          return;
+        }
+        trackEvent("ai", "mermaid parse failed", "ttd");
+        const _error = new Error(
+          getErrorMessage(error) || t("chat.errors.mermaidParseError"),
+        );
+        setChatHistory((prev) =>
+          updateTargetAssistantMessage(
+            prev,
+            targetChatId,
+            assistantMessageId,
+            () => ({
+              isGenerating: false,
+              error: _error.message,
+              errorType: "parse",
+              errorDetails: undefined,
+            }),
+          ),
+        );
+        setError(_error);
+      }
+    },
+    [store, setChatHistory, setError],
+  );
 
   useEffect(() => {
     if (
@@ -85,25 +221,39 @@ export const useTextGeneration = ({
     ) {
       return;
     }
+    const pending = pendingValidation;
     setPendingValidation(null);
 
     // skip if the user has moved on (new generation, switched chats, ...)
+    if (chatHistory.id !== pending.chatId) {
+      return;
+    }
     const lastAssistantMessage = getLastAssistantMessage(chatHistory);
     if (
-      lastAssistantMessage?.isGenerating ||
-      lastAssistantMessage?.error ||
-      (lastAssistantMessage?.content ?? "") !== pendingValidation
+      !lastAssistantMessage ||
+      lastAssistantMessage.id !== pending.messageId ||
+      lastAssistantMessage.isGenerating ||
+      lastAssistantMessage.error ||
+      (lastAssistantMessage.content ?? "") !== pending.mermaidDefinition
     ) {
       return;
     }
 
     mermaidToExcalidrawLib.api.then(
-      (api) => validateMermaid(api, pendingValidation),
+      (api) => {
+        if (!isMountedRef.current) {
+          return;
+        }
+        return validateMermaid(
+          api,
+          pending.mermaidDefinition,
+          pending.chatId,
+          pending.messageId,
+        );
+      },
       () => {},
     );
-    // validateMermaid only closes over stable setters
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingValidation, mermaidToExcalidrawLib, chatHistory]);
+  }, [pendingValidation, mermaidToExcalidrawLib, chatHistory, validateMermaid]);
 
   const validatePrompt = (prompt: string): boolean => {
     if (
@@ -137,35 +287,80 @@ export const useTextGeneration = ({
       return;
     }
 
-    if (streamingAbortControllerRef.current) {
-      streamingAbortControllerRef.current.abort();
+    const prevActive = activeGenerationRef.current;
+    if (prevActive) {
+      prevActive.abortController.abort();
+      clearActiveGenerationFlag(prevActive);
+      activeGenerationRef.current = null;
     }
 
     setError(null);
     setPendingValidation(null);
 
     const abortController = new AbortController();
-    streamingAbortControllerRef.current = abortController;
+
+    let targetChatId = store.get(chatHistoryAtom).id;
+    let assistantMessageId: string | null = null;
+    let previousMessages: LLMMessage[] = [];
 
     if (!isRepairFlow) {
-      addUserMessage(prompt);
-      addAssistantMessage();
+      setChatHistory((prev) => {
+        targetChatId = prev.id;
+        previousMessages = getMessagesForLLM(prev);
+        const next = addMessages(prev, [
+          {
+            type: "user",
+            content: prompt,
+          },
+          {
+            type: "assistant",
+            content: "",
+            isGenerating: true,
+            renderer: "pele",
+          },
+        ]);
+        assistantMessageId =
+          next.messages[next.messages.length - 1]?.id ?? null;
+        return next;
+      });
     } else {
-      setChatHistory((prev) =>
-        updateAssistantContent(prev, {
-          isGenerating: true,
-          content: "",
-          error: undefined,
-          errorType: undefined,
-          errorDetails: undefined,
-        }),
-      );
+      setChatHistory((prev) => {
+        targetChatId = prev.id;
+        previousMessages = getMessagesForLLM(prev);
+        const lastAssistant = getLastAssistantMessage(prev);
+        if (!lastAssistant) {
+          return prev;
+        }
+        assistantMessageId = lastAssistant.id;
+        return updateTargetAssistantMessage(
+          prev,
+          targetChatId,
+          assistantMessageId,
+          () => ({
+            isGenerating: true,
+            content: "",
+            error: undefined,
+            errorType: undefined,
+            errorDetails: undefined,
+          }),
+        );
+      });
     }
+
+    if (!assistantMessageId) {
+      return;
+    }
+
+    activeGenerationRef.current = {
+      abortController,
+      chatId: targetChatId,
+      messageId: assistantMessageId,
+    };
+    const isLatestGeneration = () =>
+      activeGenerationRef.current?.abortController === abortController;
 
     try {
       trackEvent("ai", "generate", "ttd");
-
-      const previousMessages = getMessagesForLLM(chatHistory);
 
       const messages: LLMMessage[] = [
         ...previousMessages.slice(-3),
@@ -176,53 +371,96 @@ export const useTextGeneration = ({
         await onTextSubmit({
           messages,
           onStreamCreated: () => {
+            if (!isMountedRef.current || abortController.signal.aborted) {
+              return;
+            }
             if (isRepairFlow) {
               setChatHistory((prev) =>
-                updateAssistantContent(prev, {
-                  content: "",
-                  error: "",
-                  isGenerating: true,
-                }),
+                updateTargetAssistantMessage(
+                  prev,
+                  targetChatId,
+                  assistantMessageId,
+                  () => ({
+                    content: "",
+                    error: "",
+                    isGenerating: true,
+                  }),
+                ),
               );
             }
           },
           onChunk: (chunk: string) => {
-            setChatHistory((prev) => {
-              const lastAssistantMessage = getLastAssistantMessage(prev);
-              return updateAssistantContent(prev, {
-                content: lastAssistantMessage.content + chunk,
-              });
-            });
+            if (!isMountedRef.current || abortController.signal.aborted) {
+              return;
+            }
+            setChatHistory((prev) =>
+              updateTargetAssistantMessage(
+                prev,
+                targetChatId,
+                assistantMessageId,
+                (message) => ({
+                  content: (message.content ?? "") + chunk,
+                }),
+              ),
+            );
           },
           signal: abortController.signal,
         });
 
+      if (!isMountedRef.current || !isLatestGeneration()) {
+        return;
+      }
+
       setChatHistory((prev) =>
-        updateAssistantContent(prev, {
-          isGenerating: false,
-        }),
+        updateTargetAssistantMessage(
+          prev,
+          targetChatId,
+          assistantMessageId,
+          () => ({
+            isGenerating: false,
+          }),
+        ),
       );
+
+      const isAborted =
+        abortController.signal.aborted ||
+        error?.name === "AbortError" ||
+        error?.message === "Aborted";
+
+      // do nothing if the request was aborted by the user
+      if (isAborted) {
+        return;
+      }
 
       if (isFiniteNumber(rateLimit) && isFiniteNumber(rateLimitRemaining)) {
         setRateLimits({ rateLimit, rateLimitRemaining });
       }
 
       if (error?.status === 429 || rateLimitRemaining === 0) {
-        setChatHistory((chatHistory) => {
-          if (error?.status === 429) {
-            chatHistory = removeLastAssistantMessage(chatHistory);
+        setChatHistory((prev) => {
+          if (prev.id !== targetChatId) {
+            return prev;
+          }
+          let nextHistory = prev;
+          if (error?.status === 429 && assistantMessageId) {
+            nextHistory = {
+              ...nextHistory,
+              messages: nextHistory.messages.filter(
+                (msg) => msg.id !== assistantMessageId,
+              ),
+            };
           }
 
-          chatHistory = {
-            ...chatHistory,
-            messages: chatHistory.messages.filter(
+          nextHistory = {
+            ...nextHistory,
+            messages: nextHistory.messages.filter(
               (msg) =>
                 msg.type !== "warning" ||
                 msg.warningType === "rateLimitExceeded" ||
                 msg.warningType === "messageLimitExceeded",
             ),
           };
-          const messages = addMessages(chatHistory, [
+          return addMessages(nextHistory, [
             {
               type: "warning",
               warningType:
@@ -231,56 +469,126 @@ export const useTextGeneration = ({
                   : "rateLimitExceeded",
             },
           ]);
-          return messages;
         });
       }
 
       if (error) {
-        const isAborted =
-          error.name === "AbortError" ||
-          error.message === "Aborted" ||
-          abortController.signal.aborted;
-
-        // do nothing if the request was aborted by the user
-        if (isAborted) {
-          return;
-        }
-
         const _error = new Error(
           error.message || t("chat.errors.requestFailed"),
         );
         if (error.status !== 429) {
-          setAssistantError(_error.message, "network");
+          setChatHistory((prev) =>
+            updateTargetAssistantMessage(
+              prev,
+              targetChatId,
+              assistantMessageId,
+              () => ({
+                isGenerating: false,
+                error: _error.message,
+                errorType: "network",
+                errorDetails: undefined,
+              }),
+            ),
+          );
         }
-        setError(_error);
+        if (store.get(chatHistoryAtom).id === targetChatId) {
+          setError(_error);
+        }
 
+        return;
+      }
+
+      if (store.get(chatHistoryAtom).id !== targetChatId) {
         return;
       }
 
       let api;
       try {
         api = await mermaidToExcalidrawLibRef.current.api;
-      } catch (error: any) {
-        console.error("Failed to load mermaid-to-excalidraw", error);
-        setPendingValidation(generatedResponse ?? "");
+      } catch (libError: unknown) {
+        console.error("Failed to load mermaid-to-excalidraw", libError);
+        if (
+          isMountedRef.current &&
+          isLatestGeneration() &&
+          assistantMessageId &&
+          store.get(chatHistoryAtom).id === targetChatId
+        ) {
+          setPendingValidation({
+            chatId: targetChatId,
+            messageId: assistantMessageId,
+            mermaidDefinition: generatedResponse ?? "",
+          });
+        }
         return;
       }
 
-      await validateMermaid(api, generatedResponse ?? "");
-    } catch (error: any) {
-      const _error = new Error(
-        error.message || t("chat.errors.generationFailed"),
+      if (!isMountedRef.current || !isLatestGeneration()) {
+        return;
+      }
+
+      await validateMermaid(
+        api,
+        generatedResponse ?? "",
+        targetChatId,
+        assistantMessageId,
       );
-      setAssistantError(_error.message, "other");
-      setError(_error);
+    } catch (error: unknown) {
+      if (!isMountedRef.current || !isLatestGeneration()) {
+        return;
+      }
+
+      const errorName = getErrorName(error);
+      const errorMessage = getErrorMessage(error);
+      const isAborted =
+        abortController.signal.aborted ||
+        errorName === "AbortError" ||
+        errorMessage === "Aborted";
+
+      if (isAborted) {
+        setChatHistory((prev) =>
+          updateTargetAssistantMessage(
+            prev,
+            targetChatId,
+            assistantMessageId,
+            () => ({
+              isGenerating: false,
+            }),
+          ),
+        );
+        return;
+      }
+
+      const _error = new Error(
+        errorMessage || t("chat.errors.generationFailed"),
+      );
+      setChatHistory((prev) =>
+        updateTargetAssistantMessage(
+          prev,
+          targetChatId,
+          assistantMessageId,
+          () => ({
+            isGenerating: false,
+            error: _error.message,
+            errorType: "other",
+            errorDetails: undefined,
+          }),
+        ),
+      );
+      if (store.get(chatHistoryAtom).id === targetChatId) {
+        setError(_error);
+      }
     } finally {
-      streamingAbortControllerRef.current = null;
+      if (activeGenerationRef.current?.abortController === abortController) {
+        activeGenerationRef.current = null;
+      }
     }
   };
 
   const handleAbort = () => {
-    if (streamingAbortControllerRef.current) {
-      streamingAbortControllerRef.current.abort();
+    const active = activeGenerationRef.current;
+    if (active) {
+      active.abortController.abort();
+      clearActiveGenerationFlag(active);
     }
   };
 
