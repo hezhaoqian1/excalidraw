@@ -1,4 +1,4 @@
-import { KEYS, THEME } from "@excalidraw/common";
+import { KEYS, THEME, isPromiseLike } from "@excalidraw/common";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
@@ -117,7 +117,50 @@ export const actionChangeExportEmbedScene = register<
 // onExport interception helpers
 // ---------------------------------------------------------------------------
 
-let onExportInProgress = false;
+const activeExportsByApp = new WeakSet<AppClassProperties>();
+
+const getErrorName = (error: unknown): string | undefined =>
+  error &&
+  typeof error === "object" &&
+  "name" in error &&
+  typeof error.name === "string"
+    ? error.name
+    : undefined;
+
+const getErrorMessage = (error: unknown): string | undefined =>
+  error &&
+  typeof error === "object" &&
+  "message" in error &&
+  typeof error.message === "string"
+    ? error.message
+    : undefined;
+
+const isAsyncIterable = (
+  value: unknown,
+): value is AsyncIterable<OnExportProgress> & {
+  return?: () => Promise<unknown> | unknown;
+} =>
+  value != null &&
+  typeof value === "object" &&
+  typeof (value as { [Symbol.asyncIterator]?: unknown })[
+    Symbol.asyncIterator
+  ] === "function";
+
+const cleanupAbortedExportResult = async (
+  onExportResult: ReturnType<NonNullable<ExcalidrawProps["onExport"]>>,
+): Promise<void> => {
+  if (isPromiseLike(onExportResult)) {
+    Promise.resolve(onExportResult).catch(() => {});
+    return;
+  }
+  if (
+    isAsyncIterable(onExportResult) &&
+    "return" in onExportResult &&
+    typeof onExportResult.return === "function"
+  ) {
+    await onExportResult.return();
+  }
+};
 
 const onProgressToast = (
   app: AppClassProperties,
@@ -151,19 +194,46 @@ async function handleOnExportResult(
     app: AppClassProperties;
   },
 ): Promise<void> {
-  if (opts.app.state.isLoading) {
-    onProgressToast(opts.app, { progress: null });
-    await opts.app.onStateChange({ predicate: (state) => !state.isLoading });
+  if (isPromiseLike(onExportResult)) {
+    Promise.resolve(onExportResult).catch(() => {});
   }
 
-  if (
-    onExportResult != null &&
-    typeof onExportResult === "object" &&
-    Symbol.asyncIterator in onExportResult
-  ) {
+  if (opts.signal.aborted) {
+    await cleanupAbortedExportResult(onExportResult);
+    return;
+  }
+
+  if (opts.app.state.isLoading) {
+    onProgressToast(opts.app, { progress: null });
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<void>((resolve) => {
+      if (opts.signal.aborted) {
+        resolve();
+        return;
+      }
+      onAbort = () => resolve();
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([
+        opts.app.onStateChange({ predicate: (state) => !state.isLoading }),
+        abortPromise,
+      ]);
+    } finally {
+      if (onAbort) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    if (opts.signal.aborted) {
+      await cleanupAbortedExportResult(onExportResult);
+      return;
+    }
+  }
+
+  if (isAsyncIterable(onExportResult)) {
     for await (const value of onExportResult) {
       if (opts.signal.aborted) {
-        onExportResult.return();
         return;
       }
       if (value.type === "progress") {
@@ -180,7 +250,10 @@ async function handleOnExportResult(
     return;
   }
 
-  if (onExportResult instanceof Promise) {
+  if (isPromiseLike(onExportResult)) {
+    if (opts.signal.aborted) {
+      return;
+    }
     onProgressToast(opts.app, { progress: null });
     await onExportResult;
   }
@@ -216,8 +289,8 @@ function prepareDataForJSONExport(
           },
         );
       }
-    } catch (error: any) {
-      if (error?.name === "AbortError") {
+    } catch (error: unknown) {
+      if (getErrorName(error) === "AbortError") {
         // if abort error, assume it's a reaction on the signal being aborted
         console.warn(
           `onExport() aborted by host app (signal aborted: ${signal.aborted})`,
@@ -263,18 +336,25 @@ export const actionSaveToActiveFile = register({
     );
   },
   perform: async (elements, appState, value, app) => {
-    if (onExportInProgress) {
+    if (activeExportsByApp.has(app)) {
       return false;
     }
-    onExportInProgress = true;
+    activeExportsByApp.add(app);
 
-    const previousFileHandle = appState.fileHandle;
-    const filename = app.getName();
-
-    const { abortController, data: exportedDataPromise } =
-      prepareDataForJSONExport(elements, appState, app.files, app);
-
+    let abortController: AbortController | null = null;
     try {
+      const previousFileHandle = appState.fileHandle;
+      const filename = app.getName();
+
+      const prepared = prepareDataForJSONExport(
+        elements,
+        appState,
+        app.files,
+        app,
+      );
+      abortController = prepared.abortController;
+      const exportedDataPromise = prepared.data;
+
       const { fileHandle } = isImageFileHandle(previousFileHandle)
         ? await resaveAsImageWithScene(
             exportedDataPromise,
@@ -303,10 +383,10 @@ export const actionSaveToActiveFile = register({
           },
         },
       };
-    } catch (error: any) {
-      abortController.abort();
+    } catch (error: unknown) {
+      abortController?.abort();
 
-      if (error?.name !== "AbortError") {
+      if (getErrorName(error) !== "AbortError") {
         console.error(error);
       } else {
         console.warn(error);
@@ -318,11 +398,13 @@ export const actionSaveToActiveFile = register({
         },
       };
     } finally {
-      onExportInProgress = false;
+      activeExportsByApp.delete(app);
     }
   },
   keyTest: (event) =>
-    event.key === KEYS.S && event[KEYS.CTRL_OR_CMD] && !event.shiftKey,
+    event.key.toLowerCase() === KEYS.S &&
+    event[KEYS.CTRL_OR_CMD] &&
+    !event.shiftKey,
 });
 
 export const actionSaveFileToDisk = register({
@@ -332,15 +414,22 @@ export const actionSaveFileToDisk = register({
   viewMode: true,
   trackEvent: { category: "export" },
   perform: async (elements, appState, value, app) => {
-    if (onExportInProgress) {
+    if (activeExportsByApp.has(app)) {
       return false;
     }
-    onExportInProgress = true;
+    activeExportsByApp.add(app);
 
-    const { abortController, data: exportedDataPromise } =
-      prepareDataForJSONExport(elements, appState, app.files, app);
-
+    let abortController: AbortController | null = null;
     try {
+      const prepared = prepareDataForJSONExport(
+        elements,
+        appState,
+        app.files,
+        app,
+      );
+      abortController = prepared.abortController;
+      const exportedDataPromise = prepared.data;
+
       const { fileHandle: savedFileHandle } = await saveAsJSON({
         data: exportedDataPromise,
         filename: app.getName(),
@@ -355,9 +444,9 @@ export const actionSaveFileToDisk = register({
           toast: { message: t("toast.fileSaved"), duration: 3000 },
         },
       };
-    } catch (error: any) {
-      abortController.abort();
-      if (error?.name !== "AbortError") {
+    } catch (error: unknown) {
+      abortController?.abort();
+      if (getErrorName(error) !== "AbortError") {
         console.error(error);
       } else {
         console.warn(error);
@@ -369,7 +458,7 @@ export const actionSaveFileToDisk = register({
         },
       };
     } finally {
-      onExportInProgress = false;
+      activeExportsByApp.delete(app);
     }
   },
   keyTest: (event) =>
@@ -412,20 +501,26 @@ export const actionLoadScene = register({
         files,
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       };
-    } catch (error: any) {
-      if (error?.name === "AbortError") {
+    } catch (error: unknown) {
+      if (getErrorName(error) === "AbortError") {
         console.warn(error);
         return false;
       }
       return {
         elements,
-        appState: { ...appState, errorMessage: error.message },
+        appState: {
+          ...appState,
+          errorMessage: getErrorMessage(error) ?? String(error),
+        },
         files: app.files,
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
   },
-  keyTest: (event) => event[KEYS.CTRL_OR_CMD] && event.key === KEYS.O,
+  keyTest: (event) =>
+    event[KEYS.CTRL_OR_CMD] &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === KEYS.O,
 });
 
 export const actionExportWithDarkMode = register<
