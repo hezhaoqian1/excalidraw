@@ -45,6 +45,34 @@ type ReconcileRepairPatch = Mutable<
   >
 >;
 
+const hasAnyLocalEditGesture = (localAppState: AppState): boolean => {
+  if (
+    localAppState.resizingElement ||
+    localAppState.newElement ||
+    localAppState.multiElement ||
+    localAppState.editingFrame ||
+    (localAppState.isCropping && localAppState.croppingElementId)
+  ) {
+    return true;
+  }
+  const linearEditor = localAppState.selectedLinearElement;
+  if (
+    linearEditor &&
+    (linearEditor.isDragging || linearEditor.draggedFocusPointBinding)
+  ) {
+    return true;
+  }
+  if (
+    localAppState.selectedElementIds &&
+    (localAppState.selectedElementsAreBeingDragged ||
+      localAppState.isResizing ||
+      localAppState.isRotating)
+  ) {
+    return true;
+  }
+  return false;
+};
+
 const isElementLocallyEdited = (
   localAppState: AppState,
   local: OrderedExcalidrawElement,
@@ -143,7 +171,9 @@ const areCanonicalEqual = (a: unknown, b: unknown, depth = 0): boolean => {
       return false;
     }
     for (let i = 0; i < arrA.length; i++) {
-      if (!areCanonicalEqual(arrA[i], arrB[i], depth + 1)) {
+      const valA = arrA[i];
+      const valB = arrB[i];
+      if (valA !== valB && !areCanonicalEqual(valA, valB, depth + 1)) {
         return false;
       }
     }
@@ -165,7 +195,8 @@ const areCanonicalEqual = (a: unknown, b: unknown, depth = 0): boolean => {
     if (!hasOwn.call(recB, key)) {
       return false;
     }
-    if (!areCanonicalEqual(valA, recB[key], depth + 1)) {
+    const valB = recB[key];
+    if (valA !== valB && !areCanonicalEqual(valA, valB, depth + 1)) {
       return false;
     }
   }
@@ -285,16 +316,17 @@ const compareElementTieBreak = (
   return 0;
 };
 
-export const shouldDiscardRemoteElement = (
+const shouldDiscardRemoteElementWithGestureFlag = (
   localAppState: AppState,
   local: OrderedExcalidrawElement | undefined,
   remote: RemoteExcalidrawElement,
+  checkLocalEdit: boolean,
 ): boolean => {
   if (!local) {
     return false;
   }
 
-  if (isElementLocallyEdited(localAppState, local)) {
+  if (checkLocalEdit && isElementLocallyEdited(localAppState, local)) {
     return true;
   }
 
@@ -343,6 +375,13 @@ export const shouldDiscardRemoteElement = (
 
   return compareElementTieBreak(local, remote) <= 0;
 };
+
+export const shouldDiscardRemoteElement = (
+  localAppState: AppState,
+  local: OrderedExcalidrawElement | undefined,
+  remote: RemoteExcalidrawElement,
+): boolean =>
+  shouldDiscardRemoteElementWithGestureFlag(localAppState, local, remote, true);
 
 const isBetterBoundTextCandidate = (
   candidate: OrderedExcalidrawElement,
@@ -417,6 +456,7 @@ const pickWinningBoundText = (
 const repairReconciledElements = (
   orderedElements: OrderedExcalidrawElement[],
   localAppState: AppState,
+  precomputedElementsMap?: Map<string, OrderedExcalidrawElement>,
 ): {
   elements: ExcalidrawElement[];
   inPlaceIds: Set<string>;
@@ -436,19 +476,49 @@ const repairReconciledElements = (
   let result = orderedElements;
   let clonedArray = false;
   const clonedIds = new Set<string>();
-  const elementsMap = new Map<string, OrderedExcalidrawElement>();
-  const indexById = new Map<string, number>();
+  const elementsMap =
+    precomputedElementsMap ?? new Map<string, OrderedExcalidrawElement>();
+  const populateMap = precomputedElementsMap === undefined;
+  let indexById: Map<string, number> | null = null;
+
+  // Pass 0: partition live elements into compact index lists so Passes 1a–4
+  // skip irrelevant elements without full 10k rescans. Reuse the caller's
+  // `elementsMap` when provided, and build `indexById` lazily on first patch.
+  const liveFramedIndices: number[] = [];
+  const liveTextIndices: number[] = [];
+  const liveLinearIndices: number[] = [];
+  const liveBoundIndices: number[] = [];
 
   for (let i = 0; i < result.length; i++) {
     const el = result[i];
-    elementsMap.set(el.id, el);
-    indexById.set(el.id, i);
+    if (populateMap) {
+      elementsMap.set(el.id, el);
+    }
+    if (!el.isDeleted) {
+      if (el.frameId) {
+        liveFramedIndices.push(i);
+      }
+      if (isTextElement(el)) {
+        liveTextIndices.push(i);
+      } else if (isLinearElement(el)) {
+        liveLinearIndices.push(i);
+      }
+      if (el.boundElements && el.boundElements.length > 0) {
+        liveBoundIndices.push(i);
+      }
+    }
   }
 
   const patchElement = (
     id: string,
     patch: ReconcileRepairPatch,
   ): OrderedExcalidrawElement => {
+    if (!indexById) {
+      indexById = new Map<string, number>();
+      for (let i = 0; i < result.length; i++) {
+        indexById.set(result[i].id, i);
+      }
+    }
     const idx = indexById.get(id)!;
     const current = result[idx];
     if (protectedRefIds.has(id)) {
@@ -471,12 +541,13 @@ const repairReconciledElements = (
   };
 
   // Pass 1a: clear orphaned or invalid `frameId` on live elements
-  for (let i = 0; i < result.length; i++) {
-    const el = result[i];
-    if (el.isDeleted || !el.frameId) {
+  for (let k = 0; k < liveFramedIndices.length; k++) {
+    const el = result[liveFramedIndices[k]];
+    const frameId = el.frameId;
+    if (!frameId) {
       continue;
     }
-    const frame = elementsMap.get(el.frameId);
+    const frame = elementsMap.get(frameId);
     if (
       !frame ||
       frame.isDeleted ||
@@ -491,9 +562,9 @@ const repairReconciledElements = (
   // Pass 1b: validate live bound-text claims, detach orphaned/invalid texts,
   // and clear stale `baseFontSize` on unbound texts
   const claimedTextsByContainer = new Map<string, OrderedExcalidrawElement[]>();
-  for (let i = 0; i < result.length; i++) {
-    const el = result[i];
-    if (el.isDeleted || !isTextElement(el)) {
+  for (let k = 0; k < liveTextIndices.length; k++) {
+    const el = result[liveTextIndices[k]];
+    if (!isTextElement(el)) {
       continue;
     }
     if (el.containerId == null) {
@@ -583,9 +654,9 @@ const repairReconciledElements = (
 
   // Pass 2: validate live linear-element bindings (after Pass 1 finalizes containerIds)
   const boundArrowIdsByTarget = new Map<string, Set<string>>();
-  for (let i = 0; i < result.length; i++) {
-    const el = result[i];
-    if (el.isDeleted || !isLinearElement(el)) {
+  for (let k = 0; k < liveLinearIndices.length; k++) {
+    const el = result[liveLinearIndices[k]];
+    if (!isLinearElement(el)) {
       continue;
     }
 
@@ -644,26 +715,58 @@ const repairReconciledElements = (
     }
   }
 
-  // Pass 3: synchronize `boundElements` on all live elements
-  for (let i = 0; i < result.length; i++) {
-    const el = result[i];
-    if (el.isDeleted) {
-      continue;
-    }
-
+  // Pass 3: synchronize `boundElements` on all live elements that either hold
+  // existing `boundElements` or expect repaired text/arrow backlinks.
+  const syncBoundElementsForElement = (el: OrderedExcalidrawElement) => {
     const winningTextId = winningBoundTextIdByContainer.get(el.id);
     const validArrowIds = boundArrowIdsByTarget.get(el.id);
+    const existing = el.boundElements;
+    const existingLen = existing ? existing.length : 0;
+    const expectedCount =
+      (winningTextId ? 1 : 0) + (validArrowIds ? validArrowIds.size : 0);
 
-    if (!el.boundElements?.length && !winningTextId && !validArrowIds?.size) {
-      continue;
+    if (existingLen === 0 && expectedCount === 0) {
+      return;
+    }
+
+    // Zero-allocation fast verify for clean elements with 1–2 bound entries
+    if (existing && existingLen === expectedCount) {
+      if (expectedCount === 1) {
+        const e0 = existing[0];
+        if (
+          e0 &&
+          typeof e0.id === "string" &&
+          ((e0.type === "text" && winningTextId === e0.id) ||
+            (e0.type === "arrow" && Boolean(validArrowIds?.has(e0.id))))
+        ) {
+          return;
+        }
+      } else if (expectedCount === 2) {
+        const e0 = existing[0];
+        const e1 = existing[1];
+        if (
+          e0 &&
+          e1 &&
+          typeof e0.id === "string" &&
+          typeof e1.id === "string" &&
+          e0.id !== e1.id &&
+          ((e0.type === "text" && winningTextId === e0.id) ||
+            (e0.type === "arrow" && Boolean(validArrowIds?.has(e0.id)))) &&
+          ((e1.type === "text" && winningTextId === e1.id) ||
+            (e1.type === "arrow" && Boolean(validArrowIds?.has(e1.id))))
+        ) {
+          return;
+        }
+      }
     }
 
     const nextBoundElements: BoundElementEntry[] = [];
     const seenIds = new Set<string>();
     let changed = false;
 
-    if (el.boundElements) {
-      for (const entry of el.boundElements) {
+    if (existing) {
+      for (let i = 0; i < existing.length; i++) {
+        const entry = existing[i];
         if (!entry || typeof entry.id !== "string" || seenIds.has(entry.id)) {
           changed = true;
           continue;
@@ -717,9 +820,36 @@ const repairReconciledElements = (
       );
       patchElement(el.id, { boundElements: nextBoundElements });
     }
+  };
+
+  for (let k = 0; k < liveBoundIndices.length; k++) {
+    syncBoundElementsForElement(result[liveBoundIndices[k]]);
+  }
+  for (const containerId of winningBoundTextIdByContainer.keys()) {
+    const el = elementsMap.get(containerId);
+    if (
+      el &&
+      !el.isDeleted &&
+      (!el.boundElements || !el.boundElements.length)
+    ) {
+      syncBoundElementsForElement(el);
+    }
+  }
+  for (const targetId of boundArrowIdsByTarget.keys()) {
+    const el = elementsMap.get(targetId);
+    if (
+      el &&
+      !el.isDeleted &&
+      (!el.boundElements || !el.boundElements.length)
+    ) {
+      syncBoundElementsForElement(el);
+    }
   }
 
   const buildInPlaceIds = () => {
+    if (clonedIds.size === 0) {
+      return protectedRefIds;
+    }
     const ids = new Set<string>(protectedRefIds);
     for (const id of clonedIds) {
       ids.add(id);
@@ -732,24 +862,45 @@ const repairReconciledElements = (
     return { elements: result, inPlaceIds: buildInPlaceIds() };
   }
 
+  // Zero-Set fast check over `liveTextIndices`: if all winning bound texts are
+  // already immediately after their containers, skip building Sets & reordering.
+  let adjacentCount = 0;
+  for (let k = 0; k < liveTextIndices.length; k++) {
+    const idx = liveTextIndices[k];
+    if (idx > 0) {
+      const el = result[idx];
+      if (
+        isTextElement(el) &&
+        el.containerId !== null &&
+        el.containerId === result[idx - 1].id &&
+        winningBoundTextIdByContainer.get(el.containerId) === el.id
+      ) {
+        adjacentCount++;
+      }
+    }
+  }
+
+  if (adjacentCount === winningBoundTextIdByContainer.size) {
+    return { elements: result, inPlaceIds: buildInPlaceIds() };
+  }
+
   const liveBoundTextIds = new Set<string>(
     winningBoundTextIdByContainer.values(),
   );
   const alreadyAdjacentIds = new Set<string>();
 
-  for (let i = 1; i < result.length; i++) {
-    const el = result[i];
-    if (
-      liveBoundTextIds.has(el.id) &&
-      isTextElement(el) &&
-      el.containerId === result[i - 1].id
-    ) {
-      alreadyAdjacentIds.add(el.id);
+  for (let k = 0; k < liveTextIndices.length; k++) {
+    const idx = liveTextIndices[k];
+    if (idx > 0) {
+      const el = result[idx];
+      if (
+        liveBoundTextIds.has(el.id) &&
+        isTextElement(el) &&
+        el.containerId === result[idx - 1].id
+      ) {
+        alreadyAdjacentIds.add(el.id);
+      }
     }
-  }
-
-  if (alreadyAdjacentIds.size === liveBoundTextIds.size) {
-    return { elements: result, inPlaceIds: buildInPlaceIds() };
   }
 
   const reordered: ExcalidrawElement[] = [];
@@ -861,30 +1012,66 @@ export const reconcileElements = (
   remoteElements: readonly RemoteExcalidrawElement[],
   localAppState: AppState,
 ): ReconciledExcalidrawElement[] => {
-  const localElementsMap = dedupeElementsById(localElements, localAppState);
-  const remoteElementsMap = dedupeElementsById(remoteElements);
+  const reconciledMap = dedupeElementsById(localElements, localAppState);
+  const checkLocalEdit = hasAnyLocalEditGesture(localAppState);
   const reconciledElements: OrderedExcalidrawElement[] = [];
 
-  // process deduplicated remote elements
-  for (const remoteElement of remoteElementsMap.values()) {
-    const localElement = localElementsMap.get(remoteElement.id);
-    const discardRemoteElement = shouldDiscardRemoteElement(
-      localAppState,
-      localElement,
-      remoteElement,
-    );
-
-    if (localElement && discardRemoteElement) {
-      reconciledElements.push(localElement);
-    } else {
-      reconciledElements.push(remoteElement);
+  if (!checkLocalEdit) {
+    // When no local edit gesture is active, LWW reconciliation is a pure
+    // associative/commutative total preorder (with first-wins on canonical-equal
+    // ties), so merging `remoteElements` directly into `reconciledMap` avoids
+    // allocating a second 10k Map AND preserves `localElements`'s sorted order.
+    for (let i = 0; i < remoteElements.length; i++) {
+      const remoteElement = remoteElements[i];
+      const existing = reconciledMap.get(remoteElement.id);
+      if (
+        !existing ||
+        !shouldDiscardRemoteElementWithGestureFlag(
+          localAppState,
+          existing,
+          remoteElement,
+          false,
+        )
+      ) {
+        reconciledMap.set(remoteElement.id, remoteElement);
+      }
     }
-  }
+    for (const element of reconciledMap.values()) {
+      reconciledElements.push(element);
+    }
+  } else {
+    const remoteElementsMap = dedupeElementsById(remoteElements);
+    const initialLocalSize = reconciledMap.size;
+    let matchedLocalCount = 0;
 
-  // process remaining local elements
-  for (const localElement of localElementsMap.values()) {
-    if (!remoteElementsMap.has(localElement.id)) {
-      reconciledElements.push(localElement);
+    // process deduplicated remote elements
+    for (const remoteElement of remoteElementsMap.values()) {
+      const localElement = reconciledMap.get(remoteElement.id);
+      if (localElement) {
+        matchedLocalCount++;
+      }
+      const discardRemoteElement = shouldDiscardRemoteElementWithGestureFlag(
+        localAppState,
+        localElement,
+        remoteElement,
+        true,
+      );
+
+      if (localElement && discardRemoteElement) {
+        reconciledElements.push(localElement);
+      } else {
+        reconciledMap.set(remoteElement.id, remoteElement);
+        reconciledElements.push(remoteElement);
+      }
+    }
+
+    // process remaining local-only elements (skip when all locals matched)
+    if (matchedLocalCount < initialLocalSize) {
+      for (const localElement of reconciledMap.values()) {
+        if (!remoteElementsMap.has(localElement.id)) {
+          reconciledElements.push(localElement);
+        }
+      }
     }
   }
 
@@ -892,6 +1079,7 @@ export const reconcileElements = (
   const { elements: repairedElements, inPlaceIds } = repairReconciledElements(
     orderedElements,
     localAppState,
+    reconciledMap,
   );
 
   // de-duplicate indices immutably and deterministically without bumping version/versionNonce/updated
