@@ -29,7 +29,7 @@ import {
 
 import { newElementWith } from "@excalidraw/element";
 
-import { isFrameLikeElement } from "@excalidraw/element";
+import { isFrameLikeElement, isIframeLikeElement } from "@excalidraw/element";
 
 import {
   getElementsOverlappingFrame,
@@ -1140,12 +1140,13 @@ const exportToSvg = async ({
       const cx = (x2 - x1) / 2 - (frame.x - x1);
       const cy = (y2 - y1) / 2 - (frame.y - y1);
 
+      const degree = frame.angle === 0 ? 0 : (180 * frame.angle) / Math.PI;
       const rect = ownerDocument.createElementNS(SVG_NS, "rect");
       rect.setAttribute(
         "transform",
-        `translate(${frame.x + offsetX} ${frame.y + offsetY}) rotate(${
-          frame.angle
-        } ${cx} ${cy})`,
+        `translate(${frame.x + offsetX} ${
+          frame.y + offsetY
+        }) rotate(${degree} ${cx} ${cy})`,
       );
       rect.setAttribute("width", `${frame.width}`);
       rect.setAttribute("height", `${frame.height}`);
@@ -1233,7 +1234,7 @@ const exportToSvg = async ({
       embedsValidationStatus: renderEmbeddables
         ? new Map(
             elementsForRender
-              .filter((element) => isFrameLikeElement(element))
+              .filter((element) => isIframeLikeElement(element))
               .map((element) => [element.id, true]),
           )
         : new Map(),
@@ -1281,18 +1282,38 @@ export const encodeSvgBase64Payload = ({
 export const decodeSvgBase64Payload = ({ svg }: { svg: string }) => {
   if (svg.includes(`payload-type:${MIME_TYPES.excalidraw}`)) {
     const match = svg.match(
-      /<!-- payload-start -->\s*(.+?)\s*<!-- payload-end -->/,
+      /<!--\s*payload-start\s*-->([\s\S]*?)<!--\s*payload-end\s*-->/,
     );
     if (!match) {
       throw new Error("INVALID");
     }
-    const versionMatch = svg.match(/<!-- payload-version:(\d+) -->/);
+    const normalizedBase64 = match[1].replace(/\s+/g, "");
+    if (!normalizedBase64) {
+      throw new Error("INVALID");
+    }
+    const versionMatch = svg.match(/<!--\s*payload-version:(\d+)\s*-->/);
     const version = versionMatch?.[1] || "1";
     const isByteString = version !== "1";
 
+    let json: string;
+    let encodedData: unknown;
     try {
-      const json = base64ToString(match[1], isByteString);
-      const encodedData = JSON.parse(json);
+      json = base64ToString(normalizedBase64, isByteString);
+      encodedData = JSON.parse(json);
+    } catch (error) {
+      console.error(error);
+      throw new Error("FAILED");
+    }
+
+    if (
+      !encodedData ||
+      typeof encodedData !== "object" ||
+      Array.isArray(encodedData)
+    ) {
+      throw new Error("INVALID");
+    }
+
+    try {
       if (!("encoded" in encodedData)) {
         // legacy, un-encoded scene JSON
         if (
@@ -1303,8 +1324,8 @@ export const decodeSvgBase64Payload = ({ svg }: { svg: string }) => {
         }
         throw new Error("FAILED");
       }
-      return decode(encodedData);
-    } catch (error: any) {
+      return decode(encodedData as Parameters<typeof decode>[0]);
+    } catch (error) {
       console.error(error);
       throw new Error("FAILED");
     }
