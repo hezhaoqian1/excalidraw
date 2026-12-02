@@ -5,17 +5,16 @@ import Pool from "es6-promise-pool";
 type TPromisePool<T, Index = number> = Pool<[Index, T][]> & {
   addEventListener: (
     type: "fulfilled",
-    listener: (event: { data: { result: [Index, T] } }) => void,
-  ) => (event: { data: { result: [Index, T] } }) => void;
+    listener: (event: { data: { result: void | readonly [Index, T] } }) => void,
+  ) => void;
   removeEventListener: (
     type: "fulfilled",
-    listener: (event: { data: { result: [Index, T] } }) => void,
+    listener: (event: { data: { result: void | readonly [Index, T] } }) => void,
   ) => void;
 };
 
 export class PromisePool<T> {
   private readonly pool: TPromisePool<T>;
-  private readonly entries: Record<number, T> = {};
 
   constructor(
     source: IterableIterator<Promise<void | readonly [number, T]>>,
@@ -27,24 +26,28 @@ export class PromisePool<T> {
     ) as TPromisePool<T>;
   }
 
-  public all() {
-    const listener = (event: { data: { result: void | [number, T] } }) => {
+  public async all(): Promise<T[]> {
+    const entries = new Map<number, T>();
+    const listener = (event: {
+      data: { result: void | readonly [number, T] };
+    }) => {
       if (event.data.result) {
         // by default pool does not return the results, so we are gathering them manually
         // with the correct call order (represented by the index in the tuple)
         const [index, value] = event.data.result;
-        this.entries[index] = value;
+        entries.set(index, value);
       }
     };
 
     this.pool.addEventListener("fulfilled", listener);
 
-    return this.pool.start().then(() => {
-      setTimeout(() => {
-        this.pool.removeEventListener("fulfilled", listener);
-      });
-
-      return Object.values(this.entries);
-    });
+    try {
+      await this.pool.start();
+      return Array.from(entries.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, value]) => value);
+    } finally {
+      this.pool.removeEventListener("fulfilled", listener);
+    }
   }
 }
