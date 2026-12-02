@@ -47,6 +47,7 @@ import {
   elementWithCanvasCache,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
+  generateLinearCollisionShape,
   getAllHoveredElementAtPoint,
   getApproxMinLineWidth,
   getBoundTextElement,
@@ -59,6 +60,7 @@ import {
   getElementsInGroup,
   getElementsInNewFrame,
   getElementsInResizingFrame,
+  getFreedrawOutlinePoints,
   getHoveredElementForBinding,
   getLineWidth,
   getLockedLinearCursorAlignSize,
@@ -130,6 +132,7 @@ import {
   updateBoundElements,
   updateBoundPoint,
   updateElbowArrowPoints,
+  updateFrameMembershipOfSelectedElements,
   validateElbowPoints,
   validateFractionalIndices,
   wrapText,
@@ -145,8 +148,13 @@ import {
   distanceToLineSegment,
   isRightAngleRads,
   lineSegment,
+  lineSegmentClosestParameter,
+  lineSegmentPointAt,
+  pointDistance,
   pointFrom,
   pointRotateRads,
+  polygonIncludesPointNonZero,
+  polygonSignedArea,
   rangeInclusive,
   rangesOverlap,
 } from "@excalidraw/math";
@@ -190,6 +198,7 @@ import type {
   GlobalPoint,
   LineSegment,
   LocalPoint,
+  Polygon,
   Radians,
 } from "@excalidraw/math";
 
@@ -205,7 +214,16 @@ import {
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
+import {
+  actionFlipHorizontal,
+  actionFlipVertical,
+} from "../../actions/actionFlip";
 import { actionGroup, actionUngroup } from "../../actions/actionGroup";
+import {
+  actionChangeFontSize,
+  changeProperty,
+  getFormValue,
+} from "../../actions/actionProperties";
 import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
@@ -219,6 +237,7 @@ import * as InteractiveScene from "../../renderer/interactiveScene";
 import * as StaticScene from "../../renderer/staticScene";
 import { renderSceneToSvg } from "../../renderer/staticSvgScene";
 import { reconcileElements } from "../../data/reconcile";
+import { exportScene } from "../../scene/export";
 import { Renderer } from "../../scene/Renderer";
 import {
   SCROLLBAR_MARGIN,
@@ -25894,6 +25913,816 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         expect(arr.startBinding?.elementId).toBe(fNodeA.id);
         expect(arr.endBinding?.elementId).toBe(addedNodes[i - 1].id);
         expect(validateElbowPoints(arr.points)).toBe(true);
+      }
+    });
+  });
+
+  describe("Suite 34: Phase-3 Perf Shot #15 invariants (actionFlip, frame membership, segment/polygon math, export prep, collision shapes & actionProperties)", () => {
+    it("34a: actionFlip + updateFrameMembershipOfSelectedElements + segment.ts & polygon.ts exact parity", () => {
+      // 1. actionFlip.ts & frame.ts: locked block, frame membership update, and bound-arrows-only flip (with & without bound text)
+      const lockedFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+        locked: true,
+        seed: 34_001,
+      });
+      const lockedChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: lockedFrame.id,
+        seed: 34_002,
+      });
+      const openFrame = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 200,
+        height: 200,
+        seed: 34_003,
+      });
+      const framedBox = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 40,
+        width: 60,
+        height: 40,
+        frameId: openFrame.id,
+        seed: 34_004,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const framedBoxText = newTextElement({
+        x: 330,
+        y: 50,
+        text: "Box",
+        containerId: framedBox.id,
+        frameId: openFrame.id,
+        seed: 34_005,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      framedBox.boundElements = [{ id: framedBoxText.id, type: "text" }];
+
+      // Far-away anchor so flipping framedBox + anchor horizontally moves framedBox outside openFrame
+      const farAnchor = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 40,
+        width: 60,
+        height: 40,
+        seed: 34_006,
+      });
+
+      // Bound elbow arrow with bound text + bound simple arrow without bound text
+      const targetA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 400,
+        width: 80,
+        height: 60,
+        seed: 34_007,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const targetB = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 400,
+        width: 80,
+        height: 60,
+        seed: 34_008,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const boundElbow = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 430,
+        width: 160,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(160, 0)],
+        elbowed: true,
+        startArrowhead: "triangle",
+        endArrowhead: "circle",
+        seed: 34_009,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      boundElbow.startBinding = {
+        elementId: targetA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5001],
+      };
+      boundElbow.endBinding = {
+        elementId: targetB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5001],
+      };
+      const elbowLabel = newTextElement({
+        x: 140,
+        y: 420,
+        text: "Edge",
+        containerId: boundElbow.id,
+        seed: 34_010,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      boundElbow.boundElements = [{ id: elbowLabel.id, type: "text" }];
+
+      const boundElbowNoLabel = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 450,
+        width: 160,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(160, 0)],
+        elbowed: true,
+        startArrowhead: "bar",
+        endArrowhead: "arrow",
+        seed: 34_011,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      boundElbowNoLabel.startBinding = {
+        elementId: targetA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.75],
+      };
+      boundElbowNoLabel.endBinding = {
+        elementId: targetB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.75],
+      };
+      targetA.boundElements = [
+        { id: boundElbow.id, type: "arrow" },
+        { id: boundElbowNoLabel.id, type: "arrow" },
+      ];
+      targetB.boundElements = [
+        { id: boundElbow.id, type: "arrow" },
+        { id: boundElbowNoLabel.id, type: "arrow" },
+      ];
+
+      const flipScene = new Scene(
+        syncInvalidIndices([
+          lockedFrame,
+          lockedChild,
+          openFrame,
+          framedBox,
+          framedBoxText,
+          farAnchor,
+          targetA,
+          targetB,
+          boundElbow,
+          elbowLabel,
+          boundElbowNoLabel,
+        ]),
+      );
+      const baseState = createAppState();
+      const flipApp = createMockApp(baseState, flipScene);
+
+      // Locked frame child blocks flip
+      const lockedState = createAppState({
+        selectedElementIds: { [lockedChild.id]: true },
+      });
+      expect(
+        actionFlipHorizontal.perform(
+          flipScene.getElementsIncludingDeleted(),
+          lockedState,
+          null,
+          flipApp,
+        ),
+      ).toBe(false);
+
+      // Bound elbow arrow WITHOUT bound text swaps arrowheads on zero-Map fast path
+      const noLabelArrowRes = actionFlipHorizontal.perform(
+        flipScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [boundElbowNoLabel.id]: true },
+        }),
+        null,
+        flipApp,
+      );
+      expect(noLabelArrowRes).not.toBe(false);
+      if (
+        noLabelArrowRes &&
+        !("then" in noLabelArrowRes) &&
+        noLabelArrowRes.elements
+      ) {
+        const flippedNoLabel = noLabelArrowRes.elements.find(
+          (e) => e.id === boundElbowNoLabel.id,
+        ) as ExcalidrawArrowElement;
+        expect(flippedNoLabel.startArrowhead).toBe("arrow");
+        expect(flippedNoLabel.endArrowhead).toBe("bar");
+      }
+
+      // Bound elbow arrow WITH bound text swaps arrowheads & keeps label synced
+      const withLabelArrowRes = actionFlipVertical.perform(
+        flipScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [boundElbow.id]: true } }),
+        null,
+        flipApp,
+      );
+      expect(withLabelArrowRes).not.toBe(false);
+      if (
+        withLabelArrowRes &&
+        !("then" in withLabelArrowRes) &&
+        withLabelArrowRes.elements
+      ) {
+        const flippedLabeled = withLabelArrowRes.elements.find(
+          (e) => e.id === boundElbow.id,
+        ) as ExcalidrawArrowElement;
+        expect(flippedLabeled.startArrowhead).toBe("circle");
+        expect(flippedLabeled.endArrowhead).toBe("triangle");
+      }
+
+      // Flipping framedBox + farAnchor moves framedBox out of openFrame;
+      // while not dragging, frameId stays intact per isElementInFrame;
+      // when selectedElementsAreBeingDragged is true, updateFrameMembershipOfSelectedElements
+      // removes framedBox & its bound text from openFrame (on both live scene & standalone array).
+      const crossFrameState = createAppState({
+        selectedElementIds: { [framedBox.id]: true, [farAnchor.id]: true },
+      });
+      const crossFrameRes = actionFlipHorizontal.perform(
+        flipScene.getElementsIncludingDeleted(),
+        crossFrameState,
+        null,
+        flipApp,
+      );
+      expect(crossFrameRes).not.toBe(false);
+      if (
+        crossFrameRes &&
+        !("then" in crossFrameRes) &&
+        crossFrameRes.elements
+      ) {
+        expect(crossFrameRes.elements).not.toBe(
+          flipScene.getElementsIncludingDeleted(),
+        );
+        const movedBox = crossFrameRes.elements.find(
+          (e) => e.id === framedBox.id,
+        )!;
+        expect(movedBox.x).toBeGreaterThan(700);
+        expect(movedBox.frameId).toBe(openFrame.id);
+      }
+
+      // Live scene fast path in updateFrameMembershipOfSelectedElements removes escaped child + bound text
+      updateFrameMembershipOfSelectedElements(
+        flipScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [framedBox.id]: true },
+          selectedElementsAreBeingDragged: true,
+        }),
+        flipApp,
+      );
+      expect(framedBox.frameId).toBeNull();
+      expect(framedBoxText.frameId).toBeNull();
+
+      // Direct updateFrameMembershipOfSelectedElements on non-scene array copy still works
+      const standaloneFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        seed: 34_012,
+      });
+      const escapedChild = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 40,
+        frameId: standaloneFrame.id,
+        seed: 34_013,
+      });
+      updateFrameMembershipOfSelectedElements(
+        [standaloneFrame, escapedChild],
+        createAppState({
+          selectedElementIds: { [escapedChild.id]: true },
+          selectedElementsAreBeingDragged: true,
+        }),
+        flipApp,
+      );
+      expect(escapedChild.frameId).toBeNull();
+
+      // 2. segment.ts: distanceToLineSegment oracle parity including degenerate, overflow & NaN
+      const segCases: Array<{
+        p: GlobalPoint;
+        seg: LineSegment<GlobalPoint>;
+      }> = [
+        {
+          p: pointFrom<GlobalPoint>(5, 5),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(10, 0),
+          ),
+        },
+        {
+          p: pointFrom<GlobalPoint>(-4, 3),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(10, 0),
+          ),
+        },
+        {
+          p: pointFrom<GlobalPoint>(14, 3),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(10, 0),
+          ),
+        },
+        {
+          // Zero-length segment
+          p: pointFrom<GlobalPoint>(7, 11),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(4, 7),
+            pointFrom<GlobalPoint>(4, 7),
+          ),
+        },
+        {
+          // Overflow len_sq = Infinity -> falls back to endpoint a matching lineSegmentClosestParameter
+          p: pointFrom<GlobalPoint>(0, 0),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(1e200, 1e200),
+          ),
+        },
+        {
+          // NaN point
+          p: pointFrom<GlobalPoint>(Number.NaN, 5),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(10, 0),
+          ),
+        },
+        {
+          // Infinite endpoint
+          p: pointFrom<GlobalPoint>(5, 5),
+          seg: lineSegment(
+            pointFrom<GlobalPoint>(0, 0),
+            pointFrom<GlobalPoint>(Number.POSITIVE_INFINITY, 0),
+          ),
+        },
+      ];
+      for (const { p, seg } of segCases) {
+        const expected = pointDistance(
+          p,
+          lineSegmentPointAt(seg, lineSegmentClosestParameter(p, seg)),
+        );
+        const actual = distanceToLineSegment(p, seg);
+        if (Number.isNaN(expected)) {
+          expect(Number.isNaN(actual)).toBe(true);
+        } else {
+          expect(actual).toBeCloseTo(expected, 10);
+        }
+      }
+
+      // 3. polygon.ts: polygonIncludesPointNonZero & polygonSignedArea edge cases (empty, concave, open vs closed)
+      const emptyPoly = [] as unknown as Polygon<GlobalPoint>;
+      const twoPtPoly = [
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(10, 0),
+      ] as unknown as Polygon<GlobalPoint>;
+      const singlePtPoly = [
+        pointFrom<GlobalPoint>(1, 2),
+      ] as unknown as Polygon<GlobalPoint>;
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(0, 0), emptyPoly),
+      ).toBe(false);
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(0, 0), twoPtPoly),
+      ).toBe(false);
+      expect(polygonSignedArea(emptyPoly)).toBe(0);
+      expect(polygonSignedArea(singlePtPoly)).toBe(0);
+
+      // Concave L-shape (open and closed)
+      const openL = [
+        pointFrom<GlobalPoint>(0, 0),
+        pointFrom<GlobalPoint>(100, 0),
+        pointFrom<GlobalPoint>(100, 40),
+        pointFrom<GlobalPoint>(40, 40),
+        pointFrom<GlobalPoint>(40, 100),
+        pointFrom<GlobalPoint>(0, 100),
+      ] as unknown as Polygon<GlobalPoint>;
+      const closedL = [
+        ...openL,
+        pointFrom<GlobalPoint>(0, 0),
+      ] as unknown as Polygon<GlobalPoint>;
+      const reversedL = [...openL].reverse() as unknown as Polygon<GlobalPoint>;
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(20, 20), openL),
+      ).toBe(true);
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(20, 80), openL),
+      ).toBe(true);
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(80, 80), openL),
+      ).toBe(false);
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(20, 20), closedL),
+      ).toBe(true);
+      expect(
+        polygonIncludesPointNonZero(pointFrom<GlobalPoint>(80, 80), closedL),
+      ).toBe(false);
+      // Area of 100x40 + 40x60 = 4000 + 2400 = 6400
+      expect(polygonSignedArea(openL)).toBeCloseTo(6400, 10);
+      expect(polygonSignedArea(closedL)).toBeCloseTo(6400, 10);
+      expect(polygonSignedArea(reversedL)).toBeCloseTo(-6400, 10);
+    });
+
+    it("34b: scene/export.ts + shape.ts collision & cache invalidation + actionProperties.tsx edge parity", async () => {
+      // 1. scene/export.ts: frameless, framed (name on/off), exportingFrame clip, and renderEmbeddables
+      const expRect = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 50,
+        seed: 34_101,
+      });
+      const expFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 120,
+        name: "Shot15Frame",
+        seed: 34_102,
+      });
+      const expFramedRect = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 30,
+        width: 60,
+        height: 40,
+        frameId: expFrame.id,
+        seed: 34_103,
+      });
+      const expEmbed = newEmbeddableElement({
+        type: "embeddable",
+        x: 200,
+        y: 20,
+        width: 100,
+        height: 80,
+        link: "https://example.com",
+        seed: 34_104,
+      });
+
+      const framelessSvg = await exportScene({
+        type: "svg",
+        data: { elements: [expRect] },
+        config: { skipInliningFonts: true },
+      });
+      expect(framelessSvg.tagName.toLowerCase()).toBe("svg");
+      expect(framelessSvg.querySelectorAll("clipPath").length).toBe(0);
+
+      const framedSvgWithLabels = await exportScene({
+        type: "svg",
+        data: { elements: [expFrame, expFramedRect, expEmbed] },
+        config: { skipInliningFonts: true, renderEmbeddables: true },
+      });
+      expect(
+        framedSvgWithLabels.querySelector(`clipPath[id="${expFrame.id}"]`),
+      ).not.toBeNull();
+      expect(framedSvgWithLabels.textContent).toContain("Shot15Frame");
+
+      const framedSvgNoLabels = await exportScene({
+        type: "svg",
+        data: { elements: [expFrame, expFramedRect] },
+        config: { skipInliningFonts: true, frames: { name: false } },
+      });
+      expect(
+        framedSvgNoLabels.querySelector(`clipPath[id="${expFrame.id}"]`),
+      ).not.toBeNull();
+      expect(framedSvgNoLabels.textContent).not.toContain("Shot15Frame");
+
+      const singleFrameSvg = await exportScene({
+        type: "svg",
+        data: { elements: [expFrame, expFramedRect, expRect] },
+        config: { skipInliningFonts: true, exportingFrame: expFrame },
+      });
+      expect(
+        singleFrameSvg.querySelector(`g[clip-path="url(#${expFrame.id})"]`),
+      ).not.toBeNull();
+
+      const framelessCanvas = await exportScene({
+        type: "canvas",
+        data: { elements: [expRect] },
+      });
+      expect(framelessCanvas.width).toBeGreaterThan(0);
+      expect(framelessCanvas.height).toBeGreaterThan(0);
+
+      // 2. shape.ts: generateLinearCollisionShape unrotated vs rotated, NaN fallback & freedraw outline cache invalidation
+      const sharpLine = newLinearElement({
+        type: "line",
+        x: 50,
+        y: 60,
+        width: 100,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 40),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        roundness: null,
+        angle: 0 as Radians,
+        seed: 34_110,
+      });
+      const curvedLine = newLinearElement({
+        type: "line",
+        x: 50,
+        y: 60,
+        width: 100,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 40),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+        angle: 0 as Radians,
+        seed: 34_111,
+      });
+      const varFreedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 10,
+        y: 20,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(20, 10),
+          pointFrom<LocalPoint>(40, 5),
+          pointFrom<LocalPoint>(60, 20),
+        ],
+        simulatePressure: true,
+        strokeWidth: 2,
+        angle: 0 as Radians,
+        seed: 34_112,
+      }) as Mutable<ExcalidrawFreeDrawElement>;
+      const constFreedraw = newFreeDrawElement({
+        type: "freedraw",
+        x: 10,
+        y: 20,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(20, 10),
+          pointFrom<LocalPoint>(40, 5),
+          pointFrom<LocalPoint>(60, 20),
+        ],
+        simulatePressure: true,
+        strokeWidth: 2,
+        strokeOptions: { variability: "constant", streamline: 0.5 },
+        angle: 0 as Radians,
+        seed: 34_113,
+      });
+      const nanLine = newLinearElement({
+        type: "line",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 20,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(Number.NaN, 10),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+        roundness: null,
+        angle: 0 as Radians,
+        seed: 34_114,
+      });
+
+      const shapeMap = arrayToMap([
+        sharpLine,
+        curvedLine,
+        varFreedraw,
+        constFreedraw,
+        nanLine,
+      ]) as ElementsMap;
+      const sharpOps = generateLinearCollisionShape(sharpLine, shapeMap);
+      expect(sharpOps).toEqual([
+        { op: "move", data: [0, 0] },
+        { op: "lineTo", data: [50, 40] },
+        { op: "lineTo", data: [100, 0] },
+      ]);
+      const curvedOps = generateLinearCollisionShape(curvedLine, shapeMap);
+      expect(curvedOps.length).toBe(3);
+      expect(curvedOps[0].op).toBe("move");
+      expect(curvedOps[1].op).toBe("bcurveTo");
+
+      // NaN point & NaN origin in unrotated line fall back cleanly to pointRotateRads
+      const nanOps = generateLinearCollisionShape(nanLine, shapeMap);
+      expect(nanOps.length).toBe(3);
+      expect(nanOps[0].data[0]).toBe(0);
+      expect(Number.isNaN(nanOps[1].data[0])).toBe(true);
+      const nanXLine = { ...sharpLine, x: Number.NaN };
+      const nanXOps = generateLinearCollisionShape(nanXLine, shapeMap);
+      expect(nanXOps.length).toBe(3);
+      expect(Number.isNaN(nanXOps[0].data[0])).toBe(true);
+
+      // Freedraw outline WeakMap cache hits on repeat and invalidates on strokeWidth / variability / points change
+      const outline1 = getFreedrawOutlinePoints(varFreedraw);
+      const outline2 = getFreedrawOutlinePoints(varFreedraw);
+      expect(outline2).toBe(outline1);
+      varFreedraw.strokeWidth = 6;
+      const outline3 = getFreedrawOutlinePoints(varFreedraw);
+      expect(outline3).not.toBe(outline1);
+      varFreedraw.strokeOptions = { variability: "constant", streamline: 0.5 };
+      const outline4 = getFreedrawOutlinePoints(varFreedraw);
+      expect(outline4).not.toBe(outline3);
+
+      // Constant-width freedraw collision ops match unrotated & rotated parity
+      const constOps1 = generateLinearCollisionShape(constFreedraw, shapeMap);
+      const constOps2 = generateLinearCollisionShape(constFreedraw, shapeMap);
+      expect(constOps2).toEqual(constOps1);
+      expect(constOps1[0].op).toBe("move");
+      expect(constOps1[constOps1.length - 1].data).toEqual(constOps1[0].data);
+
+      // 3. actionProperties.tsx: getFormValue, changeProperty, actionChangeFontSize edge cases
+      const lockedContainer = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+        strokeColor: "#111111",
+        locked: true,
+        seed: 34_120,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const lockedBoundText = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Locked",
+        strokeColor: "#111111",
+        containerId: lockedContainer.id,
+        seed: 34_121,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      lockedContainer.boundElements = [
+        { id: lockedBoundText.id, type: "text" },
+      ];
+
+      const unlockedA = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 0,
+        width: 100,
+        height: 60,
+        strokeColor: "#222222",
+        seed: 34_122,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      // Intentionally leave unlockedA.boundElements = null to verify includeBoundText uses containerId like getSelectedElements
+      const unlockedABoundText = newTextElement({
+        x: 160,
+        y: 10,
+        text: "StaleBound",
+        strokeColor: "#222222",
+        containerId: unlockedA.id,
+        seed: 34_123,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+
+      const unlockedB = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 100,
+        height: 60,
+        strokeColor: "#333333",
+        seed: 34_124,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+
+      const protoIdRect = newElement({
+        type: "rectangle",
+        x: 450,
+        y: 0,
+        width: 80,
+        height: 50,
+        strokeColor: "#444444",
+        seed: 34_125,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      protoIdRect.id = "toString";
+
+      const unboundText = newTextElement({
+        x: 0,
+        y: 200,
+        text: "Hello",
+        fontSize: 20,
+        seed: 34_126,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+
+      const propEls = syncInvalidIndices([
+        lockedContainer,
+        lockedBoundText,
+        unlockedA,
+        unlockedABoundText,
+        unlockedB,
+        unboundText,
+      ]);
+      const propScene = new Scene(propEls);
+
+      // Mixed locked + unlocked: prefers unlocked (#222222) even when locked (#111111) comes first
+      const mixedState = createAppState({
+        selectedElementIds: {
+          [lockedContainer.id]: true,
+          [unlockedA.id]: true,
+        },
+      });
+      expect(
+        getFormValue(
+          propScene.getElementsIncludingDeleted(),
+          createMockApp(mixedState, propScene),
+          (el) => el.strokeColor,
+          true,
+          "#default",
+        ),
+      ).toBe("#222222");
+
+      // Unlocked disagreement early-exits and returns defaultValue(true)
+      const disagreeState = createAppState({
+        selectedElementIds: {
+          [lockedContainer.id]: true,
+          [unlockedA.id]: true,
+          [unlockedB.id]: true,
+        },
+      });
+      expect(
+        getFormValue(
+          propScene.getElementsIncludingDeleted(),
+          createMockApp(disagreeState, propScene),
+          (el) => el.strokeColor,
+          true,
+          (sel) => (sel ? "#mixed" : "#none"),
+        ),
+      ).toBe("#mixed");
+
+      // All-locked fallback returns locked common value
+      const allLockedState = createAppState({
+        selectedElementIds: {
+          [lockedContainer.id]: true,
+          [lockedBoundText.id]: true,
+        },
+      });
+      expect(
+        getFormValue(
+          propScene.getElementsIncludingDeleted(),
+          createMockApp(allLockedState, propScene),
+          (el) => el.strokeColor,
+          true,
+          "#default",
+        ),
+      ).toBe("#111111");
+
+      // NaN values do NOT match each other (matches reduceToCommonValue === semantics)
+      expect(
+        getFormValue(
+          propScene.getElementsIncludingDeleted(),
+          createMockApp(disagreeState, propScene),
+          () => Number.NaN,
+          true,
+          -1,
+        ),
+      ).toBe(-1);
+
+      // changeProperty: skips locked container & its bound text, skips prototype-named unselected "toString", updates unlockedA + stale bound text
+      const changed = changeProperty(
+        propScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: {
+            [lockedContainer.id]: true,
+            [unlockedA.id]: true,
+          },
+        }),
+        (el) => newElementWith(el, { strokeColor: "#ff0000" }),
+        true,
+      );
+      expect(
+        changed.find((e) => e.id === lockedContainer.id)!.strokeColor,
+      ).toBe("#111111");
+      expect(
+        changed.find((e) => e.id === lockedBoundText.id)!.strokeColor,
+      ).toBe("#111111");
+      expect(changed.find((e) => e.id === unlockedA.id)!.strokeColor).toBe(
+        "#ff0000",
+      );
+      expect(
+        changed.find((e) => e.id === unlockedABoundText.id)!.strokeColor,
+      ).toBe("#ff0000");
+
+      // Prototype-named unselected id ("toString") is never treated as selected by changeProperty
+      const protoChanged = changeProperty(
+        [unlockedA, protoIdRect],
+        createAppState({ selectedElementIds: { [unlockedA.id]: true } }),
+        (el) => newElementWith(el, { strokeColor: "#ff0000" }),
+        true,
+      );
+      expect(protoChanged.find((e) => e.id === unlockedA.id)!.strokeColor).toBe(
+        "#ff0000",
+      );
+      expect(protoChanged.find((e) => e.id === "toString")!.strokeColor).toBe(
+        "#444444",
+      );
+
+      // actionChangeFontSize on unbound text (fast path skipping 10k Maps)
+      const fontState = createAppState({
+        selectedElementIds: { [unboundText.id]: true },
+      });
+      const fontRes = actionChangeFontSize.perform(
+        propScene.getElementsIncludingDeleted(),
+        fontState,
+        36,
+        createMockApp(fontState, propScene),
+      );
+      expect(fontRes).not.toBe(false);
+      if (fontRes && !("then" in fontRes) && fontRes.elements) {
+        const resizedText = fontRes.elements.find(
+          (e) => e.id === unboundText.id,
+        ) as ExcalidrawTextElement;
+        expect(resizedText.fontSize).toBe(36);
+        expect(resizedText.height).toBeGreaterThan(unboundText.height);
       }
     });
   });

@@ -6,6 +6,7 @@ import { deepCopyElement } from "@excalidraw/element";
 import { resizeMultipleElements } from "@excalidraw/element";
 import {
   getBoundTextElement,
+  getBoundTextElementId,
   handleBindTextResize,
   isArrowElement,
   isBoundToContainer,
@@ -46,20 +47,25 @@ const getFlippableSelectedElements = (
   }
 
   const elementsMap = app.scene.getNonDeletedElementsMap();
-  const selectedElements = getSelectedElements(
-    getNonDeletedElements(elements),
-    appState,
-    {
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    },
-  );
+  const isSceneElements = elements === app.scene.getElementsIncludingDeleted();
+  const selectedElements = isSceneElements
+    ? app.scene.getSelectedElements({
+        selectedElementIds: appState.selectedElementIds,
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      })
+    : getSelectedElements(getNonDeletedElements(elements), appState, {
+        includeBoundTextElement: true,
+        includeElementsInFrames: true,
+      });
 
-  if (
-    selectedElements.length === 0 ||
-    selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
-  ) {
+  if (selectedElements.length === 0) {
     return null;
+  }
+  for (let i = 0; i < selectedElements.length; i++) {
+    if (isElementEffectivelyLocked(selectedElements[i], elementsMap)) {
+      return null;
+    }
   }
 
   return selectedElements;
@@ -81,15 +87,12 @@ export const actionFlipHorizontal = register({
     }
 
     return {
-      elements: updateFrameMembershipOfSelectedElements(
-        flipSelectedElements(
-          elements,
-          selectedElements,
-          app.scene.getNonDeletedElementsMap(),
-          "horizontal",
-          app,
-        ),
+      elements: flipSelectedElements(
+        elements,
+        selectedElements,
+        app.scene.getNonDeletedElementsMap(),
         appState,
+        "horizontal",
         app,
       ),
       appState,
@@ -115,15 +118,12 @@ export const actionFlipVertical = register({
     }
 
     return {
-      elements: updateFrameMembershipOfSelectedElements(
-        flipSelectedElements(
-          elements,
-          selectedElements,
-          app.scene.getNonDeletedElementsMap(),
-          "vertical",
-          app,
-        ),
+      elements: flipSelectedElements(
+        elements,
+        selectedElements,
+        app.scene.getNonDeletedElementsMap(),
         appState,
+        "vertical",
         app,
       ),
       appState,
@@ -138,6 +138,7 @@ const flipSelectedElements = (
   elements: readonly ExcalidrawElement[],
   selectedElements: NonDeleted<ExcalidrawElement>[],
   elementsMap: NonDeletedSceneElementsMap,
+  appState: AppState,
   flipDirection: "horizontal" | "vertical",
   app: AppClassProperties,
 ) => {
@@ -148,10 +149,32 @@ const flipSelectedElements = (
     app,
   );
 
+  // On the normal resize path, `flipElements` mutates `selectedElements` in
+  // place so every returned reference already lives in `elements` when
+  // `elements` is the live scene array. Update frame membership directly on
+  // `elements` (hitting Scene's cached selection & map) and return a shallow
+  // copy instead of building a Map and remapping all 10k elements.
+  if (elements === app.scene.getElementsIncludingDeleted()) {
+    let allSameRef = true;
+    for (let i = 0; i < updatedElements.length; i++) {
+      const el = updatedElements[i];
+      if (elementsMap.get(el.id) !== el) {
+        allSameRef = false;
+        break;
+      }
+    }
+    if (allSameRef) {
+      updateFrameMembershipOfSelectedElements(elements, appState, app);
+      return elements.slice();
+    }
+  }
+
   const updatedElementsMap = arrayToMap(updatedElements);
 
-  return elements.map(
-    (element) => updatedElementsMap.get(element.id) || element,
+  return updateFrameMembershipOfSelectedElements(
+    elements.map((element) => updatedElementsMap.get(element.id) || element),
+    appState,
+    app,
   );
 };
 
@@ -183,14 +206,12 @@ const flipElements = (
     )
   ) {
     const updatedById = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
-    const nextElementsMap = new Map<
-      ExcalidrawElement["id"],
-      NonDeletedExcalidrawElement
-    >(elementsMap);
     const updatedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
 
-    for (const element of nonArrowLabelElements) {
-      const _element = element as NonDeleted<ExcalidrawArrowElement>;
+    for (let i = 0; i < nonArrowLabelElements.length; i++) {
+      const _element = nonArrowLabelElements[
+        i
+      ] as NonDeleted<ExcalidrawArrowElement>;
       const flipped = newElementWith(_element, {
         startArrowhead: _element.endArrowhead,
         endArrowhead: _element.startArrowhead,
@@ -199,34 +220,57 @@ const flipElements = (
         ? newElementWith(flipped, updateElbowArrowRoute(flipped, elementsMap))
         : flipped;
       updatedById.set(finalArrow.id, finalArrow);
-      nextElementsMap.set(finalArrow.id, finalArrow);
       if (isElbowArrow(finalArrow)) {
         updatedElbowArrows.push(finalArrow);
       }
     }
 
-    for (const elbowArrow of updatedElbowArrows) {
-      const boundText = getBoundTextElement(elbowArrow, nextElementsMap);
-      if (boundText && !boundText.isDeleted) {
-        const clonedBoundText = { ...boundText };
-        nextElementsMap.set(clonedBoundText.id, clonedBoundText);
-        handleBindTextResize(
-          elbowArrow,
-          app.scene,
-          false,
-          false,
-          false,
-          false,
-          app.renderEnvironment,
-          false,
-          nextElementsMap,
-        );
-        const updatedBoundText = nextElementsMap.get(clonedBoundText.id);
-        if (
-          updatedBoundText &&
-          updatedBoundText.version !== boundText.version
-        ) {
-          updatedById.set(updatedBoundText.id, updatedBoundText);
+    if (updatedElbowArrows.length > 0) {
+      let nextElementsMap: Map<
+        ExcalidrawElement["id"],
+        NonDeletedExcalidrawElement
+      > | null = null;
+      for (let i = 0; i < updatedElbowArrows.length; i++) {
+        const elbowArrow = updatedElbowArrows[i];
+        const boundTextId = getBoundTextElementId(elbowArrow);
+        if (!boundTextId) {
+          continue;
+        }
+        const existingBoundText = elementsMap.get(boundTextId);
+        if (!existingBoundText || existingBoundText.isDeleted) {
+          continue;
+        }
+        if (nextElementsMap === null) {
+          nextElementsMap = new Map<
+            ExcalidrawElement["id"],
+            NonDeletedExcalidrawElement
+          >(elementsMap);
+          for (const [id, el] of updatedById) {
+            nextElementsMap.set(id, el as NonDeletedExcalidrawElement);
+          }
+        }
+        const boundText = getBoundTextElement(elbowArrow, nextElementsMap);
+        if (boundText && !boundText.isDeleted) {
+          const clonedBoundText = { ...boundText };
+          nextElementsMap.set(clonedBoundText.id, clonedBoundText);
+          handleBindTextResize(
+            elbowArrow,
+            app.scene,
+            false,
+            false,
+            false,
+            false,
+            app.renderEnvironment,
+            false,
+            nextElementsMap,
+          );
+          const updatedBoundText = nextElementsMap.get(clonedBoundText.id);
+          if (
+            updatedBoundText &&
+            updatedBoundText.version !== boundText.version
+          ) {
+            updatedById.set(updatedBoundText.id, updatedBoundText);
+          }
         }
       }
     }
@@ -236,17 +280,52 @@ const flipElements = (
 
   const { midX, midY } = getCommonBoundingBox(selectedElements);
 
+  // Snapshot only the selected elements and their direct relational neighbors
+  // (bound texts, bound arrows, containers, binding targets, frames) instead of
+  // deep-copying the entire 10k-element scene on every flip.
+  const originalElementsMap = new Map<
+    ExcalidrawElement["id"],
+    NonDeletedExcalidrawElement
+  >();
+  const addOriginalSnapshot = (
+    id: ExcalidrawElement["id"] | null | undefined,
+  ) => {
+    if (!id || originalElementsMap.has(id)) {
+      return;
+    }
+    const existing = elementsMap.get(id);
+    if (existing) {
+      originalElementsMap.set(id, deepCopyElement(existing));
+    }
+  };
+  for (let i = 0; i < selectedElements.length; i++) {
+    const el = selectedElements[i];
+    if (!originalElementsMap.has(el.id)) {
+      originalElementsMap.set(el.id, deepCopyElement(el));
+    }
+    if (el.frameId) {
+      addOriginalSnapshot(el.frameId);
+    }
+    if (isBoundToContainer(el)) {
+      addOriginalSnapshot(el.containerId);
+    }
+    if (el.boundElements) {
+      for (let j = 0; j < el.boundElements.length; j++) {
+        addOriginalSnapshot(el.boundElements[j].id);
+      }
+    }
+    if (isArrowElement(el)) {
+      addOriginalSnapshot(el.startBinding?.elementId);
+      addOriginalSnapshot(el.endBinding?.elementId);
+    }
+  }
+
   resizeMultipleElements(
     selectedElements,
     elementsMap,
     "nw",
     app.scene,
-    new Map(
-      Array.from(elementsMap.values()).map((element) => [
-        element.id,
-        deepCopyElement(element),
-      ]),
-    ),
+    originalElementsMap,
     {
       flipByX: flipDirection === "horizontal",
       flipByY: flipDirection === "vertical",
@@ -262,25 +341,27 @@ const flipElements = (
   // of the selection, so we need to center the group back to the original
   // position so that repeated flips don't accumulate the offset
 
-  const { elbowArrows, otherElements } = selectedElements.reduce(
-    (
-      acc: {
-        elbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[];
-        otherElements: NonDeleted<ExcalidrawElement>[];
-      },
-      element,
-    ) =>
-      isElbowArrow(element)
-        ? { ...acc, elbowArrows: acc.elbowArrows.concat(element) }
-        : { ...acc, otherElements: acc.otherElements.concat(element) },
-    { elbowArrows: [], otherElements: [] },
-  );
+  const elbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
+  const otherElements: NonDeleted<ExcalidrawElement>[] = [];
+  const selectedArrows: NonDeleted<ExcalidrawArrowElement>[] = [];
+  for (let i = 0; i < selectedElements.length; i++) {
+    const element = selectedElements[i];
+    if (isArrowElement(element)) {
+      selectedArrows.push(element);
+    }
+    if (isElbowArrow(element)) {
+      elbowArrows.push(element);
+    } else {
+      otherElements.push(element);
+    }
+  }
 
   const { midX: newMidX, midY: newMidY } =
     getCommonBoundingBox(selectedElements);
   const [diffX, diffY] = [midX - newMidX, midY - newMidY];
   if (diffX !== 0 || diffY !== 0) {
-    otherElements.forEach((element) =>
+    for (let i = 0; i < otherElements.length; i++) {
+      const element = otherElements[i];
       app.scene.mutateElement(
         element,
         {
@@ -288,9 +369,10 @@ const flipElements = (
           y: element.y + diffY,
         },
         { informMutation: false, isDragging: false },
-      ),
-    );
-    elbowArrows.forEach((element) =>
+      );
+    }
+    for (let i = 0; i < elbowArrows.length; i++) {
+      const element = elbowArrows[i];
       app.scene.mutateElement(
         element,
         {
@@ -298,25 +380,23 @@ const flipElements = (
           y: element.y + diffY,
         },
         { informMutation: false, isDragging: false },
-      ),
-    );
+      );
+    }
     const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-    otherElements.forEach((element) => {
-      updateBoundElements(element, app.scene, {
+    for (let i = 0; i < otherElements.length; i++) {
+      updateBoundElements(otherElements[i], app.scene, {
         simultaneouslyUpdated: selectedElements,
         renderEnvironment: app.renderEnvironment,
         informMutation: false,
         updatedArrowIds,
       });
-    });
+    }
     app.scene.triggerUpdate();
   }
 
-  bindOrUnbindBindingElements(
-    selectedElements.filter(isArrowElement),
-    app.scene,
-    app.state,
-  );
+  if (selectedArrows.length > 0) {
+    bindOrUnbindBindingElements(selectedArrows, app.scene, app.state);
+  }
   // ---------------------------------------------------------------------------
 
   return selectedElements;

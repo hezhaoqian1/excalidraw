@@ -683,6 +683,10 @@ const freedrawFillPolygonCache = new WeakMap<
   { version: number; polygon: Polygon<LocalPoint> }
 >();
 
+// Stateless shared RoughGenerator reused by collision-shape & fill-polygon
+// helpers (matching `ShapeCache.rg`) to avoid per-call RoughGenerator allocations.
+const sharedRoughGenerator = new RoughGenerator();
+
 /**
  * Returns the flattened fill contour of a freedraw loop in local, unrotated
  * coordinates, following the rendered fill rather than the stroke outline.
@@ -695,7 +699,7 @@ export const getFreedrawFillPolygon = (element: ExcalidrawFreeDrawElement) => {
 
   // Same curve as the rendered fill, without roughness jitter. RoughJS also
   // handles inputs simplified to two points.
-  const ops = new RoughGenerator().curve(getFreedrawFillCurvePoints(element), {
+  const ops = sharedRoughGenerator.curve(getFreedrawFillCurvePoints(element), {
     roughness: 0,
     disableMultiStroke: true,
   }).sets[0].ops;
@@ -716,6 +720,17 @@ export const getFreedrawFillPolygon = (element: ExcalidrawFreeDrawElement) => {
   return polygon;
 };
 
+const areAll2DPointsFinite = (
+  points: readonly (readonly [number, number])[],
+) => {
+  for (let i = 0; i < points.length; i++) {
+    if (!Number.isFinite(points[i][0]) || !Number.isFinite(points[i][1])) {
+      return false;
+    }
+  }
+  return true;
+};
+
 export const generateLinearCollisionShape = (
   element: ExcalidrawLinearElement | ExcalidrawFreeDrawElement,
   elementsMap: ElementsMap,
@@ -723,7 +738,6 @@ export const generateLinearCollisionShape = (
   op: string;
   data: number[];
 }[] => {
-  const generator = new RoughGenerator();
   const options: Options = {
     seed: element.seed,
     disableMultiStroke: true,
@@ -731,7 +745,10 @@ export const generateLinearCollisionShape = (
     roughness: 0,
     preserveVertices: true,
   };
-  const center = elementCenterPoint(element, elementsMap);
+  const isUnrotatedFinite =
+    element.angle === 0 &&
+    Number.isFinite(element.x) &&
+    Number.isFinite(element.y);
 
   switch (element.type) {
     case "line":
@@ -743,11 +760,23 @@ export const generateLinearCollisionShape = (
         : [pointFrom<LocalPoint>(0, 0)];
 
       if (isElbowArrow(element)) {
-        return generator.path(
+        return sharedRoughGenerator.path(
           generateElbowArrowShape(points, ELBOW_ARROW_CORNER_RADIUS),
           options,
         ).sets[0].ops;
       } else if (!element.roundness) {
+        if (isUnrotatedFinite && areAll2DPointsFinite(points)) {
+          const ops = new Array<{ op: string; data: number[] }>(points.length);
+          for (let idx = 0; idx < points.length; idx++) {
+            const point = points[idx];
+            ops[idx] = {
+              op: idx === 0 ? "move" : "lineTo",
+              data: pointFrom<LocalPoint>(point[0], point[1]),
+            };
+          }
+          return ops;
+        }
+        const center = elementCenterPoint(element, elementsMap);
         return points.map((point, idx) => {
           const p = pointRotateRads(
             pointFrom<GlobalPoint>(element.x + point[0], element.y + point[1]),
@@ -762,75 +791,118 @@ export const generateLinearCollisionShape = (
         });
       }
 
-      return generator
+      const rawOps = sharedRoughGenerator
         .curve(points as unknown as RoughPoint[], options)
-        .sets[0].ops.slice(0, element.points.length)
-        .map((op, i) => {
-          if (i === 0) {
-            const p = pointRotateRads<GlobalPoint>(
-              pointFrom<GlobalPoint>(
-                element.x + op.data[0],
-                element.y + op.data[1],
-              ),
-              center,
-              element.angle,
-            );
+        .sets[0].ops.slice(0, element.points.length);
 
-            return {
-              op: "move",
-              data: pointFrom<LocalPoint>(p[0] - element.x, p[1] - element.y),
-            };
+      if (isUnrotatedFinite && areAll2DPointsFinite(points)) {
+        let allOpDataFinite = true;
+        for (let i = 0; i < rawOps.length && allOpDataFinite; i++) {
+          const data = rawOps[i].data;
+          for (let j = 0; j < data.length; j++) {
+            if (!Number.isFinite(data[j])) {
+              allOpDataFinite = false;
+              break;
+            }
           }
+        }
+        if (allOpDataFinite) {
+          const ops = new Array<{ op: string; data: number[] }>(rawOps.length);
+          for (let i = 0; i < rawOps.length; i++) {
+            const d = rawOps[i].data;
+            if (i === 0) {
+              ops[i] = {
+                op: "move",
+                data: pointFrom<LocalPoint>(d[0], d[1]),
+              };
+            } else {
+              ops[i] = {
+                op: "bcurveTo",
+                data: [d[0], d[1], d[2], d[3], d[4], d[5]],
+              };
+            }
+          }
+          return ops;
+        }
+      }
+
+      const center = elementCenterPoint(element, elementsMap);
+      return rawOps.map((op, i) => {
+        if (i === 0) {
+          const p = pointRotateRads<GlobalPoint>(
+            pointFrom<GlobalPoint>(
+              element.x + op.data[0],
+              element.y + op.data[1],
+            ),
+            center,
+            element.angle,
+          );
 
           return {
-            op: "bcurveTo",
-            data: [
-              pointRotateRads(
-                pointFrom<GlobalPoint>(
-                  element.x + op.data[0],
-                  element.y + op.data[1],
-                ),
-                center,
-                element.angle,
-              ),
-              pointRotateRads(
-                pointFrom<GlobalPoint>(
-                  element.x + op.data[2],
-                  element.y + op.data[3],
-                ),
-                center,
-                element.angle,
-              ),
-              pointRotateRads(
-                pointFrom<GlobalPoint>(
-                  element.x + op.data[4],
-                  element.y + op.data[5],
-                ),
-                center,
-                element.angle,
-              ),
-            ]
-              .map((p) =>
-                pointFrom<LocalPoint>(p[0] - element.x, p[1] - element.y),
-              )
-              .flat(),
+            op: "move",
+            data: pointFrom<LocalPoint>(p[0] - element.x, p[1] - element.y),
           };
-        });
+        }
+
+        const p1 = pointRotateRads(
+          pointFrom<GlobalPoint>(
+            element.x + op.data[0],
+            element.y + op.data[1],
+          ),
+          center,
+          element.angle,
+        );
+        const p2 = pointRotateRads(
+          pointFrom<GlobalPoint>(
+            element.x + op.data[2],
+            element.y + op.data[3],
+          ),
+          center,
+          element.angle,
+        );
+        const p3 = pointRotateRads(
+          pointFrom<GlobalPoint>(
+            element.x + op.data[4],
+            element.y + op.data[5],
+          ),
+          center,
+          element.angle,
+        );
+
+        return {
+          op: "bcurveTo",
+          data: [
+            p1[0] - element.x,
+            p1[1] - element.y,
+            p2[0] - element.x,
+            p2[1] - element.y,
+            p3[0] - element.x,
+            p3[1] - element.y,
+          ],
+        };
+      });
     }
     case "freedraw": {
-      const outlinePoints = getFreedrawOutlinePoints(element);
+      const cacheEntry = getFreedrawOutlineCacheEntry(element);
+      const outlinePoints = cacheEntry.outline;
 
       if (outlinePoints.length < 2) {
         return [];
       }
 
-      const collisionOutline =
-        element.strokeOptions?.variability === "constant"
-          ? (simplify(
-              outlinePoints as Mutable<LocalPoint[]>,
-              CONSTANT_WIDTH_FREEDRAW.COLLISION_SIMPLIFY_TOLERANCE,
-            ) as [number, number][])
-          : outlinePoints;
+      const isConstant = element.strokeOptions?.variability === "constant";
+      let collisionOutline: [number, number][];
+      if (isConstant) {
+        if (cacheEntry.simplifiedOutline === null) {
+          cacheEntry.simplifiedOutline = simplify(
+            outlinePoints as Mutable<LocalPoint[]>,
+            CONSTANT_WIDTH_FREEDRAW.COLLISION_SIMPLIFY_TOLERANCE,
+          ) as [number, number][];
+        }
+        collisionOutline = cacheEntry.simplifiedOutline;
+      } else {
+        collisionOutline = outlinePoints;
+      }
 
       if (collisionOutline.length < 2) {
         return [];
@@ -839,10 +911,49 @@ export const generateLinearCollisionShape = (
       // Close the outline polygon so its boundary never has a gap at the seam.
       const [firstX, firstY] = collisionOutline[0];
       const [lastX, lastY] = collisionOutline[collisionOutline.length - 1];
-      const closedOutline =
-        firstX === lastX && firstY === lastY
-          ? collisionOutline
-          : [...collisionOutline, collisionOutline[0]];
+      const needsClosing = firstX !== lastX || firstY !== lastY;
+      const outLen = collisionOutline.length + (needsClosing ? 1 : 0);
+
+      if (isUnrotatedFinite) {
+        let collisionFinite: boolean;
+        if (isConstant) {
+          if (cacheEntry.simplifiedFinite === null) {
+            cacheEntry.simplifiedFinite =
+              areAll2DPointsFinite(element.points) &&
+              areAll2DPointsFinite(collisionOutline);
+          }
+          collisionFinite = cacheEntry.simplifiedFinite;
+        } else {
+          if (cacheEntry.outlineFinite === null) {
+            cacheEntry.outlineFinite =
+              areAll2DPointsFinite(element.points) &&
+              areAll2DPointsFinite(collisionOutline);
+          }
+          collisionFinite = cacheEntry.outlineFinite;
+        }
+        if (collisionFinite) {
+          const ops = new Array<{ op: string; data: number[] }>(outLen);
+          for (let idx = 0; idx < collisionOutline.length; idx++) {
+            const point = collisionOutline[idx];
+            ops[idx] = {
+              op: idx === 0 ? "move" : "lineTo",
+              data: [point[0], point[1]],
+            };
+          }
+          if (needsClosing) {
+            ops[outLen - 1] = {
+              op: "lineTo",
+              data: [firstX, firstY],
+            };
+          }
+          return ops;
+        }
+      }
+
+      const closedOutline = needsClosing
+        ? [...collisionOutline, collisionOutline[0]]
+        : collisionOutline;
+      const center = elementCenterPoint(element, elementsMap);
 
       return closedOutline.map((point, idx) => {
         const p = pointRotateRads<GlobalPoint>(
@@ -1380,21 +1491,95 @@ const getConstantWidthFreedrawOutline = (
   element: ExcalidrawFreeDrawElement,
 ): [number, number][] => {
   const laserPointer = createLaserPointer(element);
-  element.points.map(([x, y]) => laserPointer.addPoint([x, y, 1]));
+  const pts = element.points;
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    laserPointer.addPoint([pt[0], pt[1], 1]);
+  }
 
-  return laserPointer
-    .getStrokeOutline()
-    .map(([x, y]) => [x, y] as [number, number]);
+  const rawOutline = laserPointer.getStrokeOutline();
+  const out = new Array<[number, number]>(rawOutline.length);
+  for (let i = 0; i < rawOutline.length; i++) {
+    const pt = rawOutline[i];
+    out[i] = [pt[0], pt[1]];
+  }
+  return out;
+};
+
+type FreedrawOutlineCacheEntry = {
+  version: number;
+  versionNonce: number;
+  points: ExcalidrawFreeDrawElement["points"];
+  pointsLength: number;
+  pressures: ExcalidrawFreeDrawElement["pressures"];
+  pressuresLength: number;
+  simulatePressure: boolean;
+  strokeWidth: number;
+  variability: NonNullable<
+    ExcalidrawFreeDrawElement["strokeOptions"]
+  >["variability"];
+  streamline: number | undefined;
+  outline: [number, number][];
+  outlineFinite: boolean | null;
+  simplifiedOutline: [number, number][] | null;
+  simplifiedFinite: boolean | null;
+};
+
+const freedrawOutlinePointsCache = new WeakMap<
+  ExcalidrawFreeDrawElement,
+  FreedrawOutlineCacheEntry
+>();
+
+const getFreedrawOutlineCacheEntry = (
+  element: ExcalidrawFreeDrawElement,
+): FreedrawOutlineCacheEntry => {
+  const variability = element.strokeOptions?.variability;
+  const streamline = element.strokeOptions?.streamline;
+  const cached = freedrawOutlinePointsCache.get(element);
+  if (
+    cached &&
+    cached.version === element.version &&
+    cached.versionNonce === element.versionNonce &&
+    cached.points === element.points &&
+    cached.pointsLength === element.points.length &&
+    cached.pressures === element.pressures &&
+    cached.pressuresLength === element.pressures.length &&
+    cached.simulatePressure === element.simulatePressure &&
+    cached.strokeWidth === element.strokeWidth &&
+    cached.variability === variability &&
+    cached.streamline === streamline
+  ) {
+    return cached;
+  }
+
+  // Unknown/absent variability falls back to the original variable rendering.
+  const outline =
+    variability === "constant"
+      ? getConstantWidthFreedrawOutline(element)
+      : getVariableWidthFreedrawOutline(element);
+  const entry: FreedrawOutlineCacheEntry = {
+    version: element.version,
+    versionNonce: element.versionNonce,
+    points: element.points,
+    pointsLength: element.points.length,
+    pressures: element.pressures,
+    pressuresLength: element.pressures.length,
+    simulatePressure: element.simulatePressure,
+    strokeWidth: element.strokeWidth,
+    variability,
+    streamline,
+    outline,
+    outlineFinite: null,
+    simplifiedOutline: null,
+    simplifiedFinite: null,
+  };
+  freedrawOutlinePointsCache.set(element, entry);
+  return entry;
 };
 
 export const getFreedrawOutlinePoints = (
   element: ExcalidrawFreeDrawElement,
-): [number, number][] => {
-  // Unknown/absent variability falls back to the original variable rendering.
-  return element.strokeOptions?.variability === "constant"
-    ? getConstantWidthFreedrawOutline(element)
-    : getVariableWidthFreedrawOutline(element);
-};
+): [number, number][] => getFreedrawOutlineCacheEntry(element).outline;
 
 /**
  * Upper bound on how far a freedraw stroke's ink reaches past its centerline

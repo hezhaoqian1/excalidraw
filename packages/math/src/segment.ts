@@ -1,12 +1,6 @@
 import { line, linesIntersectAt } from "./line";
 
-import {
-  isPoint,
-  pointCenter,
-  pointDistance,
-  pointFrom,
-  pointRotateRads,
-} from "./point";
+import { isPoint, pointCenter, pointFrom, pointRotateRads } from "./point";
 import { isFiniteNumber, PRECISION } from "./utils";
 
 import type { GlobalPoint, LineSegment, LocalPoint, Radians } from "./types";
@@ -126,10 +120,30 @@ export const distanceToLineSegment = <Point extends LocalPoint | GlobalPoint>(
   point: Point,
   line: LineSegment<Point>,
 ) => {
-  return pointDistance(
-    point,
-    lineSegmentPointAt(line, lineSegmentClosestParameter(point, line)),
-  );
+  const x = point[0];
+  const y = point[1];
+  const p1 = line[0];
+  const p2 = line[1];
+  const x1 = p1[0];
+  const y1 = p1[1];
+  const C = p2[0] - x1;
+  const D = p2[1] - y1;
+  const A = x - x1;
+  const B = y - y1;
+
+  const dot = A * C + B * D;
+  const len_sq = C * C + D * D;
+  let param = 0;
+  if (isFiniteNumber(len_sq) && len_sq > 0) {
+    const candidate = dot / len_sq;
+    if (isFiniteNumber(candidate)) {
+      param = candidate <= 0 ? 0 : candidate >= 1 ? 1 : candidate;
+    }
+  }
+
+  const px = x1 + param * C;
+  const py = y1 + param * D;
+  return Math.hypot(px - x, py - y);
 };
 
 /**
