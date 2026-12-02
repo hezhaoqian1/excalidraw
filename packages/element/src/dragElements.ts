@@ -24,7 +24,6 @@ import {
 } from "./binding";
 import { getCommonBounds } from "./bounds";
 import { getPerfectElementSize } from "./sizeHelpers";
-import { getBoundTextElement } from "./textElement";
 import { getMinTextElementWidth } from "./textMeasurements";
 import {
   isArrowElement,
@@ -37,7 +36,88 @@ import {
 import type { RenderEnvironment } from "./renderEnvironment";
 import type { Scene } from "./Scene";
 
-import type { ExcalidrawElement, ExcalidrawTextElement } from "./types";
+import type {
+  ElementsMap,
+  ExcalidrawArrowElement,
+  ExcalidrawElement,
+  ExcalidrawTextElement,
+} from "./types";
+
+type TrackedDragArrow = {
+  arrow: ExcalidrawArrowElement;
+  startBindingId: ExcalidrawElement["id"] | null;
+  endBindingId: ExcalidrawElement["id"] | null;
+  frameId: ExcalidrawElement["frameId"];
+};
+
+type DragSelectedElementsCache = {
+  elementsMap: ReturnType<Scene["getNonDeletedElementsMap"]>;
+  nonDeletedElements: ReturnType<Scene["getNonDeletedElements"]>;
+  originalElements: PointerDownState["originalElements"];
+  originalElementsSize: number;
+  selectedElementsSnapshot: readonly NonDeletedExcalidrawElement[];
+  elementsToUpdateArray: readonly NonDeletedExcalidrawElement[];
+  elementsToUpdateFrameIds: readonly ExcalidrawElement["frameId"][];
+  origElements: readonly ExcalidrawElement[];
+  origCommonBounds: Bounds;
+  elementsToUpdateIds: ReadonlySet<ExcalidrawElement["id"]>;
+  frameArrowIds: ReadonlySet<ExcalidrawElement["id"]>;
+  trackedArrows: readonly TrackedDragArrow[];
+};
+
+const dragSelectedElementsCache = new WeakMap<
+  PointerDownState,
+  DragSelectedElementsCache
+>();
+
+const isDragCacheValid = (
+  cache: DragSelectedElementsCache,
+  elementsMap: ReturnType<Scene["getNonDeletedElementsMap"]>,
+  nonDeletedElements: ReturnType<Scene["getNonDeletedElements"]>,
+  originalElements: PointerDownState["originalElements"],
+  selectedElements: readonly NonDeletedExcalidrawElement[],
+): boolean => {
+  if (
+    cache.elementsMap !== elementsMap ||
+    cache.nonDeletedElements !== nonDeletedElements ||
+    cache.originalElements !== originalElements ||
+    cache.originalElementsSize !== originalElements.size ||
+    cache.selectedElementsSnapshot.length !== selectedElements.length
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < selectedElements.length; i++) {
+    if (cache.selectedElementsSnapshot[i] !== selectedElements[i]) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < cache.trackedArrows.length; i++) {
+    const tracked = cache.trackedArrows[i];
+    const arrow = tracked.arrow;
+    if (
+      (arrow.startBinding?.elementId ?? null) !== tracked.startBindingId ||
+      (arrow.endBinding?.elementId ?? null) !== tracked.endBindingId ||
+      arrow.frameId !== tracked.frameId
+    ) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < cache.elementsToUpdateArray.length; i++) {
+    const el = cache.elementsToUpdateArray[i];
+    if (
+      el.isDeleted ||
+      el.frameId !== cache.elementsToUpdateFrameIds[i] ||
+      originalElements.get(el.id) !== cache.origElements[i]
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+};
 
 export const dragSelectedElements = (
   pointerDownState: PointerDownState,
@@ -60,106 +140,262 @@ export const dragSelectedElements = (
     return;
   }
 
-  const selectedElementIds = new Set(_selectedElements.map((el) => el.id));
-  const selectedElements = _selectedElements.filter((element) => {
-    if (isElbowArrow(element) && element.startBinding && element.endBinding) {
-      return (
-        selectedElementIds.has(element.startBinding.elementId) &&
-        selectedElementIds.has(element.endBinding.elementId)
-      );
-    }
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const nonDeletedElements = scene.getNonDeletedElements();
+  const originalElements = pointerDownState.originalElements;
 
-    return true;
-  });
-
-  // we do not want a frame and its elements to be selected at the same time
-  // but when it happens (due to some bug), we want to avoid updating element
-  // in the frame twice, hence the use of set
-  const elementsToUpdate = new Set<NonDeletedExcalidrawElement>(
-    selectedElements,
-  );
-  const frameIds = new Set(
-    selectedElements.filter((e) => isFrameLikeElement(e)).map((f) => f.id),
-  );
-
-  if (frameIds.size > 0) {
-    for (const element of scene.getNonDeletedElements()) {
-      if (element.frameId !== null && frameIds.has(element.frameId)) {
-        elementsToUpdate.add(element);
+  let cached = dragSelectedElementsCache.get(pointerDownState);
+  if (
+    !cached ||
+    !isDragCacheValid(
+      cached,
+      elementsMap,
+      nonDeletedElements,
+      originalElements,
+      _selectedElements,
+    )
+  ) {
+    let hasBoundElbowArrow = false;
+    for (let i = 0; i < _selectedElements.length; i++) {
+      const el = _selectedElements[i];
+      if (isElbowArrow(el) && el.startBinding && el.endBinding) {
+        hasBoundElbowArrow = true;
+        break;
       }
     }
-  }
 
-  const origElements: ExcalidrawElement[] = [];
+    let selectedElements: readonly NonDeletedExcalidrawElement[] =
+      _selectedElements;
+    if (hasBoundElbowArrow) {
+      const selectedElementIds = new Set<ExcalidrawElement["id"]>();
+      for (let i = 0; i < _selectedElements.length; i++) {
+        selectedElementIds.add(_selectedElements[i].id);
+      }
+      selectedElements = _selectedElements.filter((element) => {
+        if (
+          isElbowArrow(element) &&
+          element.startBinding &&
+          element.endBinding
+        ) {
+          return (
+            selectedElementIds.has(element.startBinding.elementId) &&
+            selectedElementIds.has(element.endBinding.elementId)
+          );
+        }
 
-  for (const element of elementsToUpdate) {
-    const origElement = pointerDownState.originalElements.get(element.id);
-    // if original element is not set (e.g. when you duplicate during a drag
-    // operation), exit to avoid undefined behavior
-    if (!origElement) {
-      return;
+        return true;
+      });
     }
-    origElements.push(origElement);
+
+    // we do not want a frame and its elements to be selected at the same time
+    // but when it happens (due to some bug), we want to avoid updating element
+    // in the frame twice, hence the use of set
+    const elementsToUpdate = new Set<NonDeletedExcalidrawElement>(
+      selectedElements,
+    );
+    let frameIds: Set<ExcalidrawElement["id"]> | null = null;
+    for (let i = 0; i < selectedElements.length; i++) {
+      const el = selectedElements[i];
+      if (isFrameLikeElement(el)) {
+        if (!frameIds) {
+          frameIds = new Set<ExcalidrawElement["id"]>();
+        }
+        frameIds.add(el.id);
+      }
+    }
+
+    if (frameIds !== null) {
+      for (let i = 0; i < nonDeletedElements.length; i++) {
+        const element = nonDeletedElements[i];
+        if (element.frameId && frameIds.has(element.frameId)) {
+          elementsToUpdate.add(element);
+        }
+      }
+    }
+
+    const elementsToUpdateArray: NonDeletedExcalidrawElement[] = [];
+    const elementsToUpdateFrameIds: ExcalidrawElement["frameId"][] = [];
+    const origElements: ExcalidrawElement[] = [];
+
+    for (const element of elementsToUpdate) {
+      const origElement = originalElements.get(element.id);
+      // if original element is not set (e.g. when you duplicate during a drag
+      // operation), exit to avoid undefined behavior
+      if (!origElement) {
+        return;
+      }
+      elementsToUpdateArray.push(element);
+      elementsToUpdateFrameIds.push(element.frameId);
+      origElements.push(origElement);
+    }
+
+    // one array for the whole update, so that every element's bound-arrow
+    // update and the unbinding checks share its cached id set
+    const elementsToUpdateIds = getSimultaneouslyUpdatedElementIds(
+      elementsToUpdateArray,
+    );
+    const frameArrowIds = getFrameArrowIdsToReattach(elementsToUpdateArray);
+    const origCommonBounds = getCommonBounds(origElements, originalElements);
+
+    const trackedArrows: TrackedDragArrow[] = [];
+    let seenTrackedArrowIds: Set<ExcalidrawElement["id"]> | null = null;
+    for (let i = 0; i < _selectedElements.length; i++) {
+      const el = _selectedElements[i];
+      if (isArrowElement(el)) {
+        if (!seenTrackedArrowIds) {
+          seenTrackedArrowIds = new Set<ExcalidrawElement["id"]>();
+        }
+        if (!seenTrackedArrowIds.has(el.id)) {
+          seenTrackedArrowIds.add(el.id);
+          trackedArrows.push({
+            arrow: el,
+            startBindingId: el.startBinding?.elementId ?? null,
+            endBindingId: el.endBinding?.elementId ?? null,
+            frameId: el.frameId,
+          });
+        }
+      }
+    }
+    for (let i = 0; i < elementsToUpdateArray.length; i++) {
+      const el = elementsToUpdateArray[i];
+      if (isArrowElement(el)) {
+        if (!seenTrackedArrowIds) {
+          seenTrackedArrowIds = new Set<ExcalidrawElement["id"]>();
+        }
+        if (!seenTrackedArrowIds.has(el.id)) {
+          seenTrackedArrowIds.add(el.id);
+          trackedArrows.push({
+            arrow: el,
+            startBindingId: el.startBinding?.elementId ?? null,
+            endBindingId: el.endBinding?.elementId ?? null,
+            frameId: el.frameId,
+          });
+        }
+      }
+    }
+
+    cached = {
+      elementsMap,
+      nonDeletedElements,
+      originalElements,
+      originalElementsSize: originalElements.size,
+      selectedElementsSnapshot: _selectedElements.slice(),
+      elementsToUpdateArray,
+      elementsToUpdateFrameIds,
+      origElements,
+      origCommonBounds,
+      elementsToUpdateIds,
+      frameArrowIds,
+      trackedArrows,
+    };
+    dragSelectedElementsCache.set(pointerDownState, cached);
   }
+
+  const {
+    elementsToUpdateArray,
+    origElements,
+    origCommonBounds,
+    elementsToUpdateIds,
+    frameArrowIds,
+  } = cached;
 
   const adjustedOffset = calculateOffset(
-    getCommonBounds(origElements, pointerDownState.originalElements),
+    origCommonBounds,
     offset,
     snapOffset,
     gridSize,
   );
 
-  // one array for the whole update, so that every element's bound-arrow
-  // update and the unbinding checks share its cached id set
-  const elementsToUpdateArray = Array.from(elementsToUpdate);
-  const elementsToUpdateIds = getSimultaneouslyUpdatedElementIds(
-    elementsToUpdateArray,
-  );
-  const frameArrowIds = getFrameArrowIdsToReattach(elementsToUpdateArray);
-  const elementsMap = scene.getNonDeletedElementsMap();
-  const nonArrowElementsToUpdate: NonDeletedExcalidrawElement[] = [];
+  const mutateOptions = {
+    informMutation: false,
+    isDragging: false,
+    elementsMap,
+  };
+  const elementsWithExternalArrows: NonDeletedExcalidrawElement[] = [];
+  const hasFrameArrows = frameArrowIds.size > 0;
   let didMutate = false;
 
   // Pass 1: translate all selected/frame elements (except frame arrows to
   // reattach) and unbind dragged arrows whose targets are not moving.
-  elementsToUpdate.forEach((element) => {
-    if (frameArrowIds.has(element.id)) {
+  for (let i = 0; i < elementsToUpdateArray.length; i++) {
+    const element = elementsToUpdateArray[i];
+    if (hasFrameArrows && frameArrowIds.has(element.id)) {
       // moved with their frame once the rest has (below)
-      return;
+      continue;
     }
     if (!isArrowElement(element)) {
       if (
-        updateElementCoords(pointerDownState, element, scene, adjustedOffset)
+        updateElementCoords(
+          pointerDownState,
+          element,
+          scene,
+          adjustedOffset,
+          mutateOptions,
+          !didMutate,
+          origElements[i],
+        )
       ) {
         didMutate = true;
       }
 
-      // skip arrow labels since we calculate its position during render
-      const textElement = getBoundTextElement(element, elementsMap);
-      if (textElement) {
-        if (
-          updateElementCoords(
-            pointerDownState,
-            textElement,
-            scene,
-            adjustedOffset,
-          )
-        ) {
-          didMutate = true;
+      const boundElements = element.boundElements;
+      if (boundElements && boundElements.length > 0) {
+        // skip arrow labels since we calculate its position during render
+        let handledBoundText = false;
+        let hasExternalArrow = false;
+        for (let b = 0; b < boundElements.length; b++) {
+          const bound = boundElements[b];
+          const isSimultaneouslyUpdated = elementsToUpdateIds.has(bound.id);
+          let resolvedBound: NonDeletedExcalidrawElement | undefined;
+          if (!handledBoundText && bound.type === "text") {
+            handledBoundText = true;
+            if (!isSimultaneouslyUpdated) {
+              resolvedBound = elementsMap.get(bound.id);
+              if (
+                resolvedBound &&
+                updateElementCoords(
+                  pointerDownState,
+                  resolvedBound,
+                  scene,
+                  adjustedOffset,
+                  mutateOptions,
+                  !didMutate,
+                )
+              ) {
+                didMutate = true;
+              }
+            }
+          }
+          if (!hasExternalArrow && !isSimultaneouslyUpdated) {
+            const boundEl = resolvedBound ?? elementsMap.get(bound.id);
+            if (boundEl && boundEl.type === "arrow") {
+              hasExternalArrow = true;
+            }
+          }
+        }
+        if (hasExternalArrow) {
+          elementsWithExternalArrows.push(element);
         }
       }
-      nonArrowElementsToUpdate.push(element);
     } else if (
       // NOTE: Add a little initial drag to the arrow dragging when the arrow
       // is the single element being dragged to avoid accidentally unbinding
       // the arrow when the user just wants to select it.
-      elementsToUpdate.size > 1 ||
+      elementsToUpdateArray.length > 1 ||
       Math.max(Math.abs(adjustedOffset.x), Math.abs(adjustedOffset.y)) >
         DRAGGING_THRESHOLD ||
       (!element.startBinding && !element.endBinding)
     ) {
       if (
-        updateElementCoords(pointerDownState, element, scene, adjustedOffset)
+        updateElementCoords(
+          pointerDownState,
+          element,
+          scene,
+          adjustedOffset,
+          mutateOptions,
+          !didMutate,
+          origElements[i],
+        )
       ) {
         didMutate = true;
       }
@@ -180,6 +416,7 @@ export const dragSelectedElements = (
             informMutation: false,
           });
           if (
+            !didMutate &&
             unboundId !== null &&
             (scene.getElement(element.id) !== null ||
               scene.getElement(unboundId) !== null)
@@ -192,6 +429,7 @@ export const dragSelectedElements = (
             informMutation: false,
           });
           if (
+            !didMutate &&
             unboundId !== null &&
             (scene.getElement(element.id) !== null ||
               scene.getElement(unboundId) !== null)
@@ -201,26 +439,29 @@ export const dragSelectedElements = (
         }
       }
     }
-  });
+  }
 
   // Pass 2: update bound arrows and frame arrows now that every moved element
   // has its final Pass 1 coordinates, deduplicating shared arrows and keeping
   // all mutations batched under a single scene.triggerUpdate().
-  const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
-  for (const element of nonArrowElementsToUpdate) {
-    if (
-      updateBoundElements(element, scene, {
-        simultaneouslyUpdated: elementsToUpdateArray,
-        renderEnvironment,
-        informMutation: false,
-        updatedArrowIds,
-      })
-    ) {
-      didMutate = true;
+  if (elementsWithExternalArrows.length > 0) {
+    const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < elementsWithExternalArrows.length; i++) {
+      if (
+        updateBoundElements(elementsWithExternalArrows[i], scene, {
+          simultaneouslyUpdated: elementsToUpdateArray,
+          renderEnvironment,
+          informMutation: false,
+          updatedArrowIds,
+        })
+      ) {
+        didMutate = true;
+      }
     }
   }
 
   if (
+    hasFrameArrows &&
     moveFrameArrows(frameArrowIds, adjustedOffset, scene, {
       originalElements: pointerDownState.originalElements,
       renderEnvironment,
@@ -245,7 +486,7 @@ const calculateOffset = (
   let nextX = x + dragOffset.x + snapOffset.x;
   let nextY = y + dragOffset.y + snapOffset.y;
 
-  if (snapOffset.x === 0 || snapOffset.y === 0) {
+  if (gridSize && (snapOffset.x === 0 || snapOffset.y === 0)) {
     const [nextGridX, nextGridY] = getGridPoint(
       x + dragOffset.x,
       y + dragOffset.y,
@@ -271,12 +512,25 @@ const updateElementCoords = (
   element: ExcalidrawElement,
   scene: Scene,
   dragOffset: { x: number; y: number },
+  mutateOptions: {
+    informMutation: boolean;
+    isDragging: boolean;
+    elementsMap: ElementsMap;
+  },
+  checkMutated: boolean,
+  cachedOriginalElement?: ExcalidrawElement,
 ): boolean => {
   const originalElement =
-    pointerDownState.originalElements.get(element.id) ?? element;
+    cachedOriginalElement ??
+    pointerDownState.originalElements.get(element.id) ??
+    element;
 
   const nextX = originalElement.x + dragOffset.x;
   const nextY = originalElement.y + dragOffset.y;
+
+  if (element.x === nextX && element.y === nextY) {
+    return false;
+  }
 
   const prevVersion = element.version;
   scene.mutateElement(
@@ -285,13 +539,12 @@ const updateElementCoords = (
       x: nextX,
       y: nextY,
     },
-    {
-      informMutation: false,
-      isDragging: false,
-    },
+    mutateOptions,
   );
   return (
-    scene.getElement(element.id) !== null && element.version !== prevVersion
+    checkMutated &&
+    element.version !== prevVersion &&
+    scene.getElement(element.id) !== null
   );
 };
 

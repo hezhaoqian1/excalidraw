@@ -25,9 +25,12 @@ import {
   bindBindingElement,
   clearElementCanvasCache,
   distributeElements,
+  dragSelectedElements,
   duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
+  elementsOverlappingBBox,
+  getAllHoveredElementAtPoint,
   getBoundTextElement,
   getBoundsFromPoints,
   getCommonBounds,
@@ -37,6 +40,7 @@ import {
   getElementsInGroup,
   getElementsInNewFrame,
   getElementsInResizingFrame,
+  getHoveredElementForBinding,
   getLockedLinearCursorAlignSize,
   getMinMaxXYFromCurvePathOps,
   getPerfectElementSize,
@@ -53,6 +57,8 @@ import {
   isElementIntersectingFrame,
   isFrameLikeElement,
   isIframeLikeElement,
+  isPointInBindingArea,
+  isPointInElement,
   isSelectedViaGroup,
   isTextElement,
   moveAllLeft,
@@ -74,6 +80,7 @@ import {
   replaceAllElementsInFrame,
   selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
+  shouldIgnoreElementFromSelection,
   syncInvalidIndices,
   updateBoundArrow,
 } from "@excalidraw/element";
@@ -85,7 +92,7 @@ import {
   rangesOverlap,
 } from "@excalidraw/math";
 
-import type { EditorInterface } from "@excalidraw/common";
+import type { Bounds, EditorInterface } from "@excalidraw/common";
 import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
 
 import type { Mutable } from "@excalidraw/common/utility-types";
@@ -192,9 +199,12 @@ import type {
   ElementRenderOffsets,
   ElementRenderOverrides,
   ExcalidrawProps,
+  FrameNameBounds,
   InteractiveCanvasAppState,
   KeyboardModifiersObject,
   NormalizedZoomValue,
+  NullableGridSize,
+  PointerDownState,
   SocketId,
 } from "../../types";
 
@@ -20599,6 +20609,1236 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         // Verify gfMap wasn't needed for deletion; keep gfMap referenced cleanly
         expect(gfMap.size).toBe(groupFrameEls.length);
       }
+    });
+  });
+
+  describe("Suite 27: Perf Shot #8 — collision.ts hit-testing, bounds.ts marquee selection & dragElements.ts stale-cache parity", () => {
+    const makeS27Rect = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawRectangleElement>>,
+    ) => {
+      const rect = newElement({
+        type: "rectangle",
+        x,
+        y,
+        width: w,
+        height: h,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = id;
+      if (extra) {
+        Object.assign(rect, extra);
+      }
+      return rect;
+    };
+
+    const makeS27Frame = (
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawFrameElement>>,
+    ) => {
+      const frame = newFrameElement({
+        x,
+        y,
+        width: w,
+        height: h,
+        name: id,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = id;
+      if (extra) {
+        Object.assign(frame, extra);
+      }
+      return frame;
+    };
+
+    const makeS27BoundText = (
+      id: string,
+      containerId: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      seed: number,
+      extra?: Partial<Mutable<ExcalidrawTextElementWithContainer>>,
+    ) => {
+      const txt = newTextElement({
+        x,
+        y,
+        text: id,
+        originalText: id,
+        containerId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed,
+        version: 1,
+        versionNonce: seed,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = id;
+      txt.width = w;
+      txt.height = h;
+      if (extra) {
+        Object.assign(txt, extra);
+      }
+      return txt;
+    };
+
+    it("(a) collision.ts & App hit-testing edge parity: #28 iframe priority, locked/unlocked frames, clipped children, protruding bound text, rotated/linear/freedraw, negative/NaN bounds & frame name labels", async () => {
+      // -----------------------------------------------------------------------
+      // Part 1: Direct collision.ts invariants (binding occlusion, frame clip,
+      // protruding bound text, rotated, linear/freedraw, negative/NaN dimensions, frame name)
+      // -----------------------------------------------------------------------
+      const frame1 = makeS27Frame("s27a-f1", 20, 40, 200, 160, 27_001);
+      // Child protruding right past frame1 (frame1 ends at x=220; child spans x=170..280)
+      const clippedChild = makeS27Rect(
+        "s27a-clip-child",
+        170,
+        90,
+        110,
+        50,
+        27_002,
+        {
+          frameId: frame1.id,
+          backgroundColor: "#a5d8ff",
+          fillStyle: "solid",
+        },
+      );
+      // Occluded element behind a locked opaque blocker
+      const behindLocked = makeS27Rect(
+        "s27a-behind",
+        320,
+        40,
+        100,
+        80,
+        27_003,
+        {
+          backgroundColor: "#b2f2bb",
+          fillStyle: "solid",
+        },
+      );
+      const lockedBlocker = makeS27Rect(
+        "s27a-locked",
+        320,
+        40,
+        100,
+        80,
+        27_004,
+        {
+          locked: true,
+          backgroundColor: "#ffc9c9",
+          fillStyle: "solid",
+        },
+      );
+      // Protruding bound text on a rectangle + arrow with stale-coord bound text
+      const textBox = makeS27Rect("s27a-tbox", 480, 50, 60, 40, 27_005, {
+        backgroundColor: "#ffec99",
+        fillStyle: "solid",
+        boundElements: [{ id: "s27a-tbox-txt", type: "text" }],
+      });
+      const protrudingTxt = makeS27BoundText(
+        "s27a-tbox-txt",
+        textBox.id,
+        440,
+        58,
+        140,
+        24,
+        27_006,
+      );
+      const boundArrow = newArrowElement({
+        type: "arrow",
+        x: 20,
+        y: 260,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: "s27a-arr-txt", type: "text" }],
+        seed: 27_007,
+        version: 1,
+        versionNonce: 27_007,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      boundArrow.id = "s27a-arr";
+      // Intentionally stale stored x/y far from arrow midpoint (120, 260)
+      const arrowStaleTxt = makeS27BoundText(
+        "s27a-arr-txt",
+        boundArrow.id,
+        9_000,
+        9_000,
+        60,
+        24,
+        27_008,
+      );
+
+      // Rotated rectangle (45 deg around center (350, 270))
+      const rotatedRect = makeS27Rect("s27a-rot", 300, 250, 100, 40, 27_009, {
+        angle: (Math.PI / 4) as Radians,
+        backgroundColor: "#d0bfff",
+        fillStyle: "solid",
+      });
+      // Closed filled freedraw loop vs open freedraw stroke
+      const closedLoopFd = newFreeDrawElement({
+        type: "freedraw",
+        x: 480,
+        y: 230,
+        width: 80,
+        height: 80,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(80, 80),
+          pointFrom<LocalPoint>(0, 80),
+          pointFrom<LocalPoint>(0, 0),
+        ],
+        pressures: [],
+        simulatePressure: true,
+        backgroundColor: "#a5d8ff",
+        fillStyle: "solid",
+        seed: 27_010,
+        version: 1,
+        versionNonce: 27_010,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      closedLoopFd.id = "s27a-fd-loop";
+
+      // Negative width/height rectangle (spans x=100..200, y=340..400 via x=200,w=-100,y=400,h=-60)
+      const negRect = makeS27Rect("s27a-neg", 200, 400, -100, -60, 27_011, {
+        backgroundColor: "#b2f2bb",
+        fillStyle: "solid",
+      });
+      // NaN-dimension element safety check
+      const nanRect = makeS27Rect("s27a-nan", 500, 400, 80, 40, 27_012);
+      nanRect.width = Number.NaN;
+
+      const directEls = syncInvalidIndices([
+        clippedChild,
+        frame1,
+        behindLocked,
+        lockedBlocker,
+        textBox,
+        protrudingTxt,
+        boundArrow,
+        arrowStaleTxt,
+        rotatedRect,
+        closedLoopFd,
+        negRect,
+      ]);
+      const directMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(directEls),
+      );
+      const zoom1 = { value: 1 as NormalizedZoomValue };
+
+      // 1. Clipped frame child: hits & binds INSIDE frame1 (x=195, y=115), MISSES clipped-off exterior (x=255, y=115)!
+      expect(
+        getHoveredElementForBinding(
+          pointFrom(195, 115),
+          directEls,
+          directMap,
+          zoom1,
+        )?.id,
+      ).toBe(clippedChild.id);
+      expect(
+        getHoveredElementForBinding(
+          pointFrom(255, 115),
+          directEls,
+          directMap,
+          zoom1,
+        ),
+      ).toBeNull();
+      // Frame is bindable from OUTSIDE border (x=16, y=100), not from interior
+      expect(
+        isPointInBindingArea(pointFrom(16, 100), frame1, directMap, zoom1),
+      ).toBe(true);
+      expect(
+        isPointInBindingArea(pointFrom(80, 100), frame1, directMap, zoom1),
+      ).toBe(false);
+
+      // 2. Locked opaque blocker hides behindLocked without being returned itself!
+      expect(
+        getAllHoveredElementAtPoint(
+          pointFrom(370, 80),
+          directEls,
+          directMap,
+          zoom1,
+        ),
+      ).toEqual([]);
+      expect(
+        getHoveredElementForBinding(
+          pointFrom(370, 80),
+          directEls,
+          directMap,
+          zoom1,
+        ),
+      ).toBeNull();
+
+      // 3. Protruding bound text hits OUTSIDE textBox (x=452, y=70); stale arrow text hits at arrow midpoint (120, 260)!
+      expect(hitElementBoundText(pointFrom(452, 70), textBox, directMap)).toBe(
+        true,
+      );
+      expect(
+        hitElementItself({
+          point: pointFrom(452, 70),
+          element: textBox,
+          threshold: 4,
+          elementsMap: directMap,
+        }),
+      ).toBe(false);
+      expect(
+        hitElementBoundText(pointFrom(120, 260), boundArrow, directMap),
+      ).toBe(true);
+      expect(
+        hitElementBoundText(pointFrom(9_020, 9_010), boundArrow, directMap),
+      ).toBe(false);
+
+      // 4. Rotated shape: hits rotated interior & rotated corners, misses unrotated corner outside rotated shape
+      expect(
+        hitElementItself({
+          point: pointFrom(350, 270),
+          element: rotatedRect,
+          threshold: 4,
+          elementsMap: directMap,
+        }),
+      ).toBe(true);
+      // Top-right corner of unrotated box (398, 252) is ~26.7px outside the 45-deg rotated box!
+      expect(
+        hitElementItself({
+          point: pointFrom(398, 252),
+          element: rotatedRect,
+          threshold: 2,
+          elementsMap: directMap,
+        }),
+      ).toBe(false);
+
+      // 5. Arrow outline hit vs non-loop miss; closed filled freedraw loop hits inside!
+      expect(
+        hitElementItself({
+          point: pointFrom(60, 260),
+          element: boundArrow,
+          threshold: 5,
+          elementsMap: directMap,
+        }),
+      ).toBe(true);
+      expect(isPointInElement(pointFrom(60, 260), boundArrow, directMap)).toBe(
+        false,
+      );
+      expect(
+        hitElementItself({
+          point: pointFrom(520, 270),
+          element: closedLoopFd,
+          threshold: 4,
+          elementsMap: directMap,
+        }),
+      ).toBe(true);
+
+      // 6. Frame name label hit-testing
+      const frameLabelBound: FrameNameBounds = {
+        x: 20,
+        y: 16,
+        width: 80,
+        height: 18,
+      };
+      expect(
+        hitElementItself({
+          point: pointFrom(50, 24),
+          element: frame1,
+          threshold: 4,
+          elementsMap: directMap,
+          frameNameBound: frameLabelBound,
+        }),
+      ).toBe(true);
+      expect(
+        hitElementItself({
+          point: pointFrom(150, 24),
+          element: frame1,
+          threshold: 4,
+          elementsMap: directMap,
+          frameNameBound: frameLabelBound,
+        }),
+      ).toBe(false);
+
+      // 7. Negative width/height MUST hit (no false reject!) & NaN dimensions MUST NOT throw!
+      expect(
+        hitElementBoundingBox(pointFrom(150, 370), negRect, directMap, 4),
+      ).toBe(true);
+      expect(
+        hitElementItself({
+          point: pointFrom(150, 370),
+          element: negRect,
+          threshold: 4,
+          elementsMap: directMap,
+        }),
+      ).toBe(true);
+      expect(
+        getHoveredElementForBinding(
+          pointFrom(150, 370),
+          directEls,
+          directMap,
+          zoom1,
+        )?.id,
+      ).toBe(negRect.id);
+
+      const nanOrdered = syncInvalidIndices([nanRect]);
+      const nanMap = toBrandedType<NonDeletedSceneElementsMap>(
+        arrayToMap(nanOrdered),
+      );
+      expect(() =>
+        hitElementBoundingBox(pointFrom(520, 420), nanRect, nanMap, 4),
+      ).not.toThrow();
+      expect(
+        hitElementItself({
+          point: pointFrom(520, 420),
+          element: nanRect,
+          threshold: 4,
+          elementsMap: nanMap,
+        }),
+      ).toBe(false);
+
+      // -----------------------------------------------------------------------
+      // Part 2: Mounted App getElementsAtPosition / getElementAtPosition parity
+      // (#28 iframe priority, locked/unlocked frames, clipped child, protruding text, neg bounds)
+      // -----------------------------------------------------------------------
+      await render(
+        React.createElement(Excalidraw, { handleKeyboardGlobally: true }),
+      );
+      const ownerWindow =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const { h } = ownerWindow;
+
+      const appIframe = newIframeElement({
+        type: "iframe",
+        x: 40,
+        y: 40,
+        width: 120,
+        height: 80,
+        seed: 27_050,
+        version: 1,
+        versionNonce: 27_050,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      appIframe.id = "s27a-app-iframe";
+
+      const appOverRect = makeS27Rect(
+        "s27a-app-over",
+        60,
+        50,
+        120,
+        80,
+        27_051,
+        { backgroundColor: "#ffc9c9", fillStyle: "solid" },
+      );
+      const appUnlockedFrame = makeS27Frame(
+        "s27a-app-uf",
+        240,
+        40,
+        180,
+        140,
+        27_052,
+      );
+      const appClipChild = makeS27Rect(
+        "s27a-app-clip",
+        380,
+        80,
+        90,
+        40,
+        27_053,
+        {
+          frameId: appUnlockedFrame.id,
+          backgroundColor: "#a5d8ff",
+          fillStyle: "solid",
+        },
+      );
+      const appLockedFrame = makeS27Frame(
+        "s27a-app-lf",
+        240,
+        220,
+        180,
+        100,
+        27_054,
+        { locked: true },
+      );
+      const appTextContainer = makeS27Rect(
+        "s27a-app-tc",
+        500,
+        60,
+        60,
+        40,
+        27_055,
+        {
+          backgroundColor: "#b2f2bb",
+          fillStyle: "solid",
+          boundElements: [{ id: "s27a-app-tt", type: "text" }],
+        },
+      );
+      const appProtrudingTxt = makeS27BoundText(
+        "s27a-app-tt",
+        appTextContainer.id,
+        460,
+        68,
+        140,
+        24,
+        27_056,
+      );
+      const appNegRect = makeS27Rect(
+        "s27a-app-neg",
+        180,
+        320,
+        -100,
+        -60,
+        27_057,
+        {
+          backgroundColor: "#ffec99",
+          fillStyle: "solid",
+        },
+      );
+
+      const appEls = syncInvalidIndices([
+        appIframe,
+        appOverRect,
+        appClipChild,
+        appUnlockedFrame,
+        appLockedFrame,
+        appTextContainer,
+        appProtrudingTxt,
+        appNegRect,
+      ]);
+      act(() => {
+        h.app.scene.replaceAllElements(appEls);
+        h.setState({
+          frameRendering: {
+            enabled: true,
+            name: true,
+            outline: true,
+            clip: true,
+          },
+        });
+      });
+
+      // #28 iframe priority: appIframe is BELOW appOverRect in z-order, yet appears LAST in getElementsAtPosition & wins getElementAtPosition!
+      const iframeHits = h.app.getElementsAtPosition(100, 80);
+      expect(iframeHits.map((e) => e.id)).toEqual([
+        appOverRect.id,
+        appIframe.id,
+      ]);
+      expect(h.app.getElementAtPosition(100, 80)?.id).toBe(appIframe.id);
+
+      // Clipped frame child: hits inside frame (x=400, y=100), MISSES clipped-off exterior (x=450, y=100)!
+      expect(h.app.getElementAtPosition(400, 100)?.id).toBe(appClipChild.id);
+      expect(h.app.getElementAtPosition(450, 100)).toBeNull();
+
+      // Frame name label hits unlocked frame via App.frameNameBoundsCache
+      h.app.frameNameBoundsCache._cache.set(appUnlockedFrame.id, {
+        x: 240,
+        y: 16,
+        width: 90,
+        height: 18,
+        zoom: h.app.state.zoom.value,
+        versionNonce: appUnlockedFrame.versionNonce,
+      });
+      expect(h.app.getElementAtPosition(270, 24)?.id).toBe(appUnlockedFrame.id);
+
+      // Locked upper frame border: excluded when includeLockedElements=false, included when true!
+      expect(
+        h.app.getElementAtPosition(240, 260, { includeLockedElements: false }),
+      ).toBeNull();
+      expect(
+        h.app.getElementAtPosition(240, 260, { includeLockedElements: true })
+          ?.id,
+      ).toBe(appLockedFrame.id);
+
+      // Protruding bound text hits container when includeBoundTextElement=false, includes text when true!
+      expect(
+        h.app
+          .getElementsAtPosition(472, 80, { includeBoundTextElement: false })
+          .map((e) => e.id),
+      ).toEqual([appTextContainer.id]);
+      expect(
+        h.app
+          .getElementsAtPosition(472, 80, { includeBoundTextElement: true })
+          .map((e) => e.id),
+      ).toEqual([appTextContainer.id, appProtrudingTxt.id]);
+
+      // Negative width/height rect hits cleanly through App.getElementAtPosition!
+      expect(h.app.getElementAtPosition(130, 290)?.id).toBe(appNegRect.id);
+    });
+
+    it("(b) bounds.ts elementsOverlappingBBox edge parity: overlap/contain/inside-shape, nested & partial groups, excludeElementsInFrames, clipped children, rotated/linear/freedraw & degenerate zero-size boxes", () => {
+      const gInner = "s27b-gi" as GroupId;
+      const gOuter = "s27b-go" as GroupId;
+
+      // 1. Nested 2-level group [g1, g2] inside gInner+gOuter, plus g3 in gOuter only
+      const g1 = makeS27Rect("s27b-g1", 20, 20, 40, 40, 27_101, {
+        groupIds: [gInner, gOuter],
+      });
+      const g2 = makeS27Rect("s27b-g2", 80, 20, 40, 40, 27_102, {
+        groupIds: [gInner, gOuter],
+      });
+      const g3 = makeS27Rect("s27b-g3", 220, 20, 40, 40, 27_103, {
+        groupIds: [gOuter],
+      });
+
+      // 2. Frame with interior child & protruding clipped child
+      const f1 = makeS27Frame("s27b-f1", 20, 120, 200, 120, 27_104);
+      const fcIn = makeS27Rect("s27b-fc-in", 40, 140, 50, 40, 27_105, {
+        frameId: f1.id,
+      });
+      const fcProtrude = makeS27Rect(
+        "s27b-fc-protrude",
+        180,
+        150,
+        100,
+        40,
+        27_106,
+        { frameId: f1.id },
+      );
+
+      // 3. Large box to test marquee strictly INSIDE a shape
+      const bigBox = makeS27Rect("s27b-big", 340, 20, 200, 160, 27_107);
+
+      // 4. Rotated diamond, freedraw stroke, arrow with protruding bound text, locked box
+      const rotRect = makeS27Rect("s27b-rot", 340, 230, 100, 30, 27_108, {
+        angle: (Math.PI / 4) as Radians,
+      });
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x: 500,
+        y: 230,
+        width: 80,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(40, 40),
+          pointFrom<LocalPoint>(80, 0),
+        ],
+        pressures: [],
+        simulatePressure: true,
+        seed: 27_109,
+        version: 1,
+        versionNonce: 27_109,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = "s27b-fd";
+
+      const arr = newArrowElement({
+        type: "arrow",
+        x: 20,
+        y: 320,
+        width: 180,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        boundElements: [{ id: "s27b-arr-txt", type: "text" }],
+        seed: 27_110,
+        version: 1,
+        versionNonce: 27_110,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = "s27b-arr";
+      const arrTxt = makeS27BoundText(
+        "s27b-arr-txt",
+        arr.id,
+        70,
+        305,
+        80,
+        30,
+        27_111,
+      );
+
+      const lockedBox = makeS27Rect("s27b-locked", 240, 300, 40, 40, 27_112, {
+        locked: true,
+      });
+
+      const els = syncInvalidIndices([
+        g1,
+        g2,
+        g3,
+        fcIn,
+        fcProtrude,
+        f1,
+        bigBox,
+        rotRect,
+        fd,
+        arr,
+        arrTxt,
+        lockedBox,
+      ]);
+      const map = arrayToMap(els) as ElementsMap;
+
+      // 1. Overlap touching ONLY g1 pulls entire outer group [g1, g2, g3] in original order!
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 10, 45, 45] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([g1.id, g2.id, g3.id]);
+
+      // 2. Contain wrapping ONLY [g1, g2] excludes outer group gOuter (g3 is outside!)
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 10, 140, 80] as Bounds,
+          type: "contain",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([]);
+
+      // 3. Contain wrapping ALL of [g1, g2, g3] includes entire group!
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 10, 280, 80] as Bounds,
+          type: "contain",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([g1.id, g2.id, g3.id]);
+
+      // 4. editingGroupId = gOuter: contain wrapping [g1, g2] matches inner group gInner!
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 10, 140, 80] as Bounds,
+          type: "contain",
+          editingGroupId: gOuter,
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([g1.id, g2.id]);
+
+      // 5. excludeElementsInFrames: true vs false when marquee wraps whole frame f1
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 110, 240, 260] as Bounds,
+          type: "contain",
+          excludeElementsInFrames: true,
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([f1.id]);
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 110, 240, 260] as Bounds,
+          type: "contain",
+          excludeElementsInFrames: false,
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([fcIn.id, fcProtrude.id, f1.id]);
+
+      // 6. Clipped frame child: marquee touching ONLY clipped-off exterior (x=235..290) MUST NOT select fcProtrude!
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [235, 145, 290, 200] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([]);
+
+      // 7. Marquee strictly INSIDE bigBox (no edge crossed, not wrapping bigBox) -> [] in both overlap and contain!
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [400, 60, 480, 120] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([]);
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [400, 60, 480, 120] as Bounds,
+          type: "contain",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([]);
+
+      // 8. Arrow bound-text overlap selects arrow (not ignored bound text!), locked box excluded
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [100, 306, 120, 314] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([arr.id]);
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [230, 290, 290, 350] as Bounds,
+          type: "contain",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([]);
+
+      // 9. Rotated rect & freedraw outline overlap + degenerate zero-width / zero-height marquee safety
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [380, 235, 410, 255] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([rotRect.id]);
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [525, 250, 555, 280] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([fd.id]);
+      // Zero-width vertical line crossing g1 top/bottom edges & zero-height horizontal line crossing g1 left/right edges
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [40, 10, 40, 70] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([g1.id, g2.id, g3.id]);
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [10, 40, 70, 40] as Bounds,
+          type: "overlap",
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([g1.id, g2.id, g3.id]);
+      // Zero-area point marquee in empty space -> []
+      expect(
+        elementsOverlappingBBox({
+          elements: els,
+          elementsMap: map,
+          bounds: [900, 900, 900, 900] as Bounds,
+          type: "contain",
+          shouldIgnoreElementFromSelection,
+        }),
+      ).toEqual([]);
+
+      // 10. [P1 regression] excludeElementsInFrames: true + cross-frame group:
+      // overlap MUST NOT resurrect childInFrame, and contain MUST NOT eject siblingOutside!
+      const crossGroup = "s27b-g-cross-frame" as GroupId;
+      const cfFrame = newFrameElement({
+        x: 600,
+        y: 600,
+        width: 120,
+        height: 100,
+      });
+      const cfChild = newElement({
+        type: "rectangle",
+        x: 620,
+        y: 620,
+        width: 40,
+        height: 40,
+        frameId: cfFrame.id,
+        groupIds: [crossGroup],
+      });
+      const cfOutside = newElement({
+        type: "rectangle",
+        x: 760,
+        y: 620,
+        width: 40,
+        height: 40,
+        frameId: null,
+        groupIds: [crossGroup],
+      });
+      const cfEls = syncInvalidIndices([cfChild, cfFrame, cfOutside]);
+      const cfMap = arrayToMap(cfEls) as NonDeletedSceneElementsMap;
+      expect(
+        elementsOverlappingBBox({
+          elements: cfEls,
+          elementsMap: cfMap,
+          bounds: [590, 590, 820, 720] as Bounds,
+          type: "overlap",
+          excludeElementsInFrames: true,
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([cfFrame.id, cfOutside.id]);
+      expect(
+        elementsOverlappingBBox({
+          elements: cfEls,
+          elementsMap: cfMap,
+          bounds: [590, 590, 820, 720] as Bounds,
+          type: "contain",
+          excludeElementsInFrames: true,
+          shouldIgnoreElementFromSelection,
+        }).map((e) => e.id),
+      ).toEqual([cfFrame.id, cfOutside.id]);
+    });
+
+    it("(c) dragElements.ts dragSelectedElements edge parity: #40 2-pass batch + 1 triggerUpdate/tick, populated frame drag, and stale PointerDownState cache invalidation traps", () => {
+      const makePointerDown = (scene: Scene): PointerDownState => {
+        const pds: Pick<PointerDownState, "originalElements"> = {
+          originalElements: new Map(
+            scene.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+          ),
+        };
+        return pds as PointerDownState;
+      };
+
+      // -----------------------------------------------------------------------
+      // Part 1: #40 2-pass batch move + shared arrow dedup + strictly 1 triggerUpdate per tick
+      // -----------------------------------------------------------------------
+      const s1 = makeS27Rect("s27c-s1", 40, 40, 80, 50, 27_201);
+      const s2 = makeS27Rect("s27c-s2", 220, 40, 80, 50, 27_202);
+      const s3Ext = makeS27Rect("s27c-s3", 40, 240, 80, 50, 27_203);
+      const sharedArr = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 65,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 27_204,
+        version: 1,
+        versionNonce: 27_204,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      sharedArr.id = "s27c-shared-arr";
+
+      const extArr = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 90,
+        width: 0,
+        height: 150,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 150)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        seed: 27_205,
+        version: 1,
+        versionNonce: 27_205,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      extArr.id = "s27c-ext-arr";
+
+      const batchScene = new Scene(
+        syncInvalidIndices([s1, s2, s3Ext, sharedArr, extArr]),
+        { skipValidation: true },
+      );
+      const zoom1Drag = { value: 1 as NormalizedZoomValue };
+      bindBindingElement(
+        sharedArr,
+        s1,
+        "orbit",
+        "start",
+        batchScene,
+        zoom1Drag,
+      );
+      bindBindingElement(sharedArr, s2, "orbit", "end", batchScene, zoom1Drag);
+      bindBindingElement(extArr, s1, "orbit", "start", batchScene, zoom1Drag);
+      bindBindingElement(extArr, s3Ext, "orbit", "end", batchScene, zoom1Drag);
+
+      const batchPds = makePointerDown(batchScene);
+      let tick1SharedX = 0;
+      let tick1SharedY = 0;
+      const batchTriggerSpy = vi.spyOn(batchScene, "triggerUpdate");
+      try {
+        for (let tick = 1; tick <= 5; tick++) {
+          dragSelectedElements(
+            batchPds,
+            [s1, s2],
+            { x: tick * 10, y: tick * 6 },
+            batchScene,
+            { x: 0, y: 0 },
+            null,
+          );
+          if (tick === 1) {
+            tick1SharedX = sharedArr.x;
+            tick1SharedY = sharedArr.y;
+          }
+        }
+        // Strictly 1 scene.triggerUpdate() per tick!
+        expect(batchTriggerSpy).toHaveBeenCalledTimes(5);
+      } finally {
+        batchTriggerSpy.mockRestore();
+      }
+      expect(s1.x).toBe(90);
+      expect(s1.y).toBe(70);
+      expect(s2.x).toBe(270);
+      expect(s2.y).toBe(70);
+      expect(s3Ext.x).toBe(40);
+      expect(s3Ext.y).toBe(240);
+      // Shared arrow moved in lockstep from tick 1 -> tick 5 by exact (+40, +24) (zero double-shift!)
+      expect(sharedArr.x).toBeCloseTo(tick1SharedX + 40, 3);
+      expect(sharedArr.y).toBeCloseTo(tick1SharedY + 24, 3);
+      expect(extArr.startBinding?.elementId).toBe(s1.id);
+      expect(extArr.endBinding?.elementId).toBe(s3Ext.id);
+
+      // -----------------------------------------------------------------------
+      // Part 2: Populated Frame drag + Stale PointerDownState cache invalidation traps!
+      // -----------------------------------------------------------------------
+      const f1 = makeS27Frame("s27c-f1", 100, 100, 320, 240, 27_210);
+      const fc1 = makeS27Rect("s27c-fc1", 120, 120, 60, 40, 27_211, {
+        frameId: f1.id,
+      });
+      const fc2 = makeS27Rect("s27c-fc2", 260, 120, 60, 40, 27_212, {
+        frameId: f1.id,
+      });
+      const fBox = makeS27Rect("s27c-fbox", 120, 210, 90, 44, 27_213, {
+        frameId: f1.id,
+        boundElements: [{ id: "s27c-ftxt", type: "text" }],
+      });
+      const fTxt = makeS27BoundText(
+        "s27c-ftxt",
+        fBox.id,
+        130,
+        220,
+        60,
+        20,
+        27_214,
+        { frameId: f1.id },
+      );
+      const fArrInt = newArrowElement({
+        type: "arrow",
+        x: 180,
+        y: 140,
+        width: 80,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: f1.id,
+        seed: 27_215,
+        version: 1,
+        versionNonce: 27_215,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      fArrInt.id = "s27c-farr-int";
+
+      const extAnchor = makeS27Rect(
+        "s27c-ext-anchor",
+        520,
+        120,
+        60,
+        40,
+        27_216,
+      );
+      const fArrExt = newArrowElement({
+        type: "arrow",
+        x: 320,
+        y: 140,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: null,
+        seed: 27_217,
+        version: 1,
+        versionNonce: 27_217,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      fArrExt.id = "s27c-farr-ext";
+
+      const frameScene = new Scene(
+        syncInvalidIndices([
+          fc1,
+          fc2,
+          fBox,
+          fTxt,
+          fArrInt,
+          f1,
+          extAnchor,
+          fArrExt,
+        ]),
+        { skipValidation: true },
+      );
+      bindBindingElement(fArrInt, fc1, "orbit", "start", frameScene, zoom1Drag);
+      bindBindingElement(fArrInt, fc2, "orbit", "end", frameScene, zoom1Drag);
+      bindBindingElement(fArrExt, fc2, "orbit", "start", frameScene, zoom1Drag);
+      bindBindingElement(
+        fArrExt,
+        extAnchor,
+        "orbit",
+        "end",
+        frameScene,
+        zoom1Drag,
+      );
+
+      const pds = makePointerDown(frameScene);
+      const origFArrIntX = fArrInt.x;
+      const origFArrIntY = fArrInt.y;
+      const frameTriggerSpy = vi.spyOn(frameScene, "triggerUpdate");
+      try {
+        dragSelectedElements(
+          pds,
+          [f1],
+          { x: 60, y: -40 },
+          frameScene,
+          { x: 0, y: 0 },
+          null,
+        );
+        expect(frameTriggerSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        frameTriggerSpy.mockRestore();
+      }
+      expect(f1.x).toBe(160);
+      expect(f1.y).toBe(60);
+      expect(fc1.x).toBe(180);
+      expect(fc1.y).toBe(80);
+      expect(fc2.x).toBe(320);
+      expect(fc2.y).toBe(80);
+      expect(fBox.x).toBe(180);
+      expect(fBox.y).toBe(170);
+      expect(fTxt.x).toBe(190);
+      expect(fTxt.y).toBe(180);
+      expect(fArrInt.x).toBeCloseTo(origFArrIntX + 60, 3);
+      expect(fArrInt.y).toBeCloseTo(origFArrIntY - 40, 3);
+      expect(extAnchor.x).toBe(520);
+      expect(extAnchor.y).toBe(120);
+
+      // Trap A: Remote collab replaces scene elementsMap (adding a new child to f1!) while reusing SAME `pds`!
+      const fcNew = makeS27Rect("s27c-fc-new", 260, 210, 50, 30, 27_220, {
+        frameId: f1.id,
+      });
+      const updatedSceneEls = syncInvalidIndices([
+        ...frameScene.getElementsIncludingDeleted(),
+        fcNew,
+      ]);
+      frameScene.replaceAllElements(updatedSceneEls);
+      pds.originalElements.set(fcNew.id, { ...fcNew });
+
+      dragSelectedElements(
+        pds,
+        [f1],
+        { x: 30, y: 20 },
+        frameScene,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(f1.x).toBe(130);
+      expect(f1.y).toBe(120);
+      expect(fc1.x).toBe(150);
+      expect(fc1.y).toBe(140);
+      // Newly added frame child MUST be picked up (ZERO stale cached frame children!)
+      expect(fcNew.x).toBe(290);
+      expect(fcNew.y).toBe(230);
+
+      // Trap B: Swapping `pds.originalElements` (e.g. mid-drag Alt-duplicate) with shifted base coords + gridSize=20!
+      // Shift every original element by (+107, +203) -> grid snapping at gridSize=20 depends on NEW commonBounds!
+      const nextOrigMap = new Map<
+        ExcalidrawElement["id"],
+        NonDeletedExcalidrawElement
+      >();
+      for (const el of frameScene.getNonDeletedElements()) {
+        const prevOrig = pds.originalElements.get(el.id) ?? el;
+        nextOrigMap.set(el.id, {
+          ...prevOrig,
+          x: prevOrig.x + 107,
+          y: prevOrig.y + 203,
+        });
+      }
+      (pds as Mutable<PointerDownState>).originalElements = nextOrigMap;
+
+      // With gridSize=20: new commonBounds top-left is (100+107, 100+203) = (207, 303);
+      // adding offset (10, 10) -> (217, 313) -> snapped to (220, 320) -> adjustedOffset = (+13, +17)!
+      dragSelectedElements(
+        pds,
+        [f1],
+        { x: 10, y: 10 },
+        frameScene,
+        { x: 0, y: 0 },
+        20 as NullableGridSize,
+      );
+      expect(f1.x).toBe(220);
+      expect(f1.y).toBe(320);
+      expect(fc1.x).toBe(120 + 107 + 13);
+      expect(fc1.y).toBe(120 + 203 + 17);
+      expect(fcNew.x).toBe(260 + 107 + 13);
+      expect(fcNew.y).toBe(210 + 203 + 17);
+
+      // Trap C: Changing `_selectedElements` on the SAME `pds` (drag ONLY [fc1], not [f1])!
+      // fc1 original in nextOrigMap is (227, 323); offset (10, 10) -> (237, 333) -> snapped to (240, 340)!
+      // Meanwhile f1 & fc2 must remain untouched at their previous positions!
+      const prevF1X = f1.x;
+      const prevF1Y = f1.y;
+      const prevFc2X = fc2.x;
+      const prevFc2Y = fc2.y;
+      dragSelectedElements(
+        pds,
+        [fc1],
+        { x: 10, y: 10 },
+        frameScene,
+        { x: 0, y: 0 },
+        20 as NullableGridSize,
+      );
+      expect(fc1.x).toBe(240);
+      expect(fc1.y).toBe(340);
+      expect(f1.x).toBe(prevF1X);
+      expect(f1.y).toBe(prevF1Y);
+      expect(fc2.x).toBe(prevFc2X);
+      expect(fc2.y).toBe(prevFc2Y);
+
+      // Trap D [P1 regression]: Re-warm cache on [f1], then detach non-arrow child `fc2` IN PLACE
+      // via `frameScene.mutateElement(fc2, { frameId: null })` (leaving `elementsMap` &
+      // `nonDeletedElements` exact same object references!). Dragging [f1] MUST NOT drag `fc2`!
+      dragSelectedElements(
+        pds,
+        [f1],
+        { x: 20, y: 20 },
+        frameScene,
+        { x: 0, y: 0 },
+        null,
+      );
+      const mapRefBeforeDetach = frameScene.getNonDeletedElementsMap();
+      const arrRefBeforeDetach = frameScene.getNonDeletedElements();
+      const fc2XBeforeDetach = fc2.x;
+      const fc2YBeforeDetach = fc2.y;
+      frameScene.mutateElement(fc2, { frameId: null });
+      expect(frameScene.getNonDeletedElementsMap()).toBe(mapRefBeforeDetach);
+      expect(frameScene.getNonDeletedElements()).toBe(arrRefBeforeDetach);
+
+      dragSelectedElements(
+        pds,
+        [f1],
+        { x: 60, y: 50 },
+        frameScene,
+        { x: 0, y: 0 },
+        null,
+      );
+      // f1 & fc1 moved to nextOrigMap + (60, 50); detached fc2 MUST remain stationary!
+      expect(f1.x).toBe(100 + 107 + 60);
+      expect(f1.y).toBe(100 + 203 + 50);
+      expect(fc1.x).toBe(120 + 107 + 60);
+      expect(fc1.y).toBe(120 + 203 + 50);
+      expect(fc2.x).toBe(fc2XBeforeDetach);
+      expect(fc2.y).toBe(fc2YBeforeDetach);
     });
   });
 });

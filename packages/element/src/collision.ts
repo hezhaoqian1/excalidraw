@@ -1,7 +1,6 @@
 import { invariant, isTransparent, type Bounds } from "@excalidraw/common";
 import {
   curveIntersectLineSegment,
-  isPointWithinBounds,
   lineSegment,
   lineSegmentIntersectionPoints,
   pointFrom,
@@ -36,11 +35,9 @@ import {
   getCubicBezierCurveBound,
   getDiamondPoints,
   getElementBounds,
-  pointInsideBounds,
 } from "./bounds";
 import {
   hasBoundTextElement,
-  isBindableElement,
   isBoundToContainer,
   isFrameLikeElement,
   isFreeDrawElement,
@@ -55,10 +52,7 @@ import {
   deconstructRectanguloidElement,
 } from "./utils";
 
-import {
-  getBoundTextElement,
-  getTextElementWithAccuratePosition,
-} from "./textElement";
+import { getTextElementWithAccuratePosition } from "./textElement";
 
 import { distanceToElement } from "./distance";
 
@@ -115,6 +109,7 @@ export type HitTestArgs = {
 };
 
 let cachedPoint: GlobalPoint | null = null;
+let cachedElementId: ExcalidrawElement["id"] | null = null;
 let cachedElement: WeakRef<ExcalidrawElement> | null = null;
 let cachedThreshold: number = Infinity;
 let cachedHit: boolean = false;
@@ -133,6 +128,34 @@ const frameNameBoundsEqual = (
     a.width === b.width &&
     a.height === b.height);
 
+const isSimpleBoxElement = (element: ExcalidrawElement): boolean => {
+  const type = element.type;
+  return (
+    type !== "line" &&
+    type !== "arrow" &&
+    type !== "freedraw" &&
+    !(type === "text" && element.containerId != null)
+  );
+};
+
+const isBindableCandidate = (
+  element: NonDeletedExcalidrawElement,
+): element is NonDeleted<ExcalidrawBindableElement> => {
+  const type = element.type;
+  return (
+    type === "rectangle" ||
+    type === "stickynote" ||
+    type === "diamond" ||
+    type === "ellipse" ||
+    type === "image" ||
+    type === "iframe" ||
+    type === "embeddable" ||
+    type === "frame" ||
+    type === "magicframe" ||
+    (type === "text" && !element.containerId)
+  );
+};
+
 const isPointInAxisAlignedBounds = (
   px: number,
   py: number,
@@ -140,11 +163,93 @@ const isPointInAxisAlignedBounds = (
   y1: number,
   x2: number,
   y2: number,
-) =>
-  px <= Math.max(x1, x2) &&
-  px >= Math.min(x1, x2) &&
-  py <= Math.max(y1, y2) &&
-  py >= Math.min(y1, y2);
+) => {
+  const minX = x1 <= x2 ? x1 : x2;
+  const maxX = x1 <= x2 ? x2 : x1;
+  const minY = y1 <= y2 ? y1 : y2;
+  const maxY = y1 <= y2 ? y2 : y1;
+  return px <= maxX && px >= minX && py <= maxY && py >= minY;
+};
+
+const isPointInRotatedBoundsScalars = (
+  px: number,
+  py: number,
+  b0: number,
+  b1: number,
+  b2: number,
+  b3: number,
+  angle: Radians,
+  tolerance = 0,
+) => {
+  const x1 = b0 - tolerance;
+  const y1 = b1 - tolerance;
+  const x2 = b2 + tolerance;
+  const y2 = b3 + tolerance;
+  const minX = x1 <= x2 ? x1 : x2;
+  const maxX = x1 <= x2 ? x2 : x1;
+  const minY = y1 <= y2 ? y1 : y2;
+  const maxY = y1 <= y2 ? y2 : y1;
+
+  let tx = px;
+  let ty = py;
+
+  if (angle !== 0) {
+    const cx = b0 + (b2 - b0) / 2;
+    const cy = b1 + (b3 - b1) / 2;
+    const dx = tx - cx;
+    const dy = ty - cy;
+    // Fast circumscribed-square rejection before computing trig.
+    // Rotation around (cx, cy) preserves Euclidean distance, so any rotated
+    // point landing inside [minX, maxX] x [minY, maxY] satisfies
+    // |dx|, |dy| <= hypot(hx, hy) <= hx + hy.
+    const hx = Math.max(Math.abs(minX - cx), Math.abs(maxX - cx));
+    const hy = Math.max(Math.abs(minY - cy), Math.abs(maxY - cy));
+    const maxRadius = hx + hy + 1e-6;
+    if (Math.abs(dx) > maxRadius || Math.abs(dy) > maxRadius) {
+      return false;
+    }
+
+    const cos = Math.cos(-angle);
+    const sin = Math.sin(-angle);
+    tx = dx * cos - dy * sin + cx;
+    ty = dx * sin + dy * cos + cy;
+  }
+
+  return tx <= maxX && tx >= minX && ty <= maxY && ty >= minY;
+};
+
+const isPointNearSimpleBox = (
+  px: number,
+  py: number,
+  element: ExcalidrawElement,
+  tolerance: number,
+): boolean => {
+  const x = element.x;
+  const y = element.y;
+  const w = element.width;
+  const h = element.height;
+  if (element.angle === 0) {
+    const minX = w >= 0 ? x : x + w;
+    const maxX = w >= 0 ? x + w : x;
+    const minY = h >= 0 ? y : y + h;
+    const maxY = h >= 0 ? y + h : y;
+    return (
+      px - tolerance < maxX &&
+      px + tolerance > minX &&
+      py - tolerance < maxY &&
+      py + tolerance > minY
+    );
+  }
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const maxHalf = (Math.abs(w) + Math.abs(h)) / 2 + tolerance + 1e-6;
+  return !(
+    px <= cx - maxHalf ||
+    px >= cx + maxHalf ||
+    py <= cy - maxHalf ||
+    py >= cy + maxHalf
+  );
+};
 
 export const hitElementItself = ({
   point,
@@ -161,10 +266,11 @@ export const hitElementItself = ({
   // Skipped for container-bound labels — their position can change without
   // their version being bumped (see ElementBounds.getBounds).
   if (
+    cachedElementId === element.id &&
     cachedPoint &&
-    pointsEqual(point, cachedPoint) &&
     overrideShouldTestInside === cachedOverrideShouldTestInside &&
-    (cachedHit ? cachedThreshold <= threshold : cachedThreshold >= threshold)
+    (cachedHit ? cachedThreshold <= threshold : cachedThreshold >= threshold) &&
+    pointsEqual(point, cachedPoint)
   ) {
     const derefElement = cachedElement?.deref();
     if (
@@ -179,11 +285,14 @@ export const hitElementItself = ({
     }
   }
 
+  const px = point[0];
+  const py = point[1];
+
   // Hit test against a frame's name
   const hitFrameName = frameNameBound
     ? isPointInAxisAlignedBounds(
-        point[0],
-        point[1],
+        px,
+        py,
         frameNameBound.x - threshold,
         frameNameBound.y - threshold,
         frameNameBound.x + frameNameBound.width + threshold,
@@ -192,16 +301,63 @@ export const hitElementItself = ({
     : false;
 
   // Hit test against the extended, rotated bounding box of the element first
-  const bounds = getElementBounds(element, elementsMap, true);
-  const hitBounds = isPointInRotatedBounds(
-    point,
-    bounds,
-    element.angle,
-    // Freedraw bounds follow the centerline points, but the ink extends past them
-    isFreeDrawElement(element)
-      ? threshold + getFreedrawMaxStrokeRadius(element)
-      : threshold,
-  );
+  let hitBounds: boolean;
+  if (isSimpleBoxElement(element)) {
+    const x = element.x;
+    const y = element.y;
+    const w = element.width;
+    const h = element.height;
+    if (element.angle === 0 && w >= 0 && h >= 0) {
+      hitBounds =
+        px <= x + w + threshold &&
+        px >= x - threshold &&
+        py <= y + h + threshold &&
+        py >= y - threshold;
+    } else {
+      const b0 = w >= 0 ? x : x + w;
+      const b2 = w >= 0 ? x + w : x;
+      const b1 = h >= 0 ? y : y + h;
+      const b3 = h >= 0 ? y + h : y;
+      hitBounds = isPointInRotatedBoundsScalars(
+        px,
+        py,
+        b0,
+        b1,
+        b2,
+        b3,
+        element.angle,
+        threshold,
+      );
+    }
+  } else {
+    const bounds = getElementBounds(element, elementsMap, true);
+    const tol =
+      element.type === "freedraw"
+        ? threshold + getFreedrawMaxStrokeRadius(element)
+        : threshold;
+    if (
+      element.angle === 0 &&
+      bounds[0] <= bounds[2] &&
+      bounds[1] <= bounds[3]
+    ) {
+      hitBounds =
+        px <= bounds[2] + tol &&
+        px >= bounds[0] - tol &&
+        py <= bounds[3] + tol &&
+        py >= bounds[1] - tol;
+    } else {
+      hitBounds = isPointInRotatedBoundsScalars(
+        px,
+        py,
+        bounds[0],
+        bounds[1],
+        bounds[2],
+        bounds[3],
+        element.angle,
+        tol,
+      );
+    }
+  }
 
   // PERF: Bail out early if the point is not even in the
   // rotated bounding box or not hitting the frame name (saves 99%)
@@ -232,6 +388,7 @@ export const hitElementItself = ({
 
   // Cache end result
   cachedPoint = point;
+  cachedElementId = element.id;
   cachedElement = new WeakRef(element);
   cachedThreshold = threshold;
   cachedOverrideShouldTestInside = overrideShouldTestInside;
@@ -241,57 +398,61 @@ export const hitElementItself = ({
   return result;
 };
 
-const isPointInRotatedBounds = (
-  point: GlobalPoint,
-  bounds: Bounds,
-  angle: Radians,
-  tolerance = 0,
-) => {
-  const x1 = bounds[0] - tolerance;
-  const y1 = bounds[1] - tolerance;
-  const x2 = bounds[2] + tolerance;
-  const y2 = bounds[3] + tolerance;
-  const minX = Math.min(x1, x2);
-  const maxX = Math.max(x1, x2);
-  const minY = Math.min(y1, y2);
-  const maxY = Math.max(y1, y2);
-
-  let px = point[0];
-  let py = point[1];
-
-  if (angle) {
-    const cx = bounds[0] + (bounds[2] - bounds[0]) / 2;
-    const cy = bounds[1] + (bounds[3] - bounds[1]) / 2;
-    const dx = px - cx;
-    const dy = py - cy;
-    // Fast circumscribed-square rejection before computing trig.
-    // Rotation around (cx, cy) preserves Euclidean distance, so any rotated
-    // point landing inside [minX, maxX] x [minY, maxY] satisfies
-    // |dx|, |dy| <= hypot(hx, hy) <= hx + hy.
-    const hx = Math.max(Math.abs(minX - cx), Math.abs(maxX - cx));
-    const hy = Math.max(Math.abs(minY - cy), Math.abs(maxY - cy));
-    const maxRadius = hx + hy + 1e-6;
-    if (Math.abs(dx) > maxRadius || Math.abs(dy) > maxRadius) {
-      return false;
-    }
-
-    const cos = Math.cos(-angle);
-    const sin = Math.sin(-angle);
-    px = dx * cos - dy * sin + cx;
-    py = dx * sin + dy * cos + cy;
-  }
-
-  return px <= maxX && px >= minX && py <= maxY && py >= minY;
-};
-
 export const hitElementBoundingBox = (
   point: GlobalPoint,
   element: ExcalidrawElement,
   elementsMap: ElementsMap,
   tolerance = 0,
 ) => {
+  const px = point[0];
+  const py = point[1];
+  if (isSimpleBoxElement(element)) {
+    const x = element.x;
+    const y = element.y;
+    const w = element.width;
+    const h = element.height;
+    if (element.angle === 0 && w >= 0 && h >= 0) {
+      return (
+        px <= x + w + tolerance &&
+        px >= x - tolerance &&
+        py <= y + h + tolerance &&
+        py >= y - tolerance
+      );
+    }
+    const b0 = w >= 0 ? x : x + w;
+    const b2 = w >= 0 ? x + w : x;
+    const b1 = h >= 0 ? y : y + h;
+    const b3 = h >= 0 ? y + h : y;
+    return isPointInRotatedBoundsScalars(
+      px,
+      py,
+      b0,
+      b1,
+      b2,
+      b3,
+      element.angle,
+      tolerance,
+    );
+  }
   const bounds = getElementBounds(element, elementsMap, true);
-  return isPointInRotatedBounds(point, bounds, element.angle, tolerance);
+  if (element.angle === 0 && bounds[0] <= bounds[2] && bounds[1] <= bounds[3]) {
+    return (
+      px <= bounds[2] + tolerance &&
+      px >= bounds[0] - tolerance &&
+      py <= bounds[3] + tolerance &&
+      py >= bounds[1] - tolerance
+    );
+  }
+  return isPointInRotatedBoundsScalars(
+    px,
+    py,
+    bounds[0],
+    bounds[1],
+    bounds[2],
+    bounds[3],
+    element.angle,
+    tolerance,
+  );
 };
 
 export const hitElementBoundingBoxOnly = (
@@ -308,36 +469,96 @@ export const hitElementBoundText = (
   element: ExcalidrawElement,
   elementsMap: ElementsMap,
 ): boolean => {
-  const boundTextElementCandidate = getBoundTextElement(element, elementsMap);
-
-  if (!boundTextElementCandidate) {
+  const boundElements = element.boundElements;
+  if (!boundElements || boundElements.length === 0) {
     return false;
   }
-  const boundTextElement = getTextElementWithAccuratePosition(
-    boundTextElementCandidate,
-    elementsMap,
-  );
+
+  let boundTextElementId: ExcalidrawElement["id"] | null = null;
+  for (let i = 0; i < boundElements.length; i++) {
+    if (boundElements[i].type === "text") {
+      boundTextElementId = boundElements[i].id;
+      break;
+    }
+  }
+  if (!boundTextElementId) {
+    return false;
+  }
+
+  const boundTextElementCandidate = elementsMap.get(boundTextElementId);
+  if (!boundTextElementCandidate || !isTextElement(boundTextElementCandidate)) {
+    return false;
+  }
+  const boundTextElement =
+    element.type === "arrow" ||
+    boundTextElementCandidate.containerId !== element.id
+      ? getTextElementWithAccuratePosition(
+          boundTextElementCandidate,
+          elementsMap,
+        )
+      : boundTextElementCandidate;
+
+  const bx = boundTextElement.x;
+  const by = boundTextElement.y;
+  const bw = boundTextElement.width;
+  const bh = boundTextElement.height;
+  const px = point[0];
+  const py = point[1];
+  if (boundTextElement.angle === 0) {
+    if (bw >= 0 && bh >= 0) {
+      if (!(px >= bx && px <= bx + bw && py >= by && py <= by + bh)) {
+        return false;
+      }
+    } else {
+      const minX = bw >= 0 ? bx : bx + bw;
+      const maxX = bw >= 0 ? bx + bw : bx;
+      const minY = bh >= 0 ? by : by + bh;
+      const maxY = bh >= 0 ? by + bh : by;
+      if (!(px >= minX && px <= maxX && py >= minY && py <= maxY)) {
+        return false;
+      }
+    }
+  } else {
+    const cx = bx + bw / 2;
+    const cy = by + bh / 2;
+    const maxHalf = (Math.abs(bw) + Math.abs(bh)) / 2 + 1e-6;
+    if (Math.abs(px - cx) > maxHalf || Math.abs(py - cy) > maxHalf) {
+      return false;
+    }
+  }
 
   return isPointInElement(point, boundTextElement, elementsMap);
 };
 
 // Frame children are clipped to their enclosing frame, so a point outside
 // the frame cannot hit them
-const isPointClippedByEnclosingFrame = (
-  element: ExcalidrawElement,
-  point: Readonly<GlobalPoint>,
+const isPointClippedByFrameId = (
+  frameId: ExcalidrawElement["id"],
+  px: number,
+  py: number,
   elementsMap: ElementsMap,
-) => {
-  if (!element.frameId) {
+): boolean => {
+  const enclosingFrame = elementsMap.get(frameId);
+  if (!enclosingFrame || !isFrameLikeElement(enclosingFrame)) {
     return false;
   }
-
-  const enclosingFrame = elementsMap.get(element.frameId);
-
-  return (
-    !!enclosingFrame &&
-    isFrameLikeElement(enclosingFrame) &&
-    !pointInsideBounds(point, getElementBounds(enclosingFrame, elementsMap))
+  if (enclosingFrame.angle === 0) {
+    const fx = enclosingFrame.x;
+    const fy = enclosingFrame.y;
+    const fw = enclosingFrame.width;
+    const fh = enclosingFrame.height;
+    const minX = fw >= 0 ? fx : fx + fw;
+    const maxX = fw >= 0 ? fx + fw : fx;
+    const minY = fh >= 0 ? fy : fy + fh;
+    const maxY = fh >= 0 ? fy + fh : fy;
+    return !(px > minX && px < maxX && py > minY && py < maxY);
+  }
+  const frameBounds = getElementBounds(enclosingFrame, elementsMap);
+  return !(
+    px > frameBounds[0] &&
+    px < frameBounds[2] &&
+    py > frameBounds[1] &&
+    py < frameBounds[3]
   );
 };
 
@@ -347,14 +568,26 @@ const bindableElementBorderDistanceIfClose = (
   elementsMap: ElementsMap,
   tolerance: number = 0,
 ) => {
-  // PERF: Run a cheap test to see if the binding element
-  // is even close to the element
-  const [x, y] = point;
-  const t = Math.max(1, tolerance);
-  const bounds = [x - t, y - t, x + t, y + t] as Bounds;
-  const elementBounds = getElementBounds(element, elementsMap);
-  if (!doBoundsIntersect(bounds, elementBounds)) {
+  // PERF: Run a cheap scalar AABB test to see if the binding element
+  // is even close to the element (zero tuple allocation)
+  const px = point[0];
+  const py = point[1];
+  const t = tolerance > 1 ? tolerance : 1;
+  if (!isPointNearSimpleBox(px, py, element, t)) {
     return -Infinity;
+  }
+  if (element.angle !== 0) {
+    const elementBounds = getElementBounds(element, elementsMap);
+    if (
+      !(
+        px - t < elementBounds[2] &&
+        px + t > elementBounds[0] &&
+        py - t < elementBounds[3] &&
+        py + t > elementBounds[1]
+      )
+    ) {
+      return -Infinity;
+    }
   }
 
   const isInside = isPointInElement(point, element, elementsMap);
@@ -423,26 +656,54 @@ const getBindingCandidates = (
   zoom: AppState["zoom"],
 ): BindingCandidate[] => {
   const maxDistance = maxBindingDistance_simple(zoom);
+  const t = maxDistance > 1 ? maxDistance : 1;
+  const px = point[0];
+  const py = point[1];
+  const minPx = px - t;
+  const maxPx = px + t;
+  const minPy = py - t;
+  const maxPy = py + t;
   const candidates: BindingCandidate[] = [];
   // A frame's children sit just below it in z-order, so a frame's background
   // can't end the search: it only hides the non-children behind it
   let occludingFrameId: ExcalidrawElement["id"] | null = null;
+  let lastFrameId: ExcalidrawElement["id"] | null = null;
+  let lastFrameClipped = false;
+  let frameClipCache: Map<ExcalidrawElement["id"], boolean> | null = null;
+
   // We need to do hit testing from front (end of the array) to back (beginning of the array)
   // because array is ordered from lower z-index to highest and we want element z-index
   // with higher z-index
   for (let index = elements.length - 1; index >= 0; --index) {
     const element = elements[index];
 
-    invariant(
-      !element.isDeleted,
-      "Elements passed to binding hit tests should not contain deleted elements",
-    );
+    if (element.isDeleted) {
+      invariant(
+        false,
+        "Elements passed to binding hit tests should not contain deleted elements",
+      );
+    }
 
     if (occludingFrameId && element.frameId !== occludingFrameId) {
       continue;
     }
 
-    if (!isBindableElement(element)) {
+    if (!isBindableCandidate(element)) {
+      continue;
+    }
+
+    // Fast scalar AABB reject before frame-clip, occlusion, or distance checks.
+    // Because `t >= 1 > 0`, any point rejected here can neither lie inside the
+    // element (for frame occlusion) nor within `maxDistance` of its border.
+    const x = element.x;
+    const y = element.y;
+    const w = element.width;
+    const h = element.height;
+    if (element.angle === 0 && w >= 0 && h >= 0) {
+      if (!(minPx < x + w && maxPx > x && minPy < y + h && maxPy > y)) {
+        continue;
+      }
+    } else if (!isPointNearSimpleBox(px, py, element, t)) {
       continue;
     }
 
@@ -455,8 +716,32 @@ const getBindingCandidates = (
       }
     }
 
-    if (isPointClippedByEnclosingFrame(element, point, elementsMap)) {
-      continue;
+    const frameId = element.frameId;
+    if (frameId) {
+      let isClipped: boolean;
+      if (frameId === lastFrameId) {
+        isClipped = lastFrameClipped;
+      } else if (lastFrameId === null) {
+        isClipped = isPointClippedByFrameId(frameId, px, py, elementsMap);
+        lastFrameId = frameId;
+        lastFrameClipped = isClipped;
+      } else {
+        if (frameClipCache === null) {
+          frameClipCache = new Map([[lastFrameId, lastFrameClipped]]);
+        }
+        const cachedClipped = frameClipCache.get(frameId);
+        if (cachedClipped !== undefined) {
+          isClipped = cachedClipped;
+        } else {
+          isClipped = isPointClippedByFrameId(frameId, px, py, elementsMap);
+          frameClipCache.set(frameId, isClipped);
+        }
+        lastFrameId = frameId;
+        lastFrameClipped = isClipped;
+      }
+      if (isClipped) {
+        continue;
+      }
     }
 
     const distance = bindableElementBorderDistanceIfClose(
@@ -561,16 +846,46 @@ export const intersectElementWithLineSegment = (
 ): GlobalPoint[] => {
   // First check if the line intersects the element's axis-aligned bounding box
   // as it is much faster than checking intersection against the element's shape
-  const intersectorBounds = [
-    Math.min(line[0][0] - offset, line[1][0] - offset),
-    Math.min(line[0][1] - offset, line[1][1] - offset),
-    Math.max(line[0][0] + offset, line[1][0] + offset),
-    Math.max(line[0][1] + offset, line[1][1] + offset),
-  ] as Bounds;
-  const elementBounds = getElementBounds(element, elementsMap);
+  const l0x = line[0][0];
+  const l0y = line[0][1];
+  const l1x = line[1][0];
+  const l1y = line[1][1];
+  const segMinX = (l0x <= l1x ? l0x : l1x) - offset;
+  const segMinY = (l0y <= l1y ? l0y : l1y) - offset;
+  const segMaxX = (l0x <= l1x ? l1x : l0x) + offset;
+  const segMaxY = (l0y <= l1y ? l1y : l0y) + offset;
 
-  if (!doBoundsIntersect(intersectorBounds, elementBounds)) {
-    return [];
+  if (isSimpleBoxElement(element) && element.angle === 0) {
+    const x = element.x;
+    const y = element.y;
+    const w = element.width;
+    const h = element.height;
+    const elMinX = w >= 0 ? x : x + w;
+    const elMaxX = w >= 0 ? x + w : x;
+    const elMinY = h >= 0 ? y : y + h;
+    const elMaxY = h >= 0 ? y + h : y;
+    if (
+      !(
+        segMinX < elMaxX &&
+        segMaxX > elMinX &&
+        segMinY < elMaxY &&
+        segMaxY > elMinY
+      )
+    ) {
+      return [];
+    }
+  } else {
+    const elementBounds = getElementBounds(element, elementsMap);
+    if (
+      !(
+        segMinX < elementBounds[2] &&
+        segMaxX > elementBounds[0] &&
+        segMinY < elementBounds[3] &&
+        segMaxY > elementBounds[1]
+      )
+    ) {
+      return [];
+    }
   }
 
   // Do the actual intersection test against the element's shape
@@ -649,8 +964,14 @@ const curveIntersections = (
     const hits = curveIntersectLineSegment(c, segment);
 
     if (hits.length > 0) {
-      for (const j of hits) {
-        intersections.push(pointRotateRads(j, center, angle));
+      if (angle === 0) {
+        for (const j of hits) {
+          intersections.push(j);
+        }
+      } else {
+        for (const j of hits) {
+          intersections.push(pointRotateRads(j, center, angle));
+        }
       }
 
       if (onlyFirst) {
@@ -673,7 +994,11 @@ const lineIntersections = (
   for (const l of lines) {
     const intersection = lineSegmentIntersectionPoints(l, segment);
     if (intersection) {
-      intersections.push(pointRotateRads(intersection, center, angle));
+      intersections.push(
+        angle === 0
+          ? intersection
+          : pointRotateRads(intersection, center, angle),
+      );
 
       if (onlyFirst) {
         return intersections;
@@ -746,20 +1071,28 @@ const intersectRectanguloidWithLineSegment = (
   offset: number = 0,
   onlyFirst = false,
 ): GlobalPoint[] => {
-  const center = elementCenterPoint(element, elementsMap);
-  // To emulate a rotated rectangle we rotate the point in the inverse angle
-  // instead. It's all the same distance-wise.
-  const rotatedA = pointRotateRads<GlobalPoint>(
-    segment[0],
-    center,
-    -element.angle as Radians,
-  );
-  const rotatedB = pointRotateRads<GlobalPoint>(
-    segment[1],
-    center,
-    -element.angle as Radians,
-  );
-  const rotatedIntersector = lineSegment(rotatedA, rotatedB);
+  const angle = element.angle;
+  let center: GlobalPoint;
+  let rotatedIntersector: LineSegment<GlobalPoint>;
+  if (angle === 0) {
+    center = segment[0];
+    rotatedIntersector = segment;
+  } else {
+    center = elementCenterPoint(element, elementsMap);
+    // To emulate a rotated rectangle we rotate the point in the inverse angle
+    // instead. It's all the same distance-wise.
+    const rotatedA = pointRotateRads<GlobalPoint>(
+      segment[0],
+      center,
+      -angle as Radians,
+    );
+    const rotatedB = pointRotateRads<GlobalPoint>(
+      segment[1],
+      center,
+      -angle as Radians,
+    );
+    rotatedIntersector = lineSegment(rotatedA, rotatedB);
+  }
 
   // Get the element's building components we can test against
   const [sides, corners] = deconstructRectanguloidElement(element, offset);
@@ -771,7 +1104,7 @@ const intersectRectanguloidWithLineSegment = (
     rotatedIntersector,
     intersections,
     center,
-    element.angle,
+    angle,
     onlyFirst,
   );
 
@@ -784,7 +1117,7 @@ const intersectRectanguloidWithLineSegment = (
     rotatedIntersector,
     intersections,
     center,
-    element.angle,
+    angle,
     onlyFirst,
   );
 
@@ -805,13 +1138,21 @@ const intersectDiamondWithLineSegment = (
   offset: number = 0,
   onlyFirst = false,
 ): GlobalPoint[] => {
-  const center = elementCenterPoint(element, elementsMap);
+  const angle = element.angle;
+  let center: GlobalPoint;
+  let rotatedIntersector: LineSegment<GlobalPoint>;
+  if (angle === 0) {
+    center = l[0];
+    rotatedIntersector = l;
+  } else {
+    center = elementCenterPoint(element, elementsMap);
 
-  // Rotate the point to the inverse direction to simulate the rotated diamond
-  // points. It's all the same distance-wise.
-  const rotatedA = pointRotateRads(l[0], center, -element.angle as Radians);
-  const rotatedB = pointRotateRads(l[1], center, -element.angle as Radians);
-  const rotatedIntersector = lineSegment(rotatedA, rotatedB);
+    // Rotate the point to the inverse direction to simulate the rotated diamond
+    // points. It's all the same distance-wise.
+    const rotatedA = pointRotateRads(l[0], center, -angle as Radians);
+    const rotatedB = pointRotateRads(l[1], center, -angle as Radians);
+    rotatedIntersector = lineSegment(rotatedA, rotatedB);
+  }
 
   const [sides, corners] = deconstructDiamondElement(element, offset);
   const intersections: GlobalPoint[] = [];
@@ -821,7 +1162,7 @@ const intersectDiamondWithLineSegment = (
     rotatedIntersector,
     intersections,
     center,
-    element.angle,
+    angle,
     onlyFirst,
   );
 
@@ -834,7 +1175,7 @@ const intersectDiamondWithLineSegment = (
     rotatedIntersector,
     intersections,
     center,
-    element.angle,
+    angle,
     onlyFirst,
   );
 
@@ -854,15 +1195,27 @@ const intersectEllipseWithLineSegment = (
   l: LineSegment<GlobalPoint>,
   offset: number = 0,
 ): GlobalPoint[] => {
+  const angle = element.angle;
+  if (angle === 0) {
+    const center = pointFrom<GlobalPoint>(
+      element.x + element.width / 2,
+      element.y + element.height / 2,
+    );
+    return ellipseSegmentInterceptPoints(
+      ellipse(center, element.width / 2 + offset, element.height / 2 + offset),
+      l,
+    );
+  }
+
   const center = elementCenterPoint(element, elementsMap);
 
-  const rotatedA = pointRotateRads(l[0], center, -element.angle as Radians);
-  const rotatedB = pointRotateRads(l[1], center, -element.angle as Radians);
+  const rotatedA = pointRotateRads(l[0], center, -angle as Radians);
+  const rotatedB = pointRotateRads(l[1], center, -angle as Radians);
 
   return ellipseSegmentInterceptPoints(
     ellipse(center, element.width / 2 + offset, element.height / 2 + offset),
     lineSegment(rotatedA, rotatedB),
-  ).map((p) => pointRotateRads(p, center, element.angle));
+  ).map((p) => pointRotateRads(p, center, angle));
 };
 
 /**
@@ -922,7 +1275,7 @@ export const isPointInElement = (
 
   const [x1, y1, x2, y2] = getElementBounds(element, elementsMap);
 
-  if (!isPointWithinBounds(pointFrom(x1, y1), point, pointFrom(x2, y2))) {
+  if (!isPointInAxisAlignedBounds(point[0], point[1], x1, y1, x2, y2)) {
     return false;
   }
 
