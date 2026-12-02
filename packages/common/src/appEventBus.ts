@@ -25,7 +25,7 @@ type AwaitableAppEventKeys<
     : never;
 }[keyof Events];
 
-type AppEventPromiseValue<Args extends any[]> = Args extends [infer Only]
+type AppEventPromiseValue<Args extends unknown[]> = Args extends [infer Only]
   ? Only
   : Args;
 
@@ -33,22 +33,24 @@ export class AppEventBus<
   Events extends AppEventPayloadMap,
   Behavior extends AppEventBehaviorMap<Events>,
 > {
-  private readonly emitters = new Map<keyof Events, Emitter<any>>();
-  private readonly lastPayload = new Map<keyof Events, any[]>();
+  private readonly emitters = new Map<keyof Events, Emitter<unknown[]>>();
+  private readonly lastPayload = new Map<keyof Events, unknown[]>();
   private readonly emittedOnce = new Set<keyof Events>();
+  private readonly eventSeq = new Map<keyof Events, number>();
+  private clearGeneration = 0;
 
   constructor(private readonly behavior: Behavior) {}
 
   private getEmitter<K extends keyof Events>(name: K): Emitter<Events[K]> {
     let emitter = this.emitters.get(name);
     if (!emitter) {
-      emitter = new Emitter<any>();
+      emitter = new Emitter<unknown[]>();
       this.emitters.set(name, emitter);
     }
-    return emitter as Emitter<Events[K]>;
+    return emitter as unknown as Emitter<Events[K]>;
   }
 
-  private toPromiseValue<Args extends any[]>(
+  private toPromiseValue<Args extends unknown[]>(
     args: Args,
   ): AppEventPromiseValue<Args> {
     return (args.length === 1 ? args[0] : args) as AppEventPromiseValue<Args>;
@@ -70,11 +72,36 @@ export class AppEventBus<
 
     if (callback) {
       if (eventBehavior.replay === "last" && cachedPayload) {
-        queueMicrotask(() => callback(...cachedPayload));
+        const generation = this.clearGeneration;
+        const seq = this.eventSeq.get(name) ?? 0;
+        let active = true;
+
+        queueMicrotask(() => {
+          if (
+            !active ||
+            this.clearGeneration !== generation ||
+            (this.eventSeq.get(name) ?? 0) !== seq
+          ) {
+            return;
+          }
+          callback(...cachedPayload);
+        });
 
         if (eventBehavior.cardinality === "once") {
-          return () => {};
+          return () => {
+            active = false;
+          };
         }
+
+        const unsubscribe = this.getEmitter(name).on(callback);
+        return () => {
+          active = false;
+          unsubscribe();
+        };
+      }
+
+      if (eventBehavior.cardinality === "once" && this.emittedOnce.has(name)) {
+        return () => {};
       }
 
       return this.getEmitter(name).on(callback);
@@ -101,31 +128,44 @@ export class AppEventBus<
   public emit<K extends keyof Events>(name: K, ...args: Events[K]) {
     const eventBehavior = this.behavior[name];
 
-    if (!isProdEnv()) {
-      if (eventBehavior.cardinality === "once") {
-        if (this.emittedOnce.has(name)) {
+    if (eventBehavior.cardinality === "once") {
+      if (this.emittedOnce.has(name)) {
+        if (!isProdEnv()) {
           throw new Error(`Event "${String(name)}" can only be emitted once`);
         }
-        this.emittedOnce.add(name);
+        return;
       }
+      this.emittedOnce.add(name);
     }
+
+    this.eventSeq.set(name, (this.eventSeq.get(name) ?? 0) + 1);
 
     if (eventBehavior.replay === "last") {
       this.lastPayload.set(name, args);
     }
 
+    const emitter = this.emitters.get(name);
+    if (!emitter) {
+      return;
+    }
+
     try {
-      this.getEmitter(name).trigger(...args);
+      (emitter as unknown as Emitter<Events[K]>).trigger(...args);
     } finally {
       if (eventBehavior.cardinality === "once") {
-        this.getEmitter(name).clear();
+        emitter.clear();
+        if (this.emitters.get(name) === emitter) {
+          this.emitters.delete(name);
+        }
       }
     }
   }
 
   public clear() {
+    this.clearGeneration += 1;
     this.lastPayload.clear();
     this.emittedOnce.clear();
+    this.eventSeq.clear();
 
     for (const emitter of this.emitters.values()) {
       emitter.clear();
