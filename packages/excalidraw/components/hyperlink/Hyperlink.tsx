@@ -60,7 +60,6 @@ import {
 } from "../App";
 import { IconButton } from "../IconButton";
 import { FreedrawIcon, TrashIcon, elementLinkIcon } from "../icons";
-import { getSelectedElements } from "../../scene";
 
 import { getLinkHandleFromCoords } from "./helpers";
 
@@ -528,17 +527,28 @@ const getCoordsForPopover = (
   return { x, y };
 };
 
+export const getContextMenuLabelForElement = (
+  element: NonDeletedExcalidrawElement | undefined,
+) => {
+  return isEmbeddableElement(element)
+    ? "labels.link.editEmbed"
+    : element?.link
+    ? "labels.link.edit"
+    : "labels.link.create";
+};
+
 export const getContextMenuLabel = (
   elements: readonly NonDeletedExcalidrawElement[],
   appState: UIAppState,
 ) => {
-  const selectedElements = getSelectedElements(elements, appState);
-  const label = isEmbeddableElement(selectedElements[0])
-    ? "labels.link.editEmbed"
-    : selectedElements[0]?.link
-    ? "labels.link.edit"
-    : "labels.link.create";
-  return label;
+  const selectedIds = appState.selectedElementIds;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (!element.isDeleted && selectedIds[element.id] === true) {
+      return getContextMenuLabelForElement(element);
+    }
+  }
+  return getContextMenuLabelForElement(undefined);
 };
 
 let HYPERLINK_TOOLTIP_TIMEOUT_ID: number | null = null;

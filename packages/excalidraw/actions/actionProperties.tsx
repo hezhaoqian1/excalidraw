@@ -22,6 +22,7 @@ import {
   isTransparent,
   getStrokeWidthByKey,
   invariant,
+  toBrandedType,
   FONT_SIZES,
   type StrokeWidthKey,
 } from "@excalidraw/common";
@@ -99,6 +100,7 @@ import type {
   StrokeVariability,
   NonDeleted,
   NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
   TextAlign,
   VerticalAlign,
 } from "@excalidraw/element/types";
@@ -3186,43 +3188,54 @@ export const actionChangeArrowhead = register<{
   perform: (elements, appState, value, app) => {
     invariant(value, "actionChangeArrowhead: value must be defined");
 
-    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const isLiveScene = elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap: NonDeletedSceneElementsMap = isLiveScene
+      ? app.scene.getNonDeletedElementsMap()
+      : toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(getNonDeletedElements(elements)),
+        );
     if (
       appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, elementsMap)
+      hasOnlyLockedSelection(elements, appState, elementsMap, false, app)
     ) {
       return false;
     }
 
     const changedElbowArrows: NonDeleted<ExcalidrawElbowArrowElement>[] = [];
-    const nextElements = changeProperty(elements, appState, (el) => {
-      if (isArrowElement(el)) {
-        const { position, type } = value;
-        const currentArrowhead =
-          position === "start" ? el.startArrowhead : el.endArrowhead;
-        if (currentArrowhead === type) {
-          return el;
-        }
+    const nextElements = changeProperty(
+      elements,
+      appState,
+      (el) => {
+        if (isArrowElement(el)) {
+          const { position, type } = value;
+          const currentArrowhead =
+            position === "start" ? el.startArrowhead : el.endArrowhead;
+          if (currentArrowhead === type) {
+            return el;
+          }
 
-        const element = newElementWith(
-          el,
-          position === "start"
-            ? { startArrowhead: type }
-            : { endArrowhead: type },
-        );
-        if (isElbowArrow(element)) {
-          const routed = newElementWith(
-            element,
-            updateElbowArrowRoute(element, elementsMap),
+          const element = newElementWith(
+            el,
+            position === "start"
+              ? { startArrowhead: type }
+              : { endArrowhead: type },
           );
-          changedElbowArrows.push(routed);
-          return routed;
+          if (isElbowArrow(element)) {
+            const routed = newElementWith(
+              element,
+              updateElbowArrowRoute(element, elementsMap),
+            );
+            changedElbowArrows.push(routed);
+            return routed;
+          }
+          return element;
         }
-        return element;
-      }
 
-      return el;
-    });
+        return el;
+      },
+      false,
+      elementsMap,
+    );
 
     return {
       elements: rewrapBoundTextForArrows(nextElements, changedElbowArrows, app),
@@ -3318,269 +3331,282 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
       return false;
     }
 
-    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const isLiveScene = elements === app.scene.getElementsIncludingDeleted();
+    const elementsMap: NonDeletedSceneElementsMap = isLiveScene
+      ? app.scene.getNonDeletedElementsMap()
+      : toBrandedType<NonDeletedSceneElementsMap>(
+          arrayToMap(getNonDeletedElements(elements)),
+        );
     if (
       appState.viewModeEnabled ||
-      hasOnlyLockedSelection(elements, appState, elementsMap)
+      hasOnlyLockedSelection(elements, appState, elementsMap, false, app)
     ) {
       return false;
     }
 
     const changedArrows: NonDeleted<ExcalidrawArrowElement>[] = [];
-    const newElements = changeProperty(elements, appState, (el) => {
-      if (!isArrowElement(el) || getArrowType(el) === value) {
-        return el;
-      }
-      const startPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
-        el,
-        0,
-        elementsMap,
-      );
-      const endPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
-        el,
-        -1,
-        elementsMap,
-      );
-      const nextPoints =
-        value === ARROW_TYPE.elbow || el.elbowed
-          ? [
-              LinearElementEditor.pointFromAbsoluteCoords(
-                {
-                  ...el,
-                  x: startPoint[0],
-                  y: startPoint[1],
-                  angle: 0 as Radians,
-                },
-                startPoint,
-                elementsMap,
-              ),
-              LinearElementEditor.pointFromAbsoluteCoords(
-                {
-                  ...el,
-                  x: startPoint[0],
-                  y: startPoint[1],
-                  angle: 0 as Radians,
-                },
-                endPoint,
-                elementsMap,
-              ),
-            ]
-          : el.points;
-
-      const clearedElbow: NonDeleted<ExcalidrawElbowArrowElement> | null =
-        isElbowArrow(el)
-          ? {
-              ...el,
-              fixedSegments: null,
-              startIsSpecial: null,
-              endIsSpecial: null,
-            }
-          : null;
-      const baseElement: NonDeleted<ExcalidrawArrowElement> =
-        clearedElbow ?? el;
-
-      let newElement = newElementWith(baseElement, {
-        x: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[0] : el.x,
-        y: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[1] : el.y,
-        ...(el.elbowed && value !== ARROW_TYPE.elbow
-          ? getSizeFromPoints(nextPoints)
-          : {}),
-        roundness:
-          value === ARROW_TYPE.round
-            ? {
-                type: ROUNDNESS.PROPORTIONAL_RADIUS,
-              }
-            : null,
-        elbowed: value === ARROW_TYPE.elbow,
-        angle: value === ARROW_TYPE.elbow ? (0 as Radians) : el.angle,
-        points: nextPoints,
-      });
-
-      if (isElbowArrow(newElement)) {
-        newElement.fixedSegments = null;
-
-        const startGlobalPoint =
-          LinearElementEditor.getPointAtIndexGlobalCoordinates(
-            newElement,
-            0,
-            elementsMap,
-          );
-        const endGlobalPoint =
-          LinearElementEditor.getPointAtIndexGlobalCoordinates(
-            newElement,
-            -1,
-            elementsMap,
-          );
-        const rawStartElement = newElement.startBinding
-          ? elementsMap.get(newElement.startBinding.elementId)
-          : undefined;
-        const startElement =
-          rawStartElement && isBindableElement(rawStartElement)
-            ? rawStartElement
-            : null;
-        const rawEndElement = newElement.endBinding
-          ? elementsMap.get(newElement.endBinding.elementId)
-          : undefined;
-        const endElement =
-          rawEndElement && isBindableElement(rawEndElement)
-            ? rawEndElement
-            : null;
-
-        const startBinding: FixedPointBinding | null =
-          startElement && newElement.startBinding
-            ? {
-                elementId: newElement.startBinding.elementId,
-                mode: "orbit",
-                ...calculateFixedPointForElbowArrowBinding(
-                  newElement,
-                  startElement,
-                  "start",
-                  elementsMap,
-                  appState.zoom,
-                  appState.isBindingEnabled,
-                ),
-              }
-            : null;
-        const endBinding: FixedPointBinding | null =
-          endElement && newElement.endBinding
-            ? {
-                elementId: newElement.endBinding.elementId,
-                mode: "orbit",
-                ...calculateFixedPointForElbowArrowBinding(
-                  newElement,
-                  endElement,
-                  "end",
-                  elementsMap,
-                  appState.zoom,
-                  appState.isBindingEnabled,
-                ),
-              }
-            : null;
-
-        newElement = {
-          ...newElement,
-          startBinding,
-          endBinding,
-          ...updateElbowArrowPoints(newElement, elementsMap, {
-            points: [startGlobalPoint, endGlobalPoint].map(
-              (p): LocalPoint =>
-                pointFrom(p[0] - newElement.x, p[1] - newElement.y),
-            ),
-            startBinding,
-            endBinding,
-            fixedSegments: null,
-          }),
-        } as typeof newElement;
-      } else if (
-        el.elbowed &&
-        (newElement.startBinding || newElement.endBinding)
-      ) {
-        const rawStartElement = newElement.startBinding
-          ? elementsMap.get(newElement.startBinding.elementId)
-          : undefined;
-        const startElement =
-          rawStartElement && isBindableElement(rawStartElement)
-            ? rawStartElement
-            : null;
-        const rawEndElement = newElement.endBinding
-          ? elementsMap.get(newElement.endBinding.elementId)
-          : undefined;
-        const endElement =
-          rawEndElement && isBindableElement(rawEndElement)
-            ? rawEndElement
-            : null;
-
-        const startBinding: FixedPointBinding | null =
-          startElement && newElement.startBinding
-            ? {
-                elementId: startElement.id,
-                mode:
-                  newElement.startBinding.mode === "inside"
-                    ? "inside"
-                    : "orbit",
-                ...calculateFixedPointForNonElbowArrowBinding(
-                  newElement,
-                  startElement,
-                  "start",
+    const newElements = changeProperty(
+      elements,
+      appState,
+      (el) => {
+        if (!isArrowElement(el) || getArrowType(el) === value) {
+          return el;
+        }
+        const startPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          el,
+          0,
+          elementsMap,
+        );
+        const endPoint = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+          el,
+          -1,
+          elementsMap,
+        );
+        const nextPoints =
+          value === ARROW_TYPE.elbow || el.elbowed
+            ? [
+                LinearElementEditor.pointFromAbsoluteCoords(
+                  {
+                    ...el,
+                    x: startPoint[0],
+                    y: startPoint[1],
+                    angle: 0 as Radians,
+                  },
+                  startPoint,
                   elementsMap,
                 ),
-              }
-            : null;
-        const endBinding: FixedPointBinding | null =
-          endElement && newElement.endBinding
-            ? {
-                elementId: endElement.id,
-                mode:
-                  newElement.endBinding.mode === "inside" ? "inside" : "orbit",
-                ...calculateFixedPointForNonElbowArrowBinding(
-                  newElement,
-                  endElement,
-                  "end",
+                LinearElementEditor.pointFromAbsoluteCoords(
+                  {
+                    ...el,
+                    x: startPoint[0],
+                    y: startPoint[1],
+                    angle: 0 as Radians,
+                  },
+                  endPoint,
                   elementsMap,
                 ),
+              ]
+            : el.points;
+
+        const clearedElbow: NonDeleted<ExcalidrawElbowArrowElement> | null =
+          isElbowArrow(el)
+            ? {
+                ...el,
+                fixedSegments: null,
+                startIsSpecial: null,
+                endIsSpecial: null,
               }
             : null;
+        const baseElement: NonDeleted<ExcalidrawArrowElement> =
+          clearedElbow ?? el;
 
-        if (startBinding || endBinding) {
-          const candidate: NonDeleted<ExcalidrawArrowElement> = {
+        let newElement = newElementWith(baseElement, {
+          x: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[0] : el.x,
+          y: value === ARROW_TYPE.elbow || el.elbowed ? startPoint[1] : el.y,
+          ...(el.elbowed && value !== ARROW_TYPE.elbow
+            ? getSizeFromPoints(nextPoints)
+            : {}),
+          roundness:
+            value === ARROW_TYPE.round
+              ? {
+                  type: ROUNDNESS.PROPORTIONAL_RADIUS,
+                }
+              : null,
+          elbowed: value === ARROW_TYPE.elbow,
+          angle: value === ARROW_TYPE.elbow ? (0 as Radians) : el.angle,
+          points: nextPoints,
+        });
+
+        if (isElbowArrow(newElement)) {
+          newElement.fixedSegments = null;
+
+          const startGlobalPoint =
+            LinearElementEditor.getPointAtIndexGlobalCoordinates(
+              newElement,
+              0,
+              elementsMap,
+            );
+          const endGlobalPoint =
+            LinearElementEditor.getPointAtIndexGlobalCoordinates(
+              newElement,
+              -1,
+              elementsMap,
+            );
+          const rawStartElement = newElement.startBinding
+            ? elementsMap.get(newElement.startBinding.elementId)
+            : undefined;
+          const startElement =
+            rawStartElement && isBindableElement(rawStartElement)
+              ? rawStartElement
+              : null;
+          const rawEndElement = newElement.endBinding
+            ? elementsMap.get(newElement.endBinding.elementId)
+            : undefined;
+          const endElement =
+            rawEndElement && isBindableElement(rawEndElement)
+              ? rawEndElement
+              : null;
+
+          const startBinding: FixedPointBinding | null =
+            startElement && newElement.startBinding
+              ? {
+                  elementId: newElement.startBinding.elementId,
+                  mode: "orbit",
+                  ...calculateFixedPointForElbowArrowBinding(
+                    newElement,
+                    startElement,
+                    "start",
+                    elementsMap,
+                    appState.zoom,
+                    appState.isBindingEnabled,
+                  ),
+                }
+              : null;
+          const endBinding: FixedPointBinding | null =
+            endElement && newElement.endBinding
+              ? {
+                  elementId: newElement.endBinding.elementId,
+                  mode: "orbit",
+                  ...calculateFixedPointForElbowArrowBinding(
+                    newElement,
+                    endElement,
+                    "end",
+                    elementsMap,
+                    appState.zoom,
+                    appState.isBindingEnabled,
+                  ),
+                }
+              : null;
+
+          newElement = {
             ...newElement,
             startBinding,
             endBinding,
-          };
-          const nextStart =
-            startBinding && startElement
-              ? updateBoundPoint(
-                  candidate,
-                  "startBinding",
-                  startBinding,
-                  startElement,
-                  elementsMap,
-                )
+            ...updateElbowArrowPoints(newElement, elementsMap, {
+              points: [startGlobalPoint, endGlobalPoint].map(
+                (p): LocalPoint =>
+                  pointFrom(p[0] - newElement.x, p[1] - newElement.y),
+              ),
+              startBinding,
+              endBinding,
+              fixedSegments: null,
+            }),
+          } as typeof newElement;
+        } else if (
+          el.elbowed &&
+          (newElement.startBinding || newElement.endBinding)
+        ) {
+          const rawStartElement = newElement.startBinding
+            ? elementsMap.get(newElement.startBinding.elementId)
+            : undefined;
+          const startElement =
+            rawStartElement && isBindableElement(rawStartElement)
+              ? rawStartElement
               : null;
-          const nextEnd =
-            endBinding && endElement
-              ? updateBoundPoint(
-                  candidate,
-                  "endBinding",
-                  endBinding,
-                  endElement,
-                  elementsMap,
-                )
+          const rawEndElement = newElement.endBinding
+            ? elementsMap.get(newElement.endBinding.elementId)
+            : undefined;
+          const endElement =
+            rawEndElement && isBindableElement(rawEndElement)
+              ? rawEndElement
               : null;
-          if (nextStart || nextEnd) {
-            const rawPoints: readonly LocalPoint[] = [
-              nextStart ?? candidate.points[0],
-              nextEnd ?? candidate.points[candidate.points.length - 1],
-            ];
-            const [ox, oy] = rawPoints[0];
-            const normalizedPoints = rawPoints.map((p) =>
-              pointFrom<LocalPoint>(p[0] - ox, p[1] - oy),
-            );
-            newElement = {
-              ...candidate,
-              x: candidate.x + ox,
-              y: candidate.y + oy,
-              points: normalizedPoints,
-              ...getSizeFromPoints(normalizedPoints),
-            };
-          } else {
-            newElement = candidate;
-          }
-        } else {
-          newElement =
-            newElement === el
-              ? newElementWith(newElement, { startBinding, endBinding })
-              : {
-                  ...newElement,
-                  startBinding,
-                  endBinding,
-                };
-        }
-      }
 
-      changedArrows.push(newElement);
-      return newElement;
-    });
+          const startBinding: FixedPointBinding | null =
+            startElement && newElement.startBinding
+              ? {
+                  elementId: startElement.id,
+                  mode:
+                    newElement.startBinding.mode === "inside"
+                      ? "inside"
+                      : "orbit",
+                  ...calculateFixedPointForNonElbowArrowBinding(
+                    newElement,
+                    startElement,
+                    "start",
+                    elementsMap,
+                  ),
+                }
+              : null;
+          const endBinding: FixedPointBinding | null =
+            endElement && newElement.endBinding
+              ? {
+                  elementId: endElement.id,
+                  mode:
+                    newElement.endBinding.mode === "inside"
+                      ? "inside"
+                      : "orbit",
+                  ...calculateFixedPointForNonElbowArrowBinding(
+                    newElement,
+                    endElement,
+                    "end",
+                    elementsMap,
+                  ),
+                }
+              : null;
+
+          if (startBinding || endBinding) {
+            const candidate: NonDeleted<ExcalidrawArrowElement> = {
+              ...newElement,
+              startBinding,
+              endBinding,
+            };
+            const nextStart =
+              startBinding && startElement
+                ? updateBoundPoint(
+                    candidate,
+                    "startBinding",
+                    startBinding,
+                    startElement,
+                    elementsMap,
+                  )
+                : null;
+            const nextEnd =
+              endBinding && endElement
+                ? updateBoundPoint(
+                    candidate,
+                    "endBinding",
+                    endBinding,
+                    endElement,
+                    elementsMap,
+                  )
+                : null;
+            if (nextStart || nextEnd) {
+              const rawPoints: readonly LocalPoint[] = [
+                nextStart ?? candidate.points[0],
+                nextEnd ?? candidate.points[candidate.points.length - 1],
+              ];
+              const [ox, oy] = rawPoints[0];
+              const normalizedPoints = rawPoints.map((p) =>
+                pointFrom<LocalPoint>(p[0] - ox, p[1] - oy),
+              );
+              newElement = {
+                ...candidate,
+                x: candidate.x + ox,
+                y: candidate.y + oy,
+                points: normalizedPoints,
+                ...getSizeFromPoints(normalizedPoints),
+              };
+            } else {
+              newElement = candidate;
+            }
+          } else {
+            newElement =
+              newElement === el
+                ? newElementWith(newElement, { startBinding, endBinding })
+                : {
+                    ...newElement,
+                    startBinding,
+                    endBinding,
+                  };
+          }
+        }
+
+        changedArrows.push(newElement);
+        return newElement;
+      },
+      false,
+      elementsMap,
+    );
 
     const finalElements = rewrapBoundTextForArrows(
       newElements,
@@ -3597,9 +3623,20 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
     // the arrow.
     const selectedLinearElement = appState.selectedLinearElement;
     if (selectedLinearElement) {
-      const selected = finalElements.find(
-        (el) => el.id === selectedLinearElement.elementId,
-      );
+      let selected: ExcalidrawElement | undefined;
+      for (let i = 0; i < changedArrows.length; i++) {
+        if (changedArrows[i].id === selectedLinearElement.elementId) {
+          selected = changedArrows[i];
+          break;
+        }
+      }
+      if (!selected) {
+        selected = isLiveScene
+          ? elementsMap.get(selectedLinearElement.elementId)
+          : finalElements.find(
+              (el) => el.id === selectedLinearElement.elementId,
+            );
+      }
       if (
         selected &&
         isNonDeletedElement(selected) &&
@@ -3607,9 +3644,15 @@ export const actionChangeArrowType = register<keyof typeof ARROW_TYPE>({
       ) {
         const prevSelected = elementsMap.get(selectedLinearElement.elementId);
         if (selected !== prevSelected) {
+          const editorElementsMap =
+            selected.points.length > 0 &&
+            selected.points[0][0] === 0 &&
+            selected.points[0][1] === 0
+              ? elementsMap
+              : arrayToMap(getNonDeletedElements(finalElements));
           newState.selectedLinearElement = new LinearElementEditor(
             selected,
-            arrayToMap(getNonDeletedElements(finalElements)),
+            editorElementsMap,
           );
         } else if (isElbowArrow(selected) && selectedLinearElement.isEditing) {
           newState.selectedLinearElement = {

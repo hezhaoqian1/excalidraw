@@ -105,6 +105,7 @@ import {
   measureText,
   moveAllLeft,
   moveAllRight,
+  moveArrowAboveBindable,
   moveOneLeft,
   moveOneRight,
   mutateElement,
@@ -225,6 +226,11 @@ import {
 } from "../../actions/actionAlign";
 import { wrapTextsInContainers } from "../../actions/actionBoundText";
 import {
+  actionZoomToFit,
+  actionZoomToFitSelection,
+  actionZoomToFitSelectionInViewport,
+} from "../../actions/actionCanvas";
+import {
   actionDeleteSelected,
   getLockedBoundContainerIdsForScene,
 } from "../../actions/actionDeleteSelected";
@@ -235,10 +241,12 @@ import {
   distributeHorizontally,
   distributeVertically,
 } from "../../actions/actionDistribute";
+import { actionCopyElementLink } from "../../actions/actionElementLink";
 import {
   actionToggleElementLock,
   actionUnlockAllElements,
 } from "../../actions/actionElementLock";
+import { actionFinalize } from "../../actions/actionFinalize";
 import {
   actionRemoveAllElementsFromFrame,
   actionSelectAllElementsInFrame,
@@ -256,7 +264,10 @@ import {
   createRedoAction,
   createUndoAction,
 } from "../../actions/actionHistory";
+import { actionLink } from "../../actions/actionLink";
 import {
+  actionChangeArrowType,
+  actionChangeArrowhead,
   actionChangeBackgroundColor,
   actionChangeFontFamily,
   actionChangeFontSize,
@@ -280,6 +291,7 @@ import {
 import * as AppModule from "../../components/App";
 import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
+import ElementLinkDialog from "../../components/ElementLinkDialog";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
 import {
@@ -287,6 +299,10 @@ import {
   getAtomicUnits,
   moveElementsWithBindings,
 } from "../../components/Stats/utils";
+import {
+  getContextMenuLabel,
+  getContextMenuLabelForElement,
+} from "../../components/hyperlink/Hyperlink";
 import { getShapeActionPredicates } from "../../components/shapeActionPredicates";
 import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
@@ -29715,6 +29731,584 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         const back = linScene.getElement(l.id);
         expect(back?.type).toBe("line");
         expect(back!.version).toBeGreaterThan(l.version);
+      }
+    });
+  });
+
+  describe("Suite 39: Phase-3 Shot #20 (actionFinalize, moveArrowAboveBindable, actionCanvas ZoomToFit, actionProperties arrows & actionLink/ElementLink)", () => {
+    it("39a: actionFinalize detached/unnormalized/deleted-linear parity & moveArrowAboveBindable framed/corrupted-order/no-op parity", () => {
+      // 1. actionFinalize: detached unnormalized linear element, deleted-in-detached fallback,
+      //    and prototype-safe getSoleOwnKey
+      const arrLive = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 40)],
+        seed: 39_001,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const rectA = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 39_002,
+      });
+      const rectB = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 39_003,
+      });
+      const finScene = new Scene(syncInvalidIndices([arrLive, rectA, rectB]));
+      const baseState = createAppState();
+      const finApp = {
+        scene: finScene,
+        state: baseState,
+        focusContainer: () => {},
+        drawShape: { hasPendingGesture: () => false, finalize: () => {} },
+        isToolLocked: () => false,
+        cursor: { applyForTool: () => {} },
+      } as unknown as AppClassProperties;
+
+      // Live fallback with live selectedLinearElement keeps it
+      const liveEditor = new LinearElementEditor(
+        arrLive,
+        finScene.getNonDeletedElementsMap(),
+      );
+      const keepRes = actionFinalize.perform(
+        finScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [rectA.id]: true, [rectB.id]: true },
+          selectedLinearElement: liveEditor,
+        }),
+        undefined,
+        finApp,
+      );
+      expect(
+        keepRes &&
+          !("then" in keepRes) &&
+          keepRes.appState?.selectedLinearElement?.elementId,
+      ).toBe(arrLive.id);
+
+      // Detached array where arrLive is DELETED while live scene has it alive -> MUST clear selectedLinearElement!
+      const deletedArr: ExcalidrawElement = { ...arrLive, isDeleted: true };
+      const detachedDelEls = syncInvalidIndices([deletedArr, rectA, rectB]);
+      const delRes = actionFinalize.perform(
+        detachedDelEls,
+        createAppState({
+          selectedElementIds: { [rectA.id]: true, [rectB.id]: true },
+          selectedLinearElement: liveEditor,
+        }),
+        undefined,
+        finApp,
+      );
+      expect(
+        delRes && !("then" in delRes) && delRes.appState?.selectedLinearElement,
+      ).toBeNull();
+
+      // Detached unnormalized linear element (points[0] !== [0,0]) still normalizes cleanly via arrayToMap(newElements)
+      const unnormArrow = newArrowElement({
+        type: "arrow",
+        x: 50,
+        y: 50,
+        points: [pointFrom<LocalPoint>(5, 5), pointFrom<LocalPoint>(105, 55)],
+        seed: 39_004,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const detachedUnnormEls = syncInvalidIndices([unnormArrow, rectA]);
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const unnormRes = actionFinalize.perform(
+          detachedUnnormEls,
+          createAppState({ newElement: unnormArrow }),
+          undefined,
+          finApp,
+        );
+        expect(
+          unnormRes &&
+            !("then" in unnormRes) &&
+            unnormRes.appState?.selectedLinearElement?.elementId,
+        ).toBe(unnormArrow.id);
+        expect(unnormArrow.points[0]).toEqual([0, 0]);
+      } finally {
+        errSpy.mockRestore();
+      }
+
+      // Prototype-inherited key on selectedElementIds must NOT count as a second selected element
+      const protoSel = Object.assign(Object.create({ inheritedId: true }), {
+        [arrLive.id]: true,
+      }) as AppState["selectedElementIds"];
+      const protoRes = actionFinalize.perform(
+        finScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: protoSel }),
+        undefined,
+        finApp,
+      );
+      expect(
+        protoRes &&
+          !("then" in protoRes) &&
+          protoRes.appState?.selectedLinearElement?.elementId,
+      ).toBe(arrLive.id);
+
+      // 2. moveArrowAboveBindable: no-op ref identity, framed arrow guard, framed target + trailing boundText,
+      //    and edge ordering where arrowBoundText starts AFTER targetIdx
+      const lowerBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 39_010,
+      });
+      const movArrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 39_011,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const movArrowTxt = newTextElement({
+        x: 40,
+        y: 0,
+        text: "ArrLbl",
+        originalText: "ArrLbl",
+        containerId: movArrow.id,
+        seed: 39_012,
+      });
+      movArrow.boundElements = [{ id: movArrowTxt.id, type: "text" }];
+
+      const targetFrame = newFrameElement({
+        x: 200,
+        y: 0,
+        width: 240,
+        height: 160,
+        seed: 39_013,
+      });
+      const frameChild = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: targetFrame.id,
+        seed: 39_014,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      // Trailing bound text with frameId: null (tests frameEndBoundText extension)
+      const frameChildTrailingTxt = newTextElement({
+        x: 230,
+        y: 35,
+        text: "Trail",
+        originalText: "Trail",
+        containerId: frameChild.id,
+        frameId: null,
+        seed: 39_015,
+      });
+      frameChild.boundElements = [
+        { id: frameChildTrailingTxt.id, type: "text" },
+      ];
+
+      const framedArrow = newArrowElement({
+        type: "arrow",
+        x: 230,
+        y: 100,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 0)],
+        frameId: targetFrame.id,
+        seed: 39_016,
+      });
+
+      const zScene = new Scene(
+        syncInvalidIndices([
+          lowerBox,
+          movArrow,
+          movArrowTxt,
+          targetFrame,
+          frameChild,
+          framedArrow,
+          frameChildTrailingTxt,
+        ]),
+      );
+      const pt = pointFrom<GlobalPoint>(10, 10);
+
+      // (a) No-op when arrow already above lowerBox -> exact same array reference
+      const beforeNoop = zScene.getElementsIncludingDeleted();
+      expect(
+        moveArrowAboveBindable(
+          pt,
+          movArrow,
+          beforeNoop,
+          zScene.getNonDeletedElementsMap(),
+          zScene,
+          lowerBox,
+        ),
+      ).toBe(beforeNoop);
+
+      // (b) Framed arrow hovered over lowerBox outside its frame -> never ripped out!
+      expect(
+        moveArrowAboveBindable(
+          pt,
+          framedArrow,
+          beforeNoop,
+          zScene.getNonDeletedElementsMap(),
+          zScene,
+          lowerBox,
+        ),
+      ).toBe(beforeNoop);
+
+      // (c) Framed arrow hovered over its OWN frame -> no-op
+      expect(
+        moveArrowAboveBindable(
+          pt,
+          framedArrow,
+          beforeNoop,
+          zScene.getNonDeletedElementsMap(),
+          zScene,
+          targetFrame,
+        ),
+      ).toBe(beforeNoop);
+
+      // (d) Unframed arrow + boundText moved above frameChild -> lands strictly AFTER frameChildTrailingTxt
+      const movedEls = moveArrowAboveBindable(
+        pt,
+        movArrow,
+        zScene.getElementsIncludingDeleted(),
+        zScene.getNonDeletedElementsMap(),
+        zScene,
+        frameChild,
+      );
+      expect(movedEls.length).toBe(7);
+      const trailIdx = movedEls.findIndex(
+        (e) => e.id === frameChildTrailingTxt.id,
+      );
+      const arrowIdxAfter = movedEls.findIndex((e) => e.id === movArrow.id);
+      const arrowTxtIdxAfter = movedEls.findIndex(
+        (e) => e.id === movArrowTxt.id,
+      );
+      expect(arrowIdxAfter).toBe(trailIdx + 1);
+      expect(arrowTxtIdxAfter).toBe(trailIdx + 2);
+      validateFractionalIndices(movedEls, {
+        shouldThrow: true,
+        includeBoundTextValidation: true,
+      });
+
+      // (e) Edge ordering where arrowBoundText initially sits AFTER targetIdx
+      const edgeArrow = newArrowElement({
+        type: "arrow",
+        x: 0,
+        y: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 0)],
+        seed: 39_017,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const edgeMid = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 39_018,
+      });
+      const edgeArrowTxt = newTextElement({
+        x: 10,
+        y: 0,
+        text: "After",
+        originalText: "After",
+        containerId: edgeArrow.id,
+        seed: 39_019,
+      });
+      edgeArrow.boundElements = [{ id: edgeArrowTxt.id, type: "text" }];
+      const edgeTail = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 39_020,
+      });
+      const edgeScene = new Scene(
+        syncInvalidIndices([edgeArrow, edgeMid, edgeArrowTxt, edgeTail]),
+        { skipValidation: true },
+      );
+      const edgeMoved = moveArrowAboveBindable(
+        pt,
+        edgeArrow,
+        edgeScene.getElementsIncludingDeleted(),
+        edgeScene.getNonDeletedElementsMap(),
+        edgeScene,
+        edgeMid,
+      );
+      expect(edgeMoved.map((e) => e.id)).toEqual([
+        edgeMid.id,
+        edgeArrow.id,
+        edgeArrowTxt.id,
+        edgeTail.id,
+      ]);
+    });
+
+    it("39b: actionCanvas ZoomToFit parity & subset isolation, actionProperties arrow detached lock guard, and actionLink/ElementLinkDialog parity", () => {
+      // 1. actionCanvas ZoomToFit: live scene vs detached array parity + strict-subset arrow bound text isolation
+      const zRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        seed: 39_100,
+      });
+      const zArrow = newArrowElement({
+        type: "arrow",
+        x: 400,
+        y: 400,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 39_101,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const zWideLabel = newTextElement({
+        x: 350,
+        y: 380,
+        width: 400,
+        height: 40,
+        text: "A very wide protruding arrow label",
+        originalText: "A very wide protruding arrow label",
+        containerId: zArrow.id,
+        seed: 39_102,
+      });
+      zArrow.boundElements = [{ id: zWideLabel.id, type: "text" }];
+
+      const zfScene = new Scene(
+        syncInvalidIndices([zRect, zArrow, zWideLabel]),
+      );
+      const zfState = createAppState({ width: 1200, height: 800 });
+      const zfApp = {
+        scene: zfScene,
+        state: zfState,
+        requestUnfollow: () => {},
+        isNavigationEnabled: () => true,
+        viewport: {
+          getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+        },
+      } as unknown as AppClassProperties;
+
+      const liveEls = zfScene.getElementsIncludingDeleted();
+      const detachedCopy = liveEls.slice();
+      for (const act of [
+        actionZoomToFit,
+        actionZoomToFitSelection,
+        actionZoomToFitSelectionInViewport,
+      ]) {
+        const liveRes = act.perform(liveEls, zfState, undefined, zfApp);
+        const detRes = act.perform(detachedCopy, zfState, undefined, zfApp);
+        expect(
+          liveRes && !("then" in liveRes) && liveRes.appState?.zoom,
+        ).toEqual(detRes && !("then" in detRes) && detRes.appState?.zoom);
+        expect(
+          liveRes && !("then" in liveRes) && liveRes.appState?.scrollX,
+        ).toBe(detRes && !("then" in detRes) && detRes.appState?.scrollX);
+        expect(
+          liveRes && !("then" in liveRes) && liveRes.appState?.scrollY,
+        ).toBe(detRes && !("then" in detRes) && detRes.appState?.scrollY);
+      }
+
+      // Detached array with completely shifted geometry must NOT read app.scene
+      const farRect = newElement({
+        type: "rectangle",
+        x: 5000,
+        y: 5000,
+        width: 100,
+        height: 80,
+        seed: 39_103,
+      });
+      const detFarRes = actionZoomToFit.perform(
+        syncInvalidIndices([farRect]),
+        zfState,
+        undefined,
+        zfApp,
+      );
+      const liveZoomRes = actionZoomToFit.perform(
+        liveEls,
+        zfState,
+        undefined,
+        zfApp,
+      );
+      expect(
+        detFarRes && !("then" in detFarRes) && detFarRes.appState?.scrollX,
+      ).not.toBe(
+        liveZoomRes &&
+          !("then" in liveZoomRes) &&
+          liveZoomRes.appState?.scrollX,
+      );
+
+      // 2. actionProperties: actionChangeArrowhead & actionChangeArrowType detached lock isolation + selectedLinearElement
+      const lockedArrow = newElementWith(zArrow, { locked: true });
+      const detachedLockedArrowEls = syncInvalidIndices(
+        liveEls.map((e) => (e.id === zArrow.id ? lockedArrow : e)),
+      );
+      const arrowSelState = createAppState({
+        selectedElementIds: { [zArrow.id]: true },
+        selectedLinearElement: new LinearElementEditor(
+          zArrow,
+          zfScene.getNonDeletedElementsMap(),
+        ),
+      });
+      expect(
+        actionChangeArrowhead.perform(
+          detachedLockedArrowEls,
+          arrowSelState,
+          { position: "end", type: "triangle" },
+          zfApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionChangeArrowType.perform(
+          detachedLockedArrowEls,
+          arrowSelState,
+          "sharp",
+          zfApp,
+        ),
+      ).toBe(false);
+
+      // Live scene arrow type toggle updates selectedLinearElement cleanly
+      const liveArrowTypeRes = actionChangeArrowType.perform(
+        liveEls,
+        arrowSelState,
+        "sharp",
+        zfApp,
+      );
+      expect(
+        liveArrowTypeRes &&
+          !("then" in liveArrowTypeRes) &&
+          liveArrowTypeRes.appState?.selectedLinearElement?.elementId,
+      ).toBe(zArrow.id);
+      expect(
+        liveArrowTypeRes &&
+          !("then" in liveArrowTypeRes) &&
+          (liveArrowTypeRes.elements?.[1] as ExcalidrawArrowElement).roundness,
+      ).toBeNull();
+
+      // 3. actionLink + Hyperlink + actionElementLink + ElementLinkDialog
+      const unlinkedRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 39_110,
+      });
+      const linkedRect = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 80,
+        height: 50,
+        link: "https://example.com",
+        seed: 39_111,
+      });
+      const embedEl = newEmbeddableElement({
+        type: "embeddable",
+        x: 200,
+        y: 0,
+        width: 100,
+        height: 80,
+        link: "https://youtube.com/watch?v=test",
+        seed: 39_112,
+      });
+      expect(getContextMenuLabelForElement(undefined)).toBe(
+        "labels.link.create",
+      );
+      expect(getContextMenuLabelForElement(unlinkedRect)).toBe(
+        "labels.link.create",
+      );
+      expect(getContextMenuLabelForElement(linkedRect)).toBe(
+        "labels.link.edit",
+      );
+      expect(getContextMenuLabelForElement(embedEl)).toBe(
+        "labels.link.editEmbed",
+      );
+      expect(
+        getContextMenuLabel(
+          [unlinkedRect, linkedRect, embedEl],
+          createAppState({ selectedElementIds: { [embedEl.id]: true } }),
+        ),
+      ).toBe("labels.link.editEmbed");
+
+      const linkScene = new Scene(
+        syncInvalidIndices([unlinkedRect, linkedRect, embedEl]),
+      );
+      const linkApp = {
+        scene: linkScene,
+        state: createAppState(),
+        props: {} as AppClassProperties["props"],
+        ownerWindow: window,
+        scheduleCapture: () => {},
+      } as unknown as AppClassProperties;
+
+      const selUnlinked = createAppState({
+        selectedElementIds: { [unlinkedRect.id]: true },
+      });
+      const liveLinkEls = linkScene.getElementsIncludingDeleted();
+      // Live scene label says create; detached array where unlinkedRect HAS a link must say edit!
+      expect(
+        typeof actionLink.label === "function"
+          ? actionLink.label(liveLinkEls, selUnlinked, linkApp)
+          : "",
+      ).toBe("labels.link.create");
+      const detachedLinkedEls = syncInvalidIndices(
+        liveLinkEls.map((e) =>
+          e.id === unlinkedRect.id
+            ? newElementWith(e, { link: "https://detached.test" })
+            : e,
+        ),
+      );
+      expect(
+        typeof actionLink.label === "function"
+          ? actionLink.label(detachedLinkedEls, selUnlinked, linkApp)
+          : "",
+      ).toBe("labels.link.edit");
+
+      // actionCopyElementLink.predicate: live single selection true, detached empty array false
+      expect(
+        actionCopyElementLink.predicate!(
+          liveLinkEls,
+          selUnlinked,
+          {} as AppClassProperties["props"],
+          linkApp,
+        ),
+      ).toBe(true);
+      expect(
+        actionCopyElementLink.predicate!(
+          syncInvalidIndices([linkedRect]),
+          selUnlinked,
+          {} as AppClassProperties["props"],
+          linkApp,
+        ),
+      ).toBe(false);
+
+      // ElementLinkDialog uses scene.getSelectedElements(appState) cleanly
+      const useAppSpy = vi.spyOn(AppModule, "useApp").mockReturnValue(linkApp);
+      try {
+        const { container } = rtlRender(
+          React.createElement(ElementLinkDialog, {
+            sourceElementId: unlinkedRect.id,
+            appState: createAppState({
+              selectedElementIds: { [linkedRect.id]: true },
+              openDialog: {
+                name: "elementLinkSelector",
+                sourceElementId: unlinkedRect.id,
+              },
+            }),
+            scene: linkScene,
+            generateLinkForSelection: (id, type) =>
+              `https://excalidraw.test/?${type}=${id}`,
+          }),
+        );
+        const input = container.querySelector(
+          ".ElementLinkDialog__input-field input",
+        ) as HTMLInputElement | null;
+        expect(input?.value).toBe(
+          `https://excalidraw.test/?element=${linkedRect.id}`,
+        );
+      } finally {
+        cleanup();
+        useAppSpy.mockRestore();
       }
     });
   });

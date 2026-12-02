@@ -13,7 +13,6 @@ import type { Scene } from "@excalidraw/element";
 
 import { isElementEffectivelyLocked } from "../actions/actionDeleteSelected";
 import { t } from "../i18n";
-import { getSelectedElements } from "../scene";
 
 import { useApp } from "./App";
 import DialogActionButton from "./DialogActionButton";
@@ -45,7 +44,7 @@ const ElementLinkDialog = ({
   const [linkEdited, setLinkEdited] = useState(false);
 
   useEffect(() => {
-    const selectedElements = getSelectedElements(elementsMap, appState);
+    const selectedElements = scene.getSelectedElements(appState);
     let nextLink = originalLink;
 
     if (selectedElements.length > 0 && generateLinkForSelection) {
@@ -63,6 +62,7 @@ const ElementLinkDialog = ({
 
     setNextLink(nextLink);
   }, [
+    scene,
     elementsMap,
     appState,
     appState.selectedElementIds,

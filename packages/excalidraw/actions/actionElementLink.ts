@@ -21,7 +21,11 @@ export const actionCopyElementLink = register({
   icon: copyIcon,
   trackEvent: { category: "element" },
   perform: async (elements, appState, _, app) => {
-    const selectedElements = getSelectedElements(elements, appState);
+    const isSceneElements =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
 
     try {
       if (window.location) {
@@ -68,8 +72,14 @@ export const actionCopyElementLink = register({
       captureUpdate: CaptureUpdateAction.EVENTUALLY,
     };
   },
-  predicate: (elements, appState) =>
-    canCreateLinkFromElements(getSelectedElements(elements, appState)),
+  predicate: (elements, appState, _, app) => {
+    const isSceneElements =
+      Boolean(app) && elements === app.scene.getElementsIncludingDeleted();
+    const selectedElements = isSceneElements
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elements, appState);
+    return canCreateLinkFromElements(selectedElements);
+  },
 });
 
 export const actionLinkToElement = register({

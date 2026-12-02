@@ -15,6 +15,7 @@ import { getCommonBounds } from "@excalidraw/element";
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type { Bounds } from "@excalidraw/common";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { getDefaultAppState } from "../appState";
 import { ColorPicker } from "../components/ColorPicker/ColorPicker";
@@ -42,7 +43,20 @@ import { getShortcutKey } from "../shortcut";
 
 import { register } from "./register";
 
-import type { AppState } from "../types";
+import type { AppClassProperties, AppState } from "../types";
+
+const getSceneBounds = (
+  elements: readonly ExcalidrawElement[],
+  app: AppClassProperties,
+): Bounds => {
+  if (elements === app.scene.getElementsIncludingDeleted()) {
+    return getCommonBounds(
+      app.scene.getNonDeletedElements(),
+      app.scene.getNonDeletedElementsMap(),
+    );
+  }
+  return getCommonBounds(getNonDeletedElements(elements));
+};
 
 export const actionChangeViewBackgroundColor = register<Partial<AppState>>({
   name: "changeViewBackgroundColor",
@@ -345,10 +359,15 @@ export const actionZoomToFitSelectionInViewport = register({
     app.requestUnfollow();
     const selectedElements = app.scene.getSelectedElements(appState);
     const bounds = selectedElements.length
-      ? getCommonBounds(getNonDeletedElements(selectedElements))
+      ? getCommonBounds(
+          selectedElements,
+          selectedElements.length === app.scene.getNonDeletedElements().length
+            ? app.scene.getNonDeletedElementsMap()
+            : undefined,
+        )
       : appState.scrollConstraints
       ? getScrollConstraintsBounds(appState.scrollConstraints)
-      : getCommonBounds(getNonDeletedElements(elements));
+      : getSceneBounds(elements, app);
     const result = zoomToFitBounds({
       bounds,
       appState,
@@ -388,10 +407,15 @@ export const actionZoomToFitSelection = register({
     app.requestUnfollow();
     const selectedElements = app.scene.getSelectedElements(appState);
     const bounds = selectedElements.length
-      ? getCommonBounds(getNonDeletedElements(selectedElements))
+      ? getCommonBounds(
+          selectedElements,
+          selectedElements.length === app.scene.getNonDeletedElements().length
+            ? app.scene.getNonDeletedElementsMap()
+            : undefined,
+        )
       : appState.scrollConstraints
       ? getScrollConstraintsBounds(appState.scrollConstraints)
-      : getCommonBounds(getNonDeletedElements(elements));
+      : getSceneBounds(elements, app);
     const result = zoomToFitBounds({
       bounds,
       appState,
@@ -428,7 +452,7 @@ export const actionZoomToFit = register({
     // under a viewport lock, fits the locked box rather than the elements
     const bounds = appState.scrollConstraints
       ? getScrollConstraintsBounds(appState.scrollConstraints)
-      : getCommonBounds(getNonDeletedElements(elements));
+      : getSceneBounds(elements, app);
     const result = zoomToFitBounds({
       bounds,
       appState,

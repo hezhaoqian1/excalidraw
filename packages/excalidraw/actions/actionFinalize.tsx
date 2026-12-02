@@ -97,6 +97,21 @@ const removeDeletedFromSelection = (
   return nextSelectedElementIds ?? selectedElementIds;
 };
 
+const getSoleOwnKey = (
+  record: Readonly<Record<string, unknown>>,
+): string | null => {
+  let soleKey: string | null = null;
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) {
+      if (soleKey !== null) {
+        return null;
+      }
+      soleKey = key;
+    }
+  }
+  return soleKey;
+};
+
 export const actionFinalize = register<FormData>({
   name: "finalize",
   label: "",
@@ -276,12 +291,18 @@ export const actionFinalize = register<FormData>({
         isBindingElement(appState.newElement))
     ) {
       element = appState.newElement;
-    } else if (Object.keys(appState.selectedElementIds).length === 1) {
-      const candidate = elementsMap.get(
-        Object.keys(appState.selectedElementIds)[0],
-      ) as NonDeleted<ExcalidrawLinearElement> | undefined;
-      if (candidate) {
-        element = candidate;
+    } else {
+      const soleSelectedId = getSoleOwnKey(appState.selectedElementIds);
+      if (soleSelectedId !== null) {
+        const latestElementsMap = hadPendingSketch
+          ? scene.getNonDeletedElementsMap()
+          : elementsMap;
+        const candidate = latestElementsMap.get(soleSelectedId) as
+          | NonDeleted<ExcalidrawLinearElement>
+          | undefined;
+        if (candidate) {
+          element = candidate;
+        }
       }
     }
 
@@ -421,19 +442,38 @@ export const actionFinalize = register<FormData>({
       app.cursor.applyForTool(activeTool);
     }
 
-    const hasLiveSelectedLinearElement =
-      !!appState.selectedLinearElement &&
-      newElements.some(
-        (el) =>
-          !el.isDeleted && el.id === appState.selectedLinearElement!.elementId,
-      );
-    let selectedLinearElement = isElementDeleted
-      ? null
-      : element && isLinearElement(element)
-      ? new LinearElementEditor(element, arrayToMap(newElements)) // To select the linear element when user has finished mutipoint editing
-      : hasLiveSelectedLinearElement
-      ? appState.selectedLinearElement
-      : null;
+    let selectedLinearElement: LinearElementEditor | null = null;
+    if (!isElementDeleted) {
+      if (element && isLinearElement(element)) {
+        const linearElementsMap =
+          newElements === scene.getElementsIncludingDeleted()
+            ? scene.getElementsMapIncludingDeleted()
+            : element.points.length > 0 &&
+              element.points[0][0] === 0 &&
+              element.points[0][1] === 0
+            ? scene.getNonDeletedElementsMap()
+            : arrayToMap(newElements);
+        // To select the linear element when user has finished mutipoint editing
+        selectedLinearElement = new LinearElementEditor(
+          element,
+          linearElementsMap,
+        );
+      } else if (appState.selectedLinearElement) {
+        const linearId = appState.selectedLinearElement.elementId;
+        let hasLiveSelectedLinearElement: boolean;
+        if (newElements === scene.getElementsIncludingDeleted()) {
+          const liveEl = scene.getNonDeletedElementsMap().get(linearId);
+          hasLiveSelectedLinearElement = Boolean(liveEl && !liveEl.isDeleted);
+        } else {
+          hasLiveSelectedLinearElement = newElements.some(
+            (el) => !el.isDeleted && el.id === linearId,
+          );
+        }
+        selectedLinearElement = hasLiveSelectedLinearElement
+          ? appState.selectedLinearElement
+          : null;
+      }
+    }
 
     selectedLinearElement = selectedLinearElement
       ? {
