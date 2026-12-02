@@ -53,7 +53,7 @@ const BUCKET_FILL_KEYBOARD_COLOR_PICKS = BUCKET_FILL_BACKGROUND_PICKS.filter(
  * 2. Live `[container, boundText]` adjacency (never wedges between them).
  * 3. Unrelated frame contiguity (never wedges inside another frame's span).
  */
-const resolveBucketFillInsertionIndex = (
+export const resolveBucketFillInsertionIndex = (
   allElements: readonly ExcalidrawElement[],
   insertion: {
     elementId: ExcalidrawElement["id"];
@@ -61,21 +61,30 @@ const resolveBucketFillInsertionIndex = (
   },
   frameId: ExcalidrawFrameLikeElement["id"] | null,
 ): number | null => {
-  const anchorIndex = allElements.findIndex(
-    (el) => el.id === insertion.elementId,
-  );
-  let ownMin = 0;
-  let ownMax = allElements.length;
+  let anchorIndex = -1;
   let ownFrameIndex = -1;
+  let firstOwnIndex = -1;
+  let lastOwnChildIndex = -1;
 
-  if (frameId !== null) {
-    let firstOwnIndex = -1;
-    let lastOwnChildIndex = -1;
-    for (let i = 0; i < allElements.length; i++) {
-      const el = allElements[i];
-      if (el.isDeleted) {
-        continue;
-      }
+  let otherFrameSpans: Map<
+    ExcalidrawFrameLikeElement["id"],
+    { min: number; max: number; hasLiveFrame: boolean }
+  > | null = null;
+  const boundTextSpans: Array<{ start: number; end: number }> = [];
+
+  let prevLiveEl: ExcalidrawElement | null = null;
+  let prevLiveIdx = -1;
+
+  for (let i = 0; i < allElements.length; i++) {
+    const el = allElements[i];
+    if (anchorIndex === -1 && el.id === insertion.elementId) {
+      anchorIndex = i;
+    }
+    if (el.isDeleted) {
+      continue;
+    }
+
+    if (frameId !== null) {
       if (el.id === frameId) {
         ownFrameIndex = i;
         if (firstOwnIndex === -1) {
@@ -88,10 +97,54 @@ const resolveBucketFillInsertionIndex = (
         lastOwnChildIndex = i;
       }
     }
-    if (ownFrameIndex !== -1) {
-      ownMin = firstOwnIndex;
-      ownMax = Math.max(ownFrameIndex, lastOwnChildIndex + 1);
+
+    if (isFrameLikeElement(el) && el.id !== frameId) {
+      if (otherFrameSpans === null) {
+        otherFrameSpans = new Map();
+      }
+      const existing = otherFrameSpans.get(el.id);
+      if (existing) {
+        existing.max = i;
+        existing.hasLiveFrame = true;
+      } else {
+        otherFrameSpans.set(el.id, { min: i, max: i, hasLiveFrame: true });
+      }
+    } else if (el.frameId && el.frameId !== frameId) {
+      if (otherFrameSpans === null) {
+        otherFrameSpans = new Map();
+      }
+      const existing = otherFrameSpans.get(el.frameId);
+      if (existing) {
+        existing.max = i;
+      } else {
+        otherFrameSpans.set(el.frameId, {
+          min: i,
+          max: i,
+          hasLiveFrame: false,
+        });
+      }
     }
+
+    if (prevLiveEl !== null) {
+      if (isBoundToContainer(el) && el.containerId === prevLiveEl.id) {
+        boundTextSpans.push({ start: prevLiveIdx, end: i });
+      } else if (
+        isBoundToContainer(prevLiveEl) &&
+        prevLiveEl.containerId === el.id
+      ) {
+        boundTextSpans.push({ start: prevLiveIdx, end: i });
+      }
+    }
+
+    prevLiveEl = el;
+    prevLiveIdx = i;
+  }
+
+  let ownMin = 0;
+  let ownMax = allElements.length;
+  if (ownFrameIndex !== -1) {
+    ownMin = firstOwnIndex;
+    ownMax = Math.max(ownFrameIndex, lastOwnChildIndex + 1);
   }
 
   if (anchorIndex < 0) {
@@ -102,64 +155,16 @@ const resolveBucketFillInsertionIndex = (
     insertion.placement === "above" ? anchorIndex + 1 : anchorIndex;
   const clampedBase = Math.max(ownMin, Math.min(ownMax, rawIndex));
 
-  const liveIndexById = new Map<ExcalidrawElement["id"], number>();
-  const liveOrderById = new Map<ExcalidrawElement["id"], number>();
-  const otherFrameSpans = new Map<
-    ExcalidrawFrameLikeElement["id"],
-    { min: number; max: number }
-  >();
-  let liveOrder = 0;
-  for (let i = 0; i < allElements.length; i++) {
-    const el = allElements[i];
-    if (el.isDeleted) {
-      continue;
-    }
-    liveIndexById.set(el.id, i);
-    liveOrderById.set(el.id, liveOrder++);
-    if (isFrameLikeElement(el) && el.id !== frameId) {
-      const existing = otherFrameSpans.get(el.id);
-      if (existing) {
-        existing.min = Math.min(existing.min, i);
-        existing.max = Math.max(existing.max, i);
-      } else {
-        otherFrameSpans.set(el.id, { min: i, max: i });
-      }
-    } else if (el.frameId && el.frameId !== frameId) {
-      const existing = otherFrameSpans.get(el.frameId);
-      if (existing) {
-        existing.min = Math.min(existing.min, i);
-        existing.max = Math.max(existing.max, i);
-      } else {
-        otherFrameSpans.set(el.frameId, { min: i, max: i });
-      }
-    }
-  }
-
   const forbiddenSpans: Array<{ start: number; end: number }> = [];
-  for (const [otherFrameId, span] of otherFrameSpans) {
-    if (liveIndexById.has(otherFrameId) && span.min < span.max) {
-      forbiddenSpans.push({ start: span.min, end: span.max });
+  if (otherFrameSpans !== null) {
+    for (const span of otherFrameSpans.values()) {
+      if (span.hasLiveFrame && span.min < span.max) {
+        forbiddenSpans.push({ start: span.min, end: span.max });
+      }
     }
   }
-  for (let i = 0; i < allElements.length; i++) {
-    const el = allElements[i];
-    if (el.isDeleted || !isBoundToContainer(el)) {
-      continue;
-    }
-    const containerIdx = liveIndexById.get(el.containerId);
-    const containerLiveOrder = liveOrderById.get(el.containerId);
-    const textLiveOrder = liveOrderById.get(el.id);
-    if (
-      containerIdx !== undefined &&
-      containerLiveOrder !== undefined &&
-      textLiveOrder !== undefined &&
-      Math.abs(containerLiveOrder - textLiveOrder) === 1
-    ) {
-      forbiddenSpans.push({
-        start: Math.min(containerIdx, i),
-        end: Math.max(containerIdx, i),
-      });
-    }
+  for (let i = 0; i < boundTextSpans.length; i++) {
+    forbiddenSpans.push(boundTextSpans[i]);
   }
 
   if (!forbiddenSpans.length) {

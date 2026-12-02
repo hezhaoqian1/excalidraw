@@ -50,6 +50,7 @@ import {
   getElementAbsoluteCoords,
   getElementBounds,
   getElementLineSegments,
+  getElementWithTransformHandleType,
   getElementsInNewFrame,
   getElementsInResizingFrame,
   getElementsOverlappingFrame,
@@ -252,8 +253,11 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import * as AppModule from "../../components/App";
+import { resolveBucketFillInsertionIndex } from "../../components/App.bucketFill";
+import { AppDuplicate } from "../../components/App.duplicate";
 import { AppFlowchart } from "../../components/App.flowchart";
 import {
+  AppSelection,
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
@@ -16473,6 +16477,513 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #21 Baseline: 29a(minimapHash=${minimapHash29a}, drawCalls=${minimapDrawCalls29a}), 29b(autoResizeHash=${autoResizeHash29b}), 29c(boxSelHash=${boxSelHash29c}), 29d(fcDeselectHash=${fcDeselectHash29d})`,
+    );
+  }, 60_000);
+
+  it("30. Phase-3 Shot #22 Baseline (getTransformHandleAt/resizeTest + AppSelection 10k + interactiveScene multi-select + bucketFill/duplicateDraggedSelection)", () => {
+    const hashNum30 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr30 = (h: number, s: string) => {
+      let acc = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const desktopEditorInterface30: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: {
+        isMobileDevice: false,
+        platform: "other",
+      },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+
+    // Build shared 10k scene with frames, bound texts, groups, arrows, and plain shapes
+    const rawEls30: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const frameIds30: ExcalidrawFrameLikeElement["id"][] = [];
+    const arrowIds30: ExcalidrawElement["id"][] = [];
+    const containerIds30: ExcalidrawElement["id"][] = [];
+
+    // 20 frames x 5 children each = 120 elements
+    for (let f = 0; f < 20; f++) {
+      const fId = `s22-frame-${f}` as ExcalidrawFrameLikeElement["id"];
+      frameIds30.push(fId);
+      for (let c = 0; c < 5; c++) {
+        const child = newElement({
+          type: "rectangle",
+          x: f * 300 + c * 40,
+          y: 20,
+          width: 30,
+          height: 25,
+          frameId: fId,
+          seed: 900_000 + f * 10 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        child.id = `s22-f${f}-c${c}`;
+        rawEls30.push(child);
+      }
+      const frame = newFrameElement({
+        x: f * 300 - 10,
+        y: 10,
+        width: 240,
+        height: 120,
+        name: `Frame ${f}`,
+        seed: 900_500 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = fId;
+      rawEls30.push(frame);
+    }
+
+    // 50 labeled containers (adjacent [container, boundText]) = 100 elements
+    for (let i = 0; i < 50; i++) {
+      const box = newElement({
+        type: "rectangle",
+        x: i * 140,
+        y: 200,
+        width: 100,
+        height: 60,
+        seed: 901_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = `s22-box-${i}`;
+      const lbl = newTextElement({
+        x: i * 140 + 10,
+        y: 218,
+        width: 80,
+        height: 24,
+        text: `Box ${i}`,
+        originalText: `Box ${i}`,
+        containerId: box.id,
+        seed: 901_500 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      lbl.id = `s22-box-txt-${i}`;
+      box.boundElements = [{ id: lbl.id, type: "text" }];
+      containerIds30.push(box.id);
+      rawEls30.push(box, lbl);
+    }
+
+    // 20 bound arrows connecting boxes
+    for (let i = 0; i < 20; i++) {
+      const srcBox = rawEls30[120 + i * 2] as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const dstBox = rawEls30[120 + (i + 1) * 2] as Mutable<
+        NonDeleted<ExcalidrawRectangleElement>
+      >;
+      const arr = newArrowElement({
+        type: "arrow",
+        x: srcBox.x + 100,
+        y: srcBox.y + 30,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(40, 0)],
+        seed: 902_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s22-arr-${i}`;
+      arr.startBinding = {
+        elementId: srcBox.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      arr.endBinding = {
+        elementId: dstBox.id,
+        fixedPoint: [0, 0.5],
+        mode: "orbit",
+      };
+      srcBox.boundElements = [
+        ...(srcBox.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      dstBox.boundElements = [
+        ...(dstBox.boundElements ?? []),
+        { id: arr.id, type: "arrow" },
+      ];
+      arrowIds30.push(arr.id);
+      rawEls30.push(arr);
+    }
+
+    // Remaining up to 10,000 elements (mix of ungrouped + grouped + locked)
+    for (let i = rawEls30.length; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 110,
+        y: 350 + Math.floor(i / 100) * 80,
+        width: 80,
+        height: 50,
+        locked: i % 50 === 0,
+        groupIds: i >= 500 && i < 600 ? [`s22-grp-${Math.floor(i / 5)}`] : [],
+        seed: 910_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s22-rect-${i}`;
+      rawEls30.push(r);
+    }
+
+    const scene30 = new Scene(syncInvalidIndices(rawEls30), {
+      skipValidation: true,
+    });
+    const baseState30: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 30a. AppSelectionTool.getTransformHandleAt (60x single-sel 60Hz hover) +
+    //      direct getElementWithTransformHandleType (20x on 10k)
+    // -------------------------------------------------------------------------
+    const hoverTarget30 = scene30.getNonDeletedElement(
+      "s22-rect-9500",
+    )! as NonDeleted<ExcalidrawRectangleElement>;
+    const hoverState30: AppState = {
+      ...baseState30,
+      selectedElementIds: { [hoverTarget30.id]: true },
+    };
+    const hoverApp30 = {
+      scene: scene30,
+      state: hoverState30,
+      editorInterface: desktopEditorInterface30,
+    } as unknown as App;
+    const hoverTool30 = new AppSelectionTool(hoverApp30);
+    const hoverSel30 = [hoverTarget30];
+    const hoverCoords30: Array<[number, number]> = [
+      [hoverTarget30.x - 4, hoverTarget30.y - 4], // nw corner hit
+      [hoverTarget30.x + hoverTarget30.width + 4, hoverTarget30.y - 4], // ne hit
+      [hoverTarget30.x + hoverTarget30.width / 2, hoverTarget30.y - 20], // rotation hit
+      [hoverTarget30.x + hoverTarget30.width / 2, hoverTarget30.y - 4], // n side hit
+      [hoverTarget30.x + hoverTarget30.width / 2, hoverTarget30.y + 25], // center miss
+      [0, 0], // far away miss
+    ];
+
+    let handleHash30a = 0;
+    const bench30a = measureBenchmark(
+      "30a. AppSelectionTool.getTransformHandleAt (60x single-sel hover) + resizeTest (20x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const nonDel = scene30.getNonDeletedElements();
+        const nonDelMap = scene30.getNonDeletedElementsMap();
+        for (let i = 0; i < 60; i++) {
+          const [px, py] = hoverCoords30[i % hoverCoords30.length];
+          const hit = hoverTool30.getTransformHandleAt(
+            hoverSel30,
+            px,
+            py,
+            "mouse",
+          );
+          h = hashStr30(h, hit ? hit.transformHandleType : "none");
+        }
+        for (let i = 0; i < 20; i++) {
+          const [px, py] = hoverCoords30[i % hoverCoords30.length];
+          const hit = getElementWithTransformHandleType(
+            nonDel,
+            hoverState30,
+            px,
+            py,
+            hoverState30.zoom,
+            "mouse",
+            nonDelMap,
+            desktopEditorInterface30,
+          );
+          h = hashStr30(
+            h,
+            hit && hit.transformHandleType ? hit.transformHandleType : "none",
+          );
+        }
+        handleHash30a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 30b. App.selection.ts (10k: 30x AppSelection.select + 20x add + 20x remove +
+    //      30x getSelectionStateForElements box-select style)
+    // -------------------------------------------------------------------------
+    let curSelState30: AppState = { ...baseState30 };
+    const selApp30 = {
+      scene: scene30,
+      get state() {
+        return curSelState30;
+      },
+      setState: (
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) => {
+        const patch =
+          typeof updater === "function" ? updater(curSelState30) : updater;
+        if (patch) {
+          curSelState30 = { ...curSelState30, ...patch };
+        }
+      },
+      finishImageCropping: () => {},
+      store: { scheduleAction: () => {} },
+      text: {
+        isEditing: () => false,
+        finishEditing: () => {},
+      },
+    } as unknown as App;
+    const appSelection30 = new AppSelection(selApp30);
+    const nonDel30 = scene30.getNonDeletedElements();
+    const pickTargets30 = [
+      scene30.getNonDeletedElement("s22-rect-1000")!,
+      scene30.getNonDeletedElement("s22-rect-2000")!,
+      scene30.getNonDeletedElement("s22-arr-0")!,
+      scene30.getNonDeletedElement("s22-rect-510")!, // grouped
+      scene30.getNonDeletedElement("s22-rect-3000")!,
+    ];
+    const boxTargets30 = nonDel30.slice(1000, 1025);
+
+    let selStateHash30b = 0;
+    const bench30b = measureBenchmark(
+      "30b. App.selection.ts (10k: 30x select + 20x add + 20x remove + 30x box getSelectionStateForElements)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        curSelState30 = { ...baseState30 };
+        for (let i = 0; i < 30; i++) {
+          appSelection30.select(pickTargets30[i % pickTargets30.length]);
+          h = hashNum30(
+            h,
+            Object.keys(curSelState30.selectedElementIds).length,
+          );
+          h = hashNum30(h, curSelState30.selectedLinearElement ? 1 : 0);
+        }
+        for (let i = 0; i < 20; i++) {
+          appSelection30.add(pickTargets30[(i + 1) % pickTargets30.length]);
+          h = hashNum30(
+            h,
+            Object.keys(curSelState30.selectedElementIds).length,
+          );
+          appSelection30.remove(pickTargets30[(i + 1) % pickTargets30.length]);
+          h = hashNum30(
+            h,
+            Object.keys(curSelState30.selectedElementIds).length,
+          );
+        }
+        for (let i = 0; i < 30; i++) {
+          const st = getSelectionStateForElements(
+            boxTargets30,
+            nonDel30,
+            baseState30,
+          );
+          h = hashNum30(h, Object.keys(st.selectedElementIds).length);
+          h = hashNum30(h, st.selectedLinearElement ? 1 : 0);
+        }
+        selStateHash30b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 30c. interactiveScene.ts multi-selection 60Hz render (40 frames, 25 ungrouped sel on 10k)
+    // -------------------------------------------------------------------------
+    const multiSelIds30c: Record<string, true> = {};
+    for (let i = 0; i < 25; i++) {
+      multiSelIds30c[`s22-rect-${1000 + i * 50}`] = true; // mix of locked & unlocked
+    }
+    const multiState30c: AppState = {
+      ...baseState30,
+      selectedElementIds: multiSelIds30c,
+      selectedGroupIds: {},
+      editingGroupId: null,
+      selectedLinearElement: null,
+    };
+    const multiSelEls30c = scene30.getSelectedElements(multiState30c);
+    const allMap30c = scene30.getNonDeletedElementsMap();
+    const renderMap30c = toBrandedType<RenderableElementsMap>(allMap30c);
+    const multiApp30c = createSnappingApp(multiState30c, scene30);
+    const multiCanvas30c = document.createElement("canvas");
+    multiCanvas30c.width = 1400;
+    multiCanvas30c.height = 900;
+    const multiRenderConfig30c: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: new Map(),
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+
+    let multiBorderCount30c = 0;
+    let multiBorderHash30c = 0;
+    const bench30c = measureBenchmark(
+      "30c. interactiveScene.ts multi-select 60Hz render (40 frames, 25 ungrouped sel on 10k)",
+      1,
+      5,
+      () => {
+        for (let f = 0; f < 40; f++) {
+          renderInteractiveScene({
+            app: multiApp30c,
+            canvas: multiCanvas30c,
+            elementsMap: renderMap30c,
+            visibleElements: multiSelEls30c,
+            selectedElements: multiSelEls30c,
+            allElementsMap: allMap30c,
+            scale: 1,
+            appState: multiState30c,
+            renderConfig: multiRenderConfig30c,
+            editorInterface: desktopEditorInterface30,
+            callback: () => {},
+            deltaTime: 16,
+          });
+        }
+      },
+    );
+    {
+      const origStrokeRect = RendererHelpers.strokeRectWithRotation_simple;
+      let count = 0;
+      let h = 2166136261;
+      const spy = vi
+        .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+        .mockImplementation(
+          (ctx, x, y, w, ht, cx, cy, angle, fill = false, radius = 0) => {
+            if (!fill) {
+              count++;
+              h = hashNum30(h, x);
+              h = hashNum30(h, y);
+              h = hashNum30(h, w);
+              h = hashNum30(h, ht);
+            }
+            origStrokeRect(ctx, x, y, w, ht, cx, cy, angle, fill, radius);
+          },
+        );
+      try {
+        renderInteractiveScene({
+          app: multiApp30c,
+          canvas: multiCanvas30c,
+          elementsMap: renderMap30c,
+          visibleElements: multiSelEls30c,
+          selectedElements: multiSelEls30c,
+          allElementsMap: allMap30c,
+          scale: 1,
+          appState: multiState30c,
+          renderConfig: multiRenderConfig30c,
+          editorInterface: desktopEditorInterface30,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        multiBorderCount30c = count;
+        multiBorderHash30c = h;
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 30d. App.bucketFill.ts resolveBucketFillInsertionIndex (20x on 10k) +
+    //      App.duplicate.ts duplicateDraggedSelection (6x Alt-drag on 10k)
+    // -------------------------------------------------------------------------
+    const allEls30 = scene30.getElementsIncludingDeleted();
+    const fillCases30: Array<{
+      elementId: ExcalidrawElement["id"];
+      placement: "above" | "below";
+      frameId: ExcalidrawFrameLikeElement["id"] | null;
+    }> = [
+      { elementId: "s22-f5-c2", placement: "above", frameId: frameIds30[5] },
+      { elementId: "s22-f5-c2", placement: "below", frameId: frameIds30[5] },
+      { elementId: "s22-box-10", placement: "above", frameId: null },
+      { elementId: "s22-box-txt-10", placement: "below", frameId: null },
+      { elementId: "s22-rect-5000", placement: "above", frameId: null },
+    ];
+
+    let fillDupHash30d = 0;
+    const bench30d = measureBenchmark(
+      "30d. resolveBucketFillInsertionIndex (20x on 10k) + duplicateDraggedSelection (6x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 20; i++) {
+          const tc = fillCases30[i % fillCases30.length];
+          const idx = resolveBucketFillInsertionIndex(
+            allEls30,
+            { elementId: tc.elementId, placement: tc.placement },
+            tc.frameId,
+          );
+          h = hashNum30(h, idx ?? -1);
+        }
+
+        // 6x Alt-drag duplicateDraggedSelection of a bound box + arrow on 10k
+        const origBox = scene30.getNonDeletedElement(containerIds30[0])!;
+        const origArr = scene30.getNonDeletedElement(arrowIds30[0])!;
+        for (let r = 0; r < 6; r++) {
+          const dupScene = new Scene(allEls30, { skipValidation: true });
+          const dupState: AppState = {
+            ...baseState30,
+            selectedElementIds: { [origBox.id]: true, [origArr.id]: true },
+          };
+          let dupAppState = dupState;
+          let replacedLen = 0;
+          const dupApp = {
+            scene: dupScene,
+            props: {},
+            renderEnvironment: undefined,
+            get state() {
+              return dupAppState;
+            },
+            setState: (
+              updater:
+                | Partial<AppState>
+                | ((prev: AppState) => Partial<AppState> | null),
+            ) => {
+              const patch =
+                typeof updater === "function" ? updater(dupAppState) : updater;
+              if (patch) {
+                dupAppState = { ...dupAppState, ...patch };
+              }
+            },
+            maybeCacheSnapData: () => {},
+          } as unknown as App;
+          const dupController = new AppDuplicate(dupApp, {
+            getPointerCount: () => 1,
+          });
+          const pds = {
+            originalElements: new Map<string, NonDeletedExcalidrawElement>([
+              [origBox.id, { ...origBox, x: origBox.x - 10 }],
+              [origArr.id, { ...origArr, x: origArr.x - 10 }],
+            ]),
+            hit: {
+              element: origBox,
+              hasBeenDuplicated: false,
+              wasAddedToSelection: false,
+              editedTextId: null,
+              allHitElements: [origBox],
+              advancedListMarkers: [],
+            },
+            drag: { origin: { x: 0, y: 0 } },
+          } as unknown as PointerDownState;
+          dupController.duplicateDraggedSelection(pds, {
+            clientX: 100,
+            clientY: 100,
+          } as unknown as PointerEvent);
+          replacedLen = dupScene.getElementsIncludingDeleted().length;
+          h = hashNum30(h, replacedLen);
+          h = hashNum30(h, Object.keys(dupAppState.selectedElementIds).length);
+        }
+        fillDupHash30d = h;
+      },
+    );
+
+    expect(bench30a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench30b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench30c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench30d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(handleHash30a).not.toBe(0);
+    expect(selStateHash30b).not.toBe(0);
+    expect(multiBorderCount30c).toBe(25);
+    expect(multiBorderHash30c).not.toBe(0);
+    expect(fillDupHash30d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #22 Baseline: 30a(handleHash=${handleHash30a}), 30b(selStateHash=${selStateHash30b}), 30c(borders=${multiBorderCount30c}, multiBorderHash=${multiBorderHash30c}), 30d(fillDupHash=${fillDupHash30d})`,
     );
   }, 60_000);
 });
