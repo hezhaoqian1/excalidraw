@@ -176,7 +176,21 @@ import { reconcileElements } from "../../data/reconcile";
 import { Renderer } from "../../scene/Renderer";
 import { getScrollBars } from "../../scene/scrollbars";
 import { getDefaultAppState } from "../../appState";
+import {
+  actionAlignBottom,
+  actionAlignHorizontallyCentered,
+  actionAlignLeft,
+  actionAlignRight,
+  actionAlignTop,
+  actionAlignVerticallyCentered,
+  alignActionsPredicate,
+} from "../../actions/actionAlign";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import {
+  distributeActionsPredicate,
+  distributeHorizontally,
+  distributeVertically,
+} from "../../actions/actionDistribute";
 import {
   actionFlipHorizontal,
   actionFlipVertical,
@@ -188,11 +202,18 @@ import {
   getFormValue,
 } from "../../actions/actionProperties";
 import {
+  actionCopyStyles,
+  actionPasteStyles,
+} from "../../actions/actionStyles";
+import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
+import { EraserTrail } from "../../eraser";
+import { LassoTrail } from "../../lasso";
 import { exportScene } from "../../scene/export";
 
+import type App from "../../components/App";
 import type { RemoteExcalidrawElement } from "../../data/reconcile";
 import type {
   InteractiveCanvasRenderConfig,
@@ -13816,6 +13837,506 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #15 Baseline: 23a(flipHash=${flipHash23a}), 23b(geomHash=${geomHash23b}), 23c(exportHash=${exportHash23c}), 23d(shapeHash=${shapeHash23d}), 23e(propsHash=${propsHash23e})`,
+    );
+  }, 60_000);
+
+  it("24. Phase-3 Shot #16 Baseline (Eraser Trail + Lasso Trail + Paste Styles + Align/Distribute Panel & Predicates)", () => {
+    const hashStr24 = (h: number, s: string): number => {
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum24 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e4) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    const baseState24: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 24a. eraser/index.ts: 10k scene (2k visible incl. 200 freedraws, 200 grouped,
+    //      50 locked-bound-text containers) -> 40 erase points + 10 restore points
+    // -------------------------------------------------------------------------
+    const eraserEls24a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 200; i++) {
+      const pts: LocalPoint[] = [];
+      for (let p = 0; p < 30; p++) {
+        pts.push(pointFrom<LocalPoint>(p * 2.5, Math.sin(p * 0.4 + i) * 12));
+      }
+      const fd = newFreeDrawElement({
+        type: "freedraw",
+        x: (i % 20) * 140,
+        y: Math.floor(i / 20) * 110,
+        points: pts,
+        simulatePressure: true,
+        angle: 0 as Radians,
+        seed: 410_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawFreeDrawElement>>;
+      fd.id = `s16-efd-${i}`;
+      eraserEls24a.push(fd);
+    }
+    for (let i = 0; i < 50; i++) {
+      const box = newElement({
+        type: "rectangle",
+        x: (i % 10) * 160 + 20,
+        y: 1_200 + Math.floor(i / 10) * 100,
+        width: 90,
+        height: 55,
+        seed: 411_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      box.id = `s16-elc-${i}`;
+      const lockedLbl = newTextElement({
+        x: box.x + 10,
+        y: box.y + 12,
+        text: `L${i}`,
+        containerId: box.id,
+        locked: true,
+        seed: 411_500 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      lockedLbl.id = `s16-ellt-${i}`;
+      box.boundElements = [{ id: lockedLbl.id, type: "text" }];
+      eraserEls24a.push(box, lockedLbl);
+    }
+    for (let i = 0; i < 1_700; i++) {
+      const rect = newElement({
+        type: i % 4 === 0 ? "ellipse" : "rectangle",
+        x: (i % 40) * 95 + 10,
+        y: Math.floor(i / 40) * 75 + 10,
+        width: 65,
+        height: 45,
+        groupIds: i < 200 ? [`s16-eg-${Math.floor(i / 4)}` as GroupId] : [],
+        seed: 412_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s16-er-${i}`;
+      eraserEls24a.push(rect);
+    }
+    for (let i = 0; i < 8_000; i++) {
+      const far = newElement({
+        type: "rectangle",
+        x: 6_000 + (i % 100) * 100,
+        y: 6_000 + Math.floor(i / 100) * 80,
+        width: 60,
+        height: 40,
+        seed: 415_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      far.id = `s16-efar-${i}`;
+      eraserEls24a.push(far);
+    }
+    const syncedEraser24a = syncInvalidIndices(eraserEls24a);
+    const eraserScene24a = new Scene(syncedEraser24a, { skipValidation: true });
+    const visibleEraser24a = syncedEraser24a.slice(0, 2_000);
+    const eraserApp24a = {
+      scene: eraserScene24a,
+      state: baseState24,
+      visibleElements: visibleEraser24a,
+    } as unknown as App;
+
+    let eraserHash24a = 0;
+    const bench24a = measureBenchmark(
+      "24a. eraser/index.ts 10k scene (2k visible, 40 erase + 10 restore pts)",
+      1,
+      3,
+      () => {
+        const trail = new EraserTrail(eraserApp24a);
+        let h = 2166136261;
+        try {
+          trail.startPath(15, 20);
+          let lastIds: string[] = [];
+          for (let p = 1; p <= 40; p++) {
+            lastIds = trail.addPointToPath(
+              15 + p * 38,
+              20 + p * 22 + Math.sin(p) * 30,
+              false,
+            );
+          }
+          for (let p = 40; p >= 31; p--) {
+            lastIds = trail.addPointToPath(
+              15 + p * 38,
+              20 + p * 22 + Math.sin(p) * 30,
+              true,
+            );
+          }
+          const sorted = [...lastIds].sort();
+          h = hashNum24(h, sorted.length);
+          for (let i = 0; i < sorted.length; i++) {
+            h = hashStr24(h, sorted[i]);
+          }
+        } finally {
+          trail.endPath();
+          trail.stop();
+        }
+        eraserHash24a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 24b. lasso/index.ts + lasso/utils.ts: 10k scene (2k visible, 100 groups,
+    //      5 frames) -> 30-pt contain lasso + 15-pt overlap lasso
+    // -------------------------------------------------------------------------
+    const lassoEls24b: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const lassoFrames: ExcalidrawFrameElement[] = [];
+    for (let f = 0; f < 5; f++) {
+      const fr = newFrameElement({
+        x: 100 + f * 260,
+        y: 100,
+        width: 220,
+        height: 220,
+        seed: 420_000 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      fr.id = `s16-lf-${f}`;
+      lassoFrames.push(fr);
+      lassoEls24b.push(fr);
+    }
+    for (let i = 0; i < 1_995; i++) {
+      const inFrame = i < 50 ? lassoFrames[i % 5] : null;
+      const rect = newElement({
+        type: i % 5 === 0 ? "diamond" : i % 3 === 0 ? "ellipse" : "rectangle",
+        x: inFrame ? inFrame.x + 20 + (i % 5) * 45 : (i % 45) * 90 + 30,
+        y: inFrame
+          ? inFrame.y + 30 + (i % 3) * 60
+          : 380 + Math.floor(i / 45) * 70,
+        width: 55,
+        height: 40,
+        frameId: inFrame ? inFrame.id : null,
+        groupIds:
+          i >= 50 && i < 450
+            ? [`s16-lg-${Math.floor((i - 50) / 4)}` as GroupId]
+            : [],
+        seed: 421_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = `s16-lr-${i}`;
+      lassoEls24b.push(rect);
+    }
+    for (let i = 0; i < 8_000; i++) {
+      const far = newElement({
+        type: "rectangle",
+        x: 7_000 + (i % 100) * 100,
+        y: 7_000 + Math.floor(i / 100) * 80,
+        width: 60,
+        height: 40,
+        groupIds: i < 800 ? [`s16-lbg-${Math.floor(i / 4)}` as GroupId] : [],
+        seed: 425_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      far.id = `s16-lfar-${i}`;
+      lassoEls24b.push(far);
+    }
+    const syncedLasso24b = syncInvalidIndices(lassoEls24b);
+    const lassoScene24b = new Scene(syncedLasso24b, { skipValidation: true });
+    const visibleLasso24b = syncedLasso24b.slice(0, 2_000);
+    let lassoState24b: AppState = {
+      ...baseState24,
+      boxSelectionMode: "contain",
+    };
+    const lassoApp24b = {
+      scene: lassoScene24b,
+      get state() {
+        return lassoState24b;
+      },
+      setState(
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) {
+        const patch =
+          typeof updater === "function" ? updater(lassoState24b) : updater;
+        if (patch) {
+          lassoState24b = { ...lassoState24b, ...patch };
+        }
+      },
+      visibleElements: visibleLasso24b,
+      interactiveCanvas: null,
+    } as unknown as App;
+
+    let lassoHash24b = 0;
+    const bench24b = measureBenchmark(
+      "24b. lasso/{index,utils}.ts 10k scene (2k visible, 30-pt contain + 15-pt overlap)",
+      1,
+      3,
+      () => {
+        const trail = new LassoTrail(lassoApp24b);
+        let h = 2166136261;
+        try {
+          lassoState24b = { ...baseState24, boxSelectionMode: "contain" };
+          trail.startPath(250, 420);
+          for (let p = 1; p <= 30; p++) {
+            const angle = (p / 30) * Math.PI * 2;
+            trail.addPointToPath(
+              450 + Math.cos(angle) * 260,
+              580 + Math.sin(angle) * 180,
+            );
+          }
+          const containIds = Object.keys(lassoState24b.selectedElementIds)
+            .filter((id) => lassoState24b.selectedElementIds[id])
+            .sort();
+          h = hashNum24(h, containIds.length);
+          for (let i = 0; i < containIds.length; i++) {
+            h = hashStr24(h, containIds[i]);
+          }
+          trail.endPath();
+
+          lassoState24b = { ...baseState24, boxSelectionMode: "overlap" };
+          trail.startPath(80, 80);
+          for (let p = 1; p <= 15; p++) {
+            const angle = (p / 15) * Math.PI * 2;
+            trail.addPointToPath(
+              380 + Math.cos(angle) * 240,
+              220 + Math.sin(angle) * 160,
+            );
+          }
+          const overlapIds = Object.keys(lassoState24b.selectedElementIds)
+            .filter((id) => lassoState24b.selectedElementIds[id])
+            .sort();
+          h = hashNum24(h, overlapIds.length);
+          for (let i = 0; i < overlapIds.length; i++) {
+            h = hashStr24(h, overlapIds[i]);
+          }
+        } finally {
+          trail.endPath();
+          trail.stop();
+        }
+        lassoHash24b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 24c. actionStyles.ts: 10k scene -> copyStyles + 8x pasteStyles (50 rects)
+    //      + 4x pasteStyles (20 standalone texts)
+    // -------------------------------------------------------------------------
+    const styleEls24c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const selRectIds24c: Record<string, true> = {};
+    const selTextIds24c: Record<string, true> = {};
+    const srcStyleRect = newElement({
+      type: "rectangle",
+      x: 0,
+      y: 0,
+      width: 90,
+      height: 55,
+      strokeColor: "#e03131",
+      backgroundColor: "#ffc9c9",
+      strokeWidth: 4,
+      fillStyle: "cross-hatch",
+      seed: 430_000,
+    }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+    srcStyleRect.id = "s16-style-src-rect";
+    styleEls24c.push(srcStyleRect);
+
+    const srcStyleText = newTextElement({
+      x: 120,
+      y: 0,
+      text: "SrcText",
+      strokeColor: "#1971c2",
+      fontSize: 28,
+      seed: 430_001,
+    }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+    srcStyleText.id = "s16-style-src-text";
+    styleEls24c.push(srcStyleText);
+
+    for (let i = 0; i < 50; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 10) * 100,
+        y: 120 + Math.floor(i / 10) * 70,
+        width: 70,
+        height: 45,
+        strokeColor: "#1e1e1e",
+        seed: 430_100 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s16-st-r-${i}`;
+      styleEls24c.push(r);
+      selRectIds24c[r.id] = true;
+    }
+    for (let i = 0; i < 20; i++) {
+      const t = newTextElement({
+        x: (i % 10) * 110,
+        y: 550 + Math.floor(i / 10) * 60,
+        text: `PasteText ${i}`,
+        fontSize: 16,
+        seed: 430_200 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      t.id = `s16-st-t-${i}`;
+      styleEls24c.push(t);
+      selTextIds24c[t.id] = true;
+    }
+    for (let i = 0; i < 9_928; i++) {
+      const bg = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: 1_000 + Math.floor(i / 100) * 65,
+        width: 60,
+        height: 40,
+        seed: 431_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      bg.id = `s16-st-bg-${i}`;
+      styleEls24c.push(bg);
+    }
+    const syncedStyle24c = syncInvalidIndices(styleEls24c);
+    const styleScene24c = new Scene(syncedStyle24c, { skipValidation: true });
+    const styleApp24c = {
+      scene: styleScene24c,
+      state: baseState24,
+    } as unknown as AppClassProperties;
+    const copyRectState24c: AppState = {
+      ...baseState24,
+      selectedElementIds: { [srcStyleRect.id]: true },
+    };
+    const pasteRectState24c: AppState = {
+      ...baseState24,
+      selectedElementIds: selRectIds24c,
+    };
+    const copyTextState24c: AppState = {
+      ...baseState24,
+      selectedElementIds: { [srcStyleText.id]: true },
+    };
+    const pasteTextState24c: AppState = {
+      ...baseState24,
+      selectedElementIds: selTextIds24c,
+    };
+
+    let stylesHash24c = 0;
+    const bench24c = measureBenchmark(
+      "24c. actionStyles.ts 10k scene (8x paste 50 rects + 4x paste 20 texts)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const els = styleScene24c.getElementsIncludingDeleted();
+        actionCopyStyles.perform(els, copyRectState24c, null, styleApp24c);
+        for (let r = 0; r < 8; r++) {
+          const res = actionPasteStyles.perform(
+            els,
+            pasteRectState24c,
+            null,
+            styleApp24c,
+          );
+          if (res && !("then" in res) && res.elements) {
+            h = hashStr24(h, res.elements[2].strokeColor);
+            h = hashStr24(h, res.elements[2].backgroundColor);
+            h = hashNum24(h, res.elements[2].strokeWidth);
+          }
+        }
+        actionCopyStyles.perform(els, copyTextState24c, null, styleApp24c);
+        for (let r = 0; r < 4; r++) {
+          const res = actionPasteStyles.perform(
+            els,
+            pasteTextState24c,
+            null,
+            styleApp24c,
+          );
+          if (res && !("then" in res) && res.elements) {
+            const txt = res.elements[52] as ExcalidrawTextElement;
+            h = hashStr24(h, txt.strokeColor);
+            h = hashNum24(h, txt.fontSize);
+            h = hashNum24(h, txt.height);
+          }
+        }
+        stylesHash24c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 24d. actionAlign.tsx + actionDistribute.tsx: 10k scene, 500 selected
+    //      (100 groups) -> 25x (align/distribute predicates + 8 PanelComponents)
+    // -------------------------------------------------------------------------
+    const alignEls24d: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const selAlignIds24d: Record<string, true> = {};
+    const selAlignGroups24d: Record<string, boolean> = {};
+    for (let i = 0; i < 10_000; i++) {
+      const gid = i < 500 ? (`s16-ag-${Math.floor(i / 5)}` as GroupId) : null;
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        groupIds: gid ? [gid] : [],
+        seed: 440_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s16-al-${i}`;
+      alignEls24d.push(r);
+      if (i < 500) {
+        selAlignIds24d[r.id] = true;
+        if (gid) {
+          selAlignGroups24d[gid] = true;
+        }
+      }
+    }
+    const syncedAlign24d = syncInvalidIndices(alignEls24d);
+    const alignScene24d = new Scene(syncedAlign24d, { skipValidation: true });
+    const alignState24d: AppState = {
+      ...baseState24,
+      selectedElementIds: selAlignIds24d,
+      selectedGroupIds: selAlignGroups24d,
+    };
+    const alignApp24d = {
+      scene: alignScene24d,
+      state: alignState24d,
+    } as unknown as AppClassProperties;
+    const alignPanelActions = [
+      actionAlignTop,
+      actionAlignBottom,
+      actionAlignLeft,
+      actionAlignRight,
+      actionAlignVerticallyCentered,
+      actionAlignHorizontallyCentered,
+      distributeHorizontally,
+      distributeVertically,
+    ];
+    const noopUpdate = () => {};
+
+    let alignHash24d = 0;
+    const bench24d = measureBenchmark(
+      "24d. actionAlign + actionDistribute (10k scene, 500 sel, 25x 8 PanelComponents + predicates)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const els = alignScene24d.getElementsIncludingDeleted();
+        for (let r = 0; r < 25; r++) {
+          h = hashNum24(
+            h,
+            alignActionsPredicate(alignState24d, alignApp24d) ? 1 : 0,
+          );
+          h = hashNum24(
+            h,
+            distributeActionsPredicate(alignState24d, alignApp24d) ? 1 : 0,
+          );
+          for (let a = 0; a < alignPanelActions.length; a++) {
+            const Panel = alignPanelActions[a].PanelComponent!;
+            const el = Panel({
+              elements: els,
+              appState: alignState24d,
+              appProps: {} as AppClassProperties["props"],
+              updateData: noopUpdate,
+              app: alignApp24d,
+              renderAction: () => null,
+            }) as { props?: { hidden?: boolean; visible?: boolean } } | null;
+            h = hashNum24(h, el?.props?.hidden ? 1 : 0);
+            h = hashNum24(h, el?.props?.visible ? 2 : 0);
+          }
+        }
+        alignHash24d = h;
+      },
+    );
+
+    expect(bench24a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench24b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench24c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench24d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(eraserHash24a).not.toBe(0);
+    expect(lassoHash24b).not.toBe(0);
+    expect(stylesHash24c).not.toBe(0);
+    expect(alignHash24d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #16 Baseline: 24a(eraserHash=${eraserHash24a}), 24b(lassoHash=${lassoHash24b}), 24c(stylesHash=${stylesHash24c}), 24d(alignHash=${alignHash24d})`,
     );
   }, 60_000);
 });

@@ -4,23 +4,15 @@ import {
   pointFrom,
 } from "@excalidraw/math";
 
-import {
-  getElementLineSegments,
-  getSelectedElements,
-  isElementInGroup,
-  isEmbeddableElement,
-} from "@excalidraw/element";
+import { isElementInGroup, isEmbeddableElement } from "@excalidraw/element";
 
-import {
-  arrayToMap,
-  easeOut,
-  isShallowEqual,
-  setColorAlpha,
-} from "@excalidraw/common";
+import { easeOut, isShallowEqual, setColorAlpha } from "@excalidraw/common";
 
 import type {
   ExcalidrawElement,
+  GroupId,
   NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
 
 import { getSelectionStateForElements } from "../components/App.selection";
@@ -31,6 +23,7 @@ import { getSelectionColor } from "../renderer/helpers";
 import { getLassoSelectedElementIds } from "./utils";
 
 import type App from "../components/App";
+import type { AppState } from "../types";
 
 type CanvasTranslate = {
   scrollX: number;
@@ -43,6 +36,25 @@ export class LassoTrail extends AnimatedTrail {
   private enclosedElements: Set<ExcalidrawElement["id"]> = new Set();
   private elementsSegments: Map<string, LineSegment<GlobalPoint>[]> | null =
     null;
+  private elementsSegmentsNonce: number | undefined = undefined;
+  private groupMemberCountCache: {
+    elementsMap: NonDeletedSceneElementsMap;
+    sceneNonce: number | undefined;
+    editingGroupId: GroupId | null;
+    counts: Map<GroupId, number>;
+  } | null = null;
+  private lastAppliedSelection: {
+    ids: string[];
+    keepPreviousSelection: boolean;
+    editingGroupId: GroupId | null;
+    sceneNonce: number | undefined;
+    elementsMap: NonDeletedSceneElementsMap;
+    producedSelectedElementIds: Record<ExcalidrawElement["id"], true>;
+    producedSelectedGroupIds: Record<GroupId, boolean>;
+    producedEditingGroupId: GroupId | null;
+    producedShowHyperlinkPopup: AppState["showHyperlinkPopup"];
+  } | null = null;
+  private selectionUpdateSeq = 0;
   private canvasTranslate: CanvasTranslate | null = null;
   private keepPreviousSelection: boolean = false;
 
@@ -77,6 +89,9 @@ export class LassoTrail extends AnimatedTrail {
     super.startPath(x, y);
     this.intersectedElements.clear();
     this.enclosedElements.clear();
+    this.groupMemberCountCache = null;
+    this.lastAppliedSelection = null;
+    this.selectionUpdateSeq++;
 
     this.keepPreviousSelection = keepPreviousSelection;
 
@@ -92,23 +107,60 @@ export class LassoTrail extends AnimatedTrail {
   }
 
   selectElementsFromIds = (ids: string[]) => {
+    const sceneNonce = this.app.scene.getSceneNonce();
+    const currentElementsMap = this.app.scene.getNonDeletedElementsMap();
+    const keepPreviousSelection = this.keepPreviousSelection;
+    const last = this.lastAppliedSelection;
+    if (
+      last &&
+      sceneNonce !== undefined &&
+      last.keepPreviousSelection === keepPreviousSelection &&
+      last.sceneNonce === sceneNonce &&
+      last.elementsMap === currentElementsMap &&
+      last.producedSelectedElementIds === this.app.state.selectedElementIds &&
+      last.producedSelectedGroupIds === this.app.state.selectedGroupIds &&
+      last.producedEditingGroupId === this.app.state.editingGroupId &&
+      last.producedShowHyperlinkPopup === this.app.state.showHyperlinkPopup &&
+      last.editingGroupId ===
+        (keepPreviousSelection ? this.app.state.editingGroupId : null) &&
+      last.ids.length === ids.length
+    ) {
+      let sameIds = true;
+      for (let i = 0; i < ids.length; i++) {
+        if (last.ids[i] !== ids[i]) {
+          sameIds = false;
+          break;
+        }
+      }
+      if (sameIds) {
+        return;
+      }
+    }
+
+    // Invalidate immediately before queuing async/batched setState so a
+    // subsequent pointermove before React flushes can never match a stale
+    // pre-queue snapshot and drop the latest selection.
+    this.lastAppliedSelection = null;
+    const seq = ++this.selectionUpdateSeq;
+    const idsSnapshot = ids.slice();
+
     this.app.setState((prevState) => {
       const nonDeletedElements = this.app.scene.getNonDeletedElements();
       const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
-      const baseState = this.keepPreviousSelection
+      const baseState = keepPreviousSelection
         ? prevState
         : { ...prevState, selectedGroupIds: {}, editingGroupId: null };
       const editingGroupId = baseState.editingGroupId;
       const targetIds = new Set<ExcalidrawElement["id"]>();
 
-      if (this.keepPreviousSelection) {
+      if (keepPreviousSelection) {
         for (const id of Object.keys(prevState.selectedElementIds)) {
           if (prevState.selectedElementIds[id]) {
             targetIds.add(id);
           }
         }
       }
-      for (const id of ids) {
+      for (const id of idsSnapshot) {
         const element = nonDeletedElementsMap.get(id);
         if (
           element &&
@@ -131,19 +183,50 @@ export class LassoTrail extends AnimatedTrail {
         nonDeletedElements,
         baseState,
       );
-      const finalSelectedElements = getSelectedElements(
-        nonDeletedElements,
-        nextSelection,
-      );
+      let soleSelectedElement: NonDeletedExcalidrawElement | null = null;
+      const nextSelectedIds = nextSelection.selectedElementIds;
+      for (const id in nextSelectedIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(nextSelectedIds, id) &&
+          nextSelectedIds[id]
+        ) {
+          const el = nonDeletedElementsMap.get(id);
+          if (el) {
+            if (soleSelectedElement !== null) {
+              soleSelectedElement = null;
+              break;
+            }
+            soleSelectedElement = el;
+          }
+        }
+      }
+
+      const nextShowHyperlinkPopup: AppState["showHyperlinkPopup"] =
+        soleSelectedElement !== null &&
+        (soleSelectedElement.link || isEmbeddableElement(soleSelectedElement))
+          ? "info"
+          : false;
+
+      if (seq === this.selectionUpdateSeq) {
+        const committedNonce = this.app.scene.getSceneNonce();
+        if (committedNonce !== undefined) {
+          this.lastAppliedSelection = {
+            ids: idsSnapshot,
+            keepPreviousSelection,
+            editingGroupId,
+            sceneNonce: committedNonce,
+            elementsMap: nonDeletedElementsMap,
+            producedSelectedElementIds: nextSelection.selectedElementIds,
+            producedSelectedGroupIds: nextSelection.selectedGroupIds,
+            producedEditingGroupId: nextSelection.editingGroupId,
+            producedShowHyperlinkPopup: nextShowHyperlinkPopup,
+          };
+        }
+      }
 
       return {
         ...nextSelection,
-        showHyperlinkPopup:
-          finalSelectedElements.length === 1 &&
-          (finalSelectedElements[0].link ||
-            isEmbeddableElement(finalSelectedElements[0]))
-            ? "info"
-            : false,
+        showHyperlinkPopup: nextShowHyperlinkPopup,
       };
     });
   };
@@ -167,32 +250,58 @@ export class LassoTrail extends AnimatedTrail {
       zoom: this.app.state.zoom.value,
     };
 
+    const sceneNonce = this.app.scene.getSceneNonce();
     if (
       !this.elementsSegments ||
+      sceneNonce === undefined ||
+      this.elementsSegmentsNonce !== sceneNonce ||
       !isShallowEqual(currentCanvasTranslate, this.canvasTranslate ?? {})
     ) {
       this.canvasTranslate = currentCanvasTranslate;
+      this.elementsSegmentsNonce = sceneNonce;
+      // Populated lazily inside getLassoSelectedElementIds only for elements
+      // whose AABB actually passes the lasso bounds test.
       this.elementsSegments = new Map();
-      const visibleElementsMap = arrayToMap(this.app.visibleElements);
-      for (const element of this.app.visibleElements) {
-        const segments = getElementLineSegments(element, visibleElementsMap);
-        this.elementsSegments.set(element.id, segments);
-      }
     }
 
     if (lassoPath) {
+      const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
+      const editingGroupId = this.keepPreviousSelection
+        ? this.app.state.editingGroupId
+        : null;
+      const groupMemberCounts =
+        this.groupMemberCountCache &&
+        sceneNonce !== undefined &&
+        this.groupMemberCountCache.elementsMap === nonDeletedElementsMap &&
+        this.groupMemberCountCache.sceneNonce === sceneNonce &&
+        this.groupMemberCountCache.editingGroupId === editingGroupId
+          ? this.groupMemberCountCache.counts
+          : undefined;
+      const onGroupMemberCountsBuilt =
+        sceneNonce !== undefined
+          ? (counts: Map<GroupId, number>) => {
+              this.groupMemberCountCache = {
+                elementsMap: nonDeletedElementsMap,
+                sceneNonce,
+                editingGroupId,
+                counts,
+              };
+            }
+          : undefined;
+
       const { selectedElementIds } = getLassoSelectedElementIds({
         lassoPath,
         elements: this.app.visibleElements,
-        elementsMap: this.app.scene.getNonDeletedElementsMap(),
+        elementsMap: nonDeletedElementsMap,
         elementsSegments: this.elementsSegments,
         intersectedElements: this.intersectedElements,
         enclosedElements: this.enclosedElements,
         simplifyDistance: 5 / this.app.state.zoom.value,
         mode: this.app.state.boxSelectionMode,
-        editingGroupId: this.keepPreviousSelection
-          ? this.app.state.editingGroupId
-          : null,
+        editingGroupId,
+        lazySegments: true,
+        groupMemberCounts,
+        onGroupMemberCountsBuilt,
       });
 
       this.selectElementsFromIds(selectedElementIds);
@@ -205,5 +314,9 @@ export class LassoTrail extends AnimatedTrail {
     this.intersectedElements.clear();
     this.enclosedElements.clear();
     this.elementsSegments = null;
+    this.elementsSegmentsNonce = undefined;
+    this.groupMemberCountCache = null;
+    this.lastAppliedSelection = null;
+    this.selectionUpdateSeq++;
   }
 }

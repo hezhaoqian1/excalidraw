@@ -19,6 +19,7 @@ import {
   getBoundTextElement,
   getContainingFrame,
   getElementBounds,
+  getElementLineSegments,
   intersectElementWithLineSegment,
   isBoundToContainer,
   isElementInGroup,
@@ -69,6 +70,9 @@ export const getLassoSelectedElementIds = (input: {
   simplifyDistance?: number;
   mode?: BoxSelectionMode;
   editingGroupId?: GroupId | null;
+  lazySegments?: boolean;
+  groupMemberCounts?: ReadonlyMap<GroupId, number>;
+  onGroupMemberCountsBuilt?: (counts: Map<GroupId, number>) => void;
 }): {
   selectedElementIds: string[];
 } => {
@@ -82,43 +86,67 @@ export const getLassoSelectedElementIds = (input: {
     simplifyDistance,
     mode = "contain",
     editingGroupId = null,
+    lazySegments = false,
+    groupMemberCounts,
+    onGroupMemberCountsBuilt,
   } = input;
   // simplify the path to reduce the number of points
   let path: GlobalPoint[] = lassoPath;
   if (simplifyDistance) {
     path = simplify(lassoPath, simplifyDistance) as GlobalPoint[];
   }
-  // bound text is never selected on its own, it's covered by its container;
-  // while editing a group, restrict lasso candidates to that group
-  const selectableElements = elements.filter(
-    (el) =>
-      !el.locked &&
-      !isBoundToContainer(el) &&
-      (!editingGroupId || isElementInGroup(el, editingGroupId)),
-  );
   // as the path might not enclose a shape anymore, clear before checking
   enclosedElements.clear();
   intersectedElements.clear();
-  const lassoBounds = lassoPath.reduce(
-    (acc, item) => {
-      return [
-        Math.min(acc[0], item[0]),
-        Math.min(acc[1], item[1]),
-        Math.max(acc[2], item[0]),
-        Math.max(acc[3], item[1]),
-      ];
-    },
-    [Infinity, Infinity, -Infinity, -Infinity],
-  ) as Bounds;
+
+  let lassoMinX = Infinity;
+  let lassoMinY = Infinity;
+  let lassoMaxX = -Infinity;
+  let lassoMaxY = -Infinity;
+  for (let i = 0; i < lassoPath.length; i++) {
+    const item = lassoPath[i];
+    lassoMinX = Math.min(lassoMinX, item[0]);
+    lassoMinY = Math.min(lassoMinY, item[1]);
+    lassoMaxX = Math.max(lassoMaxX, item[0]);
+    lassoMaxY = Math.max(lassoMaxY, item[1]);
+  }
+  const lassoBounds: Bounds = [lassoMinX, lassoMinY, lassoMaxX, lassoMaxY];
   const lassoPolygon = polygonFromPoints(path);
   const containBounds: Bounds = [
-    lassoBounds[0] - PRECISION,
-    lassoBounds[1] - PRECISION,
-    lassoBounds[2] + PRECISION,
-    lassoBounds[3] + PRECISION,
+    lassoMinX - PRECISION,
+    lassoMinY - PRECISION,
+    lassoMaxX + PRECISION,
+    lassoMaxY + PRECISION,
   ];
 
-  for (const element of selectableElements) {
+  // Lazily build closed lasso segments once per call instead of per candidate.
+  let cachedLassoSegments: LineSegment<GlobalPoint>[] | null = null;
+  const getLassoSegments = () => {
+    if (cachedLassoSegments === null) {
+      const segs: LineSegment<GlobalPoint>[] = [];
+      for (let i = 1; i < path.length; i++) {
+        segs.push(lineSegment(path[i - 1], path[i]));
+      }
+      if (path.length > 0) {
+        segs.push(lineSegment(path[path.length - 1], path[0]));
+      }
+      cachedLassoSegments = segs;
+    }
+    return cachedLassoSegments;
+  };
+
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    // bound text is never selected on its own, it's covered by its container;
+    // while editing a group, restrict lasso candidates to that group
+    if (
+      element.locked ||
+      isBoundToContainer(element) ||
+      (editingGroupId && !isElementInGroup(element, editingGroupId))
+    ) {
+      continue;
+    }
+
     // Only the visible (frame-clipped) portion of an element is relevant for
     // selection, so everything outside of its frame is disregarded below
     const bounds = getElementBounds(element, elementsMap);
@@ -146,6 +174,7 @@ export const getLassoSelectedElementIds = (input: {
         elementsMap,
         elementsSegments,
         clipBounds,
+        lazySegments,
       );
       const enclosed = enclosureTest(
         lassoPolygon,
@@ -156,13 +185,27 @@ export const getLassoSelectedElementIds = (input: {
       if (mode === "contain") {
         if (
           enclosed &&
-          !intersectionTest(path, element, elementsMap, clipBounds)
+          !intersectionTest(
+            getLassoSegments(),
+            element,
+            bounds,
+            elementsMap,
+            clipBounds,
+          )
         ) {
           enclosedElements.add(element.id);
         }
       } else if (enclosed) {
         enclosedElements.add(element.id);
-      } else if (intersectionTest(path, element, elementsMap, clipBounds)) {
+      } else if (
+        intersectionTest(
+          getLassoSegments(),
+          element,
+          bounds,
+          elementsMap,
+          clipBounds,
+        )
+      ) {
         intersectedElements.add(element.id);
       }
     }
@@ -174,6 +217,8 @@ export const getLassoSelectedElementIds = (input: {
           [...enclosedElements],
           elementsMap,
           editingGroupId,
+          groupMemberCounts,
+          onGroupMemberCountsBuilt,
         )
       : [...intersectedElements, ...enclosedElements];
 
@@ -228,12 +273,25 @@ const getSelectionSegments = (
   elementsMap: ElementsMap,
   elementsSegments: ElementsSegmentsMap,
   clipBounds: Bounds | null,
+  lazySegments: boolean,
 ): LineSegment<GlobalPoint>[] => {
-  const elementSegments = elementsSegments.get(element.id) ?? [];
+  let elementSegments = elementsSegments.get(element.id);
+  if (elementSegments === undefined) {
+    if (lazySegments) {
+      elementSegments = getElementLineSegments(element, elementsMap);
+      elementsSegments.set(element.id, elementSegments);
+    } else {
+      elementSegments = [];
+    }
+  }
   const boundTextElement = getBoundTextElement(element, elementsMap);
-  const boundTextSegments = boundTextElement
+  let boundTextSegments = boundTextElement
     ? elementsSegments.get(boundTextElement.id)
-    : null;
+    : undefined;
+  if (boundTextElement && boundTextSegments === undefined && lazySegments) {
+    boundTextSegments = getElementLineSegments(boundTextElement, elementsMap);
+    elementsSegments.set(boundTextElement.id, boundTextSegments);
+  }
 
   const segments = boundTextSegments?.length
     ? [...elementSegments, ...boundTextSegments]
@@ -246,50 +304,83 @@ const clipSegmentsToBounds = (
   segments: LineSegment<GlobalPoint>[],
   bounds: Bounds,
 ): LineSegment<GlobalPoint>[] => {
-  const [minX, minY, maxX, maxY] = bounds;
+  const minX = bounds[0];
+  const minY = bounds[1];
+  const maxX = bounds[2];
+  const maxY = bounds[3];
   const clipped: LineSegment<GlobalPoint>[] = [];
 
-  for (const [[x1, y1], [x2, y2]] of segments) {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const x1 = seg[0][0];
+    const y1 = seg[0][1];
+    const dx = seg[1][0] - x1;
+    const dy = seg[1][1] - y1;
     let t0 = 0;
     let t1 = 1;
-    let inside = true;
 
-    // clip the segment against each of the four edges in turn, narrowing down
-    // the [t0, t1] portion of it which lies inside the bounds
-    for (const [p, q] of [
-      [-dx, x1 - minX],
-      [dx, maxX - x1],
-      [-dy, y1 - minY],
-      [dy, maxY - y1],
-    ]) {
-      if (p === 0) {
-        // parallel to this edge: either entirely inside or entirely outside
-        if (q < 0) {
-          inside = false;
-          break;
-        }
+    // Unrolled Liang-Barsky against all four edges without tuple allocations.
+    if (dx === 0) {
+      if (x1 < minX || x1 > maxX) {
         continue;
       }
-
-      const t = q / p;
-      if (p < 0) {
-        if (t > t1) {
-          inside = false;
-          break;
-        }
-        t0 = Math.max(t0, t);
-      } else {
-        if (t < t0) {
-          inside = false;
-          break;
-        }
-        t1 = Math.min(t1, t);
+    } else if (dx > 0) {
+      const tMin = (minX - x1) / dx;
+      const tMax = (maxX - x1) / dx;
+      if (tMin > t1 || tMax < t0) {
+        continue;
+      }
+      if (tMin > t0) {
+        t0 = tMin;
+      }
+      if (tMax < t1) {
+        t1 = tMax;
+      }
+    } else {
+      const tMin = (maxX - x1) / dx;
+      const tMax = (minX - x1) / dx;
+      if (tMin > t1 || tMax < t0) {
+        continue;
+      }
+      if (tMin > t0) {
+        t0 = tMin;
+      }
+      if (tMax < t1) {
+        t1 = tMax;
       }
     }
 
-    if (inside) {
+    if (dy === 0) {
+      if (y1 < minY || y1 > maxY) {
+        continue;
+      }
+    } else if (dy > 0) {
+      const tMin = (minY - y1) / dy;
+      const tMax = (maxY - y1) / dy;
+      if (tMin > t1 || tMax < t0) {
+        continue;
+      }
+      if (tMin > t0) {
+        t0 = tMin;
+      }
+      if (tMax < t1) {
+        t1 = tMax;
+      }
+    } else {
+      const tMin = (maxY - y1) / dy;
+      const tMax = (minY - y1) / dy;
+      if (tMin > t1 || tMax < t0) {
+        continue;
+      }
+      if (tMin > t0) {
+        t0 = tMin;
+      }
+      if (tMax < t1) {
+        t1 = tMax;
+      }
+    }
+
+    if (t0 <= t1) {
       clipped.push(
         lineSegment(
           pointFrom<GlobalPoint>(x1 + t0 * dx, y1 + t0 * dy),
@@ -311,20 +402,14 @@ const excludeIncompleteGroups = (
   selectedElementIds: ExcalidrawElement["id"][],
   elementsMap: ElementsMap,
   editingGroupId: GroupId | null = null,
+  cachedGroupMemberCounts?: ReadonlyMap<GroupId, number>,
+  onGroupMemberCountsBuilt?: (counts: Map<GroupId, number>) => void,
 ): ExcalidrawElement["id"][] => {
-  if (
-    !selectedElementIds.some((id) => {
-      const element = elementsMap.get(id);
-      return element && getEffectiveSelectionGroupId(element, editingGroupId);
-    })
-  ) {
-    return selectedElementIds;
-  }
-
-  const groups = new Map<string, ExcalidrawElement["id"][]>();
-
-  for (const element of elementsMap.values()) {
+  let selectedCountByGroup: Map<GroupId, number> | null = null;
+  for (let i = 0; i < selectedElementIds.length; i++) {
+    const element = elementsMap.get(selectedElementIds[i]);
     if (
+      !element ||
       element.isDeleted ||
       element.locked ||
       isBoundToContainer(element) ||
@@ -332,35 +417,116 @@ const excludeIncompleteGroups = (
     ) {
       continue;
     }
-
     const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
-    if (!groupId) {
-      continue;
-    }
-
-    const group = groups.get(groupId);
-    if (group) {
-      group.push(element.id);
-    } else {
-      groups.set(groupId, [element.id]);
+    if (groupId) {
+      if (selectedCountByGroup === null) {
+        selectedCountByGroup = new Map();
+      }
+      selectedCountByGroup.set(
+        groupId,
+        (selectedCountByGroup.get(groupId) ?? 0) + 1,
+      );
     }
   }
-
-  if (!groups.size) {
+  if (selectedCountByGroup === null) {
     return selectedElementIds;
   }
 
-  const selected = new Set(selectedElementIds);
+  let totalCountByGroup = cachedGroupMemberCounts;
+  if (!totalCountByGroup) {
+    if (onGroupMemberCountsBuilt) {
+      // Build full selectable group counts once so subsequent pointermoves in
+      // this lasso gesture resolve group completeness in O(S) without rescanning
+      // the 10k scene.
+      const counts = new Map<GroupId, number>();
+      for (const element of elementsMap.values()) {
+        if (
+          element.isDeleted ||
+          element.locked ||
+          isBoundToContainer(element) ||
+          (editingGroupId && !isElementInGroup(element, editingGroupId))
+        ) {
+          continue;
+        }
+        const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+        if (groupId) {
+          counts.set(groupId, (counts.get(groupId) ?? 0) + 1);
+        }
+      }
+      onGroupMemberCountsBuilt(counts);
+      totalCountByGroup = counts;
+    } else {
+      // One-shot direct caller: check only touched groups with early exit.
+      const selected = new Set(selectedElementIds);
+      const incompleteGroupIds = new Set<GroupId>();
+      for (const element of elementsMap.values()) {
+        if (
+          element.isDeleted ||
+          element.locked ||
+          isBoundToContainer(element) ||
+          (editingGroupId && !isElementInGroup(element, editingGroupId))
+        ) {
+          continue;
+        }
+        const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+        if (
+          groupId &&
+          selectedCountByGroup.has(groupId) &&
+          !selected.has(element.id)
+        ) {
+          incompleteGroupIds.add(groupId);
+          if (incompleteGroupIds.size === selectedCountByGroup.size) {
+            break;
+          }
+        }
+      }
+      if (incompleteGroupIds.size === 0) {
+        return selectedElementIds;
+      }
+      const filtered: ExcalidrawElement["id"][] = [];
+      for (let i = 0; i < selectedElementIds.length; i++) {
+        const id = selectedElementIds[i];
+        const element = elementsMap.get(id);
+        const groupId = element
+          ? getEffectiveSelectionGroupId(element, editingGroupId)
+          : undefined;
+        if (!groupId || !incompleteGroupIds.has(groupId)) {
+          filtered.push(id);
+        }
+      }
+      return filtered;
+    }
+  }
 
-  return selectedElementIds.filter((id) => {
+  let hasIncomplete = false;
+  for (const [groupId, selectedCount] of selectedCountByGroup) {
+    const totalCount = totalCountByGroup.get(groupId);
+    if (totalCount !== undefined && selectedCount < totalCount) {
+      hasIncomplete = true;
+      break;
+    }
+  }
+  if (!hasIncomplete) {
+    return selectedElementIds;
+  }
+
+  const filtered: ExcalidrawElement["id"][] = [];
+  for (let i = 0; i < selectedElementIds.length; i++) {
+    const id = selectedElementIds[i];
     const element = elementsMap.get(id);
     const groupId = element
       ? getEffectiveSelectionGroupId(element, editingGroupId)
       : undefined;
-    const group = groupId ? groups.get(groupId) : null;
-
-    return !group || group.every((memberId) => selected.has(memberId));
-  });
+    const totalCount = groupId ? totalCountByGroup.get(groupId) : undefined;
+    if (
+      !groupId ||
+      totalCount === undefined ||
+      (selectedCountByGroup.get(groupId) ?? 0) >= totalCount
+    ) {
+      filtered.push(id);
+    }
+  }
+  return filtered;
 };
 
 const enclosureTest = (
@@ -369,19 +535,68 @@ const enclosureTest = (
   elementBounds: Bounds,
   mode: BoxSelectionMode,
 ): boolean => {
-  const quantifier = mode === "contain" ? "every" : "some";
+  const isContain = mode === "contain";
 
   const includesPoint = (point: GlobalPoint) =>
     polygonIncludesPointNonZero(point, lassoPolygon) ||
-    (mode === "contain" && isPointOnPolygon(point, lassoPolygon));
+    (isContain && isPointOnPolygon(point, lassoPolygon));
 
   // NOTE: elements without an outline (e.g. a single point freedraw dot) are
   // tested by the corners of their bounding box instead
   if (segments.length === 0) {
-    return boundsCorners(elementBounds)[quantifier](includesPoint);
+    const corners = boundsCorners(elementBounds);
+    if (isContain) {
+      for (let i = 0; i < corners.length; i++) {
+        if (!includesPoint(corners[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (let i = 0; i < corners.length; i++) {
+      if (includesPoint(corners[i])) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  return segments[quantifier]((segment) => segment[quantifier](includesPoint));
+  let prevEndX = Number.NaN;
+  let prevEndY = Number.NaN;
+  if (isContain) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const p0 = seg[0];
+      const p1 = seg[1];
+      if (p0[0] !== prevEndX || p0[1] !== prevEndY) {
+        if (!includesPoint(p0)) {
+          return false;
+        }
+      }
+      if (!includesPoint(p1)) {
+        return false;
+      }
+      prevEndX = p1[0];
+      prevEndY = p1[1];
+    }
+    return true;
+  }
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const p0 = seg[0];
+    const p1 = seg[1];
+    if (p0[0] !== prevEndX || p0[1] !== prevEndY) {
+      if (includesPoint(p0)) {
+        return true;
+      }
+    }
+    if (includesPoint(p1)) {
+      return true;
+    }
+    prevEndX = p1[0];
+    prevEndY = p1[1];
+  }
+  return false;
 };
 
 const boundsCorners = ([minX, minY, maxX, maxY]: Bounds): GlobalPoint[] => [
@@ -394,25 +609,61 @@ const boundsCorners = ([minX, minY, maxX, maxY]: Bounds): GlobalPoint[] => [
 const isPointOnPolygon = (
   point: GlobalPoint,
   polygon: Polygon<GlobalPoint>,
-): boolean =>
-  polygon.some(
-    (vertex, index) =>
-      index > 0 &&
-      pointOnLineSegment(point, lineSegment(polygon[index - 1], vertex)),
-  );
+): boolean => {
+  const px = point[0];
+  const py = point[1];
+  for (let i = 1; i < polygon.length; i++) {
+    const a = polygon[i - 1];
+    const b = polygon[i];
+    const minX = a[0] < b[0] ? a[0] : b[0];
+    const maxX = a[0] > b[0] ? a[0] : b[0];
+    const minY = a[1] < b[1] ? a[1] : b[1];
+    const maxY = a[1] > b[1] ? a[1] : b[1];
+    if (
+      px >= minX - PRECISION &&
+      px <= maxX + PRECISION &&
+      py >= minY - PRECISION &&
+      py <= maxY + PRECISION &&
+      pointOnLineSegment(point, lineSegment(a, b))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const intersectionTest = (
-  lassoPath: GlobalPoint[],
+  lassoSegments: LineSegment<GlobalPoint>[],
   element: ExcalidrawElement,
+  elementBounds: Bounds,
   elementsMap: ElementsMap,
   clipBounds: Bounds | null,
 ): boolean => {
-  const lassoSegments = lassoPath
-    .slice(1)
-    .map((point: GlobalPoint, index) => lineSegment(lassoPath[index], point))
-    .concat([lineSegment(lassoPath[lassoPath.length - 1], lassoPath[0])]);
-
   const boundTextElement = getBoundTextElement(element, elementsMap);
+  const positionedBoundText = boundTextElement
+    ? {
+        ...boundTextElement,
+        ...computeBoundTextPosition(element, boundTextElement, elementsMap),
+      }
+    : null;
+  const boundTextBounds = positionedBoundText
+    ? getElementBounds(positionedBoundText, elementsMap)
+    : null;
+
+  const elemMargin = Number.isFinite(element.strokeWidth)
+    ? Math.max(2, element.strokeWidth)
+    : 2;
+  const elemFinite =
+    Number.isFinite(elementBounds[0]) &&
+    Number.isFinite(elementBounds[1]) &&
+    Number.isFinite(elementBounds[2]) &&
+    Number.isFinite(elementBounds[3]);
+  const textFinite =
+    boundTextBounds !== null &&
+    Number.isFinite(boundTextBounds[0]) &&
+    Number.isFinite(boundTextBounds[1]) &&
+    Number.isFinite(boundTextBounds[2]) &&
+    Number.isFinite(boundTextBounds[3]);
 
   // hits on the part of the element clipped away by its frame are invisible,
   // hence they do not count as an intersection
@@ -428,21 +679,62 @@ const intersectionTest = (
       !clipBounds,
     );
 
-    return clipBounds
-      ? hits.some((hit) => pointInsideBoundsInclusive(hit, clipBounds))
-      : hits.length > 0;
+    if (!clipBounds) {
+      return hits.length > 0;
+    }
+    for (let j = 0; j < hits.length; j++) {
+      if (pointInsideBoundsInclusive(hits[j], clipBounds)) {
+        return true;
+      }
+    }
+    return false;
   };
 
-  return lassoSegments.some(
-    (lassoSegment) =>
-      intersects(element, lassoSegment) ||
-      (!!boundTextElement &&
-        intersects(
-          {
-            ...boundTextElement,
-            ...computeBoundTextPosition(element, boundTextElement, elementsMap),
-          },
-          lassoSegment,
-        )),
-  );
+  for (let i = 0; i < lassoSegments.length; i++) {
+    const lassoSegment = lassoSegments[i];
+    const ax = lassoSegment[0][0];
+    const ay = lassoSegment[0][1];
+    const bx = lassoSegment[1][0];
+    const by = lassoSegment[1][1];
+    const segFinite =
+      Number.isFinite(ax) &&
+      Number.isFinite(ay) &&
+      Number.isFinite(bx) &&
+      Number.isFinite(by);
+    const sMinX = ax < bx ? ax : bx;
+    const sMaxX = ax > bx ? ax : bx;
+    const sMinY = ay < by ? ay : by;
+    const sMaxY = ay > by ? ay : by;
+
+    if (
+      !segFinite ||
+      !elemFinite ||
+      (sMaxX >= elementBounds[0] - elemMargin &&
+        sMinX <= elementBounds[2] + elemMargin &&
+        sMaxY >= elementBounds[1] - elemMargin &&
+        sMinY <= elementBounds[3] + elemMargin)
+    ) {
+      if (intersects(element, lassoSegment)) {
+        return true;
+      }
+    }
+
+    if (positionedBoundText) {
+      if (
+        !segFinite ||
+        !textFinite ||
+        (boundTextBounds !== null &&
+          sMaxX >= boundTextBounds[0] - 2 &&
+          sMinX <= boundTextBounds[2] + 2 &&
+          sMaxY >= boundTextBounds[1] - 2 &&
+          sMinY <= boundTextBounds[3] + 2)
+      ) {
+        if (intersects(positionedBoundText, lassoSegment)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 };
