@@ -12,7 +12,7 @@ import type {
 import { getDefaultAppState } from "../appState";
 import * as clipboardModule from "../clipboard";
 import { exportCanvas, prepareElementsForExport } from "../data";
-import { getDataURL } from "../data/blob";
+import { getDataURL, loadFromBlob } from "../data/blob";
 import * as filesystemModule from "../data/filesystem";
 import { decodePngMetadata, encodePngMetadata } from "../data/image";
 import { serializeAsJSON } from "../data/json";
@@ -728,6 +728,160 @@ describe("export", () => {
         copySpy.mockRestore();
         warnSpy.mockRestore();
       }
+    });
+  });
+
+  describe("data/blob parseFileContents (#104)", () => {
+    it("invokes blob.text() directly when available without falling back to FileReader", async () => {
+      const serialized = serializeAsJSON(
+        [
+          API.createElement({
+            type: "rectangle",
+            id: "blob104-rect",
+            x: 10,
+            y: 20,
+            width: 80,
+            height: 60,
+          }),
+        ],
+        h.state,
+        {},
+        "local",
+      );
+      const blob = new h.app.ownerWindow.Blob([serialized], {
+        type: "application/json",
+      });
+      const textSpy = vi.fn().mockResolvedValue(serialized);
+      Object.defineProperty(blob, "text", {
+        value: textSpy,
+        configurable: true,
+      });
+
+      const readAsTextSpy = vi.spyOn(
+        h.app.ownerWindow.FileReader.prototype,
+        "readAsText",
+      );
+      try {
+        const loaded = await loadFromBlob(blob, null, null);
+        expect(textSpy).toHaveBeenCalledTimes(1);
+        expect(readAsTextSpy).not.toHaveBeenCalled();
+        expect(loaded.elements).toHaveLength(1);
+        expect(loaded.elements[0].id).toBe("blob104-rect");
+      } finally {
+        readAsTextSpy.mockRestore();
+      }
+    });
+
+    it("rejects cleanly on FileReader onerror and onabort when blob.text is unavailable", async () => {
+      const FileReaderCtor = h.app.ownerWindow.FileReader;
+
+      // 1. onerror with a concrete reader.error
+      const blobErr = new h.app.ownerWindow.Blob(["{}"], {
+        type: "application/json",
+      });
+      Object.defineProperty(blobErr, "text", {
+        value: undefined,
+        configurable: true,
+      });
+      const readError = new Error("disk read failure");
+      const errSpy = vi
+        .spyOn(FileReaderCtor.prototype, "readAsText")
+        .mockImplementation(function (this: FileReader) {
+          Object.defineProperty(this, "readyState", {
+            value: FileReaderCtor.DONE,
+            configurable: true,
+          });
+          Object.defineProperty(this, "result", {
+            value: null,
+            configurable: true,
+          });
+          Object.defineProperty(this, "error", {
+            value: readError,
+            configurable: true,
+          });
+          this.onerror?.(
+            new h.app.ownerWindow.ProgressEvent(
+              "error",
+            ) as ProgressEvent<FileReader>,
+          );
+          this.onloadend?.(
+            new h.app.ownerWindow.ProgressEvent(
+              "loadend",
+            ) as ProgressEvent<FileReader>,
+          );
+        });
+      try {
+        await expect(loadFromBlob(blobErr, null, null)).rejects.toThrow(
+          "disk read failure",
+        );
+      } finally {
+        errSpy.mockRestore();
+      }
+
+      // 2. onabort rejects cleanly instead of resolving null / hanging
+      const blobAbort = new h.app.ownerWindow.Blob(["{}"], {
+        type: "application/json",
+      });
+      Object.defineProperty(blobAbort, "text", {
+        value: undefined,
+        configurable: true,
+      });
+      const abortSpy = vi
+        .spyOn(FileReaderCtor.prototype, "readAsText")
+        .mockImplementation(function (this: FileReader) {
+          Object.defineProperty(this, "readyState", {
+            value: FileReaderCtor.DONE,
+            configurable: true,
+          });
+          Object.defineProperty(this, "result", {
+            value: null,
+            configurable: true,
+          });
+          this.onabort?.(
+            new h.app.ownerWindow.ProgressEvent(
+              "abort",
+            ) as ProgressEvent<FileReader>,
+          );
+          this.onloadend?.(
+            new h.app.ownerWindow.ProgressEvent(
+              "loadend",
+            ) as ProgressEvent<FileReader>,
+          );
+        });
+      try {
+        await expect(loadFromBlob(blobAbort, null, null)).rejects.toThrow(
+          "Blob read aborted",
+        );
+      } finally {
+        abortSpy.mockRestore();
+      }
+
+      // 3. onload success path when blob.text is unavailable
+      const serializedFallback = serializeAsJSON(
+        [
+          API.createElement({
+            type: "rectangle",
+            id: "blob104-fallback-rect",
+            x: 15,
+            y: 25,
+            width: 70,
+            height: 50,
+          }),
+        ],
+        h.state,
+        {},
+        "local",
+      );
+      const blobFallback = new h.app.ownerWindow.Blob([serializedFallback], {
+        type: "application/json",
+      });
+      Object.defineProperty(blobFallback, "text", {
+        value: undefined,
+        configurable: true,
+      });
+      const loadedFallback = await loadFromBlob(blobFallback, null, null);
+      expect(loadedFallback.elements).toHaveLength(1);
+      expect(loadedFallback.elements[0].id).toBe("blob104-fallback-rect");
     });
   });
 });

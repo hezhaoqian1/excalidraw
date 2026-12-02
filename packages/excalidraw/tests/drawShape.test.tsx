@@ -1,7 +1,13 @@
 import * as common from "@excalidraw/common";
 
-import { getTargetElements, isArrowElement } from "@excalidraw/element";
+import {
+  convertToShape,
+  getTargetElements,
+  isArrowElement,
+} from "@excalidraw/element";
+import { pointFrom } from "@excalidraw/math";
 
+import type { GlobalPoint } from "@excalidraw/math";
 import type { ExcalidrawTextElement } from "@excalidraw/element/types";
 
 import { Excalidraw } from "../index";
@@ -855,4 +861,147 @@ describe("autoshape compact toolbar placement", () => {
       ).not.toBeNull();
     },
   );
+});
+
+describe("autoshape frame attachment & locked-frame hardening (#104)", () => {
+  const sketchWithPreview = (points: [number, number][]) => {
+    const [startX, startY] = points[0];
+
+    mouse.downAt(startX, startY);
+    act(() => {
+      for (const [x, y] of points.slice(1)) {
+        h.app.drawShape.trail.addPointToPath(x, y);
+        h.app.drawShape.handlePointerMove({ x, y });
+      }
+    });
+    const [endX, endY] = points[points.length - 1];
+    mouse.upAt(endX, endY);
+  };
+
+  beforeEach(async () => {
+    localStorage.clear();
+    await render(<Excalidraw handleKeyboardGlobally={true} />);
+    act(() => {
+      h.app.setActiveTool({ type: "autoshape" });
+    });
+  });
+
+  it("sets frameId: null when sketching inside a locked frame (both finalize and preview paths)", () => {
+    const lockedFrame = API.createElement({
+      type: "frame",
+      id: "as104-locked-frame",
+      x: 50,
+      y: 50,
+      width: 400,
+      height: 300,
+      locked: true,
+    });
+    API.setElements([lockedFrame]);
+
+    sketch(rectanglePath(100, 100, 180, 100));
+    const sketched1 = h.elements.find((el) => el.type === "rectangle");
+    expect(sketched1).toBeDefined();
+    expect(sketched1!.frameId).toBeNull();
+
+    API.setElements([lockedFrame]);
+    sketchWithPreview(rectanglePath(100, 100, 180, 100));
+    const sketched2 = h.elements.find((el) => el.type === "rectangle");
+    expect(sketched2).toBeDefined();
+    expect(sketched2!.frameId).toBeNull();
+  });
+
+  it("attaches to the topmost unlocked containing frame when frames overlap (skipping locked & deleted frames)", () => {
+    // 1. Unlocked lower frame + locked upper frame -> attaches to unlocked lower frame
+    const lowerUnlocked = API.createElement({
+      type: "frame",
+      id: "as104-lower-unlocked",
+      x: 50,
+      y: 50,
+      width: 400,
+      height: 300,
+      locked: false,
+    });
+    const upperLocked = API.createElement({
+      type: "frame",
+      id: "as104-upper-locked",
+      x: 70,
+      y: 70,
+      width: 360,
+      height: 260,
+      locked: true,
+    });
+    API.setElements([lowerUnlocked, upperLocked]);
+
+    sketch(rectanglePath(120, 120, 160, 100));
+    const rectInOverlap = h.elements.find((el) => el.type === "rectangle");
+    expect(rectInOverlap).toBeDefined();
+    expect(rectInOverlap!.frameId).toBe(lowerUnlocked.id);
+
+    // 2. Two overlapping unlocked frames -> attaches to the TOPMOST unlocked frame
+    const lowerUnlocked2 = API.createElement({
+      type: "frame",
+      id: "as104-lower-u2",
+      x: 50,
+      y: 50,
+      width: 400,
+      height: 300,
+      locked: false,
+    });
+    const upperUnlocked2 = API.createElement({
+      type: "frame",
+      id: "as104-upper-u2",
+      x: 70,
+      y: 70,
+      width: 360,
+      height: 260,
+      locked: false,
+    });
+    API.setElements([lowerUnlocked2, upperUnlocked2]);
+
+    sketch(rectanglePath(120, 120, 160, 100));
+    const rectInTopmost = h.elements.find((el) => el.type === "rectangle");
+    expect(rectInTopmost).toBeDefined();
+    expect(rectInTopmost!.frameId).toBe(upperUnlocked2.id);
+
+    // 3. Deleted frame passed explicitly to convertToShape is skipped
+    const deletedUpper = API.createElement({
+      type: "frame",
+      id: "as104-deleted-upper",
+      x: 70,
+      y: 70,
+      width: 360,
+      height: 260,
+      isDeleted: true,
+    });
+    const globalPts = rectanglePath(120, 120, 160, 100).map(([x, y]) =>
+      pointFrom<GlobalPoint>(x, y),
+    );
+    const converted = convertToShape(
+      globalPts,
+      h.state,
+      h.scene.getNonDeletedElementsMap(),
+      null,
+      [lowerUnlocked2, deletedUpper],
+    );
+    expect(converted).toBeDefined();
+    expect(converted!.frameId).toBe(lowerUnlocked2.id);
+  });
+
+  it("attaches to a single unlocked containing frame (positive control)", () => {
+    const unlockedFrame = API.createElement({
+      type: "frame",
+      id: "as104-pos-unlocked",
+      x: 50,
+      y: 50,
+      width: 400,
+      height: 300,
+      locked: false,
+    });
+    API.setElements([unlockedFrame]);
+
+    sketch(rectanglePath(100, 100, 180, 100));
+    const sketched = h.elements.find((el) => el.type === "rectangle");
+    expect(sketched).toBeDefined();
+    expect(sketched!.frameId).toBe(unlockedFrame.id);
+  });
 });

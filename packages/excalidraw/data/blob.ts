@@ -48,17 +48,25 @@ const parseFileContents = async (blob: Blob | File): Promise<string> => {
       }
     }
   } else {
-    if ("text" in Blob) {
+    if (typeof blob.text === "function") {
       contents = await blob.text();
     } else {
-      contents = await new Promise((resolve) => {
+      contents = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.readAsText(blob, "utf8");
-        reader.onloadend = () => {
-          if (reader.readyState === FileReader.DONE) {
-            resolve(reader.result as string);
+        reader.onload = () => {
+          if (typeof reader.result === "string") {
+            resolve(reader.result);
+          } else {
+            reject(new Error("Failed to read blob as text"));
           }
         };
+        reader.onerror = () => {
+          reject(reader.error ?? new Error("Failed to read blob"));
+        };
+        reader.onabort = () => {
+          reject(new Error("Blob read aborted"));
+        };
+        reader.readAsText(blob, "utf8");
       });
     }
     if (blob.type === MIME_TYPES.svg) {

@@ -550,11 +550,18 @@ export const convertToShape = (
 
   const frameLikeElements =
     frames ?? getFrameLikeElements([...elementsMap.values()]);
-  const frameId =
-    frameLikeElements.find((frame) => {
-      const [fx1, fy1, fx2, fy2] = getElementAbsoluteCoords(frame, elementsMap);
-      return fx1 <= minX && fy1 <= minY && fx2 >= maxX && fy2 >= maxY;
-    })?.id ?? null;
+  let frameId: ExcalidrawFrameLikeElement["id"] | null = null;
+  for (let i = frameLikeElements.length - 1; i >= 0; i--) {
+    const frame = frameLikeElements[i];
+    if (frame.isDeleted || frame.locked) {
+      continue;
+    }
+    const [fx1, fy1, fx2, fy2] = getElementAbsoluteCoords(frame, elementsMap);
+    if (fx1 <= minX && fy1 <= minY && fx2 >= maxX && fy2 >= maxY) {
+      frameId = frame.id;
+      break;
+    }
+  }
 
   const roundness =
     appState.currentItemRoundness === "round"
@@ -741,7 +748,8 @@ const isDrawShapePreviewEqual = (
     a.y !== b.y ||
     a.width !== b.width ||
     a.height !== b.height ||
-    a.angle !== b.angle
+    a.angle !== b.angle ||
+    a.frameId !== b.frameId
   ) {
     return false;
   }
