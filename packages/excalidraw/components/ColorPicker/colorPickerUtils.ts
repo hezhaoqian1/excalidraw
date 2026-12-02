@@ -57,34 +57,45 @@ export const getMostUsedCustomColors = (
   type: "elementBackground" | "elementStroke",
   palette: ColorPaletteCustom,
 ) => {
-  const elementColorTypeMap = {
-    elementBackground: "backgroundColor",
-    elementStroke: "strokeColor",
-  };
-
-  const colors = elements.filter((element) => {
-    if (element.isDeleted) {
-      return false;
+  const skippedColors = new Set<string>();
+  for (const key in palette) {
+    if (Object.prototype.hasOwnProperty.call(palette, key)) {
+      const entry = palette[key as keyof ColorPaletteCustom];
+      if (Array.isArray(entry)) {
+        for (let i = 0; i < entry.length; i++) {
+          skippedColors.add(entry[i]);
+        }
+      } else if (typeof entry === "string") {
+        skippedColors.add(entry);
+      }
     }
+  }
 
-    const color =
-      element[elementColorTypeMap[type] as "backgroundColor" | "strokeColor"];
+  const isBackground = type === "elementBackground";
+  const colorCountMap = new Map<string, number>();
 
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (element.isDeleted) {
+      continue;
+    }
+    const color = isBackground ? element.backgroundColor : element.strokeColor;
+    if (skippedColors.has(color)) {
+      continue;
+    }
+    const prev = colorCountMap.get(color);
+    if (prev !== undefined) {
+      colorCountMap.set(color, prev + 1);
+      continue;
+    }
     // fully-transparent colors are "no color", not a reusable custom color
     // (matters for palettes that exclude `transparent`, e.g. bucket fill)
-    return !isTransparent(color) && isCustomColor({ color, palette });
-  });
-
-  const colorCountMap = new Map<string, number>();
-  colors.forEach((element) => {
-    const color =
-      element[elementColorTypeMap[type] as "backgroundColor" | "strokeColor"];
-    if (colorCountMap.has(color)) {
-      colorCountMap.set(color, colorCountMap.get(color)! + 1);
-    } else {
-      colorCountMap.set(color, 1);
+    if (isTransparent(color)) {
+      skippedColors.add(color);
+      continue;
     }
-  });
+    colorCountMap.set(color, 1);
+  }
 
   return [...colorCountMap.entries()]
     .sort((a, b) => b[1] - a[1])

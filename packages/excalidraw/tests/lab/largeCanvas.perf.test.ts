@@ -4,6 +4,8 @@ import rough from "roughjs/bin/rough";
 import { vi } from "vitest";
 
 import {
+  DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+  DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
   DEFAULT_FONT_FAMILY,
   IMAGE_MIME_TYPES,
   ROUNDNESS,
@@ -190,6 +192,7 @@ import {
   actionAlignVerticallyCentered,
   alignActionsPredicate,
 } from "../../actions/actionAlign";
+import { wrapTextsInContainers } from "../../actions/actionBoundText";
 import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
 import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
@@ -217,7 +220,11 @@ import {
   createUndoAction,
 } from "../../actions/actionHistory";
 import {
+  actionChangeBackgroundColor,
   actionChangeFontSize,
+  actionChangeOpacity,
+  actionChangeStrokeColor,
+  actionChangeTextAlign,
   changeProperty,
   getFormValue,
 } from "../../actions/actionProperties";
@@ -236,6 +243,8 @@ import {
   getSelectionStateForElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
+import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
+import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
 import { getAtomicUnits } from "../../components/Stats/utils";
@@ -15212,6 +15221,362 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #18 Baseline: 26a(statsHash=${statsHash26a}), 26b(panelsHash=${panelsHash26b}), 26c(predHash=${predHash26c}), 26d(actionsHash=${actionsHash26d})`,
+    );
+  }, 60_000);
+
+  it("27. Phase-3 Shot #19 Baseline (ColorPicker + wrapTextsInContainers + actionProperties/stickyNote + ConvertElementTypePopup)", () => {
+    const hashStr27 = (h: number, s: string): number => {
+      for (let i = 0; i < s.length; i++) {
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const hashNum27 = (h: number, v: number): number => {
+      const q = Number.isFinite(v) ? Math.round(v * 1e4) : -999999;
+      return Math.imul(h ^ (q & 0xffffffff), 16777619) >>> 0;
+    };
+
+    const baseState27: AppState = {
+      ...getDefaultAppState(),
+      width: 1440,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // -------------------------------------------------------------------------
+    // 27a. ColorPicker colorPickerUtils.ts: getMostUsedCustomColors (10k scene, 5x stroke + 5x bg)
+    // -------------------------------------------------------------------------
+    const customStrokes27 = [
+      "#112233",
+      "#445566",
+      "#778899",
+      "#aa11cc",
+      "#123456",
+      "#1e1e1e", // palette color
+      "#e03131", // palette color
+    ];
+    const customBgs27 = [
+      "#fedcba",
+      "#abcdef",
+      "#13579b",
+      "#2468ac",
+      "transparent",
+      "#a5d8ff", // palette color
+    ];
+    const cpEls27a: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let i = 0; i < 10_000; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 100) * 100,
+        y: Math.floor(i / 100) * 70,
+        width: 60,
+        height: 40,
+        strokeColor: customStrokes27[i % customStrokes27.length],
+        backgroundColor: customBgs27[i % customBgs27.length],
+        seed: 710_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s19-cp-${i}`;
+      cpEls27a.push(r);
+    }
+
+    let cpHash27a = 0;
+    const bench27a = measureBenchmark(
+      "27a. ColorPicker getMostUsedCustomColors (10k scene: 5x stroke + 5x bg)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let r = 0; r < 5; r++) {
+          const sColors = getMostUsedCustomColors(
+            cpEls27a,
+            "elementStroke",
+            DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
+          );
+          const bColors = getMostUsedCustomColors(
+            cpEls27a,
+            "elementBackground",
+            DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+          );
+          h = hashNum27(h, sColors.length);
+          for (let i = 0; i < sColors.length; i++) {
+            h = hashStr27(h, sColors[i]);
+          }
+          h = hashNum27(h, bColors.length);
+          for (let i = 0; i < bColors.length; i++) {
+            h = hashStr27(h, bColors[i]);
+          }
+        }
+        cpHash27a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 27b. actionBoundText.tsx: wrapTextsInContainers (200 unbound texts in 5k scene)
+    // -------------------------------------------------------------------------
+    let wrapHash27b = 0;
+    const bench27b = measureBenchmark(
+      "27b. actionBoundText.tsx wrapTextsInContainers (200 texts in 5k scene)",
+      1,
+      3,
+      () => {
+        const els: Mutable<NonDeletedExcalidrawElement>[] = [];
+        const textsToWrap: Mutable<NonDeleted<ExcalidrawTextElement>>[] = [];
+        for (let i = 0; i < 5_000; i++) {
+          if (i < 200) {
+            const t = newTextElement({
+              x: (i % 20) * 140,
+              y: Math.floor(i / 20) * 80,
+              text: `Node ${i}`,
+              originalText: `Node ${i}`,
+              seed: 720_000 + i,
+            }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+            t.id = `s19-wt-${i}`;
+            els.push(t);
+            textsToWrap.push(t);
+          } else {
+            const r = newElement({
+              type: "rectangle",
+              x: (i % 100) * 100,
+              y: 1_000 + Math.floor(i / 100) * 70,
+              width: 60,
+              height: 40,
+              seed: 720_000 + i,
+            }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+            r.id = `s19-wr-${i}`;
+            els.push(r);
+          }
+        }
+        const synced = syncInvalidIndices(els);
+        const scene = new Scene(synced, { skipValidation: true });
+        const app = {
+          scene,
+          state: baseState27,
+        } as unknown as AppClassProperties;
+        const res = wrapTextsInContainers(
+          scene.getElementsIncludingDeleted(),
+          baseState27,
+          textsToWrap,
+          app,
+        );
+        let h = 2166136261;
+        if (res && !("then" in res) && res.elements) {
+          h = hashNum27(h, res.elements.length);
+          // Verify container immediately precedes its text for sampled items
+          for (let i = 0; i < 200; i += 25) {
+            const tIdx = res.elements.findIndex((e) => e.id === `s19-wt-${i}`);
+            const prev = tIdx > 0 ? res.elements[tIdx - 1] : null;
+            h = hashNum27(h, tIdx);
+            h = hashNum27(h, prev?.type === "rectangle" ? 1 : 0);
+            h = hashNum27(
+              h,
+              prev?.boundElements?.some((b) => b.id === `s19-wt-${i}`) ? 1 : 0,
+            );
+          }
+        }
+        wrapHash27b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 27c. actionProperties.tsx + stickyNote.ts: 10k non-sticky scene
+    //      6x strokeColor + 6x backgroundColor + 10x opacity + 4x textAlign
+    // -------------------------------------------------------------------------
+    const propEls27c: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const propSelIds27c: Record<string, true> = {};
+    for (let i = 0; i < 10_000; i++) {
+      if (i < 50) {
+        const t = newTextElement({
+          x: i * 100,
+          y: 0,
+          text: `Label ${i}`,
+          originalText: `Label ${i}`,
+          seed: 730_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+        t.id = `s19-pt-${i}`;
+        propEls27c.push(t);
+        propSelIds27c[t.id] = true;
+      } else {
+        const r = newElement({
+          type: "rectangle",
+          x: (i % 100) * 100,
+          y: 200 + Math.floor(i / 100) * 70,
+          width: 60,
+          height: 40,
+          seed: 730_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s19-pr-${i}`;
+        propEls27c.push(r);
+        if (i < 150) {
+          propSelIds27c[r.id] = true;
+        }
+      }
+    }
+    const syncedProps27c = syncInvalidIndices(propEls27c);
+    const propScene27c = new Scene(syncedProps27c, { skipValidation: true });
+    const propState27c: AppState = {
+      ...baseState27,
+      selectedElementIds: propSelIds27c,
+    };
+    const propApp27c = {
+      scene: propScene27c,
+      state: propState27c,
+    } as unknown as AppClassProperties;
+
+    let propHash27c = 0;
+    const bench27c = measureBenchmark(
+      "27c. actionProperties + stickyNote (10k scene: 6x stroke + 6x bg + 10x opacity + 4x textAlign)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const els = propScene27c.getElementsIncludingDeleted();
+        for (let r = 0; r < 6; r++) {
+          const sRes = actionChangeStrokeColor.perform(
+            els,
+            propState27c,
+            { color: r % 2 === 0 ? "#1971c2" : "#e03131" },
+            propApp27c,
+          );
+          if (sRes && !("then" in sRes) && sRes.elements) {
+            h = hashStr27(h, sRes.elements[60].strokeColor);
+          }
+          const bRes = actionChangeBackgroundColor.perform(
+            els,
+            propState27c,
+            { color: r % 2 === 0 ? "#a5d8ff" : "#ffc9c9" },
+            propApp27c,
+          );
+          if (bRes && !("then" in bRes) && bRes.elements) {
+            h = hashStr27(h, bRes.elements[60].backgroundColor);
+          }
+        }
+        for (let r = 0; r < 10; r++) {
+          const oRes = actionChangeOpacity.perform(
+            els,
+            propState27c,
+            50 + r * 5,
+            propApp27c,
+          );
+          if (oRes && !("then" in oRes) && oRes.elements) {
+            h = hashNum27(h, oRes.elements[60].opacity);
+          }
+        }
+        for (let r = 0; r < 4; r++) {
+          const aRes = actionChangeTextAlign.perform(
+            els,
+            propState27c,
+            r % 2 === 0 ? "center" : "right",
+            propApp27c,
+          );
+          if (aRes && !("then" in aRes) && aRes.elements) {
+            h = hashStr27(
+              h,
+              (aRes.elements[0] as ExcalidrawTextElement).textAlign,
+            );
+          }
+        }
+        propHash27c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 27d. ConvertElementTypePopup.tsx: convertElementTypes
+    //      400 labeled rectangles -> diamonds in 5k scene (wall time + observer count)
+    // -------------------------------------------------------------------------
+    let convHash27d = 0;
+    let convTriggerCount27d = 0;
+    const bench27d = measureBenchmark(
+      "27d. ConvertElementTypePopup convertElementTypes (400 labeled rects -> diamonds in 5k scene)",
+      1,
+      3,
+      () => {
+        const els: Mutable<NonDeletedExcalidrawElement>[] = [];
+        const selIds: Record<string, true> = {};
+        for (let i = 0; i < 400; i++) {
+          const rect = newElement({
+            type: "rectangle",
+            x: (i % 20) * 140,
+            y: Math.floor(i / 20) * 90,
+            width: 110,
+            height: 60,
+            seed: 740_000 + i,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          rect.id = `s19-cr-${i}`;
+          const txt = newTextElement({
+            x: rect.x + 10,
+            y: rect.y + 15,
+            text: `Box ${i}`,
+            originalText: `Box ${i}`,
+            containerId: rect.id,
+            seed: 745_000 + i,
+          }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+          txt.id = `s19-ct-${i}`;
+          rect.boundElements = [{ id: txt.id, type: "text" }];
+          els.push(rect, txt);
+          selIds[rect.id] = true;
+        }
+        for (let i = 0; i < 4_200; i++) {
+          const r = newElement({
+            type: "rectangle",
+            x: (i % 100) * 100,
+            y: 2_500 + Math.floor(i / 100) * 70,
+            width: 60,
+            height: 40,
+            seed: 750_000 + i,
+          }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+          r.id = `s19-cb-${i}`;
+          els.push(r);
+        }
+        const synced = syncInvalidIndices(els);
+        const scene = new Scene(synced, { skipValidation: true });
+        let updates = 0;
+        const origTriggerUpdate = scene.triggerUpdate.bind(scene);
+        scene.triggerUpdate = () => {
+          updates++;
+          origTriggerUpdate();
+        };
+        const convState: AppState = {
+          ...baseState27,
+          selectedElementIds: selIds,
+        };
+        const convApp = {
+          scene,
+          state: convState,
+          setState: () => {},
+        } as unknown as App;
+        const ok = convertElementTypes(convApp, {
+          conversionType: "generic",
+          nextType: "diamond",
+        });
+        convTriggerCount27d = updates;
+        let h = 2166136261;
+        h = hashNum27(h, ok ? 1 : 0);
+        const afterMap = scene.getNonDeletedElementsMap();
+        for (let i = 0; i < 400; i += 20) {
+          const cEl = afterMap.get(`s19-cr-${i}`)!;
+          const cTxt = afterMap.get(`s19-ct-${i}`) as ExcalidrawTextElement;
+          h = hashStr27(h, cEl.type);
+          h = hashNum27(h, cTxt.fontSize);
+          h = hashNum27(h, cEl.width);
+          h = hashNum27(h, cEl.height);
+        }
+        convHash27d = h;
+      },
+    );
+
+    expect(bench27a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench27b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench27c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench27d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(cpHash27a).not.toBe(0);
+    expect(wrapHash27b).not.toBe(0);
+    expect(propHash27c).not.toBe(0);
+    expect(convHash27d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #19 Baseline: 27a(cpHash=${cpHash27a}), 27b(wrapHash=${wrapHash27b}), 27c(propHash=${propHash27c}), 27d(convHash=${convHash27d}, triggerUpdates=${convTriggerCount27d})`,
     );
   }, 60_000);
 });
