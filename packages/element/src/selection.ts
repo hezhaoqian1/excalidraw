@@ -1,5 +1,4 @@
 import {
-  arrayToMap,
   isShallowEqual,
   viewportCoordsToSceneCoords,
   type Bounds,
@@ -19,7 +18,6 @@ import {
   isFrameLikeElement,
   isTextElement,
 } from "./typeChecks";
-import { getFrameChildren } from "./frame";
 
 import { isNonDeletedElement } from ".";
 
@@ -349,38 +347,110 @@ export const getSelectedElements = (
   }
 
   if (includeElementsInFrames && selectedElements.length > 0 && addedElements) {
-    const elementsToInclude: NonDeletedExcalidrawElement[] = [];
-    let elementsMap: ElementsMap | null = null;
+    let selectedFrameIds: Set<ExcalidrawFrameLikeElement["id"]> | null = null;
     for (let i = 0, len = selectedElements.length; i < len; i++) {
       const element = selectedElements[i];
       if (isFrameLikeElement(element)) {
-        if (includeBoundTextElement && elementsMap === null) {
-          elementsMap =
-            elements instanceof Map ? elements : arrayToMap(elements);
+        if (selectedFrameIds === null) {
+          selectedFrameIds = new Set();
         }
-        const frameChildren = getFrameChildren(elements, element.id);
-        for (let j = 0, childLen = frameChildren.length; j < childLen; j++) {
-          const child = frameChildren[j];
-          if (!isNonDeletedElement(child) || addedElements.has(child.id)) {
-            continue;
-          }
-          addedElements.add(child.id);
-          elementsToInclude.push(child);
+        selectedFrameIds.add(element.id);
+      }
+    }
 
-          if (includeBoundTextElement && elementsMap) {
-            const boundTextId = getBoundTextElementId(child);
-            const boundText = boundTextId
-              ? elementsMap.get(boundTextId)
-              : undefined;
-            if (
-              boundText &&
-              isNonDeletedElement(boundText) &&
-              isBoundToContainer(boundText) &&
-              boundText.containerId === child.id &&
-              !addedElements.has(boundText.id)
-            ) {
-              addedElements.add(boundText.id);
-              elementsToInclude.push(boundText);
+    if (selectedFrameIds === null) {
+      return selectedElements;
+    }
+
+    const childrenByFrameId = new Map<
+      ExcalidrawFrameLikeElement["id"],
+      NonDeletedExcalidrawElement[]
+    >();
+    const isMap = elements instanceof Map;
+    let boundTextById: Map<
+      ExcalidrawElement["id"],
+      NonDeletedExcalidrawElement
+    > | null = null;
+
+    if (Array.isArray(elements)) {
+      for (let i = 0, len = elements.length; i < len; i++) {
+        const el = elements[i];
+        if (
+          el.frameId !== null &&
+          selectedFrameIds.has(el.frameId) &&
+          isNonDeletedElement(el)
+        ) {
+          let bucket = childrenByFrameId.get(el.frameId);
+          if (!bucket) {
+            bucket = [];
+            childrenByFrameId.set(el.frameId, bucket);
+          }
+          bucket.push(el as NonDeletedExcalidrawElement);
+        }
+        if (includeBoundTextElement && isBoundToContainer(el)) {
+          const elId = el.id;
+          if (isNonDeletedElement(el)) {
+            if (boundTextById === null) {
+              boundTextById = new Map();
+            }
+            boundTextById.set(elId, el as NonDeletedExcalidrawElement);
+          } else if (boundTextById !== null) {
+            boundTextById.delete(elId);
+          }
+        }
+      }
+    } else {
+      for (const el of elements.values()) {
+        if (
+          el.frameId !== null &&
+          selectedFrameIds.has(el.frameId) &&
+          isNonDeletedElement(el)
+        ) {
+          let bucket = childrenByFrameId.get(el.frameId);
+          if (!bucket) {
+            bucket = [];
+            childrenByFrameId.set(el.frameId, bucket);
+          }
+          bucket.push(el as NonDeletedExcalidrawElement);
+        }
+      }
+    }
+
+    const boundTextLookup: ElementsMap | null = includeBoundTextElement
+      ? isMap
+        ? (elements as ElementsMap)
+        : boundTextById
+      : null;
+
+    const elementsToInclude: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0, len = selectedElements.length; i < len; i++) {
+      const element = selectedElements[i];
+      if (isFrameLikeElement(element)) {
+        const frameChildren = childrenByFrameId.get(element.id);
+        if (frameChildren) {
+          for (let j = 0, childLen = frameChildren.length; j < childLen; j++) {
+            const child = frameChildren[j];
+            if (addedElements.has(child.id)) {
+              continue;
+            }
+            addedElements.add(child.id);
+            elementsToInclude.push(child);
+
+            if (boundTextLookup !== null && child.boundElements?.length) {
+              const boundTextId = getBoundTextElementId(child);
+              const boundText = boundTextId
+                ? boundTextLookup.get(boundTextId)
+                : undefined;
+              if (
+                boundText &&
+                isNonDeletedElement(boundText) &&
+                isBoundToContainer(boundText) &&
+                boundText.containerId === child.id &&
+                !addedElements.has(boundText.id)
+              ) {
+                addedElements.add(boundText.id);
+                elementsToInclude.push(boundText);
+              }
             }
           }
         }

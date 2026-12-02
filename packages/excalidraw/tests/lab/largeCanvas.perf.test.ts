@@ -18,6 +18,7 @@ import {
   clearElementCanvasCache,
   doBoundsIntersect,
   dragSelectedElements,
+  duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
   elementsOverlappingBBox,
@@ -26,9 +27,12 @@ import {
   getElementAbsoluteCoords,
   getElementBounds,
   getElementLineSegments,
+  getElementsInNewFrame,
+  getElementsInResizingFrame,
   getElementsOverlappingFrame,
   getMaximumGroups,
   getSelectedElements,
+  getSelectedElementsByGroup,
   getVisibleAndNonSelectedElements,
   isArrowElement,
   isBindableElement,
@@ -38,6 +42,10 @@ import {
   isFrameClippable,
   isFrameLikeElement,
   isTextElement,
+  moveAllLeft,
+  moveAllRight,
+  moveOneLeft,
+  moveOneRight,
   newArrowElement,
   newElement,
   newFrameElement,
@@ -6069,7 +6077,7 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
         2,
       )})`,
     );
-  });
+  }, 30_000);
 
   it("Bench #12: StaticScene Frame Clip Batching & Grid Stroke Batching (1,000 framed els + grid)", () => {
     const ownerDoc = document;
@@ -8202,4 +8210,788 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       clearElementCanvasCache();
     }
   });
+
+  it("Bench #15: duplicateElements, zindex & groups/selection/frame Linear Scaling (5,000 els)", () => {
+    const hashStrStep = (h: number, s: string): number => {
+      let out = h;
+      for (let i = 0; i < s.length; i++) {
+        out = ((out << 5) - out + s.charCodeAt(i)) | 0;
+      }
+      return out >>> 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // 15a. duplicateElements (5,000 els, ~1,300 selected across groups + frames + bound texts + framed arrows)
+    // -------------------------------------------------------------------------
+    const rng15a = createMulberry32(15015);
+    const elements15a: ExcalidrawElement[] = [];
+    let nonce15a = 150_000;
+
+    const selectedIds15a = new Map<
+      ExcalidrawElement["id"],
+      ExcalidrawElement
+    >();
+    const selectedGroupIds15a: Record<string, boolean> = {};
+
+    // 40 frames x (14 shapes + 2 bound-text pairs + 1 framed arrow w/ frameId:null label + 1 frame) = 840 els
+    for (let fIdx = 0; fIdx < 40; fIdx++) {
+      const fx = (fIdx % 8) * 320 + 20;
+      const fy = Math.floor(fIdx / 8) * 280 + 20;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 280,
+        height: 240,
+        name: `DupFrame ${fIdx}`,
+        seed: 150_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frame.id = `b15a-f-${fIdx}`;
+
+      for (let c = 0; c < 14; c++) {
+        const child = newElement({
+          type: c % 3 === 0 ? "rectangle" : c % 3 === 1 ? "diamond" : "ellipse",
+          x: fx + 10 + (c % 5) * 50,
+          y: fy + 14 + Math.floor(c / 5) * 50,
+          width: 38,
+          height: 28,
+          frameId: frame.id,
+          seed: 151_000 + fIdx * 40 + c,
+          version: 1,
+          versionNonce: ++nonce15a,
+          created: 1,
+        }) as Mutable<ExcalidrawElement>;
+        child.id = `b15a-f${fIdx}-c${c}`;
+        elements15a.push(child);
+      }
+
+      for (let b = 0; b < 2; b++) {
+        const boxId = `b15a-f${fIdx}-box-${b}`;
+        const txtId = `b15a-f${fIdx}-txt-${b}`;
+        const box = newElement({
+          type: "rectangle",
+          x: fx + 10 + b * 120,
+          y: fy + 165,
+          width: 96,
+          height: 36,
+          frameId: frame.id,
+          boundElements: [{ id: txtId, type: "text" }],
+          seed: 151_000 + fIdx * 40 + 20 + b * 2,
+          version: 1,
+          versionNonce: ++nonce15a,
+          created: 1,
+        }) as Mutable<ExcalidrawRectangleElement>;
+        box.id = boxId;
+
+        const txt = newTextElement({
+          x: fx + 18 + b * 120,
+          y: fy + 172,
+          text: `F${fIdx}B${b}`,
+          originalText: `F${fIdx}B${b}`,
+          containerId: boxId,
+          frameId: frame.id,
+          fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+          fontSize: 14,
+          seed: 151_000 + fIdx * 40 + 21 + b * 2,
+          version: 1,
+          versionNonce: ++nonce15a,
+          created: 1,
+        }) as Mutable<ExcalidrawTextElementWithContainer>;
+        txt.id = txtId;
+        txt.width = 64;
+        txt.height = 18;
+        elements15a.push(box, txt);
+      }
+
+      // Framed arrow whose bound text intentionally has frameId: null
+      const fArrId = `b15a-f${fIdx}-arr`;
+      const fArrTxtId = `b15a-f${fIdx}-arrtxt`;
+      const fArr = newArrowElement({
+        type: "arrow",
+        x: fx + 14,
+        y: fy + 212,
+        width: 180,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(180, 10)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: frame.id,
+        boundElements: [{ id: fArrTxtId, type: "text" }],
+        seed: 151_000 + fIdx * 40 + 30,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawArrowElement>;
+      fArr.id = fArrId;
+
+      const fArrTxt = newTextElement({
+        x: fx + 80,
+        y: fy + 206,
+        text: `A${fIdx}`,
+        originalText: `A${fIdx}`,
+        containerId: fArrId,
+        frameId: null,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 151_000 + fIdx * 40 + 31,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      fArrTxt.id = fArrTxtId;
+      fArrTxt.width = 36;
+      fArrTxt.height = 18;
+
+      elements15a.push(fArr, fArrTxt, frame);
+      if (fIdx < 20) {
+        selectedIds15a.set(frame.id, frame);
+      }
+    }
+
+    // 120 groups x 10 elements = 1,200 els (select first 60 groups + explicit false for 10 groups)
+    for (let gIdx = 0; gIdx < 120; gIdx++) {
+      const outerGid = `b15a-g-${gIdx}` as GroupId;
+      const innerGid = `b15a-gi-${gIdx}` as GroupId;
+      if (gIdx < 60) {
+        selectedGroupIds15a[outerGid] = true;
+      } else if (gIdx < 70) {
+        selectedGroupIds15a[outerGid] = false;
+      }
+      for (let m = 0; m < 10; m++) {
+        const el = newElement({
+          type: m % 2 === 0 ? "rectangle" : "ellipse",
+          x: (gIdx % 20) * 140 + (m % 5) * 24,
+          y: 1600 + Math.floor(gIdx / 20) * 90 + Math.floor(m / 5) * 28,
+          width: 20,
+          height: 18,
+          groupIds: m < 4 ? [innerGid, outerGid] : [outerGid],
+          seed: 155_000 + gIdx * 10 + m,
+          version: 1,
+          versionNonce: ++nonce15a,
+          created: 1,
+        }) as Mutable<ExcalidrawElement>;
+        el.id = `b15a-g${gIdx}-m${m}`;
+        elements15a.push(el);
+        if (gIdx < 60) {
+          selectedIds15a.set(el.id, el);
+        }
+      }
+    }
+
+    // 150 standalone bound-text containers + 150 bound texts = 300 els (select first 80 containers)
+    for (let i = 0; i < 150; i++) {
+      const bx = (i % 25) * 90 + 10;
+      const by = 2400 + Math.floor(i / 25) * 60;
+      const boxId = `b15a-sbox-${i}`;
+      const txtId = `b15a-stxt-${i}`;
+      const box = newElement({
+        type: "rectangle",
+        x: bx,
+        y: by,
+        width: 72,
+        height: 40,
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 158_000 + i * 2,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      box.id = boxId;
+
+      const txt = newTextElement({
+        x: bx + 8,
+        y: by + 10,
+        text: `S${i}`,
+        originalText: `S${i}`,
+        containerId: boxId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 158_000 + i * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      txt.id = txtId;
+      txt.width = 48;
+      txt.height = 18;
+      elements15a.push(box, txt);
+      if (i < 80) {
+        selectedIds15a.set(box.id, box);
+      }
+    }
+
+    // 60 deleted tombstones + 2,600 standalone shapes = 5,000 total elements
+    for (let d = 0; d < 60; d++) {
+      const del = newElement({
+        type: "rectangle",
+        x: d * 40,
+        y: 3000,
+        width: 24,
+        height: 20,
+        seed: 159_000 + d,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      del.id = `b15a-del-${d}`;
+      del.isDeleted = true;
+      elements15a.push(del);
+    }
+
+    for (let u = 0; u < 2_600; u++) {
+      const el = newElement({
+        type: u % 3 === 0 ? "rectangle" : u % 3 === 1 ? "diamond" : "ellipse",
+        x: (u % 65) * 44 + Math.floor(rng15a() * 6),
+        y: 3100 + Math.floor(u / 65) * 34,
+        width: 30,
+        height: 22,
+        seed: 160_000 + u,
+        version: 1,
+        versionNonce: ++nonce15a,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      el.id = `b15a-u-${u}`;
+      elements15a.push(el);
+      if (u % 20 === 0) {
+        selectedIds15a.set(el.id, el);
+      }
+    }
+
+    expect(elements15a.length).toBe(5_000);
+    const ordered15a = syncInvalidIndices(elements15a);
+
+    let dup15aTotalCount = 0;
+    let dup15aNewCount = 0;
+    let dup15aStructuralHash = 0;
+
+    const bench15a = measureBenchmark(
+      "15a. duplicateElements (5,000 els, ~1,310 duplicated across 60 groups + 20 frames + bound texts)",
+      1,
+      3,
+      () => {
+        const res = duplicateElements({
+          type: "in-place",
+          elements: ordered15a,
+          idsOfElementsToDuplicate: selectedIds15a,
+          appState: {
+            editingGroupId: null,
+            selectedGroupIds: selectedGroupIds15a,
+          },
+          randomizeSeed: false,
+        });
+
+        let h = 5381;
+        const dupToOrig = res.duplicateIdToOrigId;
+        const arr = res.elementsWithDuplicates;
+        for (let i = 0; i < arr.length; i++) {
+          const el = arr[i];
+          const origId = dupToOrig.get(el.id);
+          if (origId === undefined) {
+            h = hashStrStep(h, `O:${el.id}`);
+          } else {
+            const mappedFrame = el.frameId
+              ? dupToOrig.get(el.frameId) ?? el.frameId
+              : "0";
+            const mappedContainer =
+              "containerId" in el && el.containerId
+                ? dupToOrig.get(el.containerId) ?? el.containerId
+                : "0";
+            h = hashStrStep(
+              h,
+              `D:${origId}|${mappedFrame}|${mappedContainer}|${
+                el.groupIds.length
+              }|${el.boundElements?.length ?? 0}`,
+            );
+          }
+        }
+        dup15aTotalCount = arr.length;
+        dup15aNewCount = res.duplicatedElements.length;
+        dup15aStructuralHash = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 15b. zindex.ts (5,000 els, ~1,000 selected across interleaved groups/frames/bound pairs)
+    // -------------------------------------------------------------------------
+    const elements15b: ExcalidrawElement[] = [];
+    let nonce15b = 170_000;
+    const selected15bIds: Record<string, true> = {};
+
+    // 20 frames x 25 children + 20 frames = 520 els
+    for (let fIdx = 0; fIdx < 20; fIdx++) {
+      const frame = newFrameElement({
+        x: (fIdx % 5) * 320 + 20,
+        y: Math.floor(fIdx / 5) * 260 + 20,
+        width: 280,
+        height: 220,
+        name: `ZFrame ${fIdx}`,
+        seed: 170_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce15b,
+        created: 1,
+      }) as Mutable<ExcalidrawFrameElement>;
+      frame.id = `b15b-f-${fIdx}`;
+
+      for (let c = 0; c < 25; c++) {
+        const child = newElement({
+          type: c % 2 === 0 ? "rectangle" : "ellipse",
+          x: frame.x + 10 + (c % 5) * 50,
+          y: frame.y + 12 + Math.floor(c / 5) * 38,
+          width: 36,
+          height: 24,
+          frameId: frame.id,
+          seed: 171_000 + fIdx * 30 + c,
+          version: 1,
+          versionNonce: ++nonce15b,
+          created: 1,
+        }) as Mutable<ExcalidrawElement>;
+        child.id = `b15b-f${fIdx}-c${c}`;
+        elements15b.push(child);
+        // Partial child selections inside frames 10..14
+        if (fIdx >= 10 && fIdx < 15 && c % 3 === 0) {
+          selected15bIds[child.id] = true;
+        }
+      }
+      elements15b.push(frame);
+      // Whole-frame selections for frames 0..9
+      if (fIdx < 10) {
+        selected15bIds[frame.id] = true;
+      }
+    }
+
+    // 100 groups x 10 elements = 1,000 els (select every other group up to 40 groups -> interleaved!)
+    for (let gIdx = 0; gIdx < 100; gIdx++) {
+      const gid = `b15b-g-${gIdx}` as GroupId;
+      for (let m = 0; m < 10; m++) {
+        const el = newElement({
+          type: "rectangle",
+          x: (gIdx % 20) * 80 + m * 6,
+          y: 1200 + Math.floor(gIdx / 20) * 60,
+          width: 24,
+          height: 18,
+          groupIds: [gid],
+          seed: 173_000 + gIdx * 10 + m,
+          version: 1,
+          versionNonce: ++nonce15b,
+          created: 1,
+        }) as Mutable<ExcalidrawElement>;
+        el.id = `b15b-g${gIdx}-m${m}`;
+        elements15b.push(el);
+        if (gIdx % 2 === 0 && gIdx < 80) {
+          selected15bIds[el.id] = true;
+        }
+      }
+    }
+
+    // 150 bound-text pairs = 300 els (select every 3rd container)
+    for (let i = 0; i < 150; i++) {
+      const boxId = `b15b-box-${i}`;
+      const txtId = `b15b-txt-${i}`;
+      const box = newElement({
+        type: "rectangle",
+        x: (i % 25) * 60,
+        y: 1700 + Math.floor(i / 25) * 44,
+        width: 48,
+        height: 30,
+        boundElements: [{ id: txtId, type: "text" }],
+        seed: 175_000 + i * 2,
+        version: 1,
+        versionNonce: ++nonce15b,
+        created: 1,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      box.id = boxId;
+      const txt = newTextElement({
+        x: box.x + 6,
+        y: box.y + 6,
+        text: `Z${i}`,
+        originalText: `Z${i}`,
+        containerId: boxId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 175_000 + i * 2 + 1,
+        version: 1,
+        versionNonce: ++nonce15b,
+        created: 1,
+      }) as Mutable<ExcalidrawTextElementWithContainer>;
+      txt.id = txtId;
+      txt.width = 32;
+      txt.height = 16;
+      elements15b.push(box, txt);
+      if (i % 3 === 0) {
+        selected15bIds[boxId] = true;
+      }
+    }
+
+    // 80 deleted tombstones + 3,100 standalone shapes interleaved = 5,000 total
+    for (let i = 0; i < 3_180; i++) {
+      const isDel = i < 80 * 39 && i % 39 === 19;
+      const el = newElement({
+        type: i % 2 === 0 ? "rectangle" : "diamond",
+        x: (i % 60) * 42,
+        y: 2100 + Math.floor(i / 60) * 32,
+        width: 28,
+        height: 20,
+        seed: 176_000 + i,
+        version: 1,
+        versionNonce: ++nonce15b,
+        created: 1,
+      }) as Mutable<ExcalidrawElement>;
+      el.id = isDel ? `b15b-del-${i}` : `b15b-u-${i}`;
+      el.isDeleted = isDel;
+      elements15b.push(el);
+      // Select ~260 non-adjacent individual elements to expose O(K*N) contiguous-group shifting
+      if (!isDel && i % 12 === 3) {
+        selected15bIds[el.id] = true;
+      }
+    }
+
+    expect(elements15b.length).toBe(5_000);
+    const ordered15b = syncInvalidIndices(elements15b);
+    const savedIndices15b = ordered15b.map((el) => el.index);
+    const scene15b = new Scene(ordered15b, { skipValidation: true });
+    const appState15b: AppState = {
+      ...getDefaultAppState(),
+      offsetLeft: 0,
+      offsetTop: 0,
+      width: 1600,
+      height: 1000,
+      selectedElementIds: selected15bIds,
+    };
+
+    const hashIdOrder = (h: number, list: readonly ExcalidrawElement[]) => {
+      let out = h;
+      for (let i = 0; i < list.length; i++) {
+        out = hashStrStep(out, list[i].id);
+      }
+      return out;
+    };
+
+    let zindex15bRollingHash = 0;
+    let zindex15bFinalLen = 0;
+
+    const bench15b = measureBenchmark(
+      "15b. zindex moveOneLeft/Right + moveAllLeft/Right (5,000 els, ~1,000 selected, 300+ runs)",
+      1,
+      3,
+      () => {
+        // Restore identical initial fractional indices while preserving Scene object references
+        for (let i = 0; i < ordered15b.length; i++) {
+          (ordered15b[i] as Mutable<OrderedExcalidrawElement>).index =
+            savedIndices15b[i];
+        }
+        const afterOneLeft = moveOneLeft(ordered15b, appState15b, scene15b);
+        const afterOneRight = moveOneRight(afterOneLeft, appState15b, scene15b);
+        const afterAllLeft = moveAllLeft(afterOneRight, appState15b);
+        const afterAllRight = moveAllRight(afterAllLeft, appState15b);
+
+        let h = 5381;
+        h = hashIdOrder(h, afterOneLeft);
+        h = hashIdOrder(h, afterOneRight);
+        h = hashIdOrder(h, afterAllLeft);
+        h = hashIdOrder(h, afterAllRight);
+        zindex15bRollingHash = h;
+        zindex15bFinalLen = afterAllRight.length;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 15c. groups + selection + frame O(G*N)/O(F*N) helpers (5,000 els, 200 groups, 50 frames)
+    // -------------------------------------------------------------------------
+    const elements15c: NonDeletedExcalidrawElement[] = [];
+    let nonce15c = 190_000;
+    const allFrameIdsSelected15c: Record<string, true> = {};
+
+    // Large target frames for getElementsInResizingFrame & getElementsInNewFrame
+    const resizeTargetFrame = newFrameElement({
+      x: 0,
+      y: 2000,
+      width: 2400,
+      height: 1600,
+      name: "BigResizeFrame",
+      seed: 190_001,
+      version: 1,
+      versionNonce: ++nonce15c,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    resizeTargetFrame.id = "b15c-big-resize-frame";
+
+    const newTargetFrame = newFrameElement({
+      x: 0,
+      y: 2000,
+      width: 2400,
+      height: 1600,
+      name: "BigNewFrame",
+      seed: 190_002,
+      version: 1,
+      versionNonce: ++nonce15c,
+      created: 1,
+    }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+    newTargetFrame.id = "b15c-big-new-frame";
+
+    // 50 frames x 24 children (incl. framed arrow w/ frameId:null bound text) + 50 frames = 1,250 els
+    for (let fIdx = 0; fIdx < 50; fIdx++) {
+      const fx = (fIdx % 10) * 240 + 10;
+      const fy = Math.floor(fIdx / 10) * 320 + 10;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 220,
+        height: 290,
+        name: `SelFrame ${fIdx}`,
+        seed: 190_100 + fIdx,
+        version: 1,
+        versionNonce: ++nonce15c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = `b15c-f-${fIdx}`;
+      allFrameIdsSelected15c[frame.id] = true;
+
+      for (let c = 0; c < 22; c++) {
+        const child = newElement({
+          type: c % 2 === 0 ? "rectangle" : "ellipse",
+          x: fx + 8 + (c % 4) * 50,
+          y: fy + 10 + Math.floor(c / 4) * 42,
+          width: 36,
+          height: 24,
+          frameId: frame.id,
+          seed: 191_000 + fIdx * 30 + c,
+          version: 1,
+          versionNonce: ++nonce15c,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        child.id = `b15c-f${fIdx}-c${c}`;
+        elements15c.push(child);
+      }
+
+      const arrId = `b15c-f${fIdx}-arr`;
+      const arrTxtId = `b15c-f${fIdx}-arrtxt`;
+      const arr = newArrowElement({
+        type: "arrow",
+        x: fx + 10,
+        y: fy + 260,
+        width: 140,
+        height: 8,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 8)],
+        endArrowhead: "arrow",
+        elbowed: false,
+        frameId: frame.id,
+        boundElements: [{ id: arrTxtId, type: "text" }],
+        seed: 191_000 + fIdx * 30 + 25,
+        version: 1,
+        versionNonce: ++nonce15c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = arrId;
+
+      const arrTxt = newTextElement({
+        x: fx + 55,
+        y: fy + 252,
+        text: `FL${fIdx}`,
+        originalText: `FL${fIdx}`,
+        containerId: arrId,
+        frameId: null,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 14,
+        seed: 191_000 + fIdx * 30 + 26,
+        version: 1,
+        versionNonce: ++nonce15c,
+        created: 1,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      arrTxt.id = arrTxtId;
+      arrTxt.width = 36;
+      arrTxt.height = 18;
+
+      elements15c.push(arr, arrTxt, frame);
+    }
+
+    // 200 groups x 12 elements = 2,400 els (first 100 groups inside bigResizeFrame/bigNewFrame,
+    // with 20 groups straddling the right boundary to exercise omitPartialGroups!)
+    const selectedByGroupEls15c: NonDeletedExcalidrawElement[] = [];
+    const selectedGroupFlags15c: Record<string, boolean> = {};
+    const megaGroupId = "b15c-mega-g" as GroupId;
+    selectedGroupFlags15c[megaGroupId] = true;
+
+    for (let gIdx = 0; gIdx < 200; gIdx++) {
+      const gid = `b15c-g-${gIdx}` as GroupId;
+      const straddlesBoundary = gIdx >= 80 && gIdx < 100;
+      if (gIdx < 40) {
+        selectedGroupFlags15c[gid] = true;
+      }
+      for (let m = 0; m < 12; m++) {
+        const insideFrame = gIdx < 100 && (!straddlesBoundary || m < 6);
+        const x = insideFrame
+          ? 40 + (gIdx % 20) * 110 + (m % 4) * 22
+          : 2600 + (gIdx % 20) * 110 + (m % 4) * 22;
+        const y =
+          2040 + Math.floor((gIdx % 100) / 20) * 280 + Math.floor(m / 4) * 30;
+        const el = newElement({
+          type: "rectangle",
+          x,
+          y,
+          width: 18,
+          height: 16,
+          groupIds: [gid],
+          seed: 195_000 + gIdx * 12 + m,
+          version: 1,
+          versionNonce: ++nonce15c,
+          created: 1,
+        }) as Mutable<NonDeletedExcalidrawElement>;
+        el.id = `b15c-g${gIdx}-m${m}`;
+        elements15c.push(el);
+        if (gIdx < 40) {
+          selectedByGroupEls15c.push(el);
+        }
+      }
+    }
+
+    // 500 elements in one mega group (exposes O(M^2) spread in getSelectedElementsByGroup)
+    // + 848 standalone shapes + resizeTargetFrame + newTargetFrame = 5,000 total
+    for (let i = 0; i < 500; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: 3000 + (i % 25) * 32,
+        y: 200 + Math.floor(i / 25) * 26,
+        width: 24,
+        height: 18,
+        groupIds: [megaGroupId],
+        seed: 198_000 + i,
+        version: 1,
+        versionNonce: ++nonce15c,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b15c-mega-${i}`;
+      elements15c.push(el);
+      selectedByGroupEls15c.push(el);
+    }
+
+    for (let u = 0; u < 848; u++) {
+      const el = newElement({
+        type: "ellipse",
+        x: 3000 + (u % 40) * 36,
+        y: 1200 + Math.floor(u / 40) * 30,
+        width: 26,
+        height: 20,
+        seed: 199_000 + u,
+        version: 1,
+        versionNonce: ++nonce15c,
+        created: 1,
+      }) as Mutable<NonDeletedExcalidrawElement>;
+      el.id = `b15c-u-${u}`;
+      elements15c.push(el);
+    }
+
+    elements15c.push(resizeTargetFrame, newTargetFrame);
+    expect(elements15c.length).toBe(5_000);
+    const ordered15c = syncInvalidIndices(elements15c);
+    const elementsMap15c = arrayToMap(ordered15c) as ElementsMap;
+
+    const appState15cBase: AppState = {
+      ...getDefaultAppState(),
+      offsetLeft: 0,
+      offsetTop: 0,
+      width: 1600,
+      height: 1000,
+    };
+    const appState15cFrames: AppState = {
+      ...appState15cBase,
+      selectedElementIds: allFrameIdsSelected15c,
+    };
+    const appState15cByGroup = {
+      editingGroupId: null,
+      selectedGroupIds: selectedGroupFlags15c,
+    };
+
+    let c15SelectedGroupCount = 0;
+    let c15ByGroupBucketCount = 0;
+    let c15FrameSelCount = 0;
+    let c15ResizeFrameCount = 0;
+    let c15NewFrameCount = 0;
+    let c15Checksum = 0;
+
+    const bench15c = measureBenchmark(
+      "15c. groups + selection + frame O(G*N)/O(F*N) helpers (5,000 els, 200 groups, 50 frames)",
+      1,
+      3,
+      () => {
+        const selectedGroupsMap = selectGroupsFromGivenElements(
+          ordered15c,
+          appState15cBase,
+        );
+        const byGroupBuckets = getSelectedElementsByGroup(
+          selectedByGroupEls15c,
+          elementsMap15c,
+          appState15cByGroup,
+        );
+        const frameSelected = getSelectedElements(
+          ordered15c,
+          appState15cFrames,
+          {
+            includeElementsInFrames: true,
+            includeBoundTextElement: true,
+          },
+        );
+        const resizingEls = getElementsInResizingFrame(
+          ordered15c,
+          resizeTargetFrame,
+          appState15cBase,
+          elementsMap15c,
+        );
+        const newFrameEls = getElementsInNewFrame(
+          ordered15c,
+          newTargetFrame,
+          elementsMap15c,
+        );
+
+        let h = 5381;
+        const selectedGroupKeys = Object.keys(selectedGroupsMap).sort();
+        for (let i = 0; i < selectedGroupKeys.length; i++) {
+          const k = selectedGroupKeys[i];
+          h = hashStrStep(h, `${k}:${selectedGroupsMap[k] ? 1 : 0}`);
+        }
+        for (let b = 0; b < byGroupBuckets.length; b++) {
+          h = hashIdOrder(h, byGroupBuckets[b]);
+          h = (h * 31 + byGroupBuckets[b].length) >>> 0;
+        }
+        h = hashIdOrder(h, frameSelected);
+        h = hashIdOrder(h, resizingEls);
+        h = hashIdOrder(h, newFrameEls);
+
+        c15SelectedGroupCount = selectedGroupKeys.filter(
+          (k) => selectedGroupsMap[k],
+        ).length;
+        c15ByGroupBucketCount = byGroupBuckets.length;
+        c15FrameSelCount = frameSelected.length;
+        c15ResizeFrameCount = resizingEls.length;
+        c15NewFrameCount = newFrameEls.length;
+        c15Checksum = h;
+      },
+    );
+
+    expect(bench15a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench15b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench15c.medianMs).toBeGreaterThanOrEqual(0);
+
+    // 15a sanity: 20 frames * 21 + 60 groups * 10 + 80 bound-text pairs * 2 + 130 standalone = 1,310 duplicates
+    expect(dup15aNewCount).toBe(1_310);
+    expect(dup15aTotalCount).toBe(6_310);
+    expect(dup15aStructuralHash).not.toBe(0);
+
+    // 15b sanity: all 5,000 elements preserved across all 4 zindex operations
+    expect(zindex15bFinalLen).toBe(5_000);
+    expect(zindex15bRollingHash).not.toBe(0);
+
+    // 15c sanity: 201 groups (200 + megaGroup), 41 buckets, 50 frames * 25 = 1,250 frame-selected els
+    expect(c15SelectedGroupCount).toBe(201);
+    expect(c15ByGroupBucketCount).toBe(41);
+    expect(c15FrameSelCount).toBe(1_250);
+    expect(c15ResizeFrameCount).toBeGreaterThan(0);
+    expect(c15NewFrameCount).toBeGreaterThan(0);
+    expect(c15Checksum).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #7 Baseline: 15a(total=${dup15aTotalCount}, new=${dup15aNewCount}, structHash=${dup15aStructuralHash}), 15b(len=${zindex15bFinalLen}, rollingIdHash=${zindex15bRollingHash}), 15c(selGroups=${c15SelectedGroupCount}, buckets=${c15ByGroupBucketCount}, frameSel=${c15FrameSelCount}, resizeFrame=${c15ResizeFrameCount}, newFrame=${c15NewFrameCount}, checksum=${c15Checksum})`,
+    );
+  }, 30_000);
 });

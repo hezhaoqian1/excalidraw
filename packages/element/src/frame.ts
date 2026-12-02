@@ -329,15 +329,35 @@ export const isCursorInFrame = (
   );
 };
 
+const collectElementsInGroups = <T extends ExcalidrawElement>(
+  elements: readonly T[],
+  groupIds: readonly string[],
+): T[] => {
+  if (groupIds.length === 0) {
+    return [];
+  }
+  const groupIdSet = new Set<string>(groupIds);
+  const result: T[] = [];
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    const elGroupIds = element.groupIds;
+    for (let g = 0; g < elGroupIds.length; g++) {
+      if (groupIdSet.has(elGroupIds[g])) {
+        result.push(element);
+        break;
+      }
+    }
+  }
+  return result;
+};
+
 export const groupsAreAtLeastIntersectingTheFrame = (
   elements: readonly NonDeletedExcalidrawElement[],
   groupIds: readonly string[],
   frame: ExcalidrawFrameLikeElement,
 ) => {
   const elementsMap = arrayToMap(elements);
-  const elementsInGroup = groupIds.flatMap((groupId) =>
-    getElementsInGroup(elements, groupId),
-  );
+  const elementsInGroup = collectElementsInGroups(elements, groupIds);
 
   if (elementsInGroup.length === 0) {
     return true;
@@ -356,9 +376,7 @@ export const groupsAreCompletelyOutOfFrame = (
   frame: ExcalidrawFrameLikeElement,
 ) => {
   const elementsMap = arrayToMap(elements);
-  const elementsInGroup = groupIds.flatMap((groupId) =>
-    getElementsInGroup(elements, groupId),
-  );
+  const elementsInGroup = collectElementsInGroups(elements, groupIds);
 
   if (elementsInGroup.length === 0) {
     return true;
@@ -524,13 +542,44 @@ export const getElementsInResizingFrame = (
   );
 
   // new group elements
+  const selectedGroupIdList: string[] = [];
+  let selectedGroupIdSet: Set<string> | null = null;
   for (const [id, isSelected] of Object.entries(groupIds)) {
     if (isSelected) {
-      const elementsInGroup = getElementsInGroup(allElements, id);
+      selectedGroupIdList.push(id);
+      if (selectedGroupIdSet === null) {
+        selectedGroupIdSet = new Set();
+      }
+      selectedGroupIdSet.add(id);
+    }
+  }
 
+  if (selectedGroupIdSet !== null) {
+    const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
+    for (let i = 0; i < allElements.length; i++) {
+      const element = allElements[i];
+      const elGroupIds = element.groupIds;
+      for (let g = 0; g < elGroupIds.length; g++) {
+        const gid = elGroupIds[g];
+        if (selectedGroupIdSet.has(gid)) {
+          let bucket = elementsByGroupId.get(gid);
+          if (!bucket) {
+            bucket = [];
+            elementsByGroupId.set(gid, bucket);
+          }
+          if (bucket[bucket.length - 1] !== element) {
+            bucket.push(element);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < selectedGroupIdList.length; i++) {
+      const elementsInGroup =
+        elementsByGroupId.get(selectedGroupIdList[i]) ?? [];
       if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
-        for (const element of elementsInGroup) {
-          nextElementsInFrame.add(element);
+        for (let j = 0; j < elementsInGroup.length; j++) {
+          nextElementsInFrame.add(elementsInGroup[j]);
         }
       }
     }
@@ -561,32 +610,86 @@ export const omitPartialGroups = (
   frame: ExcalidrawFrameLikeElement,
   allElementsMap: ElementsMap,
 ) => {
-  const elementsToReturn = [];
+  const candidateGroupIds = new Set<string>();
+  for (let i = 0; i < elements.length; i++) {
+    const elGroupIds = elements[i].groupIds;
+    for (let g = 0; g < elGroupIds.length; g++) {
+      candidateGroupIds.add(elGroupIds[g]);
+    }
+  }
+
+  if (candidateGroupIds.size === 0) {
+    return elements.slice();
+  }
+
+  const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
+  for (const el of allElementsMap.values()) {
+    const elGroupIds = el.groupIds;
+    for (let g = 0; g < elGroupIds.length; g++) {
+      const gid = elGroupIds[g];
+      if (candidateGroupIds.has(gid)) {
+        let bucket = elementsByGroupId.get(gid);
+        if (!bucket) {
+          bucket = [];
+          elementsByGroupId.set(gid, bucket);
+        }
+        if (bucket[bucket.length - 1] !== el) {
+          bucket.push(el);
+        }
+      }
+    }
+  }
+
+  const elementsToReturn: ExcalidrawElement[] = [];
   const checkedGroups = new Map<string, boolean>();
 
-  for (const element of elements) {
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
     let shouldOmit = false;
-    if (element.groupIds.length > 0) {
-      // if some partial group should be omitted, then all elements in that group should be omitted
-      if (element.groupIds.some((gid) => checkedGroups.get(gid))) {
+    const elGroupIds = element.groupIds;
+    if (elGroupIds.length > 0) {
+      let hasOmittedGroup = false;
+      let allGroupsVerifiedInFrame = true;
+      for (let g = 0; g < elGroupIds.length; g++) {
+        const cached = checkedGroups.get(elGroupIds[g]);
+        if (cached === true) {
+          hasOmittedGroup = true;
+          break;
+        }
+        if (cached !== false) {
+          allGroupsVerifiedInFrame = false;
+        }
+      }
+
+      if (hasOmittedGroup) {
         shouldOmit = true;
-      } else {
-        const allElementsInGroup = new Set(
-          element.groupIds.flatMap((gid) =>
-            getElementsInGroup(allElementsMap, gid),
-          ),
-        );
+      } else if (!allGroupsVerifiedInFrame) {
+        let allElementsInGroup: readonly ExcalidrawElement[];
+        if (elGroupIds.length === 1) {
+          allElementsInGroup = elementsByGroupId.get(elGroupIds[0]) ?? [];
+        } else {
+          const uniqueMembers = new Set<ExcalidrawElement>();
+          for (let g = 0; g < elGroupIds.length; g++) {
+            const bucket = elementsByGroupId.get(elGroupIds[g]);
+            if (bucket) {
+              for (let j = 0; j < bucket.length; j++) {
+                uniqueMembers.add(bucket[j]);
+              }
+            }
+          }
+          allElementsInGroup = Array.from(uniqueMembers);
+        }
 
         shouldOmit = !elementsAreInFrameBounds(
-          Array.from(allElementsInGroup),
+          allElementsInGroup,
           frame,
           allElementsMap,
         );
       }
 
-      element.groupIds.forEach((gid) => {
-        checkedGroups.set(gid, shouldOmit);
-      });
+      for (let g = 0; g < elGroupIds.length; g++) {
+        checkedGroups.set(elGroupIds[g], shouldOmit);
+      }
     }
 
     if (!shouldOmit) {
@@ -648,7 +751,9 @@ export const filterElementsEligibleAsFrameChildren = (
         groupBucket = [];
         elementsByGroupId.set(groupId, groupBucket);
       }
-      groupBucket.push(element);
+      if (groupBucket[groupBucket.length - 1] !== element) {
+        groupBucket.push(element);
+      }
     }
   }
 
@@ -995,13 +1100,27 @@ export const updateFrameMembershipOfSelectedElements = <
   const elementsToFilter = new Set<ExcalidrawElement>(selectedElements);
 
   if (appState.editingGroupId) {
+    let targetGroupIds: Set<string> | null = null;
     for (const element of selectedElements) {
       if (element.groupIds.length === 0) {
         elementsToFilter.add(element);
       } else {
-        element.groupIds
-          .flatMap((gid) => getElementsInGroup(allElements, gid))
-          .forEach((element) => elementsToFilter.add(element));
+        if (targetGroupIds === null) {
+          targetGroupIds = new Set();
+        }
+        for (let g = 0; g < element.groupIds.length; g++) {
+          targetGroupIds.add(element.groupIds[g]);
+        }
+      }
+    }
+    if (targetGroupIds !== null) {
+      for (const el of allElements.values()) {
+        for (let g = 0; g < el.groupIds.length; g++) {
+          if (targetGroupIds.has(el.groupIds[g])) {
+            elementsToFilter.add(el);
+            break;
+          }
+        }
       }
     }
   }
