@@ -11,16 +11,23 @@ import type { CSSProperties, ReactNode } from "react";
 
 const DEFAULT_TOAST_TIMEOUT = 5000;
 
-const ProgressBar = ({ progress }: { progress: number }) => (
-  <div className="Toast__progress-bar">
-    <div
-      className="Toast__progress-bar-fill"
-      style={{
-        width: `${Math.min(5, Math.round(progress * 100))}%`,
-      }}
-    />
-  </div>
-);
+const ProgressBar = ({ progress }: { progress: number }) => {
+  const safeProgress = Number.isNaN(progress)
+    ? 0
+    : Math.min(1, Math.max(0, progress));
+  const widthPercent = Math.max(5, Math.round(safeProgress * 100));
+
+  return (
+    <div className="Toast__progress-bar">
+      <div
+        className="Toast__progress-bar-fill"
+        style={{
+          width: `${widthPercent}%`,
+        }}
+      />
+    </div>
+  );
+};
 
 const ToastComponent = ({
   message,
@@ -46,33 +53,57 @@ const ToastComponent = ({
   timerKey?: unknown;
   style?: CSSProperties;
 }) => {
-  const timerRef = useRef<number>(0);
-  const shouldAutoClose = duration !== Infinity;
+  const toastRef = useRef<HTMLDivElement>(null);
+  const timerRef = useRef<{
+    id: ReturnType<typeof setTimeout>;
+    win: Pick<typeof globalThis, "clearTimeout">;
+  } | null>(null);
+  const shouldAutoClose = Number.isFinite(duration) && duration > 0;
   // the host's onClose is likely a new function each render: the timer's
   // restarted only for another toast (`timerKey`, or its message), not on a
   // render
   const stableOnClose = useStableCallback(onClose);
+  const clearTimer = useCallback(() => {
+    if (timerRef.current) {
+      timerRef.current.win.clearTimeout(timerRef.current.id);
+      timerRef.current = null;
+    }
+  }, []);
   const scheduleTimeout = useCallback(() => {
+    clearTimer();
     if (!shouldAutoClose) {
       return;
     }
-    timerRef.current = window.setTimeout(() => stableOnClose(), duration);
-  }, [stableOnClose, duration, shouldAutoClose]);
+    const win: Pick<typeof globalThis, "setTimeout" | "clearTimeout"> =
+      toastRef.current?.ownerDocument.defaultView ?? globalThis;
+    const id = win.setTimeout(() => {
+      timerRef.current = null;
+      stableOnClose();
+    }, duration);
+    timerRef.current = { id, win };
+  }, [clearTimer, stableOnClose, duration, shouldAutoClose]);
 
   useEffect(() => {
     if (!shouldAutoClose) {
+      clearTimer();
       return;
     }
     scheduleTimeout();
-    return () => clearTimeout(timerRef.current);
-  }, [scheduleTimeout, message, timerKey, duration, shouldAutoClose]);
+    return clearTimer;
+  }, [
+    clearTimer,
+    scheduleTimeout,
+    message,
+    timerKey,
+    duration,
+    shouldAutoClose,
+  ]);
 
-  const onMouseEnter = shouldAutoClose
-    ? () => clearTimeout(timerRef?.current)
-    : undefined;
+  const onMouseEnter = shouldAutoClose ? clearTimer : undefined;
   const onMouseLeave = shouldAutoClose ? scheduleTimeout : undefined;
   return (
     <div
+      ref={toastRef}
       className="Toast"
       role="status"
       onMouseEnter={onMouseEnter}
