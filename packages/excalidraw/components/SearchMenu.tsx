@@ -242,20 +242,31 @@ export const SearchMenu = () => {
         return null;
       }
 
+      const prevMatches = state.searchMatches.matches;
       const focusedId =
-        focusIndex !== null
-          ? state.searchMatches?.matches[focusIndex]?.id || null
-          : null;
+        focusIndex !== null ? prevMatches[focusIndex]?.id || null : null;
+
+      let changed = state.searchMatches.focusedId !== focusedId;
+      const nextMatches = new Array<SearchMatch>(prevMatches.length);
+      for (let i = 0; i < prevMatches.length; i++) {
+        const match = prevMatches[i];
+        const nextFocus = i === focusIndex;
+        if (match.focus !== nextFocus) {
+          nextMatches[i] = { ...match, focus: nextFocus };
+          changed = true;
+        } else {
+          nextMatches[i] = match;
+        }
+      }
+
+      if (!changed) {
+        return null;
+      }
 
       return {
         searchMatches: {
           focusedId,
-          matches: state.searchMatches.matches.map((match, index) => {
-            if (index === focusIndex) {
-              return { ...match, focus: true };
-            }
-            return { ...match, focus: false };
-          }),
+          matches: nextMatches,
         },
       };
     });
@@ -934,6 +945,55 @@ const escapeSpecialCharacters = (string: string) => {
   return string.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
 };
 
+const isPureAscii = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0x7f) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * Zero-allocation ASCII case-insensitive substring test that matches
+ * `new RegExp(escapeSpecialCharacters(query), "gi").test(text)` bit-for-bit
+ * for pure-ASCII `query` under ECMAScript §22.2.2.8.2 (non-`/u` `/i` forbids
+ * non-ASCII code units `>= 128` such as Turkish `İ` or `ſ` from matching ASCII).
+ */
+const containsAsciiCaseInsensitive = (
+  text: string,
+  lowerQueryCodes: Uint8Array,
+): boolean => {
+  const qLen = lowerQueryCodes.length;
+  const maxStart = text.length - qLen;
+  if (maxStart < 0) {
+    return false;
+  }
+  const q0 = lowerQueryCodes[0];
+  const q0Upper = q0 >= 97 && q0 <= 122 ? q0 - 32 : q0;
+
+  for (let i = 0; i <= maxStart; i++) {
+    const c0 = text.charCodeAt(i);
+    if (c0 !== q0 && c0 !== q0Upper) {
+      continue;
+    }
+    let k = 1;
+    for (; k < qLen; k++) {
+      let c = text.charCodeAt(i + k);
+      if (c >= 65 && c <= 90) {
+        c += 32;
+      }
+      if (c !== lowerQueryCodes[k]) {
+        break;
+      }
+    }
+    if (k === qLen) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const executeSearch = (
   searchQuery: SearchQuery,
   app: AppClassProperties,
@@ -945,24 +1005,57 @@ export const executeSearch = (
   }
 
   const elements = app.scene.getNonDeletedElements();
+  const queryLen = searchQuery.length;
   const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
+  let lowerAsciiCodes: Uint8Array | null = null;
+  if (isPureAscii(searchQuery)) {
+    lowerAsciiCodes = new Uint8Array(queryLen);
+    for (let i = 0; i < queryLen; i++) {
+      let code = searchQuery.charCodeAt(i);
+      if (code >= 65 && code <= 90) {
+        code += 32;
+      }
+      lowerAsciiCodes[i] = code;
+    }
+  }
+
   const matchedTexts: ExcalidrawTextElement[] = [];
   const matchedFrames: ExcalidrawFrameLikeElement[] = [];
 
   // Filter matching texts & frames in a single pass before sorting only the
   // matched subsets (preserving exact y-order stability).
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i];
-    if (isTextElement(el)) {
-      regex.lastIndex = 0;
-      if (regex.test(el.originalText)) {
-        matchedTexts.push(el);
+  if (lowerAsciiCodes !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (isTextElement(el)) {
+        if (containsAsciiCaseInsensitive(el.originalText, lowerAsciiCodes)) {
+          matchedTexts.push(el);
+        }
+      } else if (isFrameLikeElement(el)) {
+        const name = el.name ?? getDefaultFrameName(el);
+        if (containsAsciiCaseInsensitive(name, lowerAsciiCodes)) {
+          matchedFrames.push(el);
+        }
       }
-    } else if (isFrameLikeElement(el)) {
-      regex.lastIndex = 0;
-      const name = el.name ?? getDefaultFrameName(el);
-      if (regex.test(name)) {
-        matchedFrames.push(el);
+    }
+  } else {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (isTextElement(el)) {
+        if (el.originalText.length >= queryLen) {
+          regex.lastIndex = 0;
+          if (regex.test(el.originalText)) {
+            matchedTexts.push(el);
+          }
+        }
+      } else if (isFrameLikeElement(el)) {
+        const name = el.name ?? getDefaultFrameName(el);
+        if (name.length >= queryLen) {
+          regex.lastIndex = 0;
+          if (regex.test(name)) {
+            matchedFrames.push(el);
+          }
+        }
       }
     }
   }
@@ -1056,17 +1149,43 @@ export const executeSearch = (
     return;
   }
 
-  const visibleIds = new Set<string>();
-  const visibleElements = app.visibleElements;
-  for (let i = 0; i < visibleElements.length; i++) {
-    visibleIds.add(visibleElements[i].id);
-  }
-
   let focusIndex: number | null = null;
-  for (let i = 0; i < matchItems.length; i++) {
-    if (visibleIds.has(matchItems[i].element.id)) {
-      focusIndex = i;
-      break;
+  const visibleElements = app.visibleElements;
+  if (matchItems.length === 1) {
+    const targetId = matchItems[0].element.id;
+    for (let i = 0; i < visibleElements.length; i++) {
+      if (visibleElements[i].id === targetId) {
+        focusIndex = 0;
+        break;
+      }
+    }
+  } else if (matchItems.length < visibleElements.length) {
+    const matchElementFirstIndex = new Map<string, number>();
+    for (let i = 0; i < matchItems.length; i++) {
+      const id = matchItems[i].element.id;
+      if (!matchElementFirstIndex.has(id)) {
+        matchElementFirstIndex.set(id, i);
+      }
+    }
+    for (let i = 0; i < visibleElements.length; i++) {
+      const idx = matchElementFirstIndex.get(visibleElements[i].id);
+      if (idx !== undefined && (focusIndex === null || idx < focusIndex)) {
+        focusIndex = idx;
+        if (focusIndex === 0) {
+          break;
+        }
+      }
+    }
+  } else {
+    const visibleIds = new Set<string>();
+    for (let i = 0; i < visibleElements.length; i++) {
+      visibleIds.add(visibleElements[i].id);
+    }
+    for (let i = 0; i < matchItems.length; i++) {
+      if (visibleIds.has(matchItems[i].element.id)) {
+        focusIndex = i;
+        break;
+      }
     }
   }
 

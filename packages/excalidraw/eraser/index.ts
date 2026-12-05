@@ -263,17 +263,58 @@ export class EraserTrail extends AnimatedTrail {
       }
 
       // Quick scalar AABB reject matching doBoundsIntersect before lock checks
-      // and geometric intersection tests.
-      const threshold = isFreeDrawElement(element)
-        ? 15
-        : element.strokeWidth / 2;
-      const origBounds = getElementBounds(element, nonDeletedElementsMap);
+      // and geometric intersection tests. For unrotated finite non-linear,
+      // non-freedraw, non-bound-text shapes, `[x, y, x+w, y+h]` (normalized for
+      // negative w/h) matches `getElementBounds()` bit-for-bit without
+      // WeakMap/tuple overhead (bound text is excluded because arrow-bound text
+      // derives its box dynamically from its container rather than stored x/y).
+      const type = element.type;
+      const threshold = type === "freedraw" ? 15 : element.strokeWidth / 2;
+      let bx0: number;
+      let by0: number;
+      let bx2: number;
+      let by2: number;
+      if (
+        element.angle === 0 &&
+        type !== "freedraw" &&
+        type !== "line" &&
+        type !== "arrow" &&
+        !(type === "text" && element.containerId != null)
+      ) {
+        const ex = element.x;
+        const ey = element.y;
+        const ew = element.width;
+        const eh = element.height;
+        if (
+          Number.isFinite(ex) &&
+          Number.isFinite(ey) &&
+          Number.isFinite(ew) &&
+          Number.isFinite(eh)
+        ) {
+          bx0 = ew >= 0 ? ex : ex + ew;
+          bx2 = ew >= 0 ? ex + ew : ex;
+          by0 = eh >= 0 ? ey : ey + eh;
+          by2 = eh >= 0 ? ey + eh : ey;
+        } else {
+          const origBounds = getElementBounds(element, nonDeletedElementsMap);
+          bx0 = origBounds[0];
+          by0 = origBounds[1];
+          bx2 = origBounds[2];
+          by2 = origBounds[3];
+        }
+      } else {
+        const origBounds = getElementBounds(element, nonDeletedElementsMap);
+        bx0 = origBounds[0];
+        by0 = origBounds[1];
+        bx2 = origBounds[2];
+        by2 = origBounds[3];
+      }
       if (
         !(
-          segMinX - threshold < origBounds[2] + threshold &&
-          segMaxX + threshold > origBounds[0] - threshold &&
-          segMinY - threshold < origBounds[3] + threshold &&
-          segMaxY + threshold > origBounds[1] - threshold
+          segMinX - threshold < bx2 + threshold &&
+          segMaxX + threshold > bx0 - threshold &&
+          segMinY - threshold < by2 + threshold &&
+          segMaxY + threshold > by0 - threshold
         )
       ) {
         continue;

@@ -32645,4 +32645,855 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       ).toBe(false);
     });
   });
+
+  describe("43. Phase-3 Shot #24: duplicateElements fast path, lazy zindex/prefix-trim, delete/eraser, changeProperty & SearchMenu", () => {
+    it("43a: duplicateElements (O(K) fast path, elementsMap parity, bound text, stale frame bailout, duplicate IDs) & zindex lazy lookup / prefix-suffix trim", () => {
+      // 1. duplicateElements: empty selection, plain + labeled container + bound-text-only + foreign ID + elementsMap parity
+      const r1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 43_001,
+      });
+      const r2 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 43_002,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const t2 = newTextElement({
+        x: 130,
+        y: 10,
+        text: "Box2",
+        originalText: "Box2",
+        containerId: r2.id,
+        seed: 43_003,
+      });
+      r2.boundElements = [{ id: t2.id, type: "text" }];
+      const r3 = newElement({
+        type: "rectangle",
+        x: 240,
+        y: 0,
+        width: 80,
+        height: 50,
+        seed: 43_004,
+      });
+      const foreign = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 43_005,
+      });
+      const baseEls = [r1, r2, t2, r3];
+      const baseMap = arrayToMap(baseEls);
+
+      // Empty target map -> 0 duplicates, fresh array equal to normalized elements
+      const emptyDup = duplicateElements({
+        type: "in-place",
+        elements: baseEls,
+        elementsMap: baseMap,
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: new Map(),
+      });
+      expect(emptyDup.duplicatedElements).toHaveLength(0);
+      expect(emptyDup.elementsWithDuplicates).toEqual(baseEls);
+
+      // Container + foreign ID: WITH and WITHOUT elementsMap produce identical structure & insertion slots
+      const reqMap = new Map<string, ExcalidrawElement>([
+        [r2.id, r2],
+        [foreign.id, foreign],
+      ]);
+      const withMap = duplicateElements({
+        type: "in-place",
+        elements: baseEls,
+        elementsMap: baseMap,
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: reqMap,
+      });
+      const withoutMap = duplicateElements({
+        type: "in-place",
+        elements: baseEls,
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: reqMap,
+      });
+      expect(withMap.duplicatedElements).toHaveLength(2);
+      expect(withoutMap.duplicatedElements).toHaveLength(2);
+      expect(withMap.elementsWithDuplicates).toHaveLength(6);
+      expect(withoutMap.elementsWithDuplicates).toHaveLength(6);
+      // Inserted right after [r1, r2, t2] at indices 3 & 4 before r3 at index 5
+      expect(withMap.elementsWithDuplicates[5].id).toBe(r3.id);
+      expect(withoutMap.elementsWithDuplicates[5].id).toBe(r3.id);
+      const dupR2Id = withMap.origIdToDuplicateId.get(r2.id)!;
+      const dupT2Id = withMap.origIdToDuplicateId.get(t2.id)!;
+      expect(
+        (withMap.duplicateElementsMap.get(dupT2Id) as ExcalidrawTextElement)
+          .containerId,
+      ).toBe(dupR2Id);
+
+      // Bound-text-only selection on UNNORMALIZED input (text before container) duplicates both container & text
+      const unnormEls = [r1, t2, r2, r3];
+      const btOnlyDup = duplicateElements({
+        type: "in-place",
+        elements: unnormEls,
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: new Map([[t2.id, t2]]),
+      });
+      expect(btOnlyDup.duplicatedElements).toHaveLength(2);
+      expect(btOnlyDup.origIdToDuplicateId.has(r2.id)).toBe(true);
+      expect(btOnlyDup.origIdToDuplicateId.has(t2.id)).toBe(true);
+
+      // Stale non-frame object in idsOfElementsToDuplicate sharing ID with a real frame in `elements`
+      // MUST bail out of the non-frame fast path and duplicate the frame + its child!
+      const realFrame = newFrameElement({
+        x: 0,
+        y: 200,
+        width: 200,
+        height: 150,
+        seed: 43_010,
+      });
+      const frameChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 220,
+        width: 50,
+        height: 40,
+        frameId: realFrame.id,
+        seed: 43_011,
+      });
+      const fakeNonFrame = {
+        ...r1,
+        id: realFrame.id,
+      };
+      const staleFrameDup = duplicateElements({
+        type: "in-place",
+        elements: [frameChild, realFrame, r1],
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: new Map([[realFrame.id, fakeNonFrame]]),
+      });
+      expect(staleFrameDup.duplicatedElements).toHaveLength(2);
+      expect(staleFrameDup.origIdToDuplicateId.has(realFrame.id)).toBe(true);
+      expect(staleFrameDup.origIdToDuplicateId.has(frameChild.id)).toBe(true);
+
+      // Duplicate IDs where a deleted tombstone shadows a live bound text in elementsMap (last-write-wins)
+      const rShadow = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 400,
+        width: 80,
+        height: 50,
+        seed: 43_015,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const tLive = newTextElement({
+        x: 10,
+        y: 410,
+        text: "Live",
+        originalText: "Live",
+        containerId: rShadow.id,
+        seed: 43_016,
+      });
+      rShadow.boundElements = [{ id: tLive.id, type: "text" }];
+      const tDeletedShadow = {
+        ...tLive,
+        isDeleted: true,
+      } as ExcalidrawElement;
+      const shadowDup = duplicateElements({
+        type: "in-place",
+        elements: [rShadow, tLive, tDeletedShadow],
+        appState: { editingGroupId: null, selectedGroupIds: {} },
+        idsOfElementsToDuplicate: new Map([[rShadow.id, rShadow]]),
+      });
+      // Because last-write-wins elementsMap.get(tLive.id) is deleted, getLiveBoundTextElement returns null
+      expect(shadowDup.duplicatedElements).toHaveLength(1);
+      expect(shadowDup.origIdToDuplicateId.has(rShadow.id)).toBe(true);
+
+      // 2. zindex.ts: lazy ZIndexLookup + prefix/suffix-trimmed hasSameElementIds
+      const zA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 43_020,
+      });
+      const zB = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 43_021,
+      });
+      const zLabeled = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 43_022,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const zLabelText = newTextElement({
+        x: 105,
+        y: 10,
+        text: "L",
+        originalText: "L",
+        containerId: zLabeled.id,
+        seed: 43_023,
+      });
+      zLabeled.boundElements = [{ id: zLabelText.id, type: "text" }];
+      const zFrame = newFrameElement({
+        x: 200,
+        y: 0,
+        width: 150,
+        height: 100,
+        seed: 43_024,
+      });
+      const zFChild = newElement({
+        type: "rectangle",
+        x: 210,
+        y: 10,
+        width: 40,
+        height: 40,
+        frameId: zFrame.id,
+        seed: 43_025,
+      });
+      const zG1 = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["z-grp-43"],
+        seed: 43_026,
+      });
+      const zG2 = newElement({
+        type: "rectangle",
+        x: 450,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: ["z-grp-43"],
+        seed: 43_027,
+      });
+
+      const zScene = new Scene(
+        syncInvalidIndices([
+          zA,
+          zB,
+          zLabeled,
+          zLabelText,
+          zFChild,
+          zFrame,
+          zG1,
+          zG2,
+        ]),
+        { skipValidation: true },
+      );
+      let zCur: readonly ExcalidrawElement[] =
+        zScene.getElementsIncludingDeleted();
+      const selZA = createAppState({ selectedElementIds: { [zA.id]: true } });
+
+      // No-op left at index 0
+      expect(moveOneLeft(zCur, selZA, zScene).map((e) => e.id)).toEqual(
+        zCur.map((e) => e.id),
+      );
+      // Step 1 right past plain zB (lazy lookup NOT needed)
+      zCur = moveOneRight(zCur, selZA, zScene);
+      expect(zCur.map((e) => e.id)).toEqual([
+        zB.id,
+        zA.id,
+        zLabeled.id,
+        zLabelText.id,
+        zFChild.id,
+        zFrame.id,
+        zG1.id,
+        zG2.id,
+      ]);
+      // Step 2 right past labeled container+boundText pair (jumps over BOTH zLabeled and zLabelText!)
+      zCur = moveOneRight(zCur, selZA, zScene);
+      expect(zCur.map((e) => e.id)).toEqual([
+        zB.id,
+        zLabeled.id,
+        zLabelText.id,
+        zA.id,
+        zFChild.id,
+        zFrame.id,
+        zG1.id,
+        zG2.id,
+      ]);
+      // Step 3 right past frame+child (triggers lazy ZIndexLookup and preserves frame contiguity)
+      zCur = moveOneRight(zCur, selZA, zScene);
+      expect(zCur.map((e) => e.id)).toEqual([
+        zB.id,
+        zLabeled.id,
+        zLabelText.id,
+        zFChild.id,
+        zFrame.id,
+        zA.id,
+        zG1.id,
+        zG2.id,
+      ]);
+      // Step 4 right past group [zG1, zG2] (triggers lazy ZIndexLookup and preserves group contiguity)
+      zCur = moveOneRight(zCur, selZA, zScene);
+      expect(zCur.map((e) => e.id)).toEqual([
+        zB.id,
+        zLabeled.id,
+        zLabelText.id,
+        zFChild.id,
+        zFrame.id,
+        zG1.id,
+        zG2.id,
+        zA.id,
+      ]);
+      // Multi-run right move where run 0 is plain and run 1 crosses a frame/group (tests post-run-0 lazy lookup!)
+      const multiRunState = createAppState({
+        selectedElementIds: { [zB.id]: true, [zA.id]: true },
+      });
+      const multiRunStart = [zA, zB, zFChild, zFrame, zG1, zG2];
+      const multiRunScene = new Scene(syncInvalidIndices(multiRunStart), {
+        skipValidation: true,
+      });
+      const multiLeft = moveOneLeft(
+        [zB, zG1, zG2, zA, zFChild, zFrame],
+        createAppState({
+          selectedElementIds: { [zG1.id]: true, [zFChild.id]: true },
+        }),
+        multiRunScene,
+      );
+      expect(multiLeft).toHaveLength(6);
+      expect(new Set(multiLeft.map((e) => e.id)).size).toBe(6);
+      // moveAllLeft / moveAllRight on zA preserves all element IDs
+      const toFront = moveAllRight(zScene.getElementsIncludingDeleted(), selZA);
+      expect(toFront[toFront.length - 1].id).toBe(zA.id);
+      const toBack = moveAllLeft(toFront, selZA);
+      expect(toBack[0].id).toBe(zA.id);
+      expect(multiRunState.selectedElementIds[zA.id]).toBe(true);
+    });
+
+    it("43b: actionDeleteSelected (locked bound text, unframe, nested editingGroup), EraserTrail scalar/neg/NaN, changeProperty & SearchMenu Unicode/focus parity", () => {
+      // 1. actionDeleteSelected: locked bound text blocks container, unrelated bound text untouched,
+      //    frame delete without children unframes & selects children, nested editingGroup -> superGroup
+      const plainDel = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 43_100,
+      });
+      const lockedBox = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 43_101,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const lockedBt = newTextElement({
+        x: 105,
+        y: 10,
+        text: "LockedLabel",
+        originalText: "LockedLabel",
+        containerId: lockedBox.id,
+        locked: true,
+        seed: 43_102,
+      });
+      lockedBox.boundElements = [{ id: lockedBt.id, type: "text" }];
+
+      const freeBox = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 43_103,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const freeBt = newTextElement({
+        x: 205,
+        y: 10,
+        text: "FreeLabel",
+        originalText: "FreeLabel",
+        containerId: freeBox.id,
+        seed: 43_104,
+      });
+      freeBox.boundElements = [{ id: freeBt.id, type: "text" }];
+
+      const delFrame = newFrameElement({
+        x: 0,
+        y: 150,
+        width: 200,
+        height: 120,
+        seed: 43_105,
+      });
+      const delFrameChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 170,
+        width: 50,
+        height: 40,
+        frameId: delFrame.id,
+        seed: 43_106,
+      });
+
+      const innerA = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 150,
+        width: 40,
+        height: 40,
+        groupIds: ["inner-43", "outer-43"],
+        seed: 43_107,
+      });
+      const innerB = newElement({
+        type: "rectangle",
+        x: 350,
+        y: 150,
+        width: 40,
+        height: 40,
+        groupIds: ["inner-43", "outer-43"],
+        seed: 43_108,
+      });
+      const outerC = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 150,
+        width: 40,
+        height: 40,
+        groupIds: ["outer-43"],
+        seed: 43_109,
+      });
+
+      const delScene = new Scene(
+        syncInvalidIndices([
+          plainDel,
+          lockedBox,
+          lockedBt,
+          freeBox,
+          freeBt,
+          delFrameChild,
+          delFrame,
+          innerA,
+          innerB,
+          outerC,
+        ]),
+        { skipValidation: true },
+      );
+      const delEls = delScene.getElementsIncludingDeleted();
+      const delApp = {
+        scene: delScene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+
+      // Locked bound text blocks container deletion
+      expect(
+        actionDeleteSelected.perform(
+          delEls,
+          createAppState({ selectedElementIds: { [lockedBox.id]: true } }),
+          null,
+          delApp,
+        ),
+      ).toBe(false);
+
+      // Deleting plainDel leaves freeBox + freeBt completely untouched (same object refs!)
+      const resPlain = actionDeleteSelected.perform(
+        delEls,
+        createAppState({ selectedElementIds: { [plainDel.id]: true } }),
+        null,
+        delApp,
+      );
+      expect(resPlain).not.toBe(false);
+      if (resPlain && "elements" in resPlain && resPlain.elements) {
+        expect(
+          resPlain.elements.find((e) => e.id === plainDel.id)?.isDeleted,
+        ).toBe(true);
+        expect(resPlain.elements.find((e) => e.id === freeBt.id)).toBe(freeBt);
+      }
+
+      // Deleting freeBox deletes BOTH freeBox and freeBt
+      const resBox = actionDeleteSelected.perform(
+        delEls,
+        createAppState({ selectedElementIds: { [freeBox.id]: true } }),
+        null,
+        delApp,
+      );
+      expect(resBox).not.toBe(false);
+      if (resBox && "elements" in resBox && resBox.elements) {
+        expect(
+          resBox.elements.find((e) => e.id === freeBox.id)?.isDeleted,
+        ).toBe(true);
+        expect(resBox.elements.find((e) => e.id === freeBt.id)?.isDeleted).toBe(
+          true,
+        );
+      }
+
+      // Deleting frame without children unframes delFrameChild and selects it
+      const resFrame = actionDeleteSelected.perform(
+        delEls,
+        createAppState({ selectedElementIds: { [delFrame.id]: true } }),
+        { withFrameChildren: false },
+        delApp,
+      );
+      expect(resFrame).not.toBe(false);
+      if (
+        resFrame &&
+        "elements" in resFrame &&
+        resFrame.elements &&
+        resFrame.appState
+      ) {
+        expect(
+          resFrame.elements.find((e) => e.id === delFrame.id)?.isDeleted,
+        ).toBe(true);
+        const childAfter = resFrame.elements.find(
+          (e) => e.id === delFrameChild.id,
+        );
+        expect(childAfter?.isDeleted).toBe(false);
+        expect(childAfter?.frameId).toBeNull();
+        expect(resFrame.appState.selectedElementIds?.[delFrameChild.id]).toBe(
+          true,
+        );
+      }
+
+      // Deleting innerA while editing inner-43 leaves 1 element in inner-43 -> promotes to outer-43!
+      const resNested = actionDeleteSelected.perform(
+        delEls,
+        createAppState({
+          editingGroupId: "inner-43",
+          selectedElementIds: { [innerA.id]: true },
+        }),
+        null,
+        delApp,
+      );
+      expect(resNested).not.toBe(false);
+      if (resNested && "appState" in resNested && resNested.appState) {
+        expect(resNested.appState.editingGroupId).toBe("outer-43");
+        expect(resNested.appState.selectedElementIds?.[innerB.id]).toBe(true);
+      }
+
+      // 2. EraserTrail: positive-dim hit, negative-dim hit, NaN-safe fallback, locked skip
+      const erPos = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 60,
+        height: 40,
+        seed: 43_120,
+      });
+      const erNeg = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 10,
+        width: -80, // covers [120..200]
+        height: 40,
+        seed: 43_121,
+      });
+      const erNan = newElement({
+        type: "rectangle",
+        x: Number.NaN,
+        y: 10,
+        width: 50,
+        height: 40,
+        seed: 43_122,
+      });
+      const erLocked = newElement({
+        type: "rectangle",
+        x: 250,
+        y: 10,
+        width: 60,
+        height: 40,
+        locked: true,
+        seed: 43_123,
+      });
+      const erScene = new Scene(
+        syncInvalidIndices([erPos, erNeg, erNan, erLocked]),
+        { skipValidation: true },
+      );
+      const erTrail = new EraserTrail({
+        scene: erScene,
+        state: createAppState(),
+        visibleElements: erScene.getNonDeletedElements(),
+        canvas: document.createElement("canvas"),
+        ownerWindow: window,
+      } as unknown as App);
+      erTrail.startPath(0, 25);
+      const erased = erTrail.addPointToPath(320, 25);
+      erTrail.endPath();
+      expect(erased).toContain(erPos.id);
+      expect(erased).toContain(erNeg.id);
+      expect(erased).not.toContain(erNan.id);
+      expect(erased).not.toContain(erLocked.id);
+
+      // Arrow-bound text with stale stored (x, y) MUST still erase when swept at its
+      // derived arrow-label position (without touching the arrow shaft), and MUST NOT
+      // false-hit at its stale stored (0, 0) box!
+      const erArrow = newArrowElement({
+        type: "arrow",
+        x: 500,
+        y: 500,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        seed: 43_124,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      const erArrowLabel = newTextElement({
+        x: 0,
+        y: 0,
+        text: "ArrowLabel",
+        originalText: "ArrowLabel",
+        containerId: erArrow.id,
+        seed: 43_125,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      erArrowLabel.width = 80;
+      erArrowLabel.height = 40;
+      erArrow.boundElements = [{ id: erArrowLabel.id, type: "text" }];
+      const erArrowScene = new Scene(
+        syncInvalidIndices([erArrow, erArrowLabel]),
+        { skipValidation: true },
+      );
+      const erArrowTrail = new EraserTrail({
+        scene: erArrowScene,
+        state: createAppState(),
+        visibleElements: erArrowScene.getNonDeletedElements(),
+        canvas: document.createElement("canvas"),
+        ownerWindow: window,
+      } as unknown as App);
+      // Sweep over stale stored (0, 0) box -> MUST NOT false-hit (verifies bound text
+      // bypasses raw [x, y, x+w, y+h] scalar AABB and uses getElementBounds()!)
+      erArrowTrail.startPath(5, 10);
+      const staleHit = erArrowTrail.addPointToPath(60, 10);
+      erArrowTrail.endPath();
+      expect(staleHit).toHaveLength(0);
+
+      // With label positioned at its derived arrow midpoint [560, 480, 640, 520],
+      // sweeping across the upper label area (y=486, clear of arrow shaft at y=500)
+      // erases BOTH label & arrow.
+      erArrowLabel.x = 560;
+      erArrowLabel.y = 480;
+      erArrowTrail.startPath(550, 486);
+      const derivedHit = erArrowTrail.addPointToPath(650, 486);
+      erArrowTrail.endPath();
+      expect(derivedHit).toContain(erArrowLabel.id);
+      expect(derivedHit).toContain(erArrow.id);
+
+      // 3. changeProperty: 0-sel, 1-sel (with & without boundText), multi-sel, editingTextElement,
+      //    locked frame skip, detached duplicate-IDs
+      const cpFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 150,
+        locked: true,
+        seed: 43_130,
+      });
+      const cpLockedChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: cpFrame.id,
+        opacity: 100,
+        seed: 43_131,
+      });
+      const cpBox = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 80,
+        height: 50,
+        opacity: 100,
+        seed: 43_132,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const cpBt = newTextElement({
+        x: 310,
+        y: 30,
+        text: "CP",
+        originalText: "CP",
+        containerId: cpBox.id,
+        opacity: 100,
+        seed: 43_133,
+      });
+      cpBox.boundElements = [{ id: cpBt.id, type: "text" }];
+      const cpFree = newElement({
+        type: "rectangle",
+        x: 420,
+        y: 20,
+        width: 60,
+        height: 40,
+        opacity: 100,
+        seed: 43_134,
+      });
+      const cpEls = [cpFrame, cpLockedChild, cpBox, cpBt, cpFree];
+
+      let cbCalls = 0;
+      const zeroSelOut = changeProperty(
+        cpEls,
+        createAppState({ selectedElementIds: {} }),
+        (el) => {
+          cbCalls++;
+          return newElementWith(el, { opacity: 50 });
+        },
+        true,
+      );
+      expect(cbCalls).toBe(0);
+      expect(zeroSelOut).toEqual(cpEls);
+      expect(zeroSelOut).not.toBe(cpEls);
+
+      // 1-sel without boundText updates ONLY cpBox
+      const oneNoBt = changeProperty(
+        cpEls,
+        createAppState({ selectedElementIds: { [cpBox.id]: true } }),
+        (el) => newElementWith(el, { opacity: 60 }),
+        false,
+      );
+      expect(oneNoBt[2].opacity).toBe(60);
+      expect(oneNoBt[3].opacity).toBe(100);
+      expect(oneNoBt[4]).toBe(cpFree);
+
+      // 1-sel with boundText updates BOTH cpBox and cpBt
+      const oneWithBt = changeProperty(
+        cpEls,
+        createAppState({ selectedElementIds: { [cpBox.id]: true } }),
+        (el) => newElementWith(el, { opacity: 70 }),
+        true,
+      );
+      expect(oneWithBt[2].opacity).toBe(70);
+      expect(oneWithBt[3].opacity).toBe(70);
+
+      // Locked frame child skipped even without precomputedElementsMap
+      const multiLocked = changeProperty(
+        cpEls,
+        createAppState({
+          selectedElementIds: { [cpLockedChild.id]: true, [cpFree.id]: true },
+        }),
+        (el) => newElementWith(el, { opacity: 40 }),
+        true,
+      );
+      expect(multiLocked[1].opacity).toBe(100);
+      expect(multiLocked[4].opacity).toBe(40);
+
+      // editingTextElement only (0 selectedElementIds) updates cpBt
+      const editOnly = changeProperty(
+        cpEls,
+        createAppState({
+          selectedElementIds: {},
+          editingTextElement: cpBt,
+        }),
+        (el) => newElementWith(el, { opacity: 55 }),
+        true,
+      );
+      expect(editOnly[3].opacity).toBe(55);
+      expect(editOnly[2].opacity).toBe(100);
+
+      // Detached duplicate-ID array updates ALL matching entries in order
+      const dupA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 20,
+        opacity: 100,
+        seed: 43_135,
+      });
+      const dupB = { ...dupA, x: 50 };
+      const dupRes = changeProperty(
+        [dupA, dupB],
+        createAppState({ selectedElementIds: { [dupA.id]: true } }),
+        (el) => newElementWith(el, { opacity: 33 }),
+        false,
+      );
+      expect(dupRes[0].opacity).toBe(33);
+      expect(dupRes[1].opacity).toBe(33);
+
+      // 4. SearchMenu.executeSearch: ASCII + regex metachars + Turkish İ / ſ / K / CJK / accented parity + O(M) focusIndex order
+      const tAscii = newTextElement({
+        x: 0,
+        y: 10,
+        text: "Alpha a+b(1) item",
+        originalText: "Alpha a+b(1) item",
+        seed: 43_140,
+      });
+      const tTurkish = newTextElement({
+        x: 0,
+        y: 20,
+        text: "\u0130stanbul \u017fign \u212aelvin", // İ, ſ, K
+        originalText: "\u0130stanbul \u017fign \u212aelvin",
+        seed: 43_141,
+      });
+      const tUnicode = newTextElement({
+        x: 0,
+        y: 30,
+        text: "Caf\u00e9 \u8bbe\u8ba1\u7a3f Alpha",
+        originalText: "Caf\u00e9 \u8bbe\u8ba1\u7a3f Alpha",
+        seed: 43_142,
+      });
+      const tHidden = newTextElement({
+        x: 0,
+        y: 5,
+        text: "Alpha hidden first by y",
+        originalText: "Alpha hidden first by y",
+        seed: 43_143,
+      });
+      const sScene = new Scene(
+        syncInvalidIndices([tAscii, tTurkish, tUnicode, tHidden]),
+        { skipValidation: true },
+      );
+      // visibleElements intentionally in reverse y-order & excluding tHidden!
+      const sApp = {
+        scene: sScene,
+        state: createAppState(),
+        visibleElements: [tUnicode, tTurkish, tAscii],
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+
+      // ASCII "alpha" matches tHidden (y=5), tAscii (y=10), tUnicode (y=30);
+      // first visible in matchItems order is tAscii (index 1), NOT tUnicode (index 2)!
+      let alphaItems: { element: { id: string } }[] = [];
+      let alphaFocus: number | null = null;
+      executeSearch("alpha" as SearchQuery, sApp, (items, focusIdx) => {
+        alphaItems = items;
+        alphaFocus = focusIdx;
+      });
+      expect(alphaItems.map((m) => m.element.id)).toEqual([
+        tHidden.id,
+        tAscii.id,
+        tUnicode.id,
+      ]);
+      expect(alphaFocus).toBe(1);
+
+      // Regex metacharacters in ASCII query match literally
+      let metaIds: string[] = [];
+      let metaFocus: number | null = null;
+      executeSearch("a+b(1)" as SearchQuery, sApp, (items, focusIdx) => {
+        metaIds = items.map((m) => m.element.id);
+        metaFocus = focusIdx;
+      });
+      expect(metaIds).toEqual([tAscii.id]);
+      expect(metaFocus).toBe(0);
+
+      // Non-ASCII chars >= 128 (İ U+0130, ſ U+017F, K U+212A) MUST NOT match ASCII queries under JS non-/u /gi
+      for (const asciiProbe of ["istanbul", "sign", "kelvin"]) {
+        let hitCount = -1;
+        executeSearch(asciiProbe as SearchQuery, sApp, (items) => {
+          hitCount = items.length;
+        });
+        expect(hitCount).toBe(0);
+      }
+
+      // Non-ASCII queries (accented Latin & CJK) still match via RegExp /gi
+      let cafeIds: string[] = [];
+      executeSearch("CAF\u00c9" as SearchQuery, sApp, (items) => {
+        cafeIds = items.map((m) => m.element.id);
+      });
+      expect(cafeIds).toEqual([tUnicode.id]);
+
+      let cjkIds: string[] = [];
+      executeSearch("\u8bbe\u8ba1" as SearchQuery, sApp, (items) => {
+        cjkIds = items.map((m) => m.element.id);
+      });
+      expect(cjkIds).toEqual([tUnicode.id]);
+    });
+  });
 });

@@ -405,6 +405,7 @@ export class AppDuplicate {
     const duplication = duplicateElements({
       type: "in-place",
       elements,
+      elementsMap: this.app.scene.getElementsMapIncludingDeleted(),
       appState: this.app.state,
       randomizeSeed: true,
       idsOfElementsToDuplicate,
