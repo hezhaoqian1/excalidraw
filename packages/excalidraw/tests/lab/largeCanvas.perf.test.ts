@@ -196,7 +196,11 @@ import {
   actionAlignVerticallyCentered,
   alignActionsPredicate,
 } from "../../actions/actionAlign";
-import { wrapTextsInContainers } from "../../actions/actionBoundText";
+import {
+  pushContainerBelowText,
+  pushTextAboveContainer,
+  wrapTextsInContainers,
+} from "../../actions/actionBoundText";
 import {
   actionZoomToFit,
   actionZoomToFitSelection,
@@ -218,6 +222,7 @@ import {
 import { actionFinalize } from "../../actions/actionFinalize";
 import {
   actionRemoveAllElementsFromFrame,
+  actionSelectAllElementsInFrame,
   actionWrapSelectionInFrame,
   getFrameToUnwrap,
   wrapInFrame,
@@ -17778,6 +17783,527 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
 
     console.info(
       `[BENCH-DETAIL] Perf Shot #24 Baseline: 32a(dup10kHash=${dup10kHash32a}), 32b(zStepHash=${zStepHash32b}), 32c(delEraseHash=${delEraseHash32c}), 32d(propSearchHash=${propSearchHash32d})`,
+    );
+  }, 60_000);
+
+  it("33. Phase-3 Shot #25 Baseline (actionGroup/Ungroup + actionDuplicateSelection/moveAll + actionAlign/Distribute + actionFrame/actionBoundText on 10k)", () => {
+    const hashNum33 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr33 = (h: number, s: string) => {
+      let acc = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState33: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Build shared 10k scene:
+    // - 20 frames (5 children each = 120)
+    // - 100 unframed groups of 3 elements (300)
+    // - 200 standalone texts (200)
+    // - 9,380 plain shapes (first 500 with bound text pairs = 1,000, rest 8,380 plain rects)
+    const rawEls33: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const frames33: NonDeleted<ExcalidrawFrameElement>[] = [];
+    for (let f = 0; f < 20; f++) {
+      const fId = `s25-frame-${f}` as ExcalidrawFrameLikeElement["id"];
+      const fx = f * 350;
+      const fy = 0;
+      for (let c = 0; c < 5; c++) {
+        const child = newElement({
+          type: "rectangle",
+          x: fx + 15 + c * 50,
+          y: fy + 25,
+          width: 40,
+          height: 35,
+          frameId: fId,
+          seed: 985_000 + f * 10 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        child.id = `s25-f${f}-c${c}`;
+        rawEls33.push(child);
+      }
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 300,
+        height: 140,
+        name: `F25-${f}`,
+        seed: 985_500 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = fId;
+      frames33.push(frame);
+      rawEls33.push(frame);
+    }
+
+    const groupedSets33: NonDeleted<ExcalidrawRectangleElement>[][] = [];
+    for (let g = 0; g < 100; g++) {
+      const gid = `s25-grp-${g}` as GroupId;
+      const members: NonDeleted<ExcalidrawRectangleElement>[] = [];
+      for (let m = 0; m < 3; m++) {
+        const r = newElement({
+          type: "rectangle",
+          x: (g % 25) * 180 + m * 45,
+          y: 300 + Math.floor(g / 25) * 90,
+          width: 36,
+          height: 30,
+          groupIds: [gid],
+          seed: 986_000 + g * 3 + m,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s25-g${g}-m${m}`;
+        members.push(r);
+        rawEls33.push(r);
+      }
+      groupedSets33.push(members);
+    }
+
+    const standaloneTexts33: NonDeleted<ExcalidrawTextElement>[] = [];
+    for (let i = 0; i < 200; i++) {
+      const txt = newTextElement({
+        x: (i % 25) * 160,
+        y: 900 + Math.floor(i / 25) * 70,
+        text: `WrapText ${i}`,
+        originalText: `WrapText ${i}`,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 987_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s25-stxt-${i}`;
+      txt.width = 90;
+      txt.height = 22;
+      standaloneTexts33.push(txt);
+      rawEls33.push(txt);
+    }
+
+    const labeledPairs33: Array<{
+      rect: NonDeleted<ExcalidrawRectangleElement>;
+      text: NonDeleted<ExcalidrawTextElementWithContainer>;
+    }> = [];
+    for (let i = 0; i < 500; i++) {
+      const rx = (i % 50) * 130;
+      const ry = 1_800 + Math.floor(i / 50) * 90;
+      const rId = `s25-lrect-${i}`;
+      const tId = `s25-ltxt-${i}`;
+      const rect = newElement({
+        type: "rectangle",
+        x: rx,
+        y: ry,
+        width: 90,
+        height: 50,
+        boundElements: [{ id: tId, type: "text" }],
+        seed: 988_000 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = rId;
+      const txt = newTextElement({
+        x: rx + 10,
+        y: ry + 15,
+        text: `Lbl ${i}`,
+        originalText: `Lbl ${i}`,
+        containerId: rId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 988_001 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = tId;
+      txt.width = 60;
+      txt.height = 20;
+      labeledPairs33.push({ rect, text: txt });
+      rawEls33.push(rect, txt);
+    }
+
+    const plainRects33: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    for (let i = rawEls33.length; i < 10_000; i++) {
+      const idx = i - 1_620;
+      const r = newElement({
+        type: "rectangle",
+        x: (idx % 100) * 110,
+        y: 3_000 + Math.floor(idx / 100) * 80,
+        width: 70,
+        height: 44,
+        seed: 990_000 + idx,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s25-rect-${idx}`;
+      plainRects33.push(r);
+      rawEls33.push(r);
+    }
+
+    const scene33 = new Scene(syncInvalidIndices(rawEls33), {
+      skipValidation: true,
+    });
+    const allEls33 = scene33.getElementsIncludingDeleted();
+    expect(allEls33).toHaveLength(10_000);
+
+    const app33 = {
+      scene: scene33,
+      state: baseState33,
+      props: {},
+      renderEnvironment: undefined,
+      duplicate: {
+        advanceListMarkers: () => {},
+      },
+    } as unknown as AppClassProperties;
+
+    // -------------------------------------------------------------------------
+    // 33a. actionGroup (10x on 10k) + actionUngroup (10x unframed on 10k)
+    // -------------------------------------------------------------------------
+    let groupUngroupHash33a = 0;
+    let last33aGroupMs = 0;
+    let last33aUngroupMs = 0;
+    const bench33a = measureBenchmark(
+      "33a. actionGroup (10x on 10k) + actionUngroup (10x unframed on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const a = plainRects33[100 + i * 20];
+          const b = plainRects33[2_500 + i * 20];
+          const c = plainRects33[6_000 + i * 20];
+          const gState: AppState = {
+            ...baseState33,
+            selectedElementIds: { [a.id]: true, [b.id]: true, [c.id]: true },
+          };
+          const res = actionGroup.perform(allEls33, gState, null, app33);
+          if (res && "elements" in res && res.elements && res.appState) {
+            h = hashNum33(h, res.elements.length);
+            const idxA = res.elements.findIndex((el) => el.id === a.id);
+            const idxB = res.elements.findIndex((el) => el.id === b.id);
+            const idxC = res.elements.findIndex((el) => el.id === c.id);
+            h = hashNum33(h, idxA);
+            h = hashNum33(h, idxB);
+            h = hashNum33(h, idxC);
+            h = hashNum33(h, res.elements[idxC].groupIds.length);
+            h = hashNum33(
+              h,
+              Object.keys(res.appState.selectedGroupIds ?? {}).length,
+            );
+            h = hashNum33(
+              h,
+              Object.keys(res.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const members = groupedSets33[i];
+          const gid = members[0].groupIds[0];
+          const ugState: AppState = {
+            ...baseState33,
+            selectedGroupIds: { [gid]: true },
+            selectedElementIds: {
+              [members[0].id]: true,
+              [members[1].id]: true,
+              [members[2].id]: true,
+            },
+          };
+          const res = actionUngroup.perform(allEls33, ugState, null, app33);
+          if (res && "elements" in res && res.elements && res.appState) {
+            h = hashNum33(h, res.elements.length);
+            const m0 = res.elements.find((el) => el.id === members[0].id)!;
+            h = hashNum33(h, m0.groupIds.length);
+            h = hashNum33(
+              h,
+              Object.keys(res.appState.selectedGroupIds ?? {}).length,
+            );
+            h = hashNum33(
+              h,
+              Object.keys(res.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        last33aGroupMs = t1 - t0;
+        last33aUngroupMs = performance.now() - t1;
+        groupUngroupHash33a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 33b. actionDuplicateSelection (10x Ctrl+D on 10k) +
+    //      actionSendToBack / actionBringToFront (16x on 10k)
+    // -------------------------------------------------------------------------
+    let dupZEndHash33b = 0;
+    let last33bDupMs = 0;
+    let last33bZEndMs = 0;
+    const bench33b = measureBenchmark(
+      "33b. actionDuplicateSelection (10x on 10k) + actionSendToBack/BringToFront (16x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const p1 = plainRects33[400 + i * 11];
+          const p2 = plainRects33[4_000 + i * 11];
+          const dState: AppState = {
+            ...baseState33,
+            selectedElementIds: { [p1.id]: true, [p2.id]: true },
+          };
+          const res = actionDuplicateSelection.perform(
+            allEls33,
+            dState,
+            null,
+            app33,
+          );
+          if (res && "elements" in res && res.elements && res.appState) {
+            h = hashNum33(h, res.elements.length);
+            h = hashNum33(
+              h,
+              Object.keys(res.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 8; i++) {
+          const pair = i % 2 === 0 ? null : labeledPairs33[100 + i];
+          const target = pair ? pair.rect : plainRects33[3_000 + i];
+          const origTargetIdx = target.index;
+          const origTextIdx = pair ? pair.text.index : null;
+          const zState: AppState = {
+            ...baseState33,
+            selectedElementIds: { [target.id]: true },
+          };
+          const back = actionSendToBack.perform(allEls33, zState, null, app33);
+          if (back && "elements" in back && back.elements) {
+            h = hashStr33(h, back.elements[0].id);
+          }
+          // Restore mutated fractional indices so `allEls33` stays valid across iterations
+          (target as Mutable<ExcalidrawElement>).index = origTargetIdx;
+          if (pair) {
+            (pair.text as Mutable<ExcalidrawElement>).index = origTextIdx;
+          }
+          const front = actionBringToFront.perform(
+            allEls33,
+            zState,
+            null,
+            app33,
+          );
+          if (front && "elements" in front && front.elements) {
+            h = hashStr33(h, front.elements[front.elements.length - 1].id);
+          }
+          (target as Mutable<ExcalidrawElement>).index = origTargetIdx;
+          if (pair) {
+            (pair.text as Mutable<ExcalidrawElement>).index = origTextIdx;
+          }
+        }
+        last33bDupMs = t1 - t0;
+        last33bZEndMs = performance.now() - t1;
+        dupZEndHash33b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 33c. actionAlignTop (10x on 10k) + distributeHorizontally (10x on 10k)
+    // -------------------------------------------------------------------------
+    const adTargets = [
+      plainRects33[10],
+      plainRects33[11],
+      plainRects33[12],
+      plainRects33[13],
+    ];
+    const adOrigCoords = adTargets.map((el) => ({ x: el.x, y: el.y }));
+    const adState: AppState = {
+      ...baseState33,
+      selectedElementIds: {
+        [adTargets[0].id]: true,
+        [adTargets[1].id]: true,
+        [adTargets[2].id]: true,
+        [adTargets[3].id]: true,
+      },
+    };
+
+    let alignDistHash33c = 0;
+    const bench33c = measureBenchmark(
+      "33c. actionAlignTop (10x on 10k) + distributeHorizontally (10x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 10; i++) {
+          // Reset x/y with small spread so align & distribute perform real work
+          for (let k = 0; k < adTargets.length; k++) {
+            const m = adTargets[k] as Mutable<
+              NonDeleted<ExcalidrawRectangleElement>
+            >;
+            m.x = adOrigCoords[k].x + k * 37;
+            m.y = adOrigCoords[k].y + k * 23;
+          }
+          const aRes = actionAlignTop.perform(allEls33, adState, null, app33);
+          if (aRes && "elements" in aRes && aRes.elements) {
+            h = hashNum33(h, aRes.elements.length);
+            h = hashNum33(h, adTargets[3].y);
+          }
+          const dRes = distributeHorizontally.perform(
+            allEls33,
+            adState,
+            null,
+            app33,
+          );
+          if (dRes && "elements" in dRes && dRes.elements) {
+            h = hashNum33(h, dRes.elements.length);
+            h = hashNum33(h, adTargets[1].x);
+            h = hashNum33(h, adTargets[2].x);
+          }
+        }
+        // Restore original coordinates cleanly
+        for (let k = 0; k < adTargets.length; k++) {
+          const m = adTargets[k] as Mutable<
+            NonDeleted<ExcalidrawRectangleElement>
+          >;
+          m.x = adOrigCoords[k].x;
+          m.y = adOrigCoords[k].y;
+        }
+        alignDistHash33c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 33d. actionFrame (10x selectAllInFrame + 6x removeAllFromFrame +
+    //      6x wrapInFrame on 10k) + actionBoundText (10x pushTextAbove +
+    //      10x pushContainerBelow + 8x wrapTextsInContainers on 10k)
+    // -------------------------------------------------------------------------
+    let frameBoundHash33d = 0;
+    const bench33d = measureBenchmark(
+      "33d. actionFrame (selectAll/removeAll/wrapInFrame) + actionBoundText (push/wrapTexts) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 10; i++) {
+          const fr = frames33[i % frames33.length];
+          const fRes = actionSelectAllElementsInFrame.perform(
+            allEls33,
+            { ...baseState33, selectedElementIds: { [fr.id]: true } },
+            null,
+            app33,
+          );
+          if (fRes && "appState" in fRes && fRes.appState) {
+            h = hashNum33(
+              h,
+              Object.keys(fRes.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        for (let i = 0; i < 6; i++) {
+          const fr = frames33[i];
+          const children = allEls33.filter((el) => el.frameId === fr.id);
+          const rmRes = actionRemoveAllElementsFromFrame.perform(
+            allEls33,
+            { ...baseState33, selectedElementIds: { [fr.id]: true } },
+            null,
+            app33,
+          );
+          if (rmRes && "elements" in rmRes && rmRes.elements) {
+            h = hashNum33(h, rmRes.elements.length);
+            h = hashNum33(h, children.filter((c) => c.frameId === null).length);
+          }
+          // Restore frameId in place for next iteration
+          for (let c = 0; c < children.length; c++) {
+            (children[c] as Mutable<ExcalidrawElement>).frameId = fr.id;
+          }
+        }
+        for (let i = 0; i < 6; i++) {
+          const wTargets = [
+            plainRects33[2_000 + i * 5],
+            plainRects33[2_001 + i * 5],
+          ];
+          const origIdxs = wTargets.map((el) => el.index);
+          const wRes = wrapInFrame(allEls33, baseState33, wTargets, app33);
+          if (wRes && "elements" in wRes && wRes.elements) {
+            h = hashNum33(h, wRes.elements.length);
+          }
+          for (let k = 0; k < wTargets.length; k++) {
+            const m = wTargets[k] as Mutable<ExcalidrawElement>;
+            m.frameId = null;
+            m.index = origIdxs[k];
+          }
+        }
+        for (let i = 0; i < 10; i++) {
+          const pair = labeledPairs33[50 + i];
+          const origRectIdx = pair.rect.index;
+          const origTextIdx = pair.text.index;
+          const pAbove = pushTextAboveContainer(allEls33, pair.rect, pair.text);
+          (pair.rect as Mutable<ExcalidrawElement>).index = origRectIdx;
+          (pair.text as Mutable<ExcalidrawElement>).index = origTextIdx;
+          const pBelow = pushContainerBelowText(allEls33, pair.rect, pair.text);
+          (pair.rect as Mutable<ExcalidrawElement>).index = origRectIdx;
+          (pair.text as Mutable<ExcalidrawElement>).index = origTextIdx;
+          h = hashNum33(h, pAbove.length);
+          h = hashNum33(h, pBelow.length);
+        }
+        for (let i = 0; i < 8; i++) {
+          const tBatch = [
+            standaloneTexts33[i * 3],
+            standaloneTexts33[i * 3 + 1],
+            standaloneTexts33[i * 3 + 2],
+          ];
+          const snap = tBatch.map((t) => ({
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            text: t.text,
+            originalText: t.originalText,
+            index: t.index,
+          }));
+          const wRes = wrapTextsInContainers(
+            allEls33,
+            baseState33,
+            tBatch,
+            app33,
+          );
+          if (wRes && "elements" in wRes && wRes.elements && wRes.appState) {
+            h = hashNum33(h, wRes.elements.length);
+            h = hashNum33(
+              h,
+              Object.keys(wRes.appState.selectedElementIds ?? {}).length,
+            );
+          }
+          // Restore standalone texts cleanly for repeatability
+          for (let k = 0; k < tBatch.length; k++) {
+            const m = tBatch[k] as Mutable<NonDeleted<ExcalidrawTextElement>>;
+            m.containerId = null;
+            m.x = snap[k].x;
+            m.y = snap[k].y;
+            m.width = snap[k].width;
+            m.height = snap[k].height;
+            m.text = snap[k].text;
+            m.originalText = snap[k].originalText;
+            m.index = snap[k].index;
+          }
+        }
+        frameBoundHash33d = h;
+      },
+    );
+
+    expect(bench33a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench33b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench33c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench33d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(groupUngroupHash33a).not.toBe(0);
+    expect(dupZEndHash33b).not.toBe(0);
+    expect(alignDistHash33c).not.toBe(0);
+    expect(frameBoundHash33d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #25 Baseline: 33a(group=${last33aGroupMs.toFixed(
+        2,
+      )}ms, ungroup=${last33aUngroupMs.toFixed(
+        2,
+      )}ms, groupUngroupHash=${groupUngroupHash33a}), 33b(dup=${last33bDupMs.toFixed(
+        2,
+      )}ms, zEnd=${last33bZEndMs.toFixed(
+        2,
+      )}ms, dupZEndHash=${dupZEndHash33b}), 33c(alignDistHash=${alignDistHash33c}), 33d(frameBoundHash=${frameBoundHash33d})`,
     );
   }, 60_000);
 });

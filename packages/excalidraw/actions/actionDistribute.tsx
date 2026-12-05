@@ -149,6 +149,26 @@ const distributeSelectedElements = (
     app.renderEnvironment,
   );
 
+  if (elements === app.scene.getElementsIncludingDeleted()) {
+    const sceneMap = app.scene.getElementsMapIncludingDeleted();
+    let allSameRef = true;
+    for (let i = 0; i < updatedElements.length; i++) {
+      const el = updatedElements[i];
+      if (sceneMap.get(el.id) !== el) {
+        allSameRef = false;
+        break;
+      }
+    }
+    if (allSameRef) {
+      const updated = updateFrameMembershipOfSelectedElements(
+        elements,
+        appState,
+        app,
+      );
+      return updated === elements ? elements.slice() : updated;
+    }
+  }
+
   const updatedElementsMap = arrayToMap(updatedElements);
 
   return updateFrameMembershipOfSelectedElements(

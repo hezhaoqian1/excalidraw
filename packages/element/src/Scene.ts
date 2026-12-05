@@ -8,7 +8,11 @@ import {
   isTestEnv,
   toArray,
 } from "@excalidraw/common";
-import { isNonDeletedElement, getElementsInGroup } from "@excalidraw/element";
+import {
+  isFrameLikeElement,
+  isNonDeletedElement,
+  getElementsInGroup,
+} from "@excalidraw/element";
 
 import {
   syncInvalidIndices,
@@ -107,6 +111,7 @@ export class Scene {
   private frames: readonly ExcalidrawFrameLikeElement[] = [];
   private elementsMap = toBrandedType<SceneElementsMap>(new Map());
   private elementIndexById: Map<string, number> | null = null;
+  private hasDuplicateElementIds = false;
   private selectedElementsCache: {
     selectedElementIds: AppState["selectedElementIds"] | null;
     elements: readonly NonDeletedExcalidrawElement[] | null;
@@ -225,12 +230,107 @@ export class Scene {
       this.selectedElementsCache.cache[3] = null;
     }
 
-    const selectedElements = getSelectedElements(
-      opts?.elements ??
-        (cacheIdx === 0 ? this.nonDeletedElementsMap : this.nonDeletedElements),
-      { selectedElementIds: opts.selectedElementIds },
-      opts,
-    );
+    let selectedElements: NonDeletedExcalidrawElement[] | null = null;
+    if (
+      opts?.elements == null &&
+      (cacheIdx === 0 || cacheIdx === 2) &&
+      this.nonDeletedElementsMap.size > 64
+    ) {
+      const selectedIds = opts.selectedElementIds;
+      const smallIds: ExcalidrawElement["id"][] = [];
+      let exceeded = false;
+      for (const id in selectedIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+          selectedIds[id]
+        ) {
+          if (smallIds.length >= 64) {
+            exceeded = true;
+            break;
+          }
+          smallIds.push(id);
+        }
+      }
+      if (!exceeded) {
+        if (smallIds.length === 0) {
+          selectedElements = [];
+        } else if (
+          smallIds.length === 1 &&
+          (cacheIdx === 0 ||
+            this.nonDeletedElements.length === this.nonDeletedElementsMap.size)
+        ) {
+          const el = this.nonDeletedElementsMap.get(smallIds[0]);
+          if (!el) {
+            selectedElements = [];
+          } else if (isNonDeletedElement(el)) {
+            if (cacheIdx === 0 || !isFrameLikeElement(el)) {
+              selectedElements = [el];
+            }
+          } else {
+            console.error(
+              "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
+            );
+            selectedElements = [];
+          }
+        } else if (smallIds.length >= 2) {
+          const indexById = this.ensureElementIndexById();
+          if (!this.hasDuplicateElementIds) {
+            const resolved: NonDeletedExcalidrawElement[] = [];
+            let deletedSelectedCount = 0;
+            let hasSelectedFrame = false;
+            for (let i = 0; i < smallIds.length; i++) {
+              const el = this.nonDeletedElementsMap.get(smallIds[i]);
+              if (!el) {
+                continue;
+              }
+              if (isNonDeletedElement(el)) {
+                if (cacheIdx === 2 && isFrameLikeElement(el)) {
+                  hasSelectedFrame = true;
+                  break;
+                }
+                resolved.push(el);
+              } else {
+                deletedSelectedCount++;
+              }
+            }
+            if (!hasSelectedFrame) {
+              for (let d = 0; d < deletedSelectedCount; d++) {
+                console.error(
+                  "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
+                );
+              }
+              if (resolved.length === 2) {
+                if (
+                  (indexById.get(resolved[0].id) ?? -1) >
+                  (indexById.get(resolved[1].id) ?? -1)
+                ) {
+                  const tmp = resolved[0];
+                  resolved[0] = resolved[1];
+                  resolved[1] = tmp;
+                }
+              } else if (resolved.length > 2) {
+                resolved.sort(
+                  (a, b) =>
+                    (indexById.get(a.id) ?? -1) - (indexById.get(b.id) ?? -1),
+                );
+              }
+              selectedElements = resolved;
+            }
+          }
+        }
+      }
+    }
+
+    if (selectedElements === null) {
+      selectedElements = getSelectedElements(
+        opts?.elements ??
+          (cacheIdx === 0
+            ? this.nonDeletedElementsMap
+            : this.nonDeletedElements),
+        { selectedElementIds: opts.selectedElementIds },
+        opts,
+      );
+    }
 
     // cache only if we're not using custom elements
     if (opts?.elements == null) {
@@ -366,6 +466,7 @@ export class Scene {
     this.nonDeletedElements = nextNonDeletedElements;
     this.nonDeletedElementsMap = nextNonDeletedElementsMap;
     this.elementIndexById = null;
+    this.hasDuplicateElementIds = false;
     this.frames = nextFrameLikes;
     this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
@@ -415,6 +516,7 @@ export class Scene {
     this.frames = [];
     this.elementsMap.clear();
     this.elementIndexById = null;
+    this.hasDuplicateElementIds = false;
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
     this.selectedElementsCache.cache[0] = null;
@@ -463,20 +565,28 @@ export class Scene {
     this.insertElementsAtIndex([element], null);
   };
 
-  getElementIndex(elementId: string) {
+  private ensureElementIndexById() {
     if (this.elementIndexById === null) {
       const indexById = new Map<string, number>();
       const elements = this.elements;
+      let hasDup = false;
       for (let i = 0; i < elements.length; i++) {
         const id = elements[i].id;
         // Preserve Array.prototype.findIndex first-seen semantics
         if (!indexById.has(id)) {
           indexById.set(id, i);
+        } else {
+          hasDup = true;
         }
       }
       this.elementIndexById = indexById;
+      this.hasDuplicateElementIds = hasDup;
     }
-    return this.elementIndexById.get(elementId) ?? -1;
+    return this.elementIndexById;
+  }
+
+  getElementIndex(elementId: string) {
+    return this.ensureElementIndexById().get(elementId) ?? -1;
   }
 
   getContainerElement = (

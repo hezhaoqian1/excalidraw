@@ -6,15 +6,65 @@ const defragmentGroups = (elements: readonly ExcalidrawElement[]) => {
     return elements;
   }
 
-  // Fast exit: ungrouped scenes need zero buckets, slots, or flatMap copies.
-  let hasAnyGroup = false;
+  // O(N) zero-array fast-verify pass: an element array is already defragmented
+  // at every nesting level iff no closed group ever re-opens (and no element
+  // has non-string or self-duplicate groupIds). Falls back to exact multi-level
+  // bucket expansion on any fragmentation or anomaly.
+  const activeStack: string[] = [];
+  let closedGroups: Set<string> | null = null;
+  let alreadyDefragmented = true;
+
   for (let i = 0; i < len; i++) {
-    if (elements[i].groupIds.length > 0) {
-      hasAnyGroup = true;
+    const gids = elements[i].groupIds;
+    const d = gids.length;
+    if (d === 0) {
+      if (activeStack.length > 0) {
+        if (closedGroups === null) {
+          closedGroups = new Set();
+        }
+        for (let k = 0; k < activeStack.length; k++) {
+          closedGroups.add(activeStack[k]);
+        }
+        activeStack.length = 0;
+      }
+      continue;
+    }
+
+    let common = 0;
+    const activeLen = activeStack.length;
+    const maxCommon = activeLen < d ? activeLen : d;
+    while (common < maxCommon && activeStack[common] === gids[d - 1 - common]) {
+      common++;
+    }
+
+    if (common < activeLen) {
+      if (closedGroups === null) {
+        closedGroups = new Set();
+      }
+      for (let k = common; k < activeLen; k++) {
+        closedGroups.add(activeStack[k]);
+      }
+      activeStack.length = common;
+    }
+
+    for (let k = common; k < d; k++) {
+      const gid = gids[d - 1 - k];
+      if (
+        typeof gid !== "string" ||
+        (closedGroups !== null && closedGroups.has(gid)) ||
+        activeStack.includes(gid)
+      ) {
+        alreadyDefragmented = false;
+        break;
+      }
+      activeStack.push(gid);
+    }
+    if (!alreadyDefragmented) {
       break;
     }
   }
-  if (!hasAnyGroup) {
+
+  if (alreadyDefragmented) {
     return elements;
   }
 

@@ -273,6 +273,8 @@ export const actionUnbindText = register({
       });
     }
 
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
     return {
       elements,
       appState: {
@@ -280,10 +282,12 @@ export const actionUnbindText = register({
         // the freed texts stay selected along with their former containers
         ...getSelectionStateForElements(
           [...selectedElements, ...freedTextElements],
-          elements === app.scene.getElementsIncludingDeleted()
+          isLiveSceneElements
             ? app.scene.getNonDeletedElements()
             : getNonDeletedElements(elements),
           appState,
+          undefined,
+          isLiveSceneElements ? elementsMap : undefined,
         ),
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -535,8 +539,10 @@ export const bindTextToContainer = (
 
   const nextElements = pushTextAboveContainer(elements, container, textElement);
 
+  const isLiveSceneElements =
+    elements === app.scene.getElementsIncludingDeleted();
   const hasNoDeletedSource =
-    elements === app.scene.getElementsIncludingDeleted() &&
+    isLiveSceneElements &&
     elements.length === app.scene.getNonDeletedElements().length;
 
   return {
@@ -550,6 +556,8 @@ export const bindTextToContainer = (
           ? (nextElements as readonly NonDeletedExcalidrawElement[])
           : getNonDeletedElements(nextElements),
         appState,
+        undefined,
+        isLiveSceneElements ? app.scene.getNonDeletedElementsMap() : undefined,
       ),
     },
     captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -561,22 +569,39 @@ export const pushTextAboveContainer = (
   container: ExcalidrawElement,
   textElement: ExcalidrawTextElement,
 ) => {
-  const updatedElements = elements.slice();
-  const textElementIndex = updatedElements.findIndex(
-    (ele) => ele.id === textElement.id,
-  );
-  if (textElementIndex === -1) {
+  let textElementIndex = -1;
+  let containerIndex = -1;
+  const textId = textElement.id;
+  const containerId = container.id;
+  for (let i = 0; i < elements.length; i++) {
+    const id = elements[i].id;
+    if (textElementIndex === -1 && id === textId) {
+      textElementIndex = i;
+    } else if (containerIndex === -1 && id === containerId) {
+      containerIndex = i;
+    }
+    if (textElementIndex !== -1 && containerIndex !== -1) {
+      break;
+    }
+  }
+  if (textElementIndex === -1 || containerIndex === -1) {
     return elements;
   }
-  updatedElements.splice(textElementIndex, 1);
 
-  const containerIndex = updatedElements.findIndex(
-    (ele) => ele.id === container.id,
-  );
-  if (containerIndex === -1) {
-    return elements;
+  const updatedElements = elements.slice();
+  if (textElementIndex < containerIndex) {
+    for (let k = textElementIndex; k < containerIndex; k++) {
+      updatedElements[k] = updatedElements[k + 1];
+    }
+    updatedElements[containerIndex] = textElement;
+  } else if (textElementIndex > containerIndex + 1) {
+    for (let k = textElementIndex; k > containerIndex + 1; k--) {
+      updatedElements[k] = updatedElements[k - 1];
+    }
+    updatedElements[containerIndex + 1] = textElement;
+  } else {
+    updatedElements[containerIndex + 1] = textElement;
   }
-  updatedElements.splice(containerIndex + 1, 0, textElement);
   syncMovedIndices(updatedElements, arrayToMap([container, textElement]));
 
   return updatedElements;
@@ -587,22 +612,39 @@ export const pushContainerBelowText = (
   container: ExcalidrawElement,
   textElement: ExcalidrawTextElement,
 ) => {
-  const updatedElements = elements.slice();
-  const containerIndex = updatedElements.findIndex(
-    (ele) => ele.id === container.id,
-  );
-  if (containerIndex === -1) {
+  let containerIndex = -1;
+  let textElementIndex = -1;
+  const containerId = container.id;
+  const textId = textElement.id;
+  for (let i = 0; i < elements.length; i++) {
+    const id = elements[i].id;
+    if (containerIndex === -1 && id === containerId) {
+      containerIndex = i;
+    } else if (textElementIndex === -1 && id === textId) {
+      textElementIndex = i;
+    }
+    if (containerIndex !== -1 && textElementIndex !== -1) {
+      break;
+    }
+  }
+  if (containerIndex === -1 || textElementIndex === -1) {
     return elements;
   }
-  updatedElements.splice(containerIndex, 1);
 
-  const textElementIndex = updatedElements.findIndex(
-    (ele) => ele.id === textElement.id,
-  );
-  if (textElementIndex === -1) {
-    return elements;
+  const updatedElements = elements.slice();
+  if (containerIndex < textElementIndex - 1) {
+    for (let k = containerIndex; k < textElementIndex - 1; k++) {
+      updatedElements[k] = updatedElements[k + 1];
+    }
+    updatedElements[textElementIndex - 1] = container;
+  } else if (containerIndex > textElementIndex) {
+    for (let k = containerIndex; k > textElementIndex; k--) {
+      updatedElements[k] = updatedElements[k - 1];
+    }
+    updatedElements[textElementIndex] = container;
+  } else {
+    updatedElements[textElementIndex - 1] = container;
   }
-  updatedElements.splice(textElementIndex, 0, container);
   syncMovedIndices(updatedElements, arrayToMap([container, textElement]));
 
   return updatedElements;
@@ -664,14 +706,19 @@ export const wrapTextsInContainers = (
   }
 
   const isLiveScene = elements === app.scene.getElementsIncludingDeleted();
-  const updatedElementsMap = new Map<
+  const baseElementsMap = isLiveScene
+    ? app.scene.getElementsMapIncludingDeleted()
+    : arrayToMap(elements);
+  const newContainersMap = new Map<
     ExcalidrawElement["id"],
     ExcalidrawElement
-  >(
-    isLiveScene
-      ? app.scene.getElementsMapIncludingDeleted()
-      : arrayToMap(elements),
-  );
+  >();
+  // Lazily cloned from `baseElementsMap` ONLY when at least one wrapped text
+  // has live bound arrows needing `reanchorTransferredBinding`. Avoids cloning
+  // a 10k Map on the common arrow-free wrap path and passes only K entries to
+  // `updateBoundElements({ changedElements })`.
+  let arrowOverlayMap: Map<ExcalidrawElement["id"], ExcalidrawElement> | null =
+    null;
   const containerIds: Mutable<AppState["selectedElementIds"]> = {};
   const containersWithArrows: NonDeleted<ExcalidrawElement>[] = [];
   const containersBeforeTextId = new Map<
@@ -692,7 +739,8 @@ export const wrapTextsInContainers = (
       if (binding.type !== "arrow") {
         continue;
       }
-      const arrow = updatedElementsMap.get(binding.id);
+      const arrow =
+        newContainersMap.get(binding.id) ?? baseElementsMap.get(binding.id);
       if (
         arrow &&
         isArrowElement(arrow) &&
@@ -732,7 +780,10 @@ export const wrapTextsInContainers = (
       groupIds: textElement.groupIds,
       frameId: textElement.frameId,
     });
-    updatedElementsMap.set(container.id, container);
+    newContainersMap.set(container.id, container);
+    if (arrowOverlayMap !== null) {
+      arrowOverlayMap.set(container.id, container);
+    }
 
     app.scene.mutateElement(
       textElement,
@@ -746,20 +797,30 @@ export const wrapTextsInContainers = (
       { informMutation: false, isDragging: false },
     );
 
+    const pairMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>([
+      [container.id, container],
+      [textElement.id, textElement],
+    ]);
     redrawTextBoundingBox(
       textElement,
       container,
       app.scene,
       app.renderEnvironment,
-      { informMutation: false, elementsMap: updatedElementsMap },
+      { informMutation: false, elementsMap: pairMap },
     );
 
     // Re-anchor & update bindings on live arrows AFTER container settles
-    // (reading from `updatedElementsMap` so arrows connecting two wrapped texts
+    // (reading from `arrowOverlayMap` so arrows connecting two wrapped texts
     // preserve the first container's rebind)
-    if (isBindableElement(container)) {
+    if (liveArrowIds.size > 0 && isBindableElement(container)) {
+      if (arrowOverlayMap === null) {
+        arrowOverlayMap = new Map(baseElementsMap);
+        for (const [id, c] of newContainersMap) {
+          arrowOverlayMap.set(id, c);
+        }
+      }
       for (const arrowId of liveArrowIds) {
-        const ele = updatedElementsMap.get(arrowId);
+        const ele = arrowOverlayMap.get(arrowId);
         if (!ele || !isArrowElement(ele) || !isNonDeletedElement(ele)) {
           continue;
         }
@@ -770,7 +831,7 @@ export const wrapTextsInContainers = (
                 container,
                 "start",
                 ele.startBinding,
-                updatedElementsMap,
+                arrowOverlayMap,
                 appState.zoom,
               )
             : ele.startBinding;
@@ -781,7 +842,7 @@ export const wrapTextsInContainers = (
                 container,
                 "end",
                 ele.endBinding,
-                updatedElementsMap,
+                arrowOverlayMap,
                 appState.zoom,
               )
             : ele.endBinding;
@@ -851,9 +912,12 @@ export const wrapTextsInContainers = (
   // container outlines once every newly created container has settled.
   if (containersWithArrows.length > 0) {
     const updatedArrowIds = new Set<ExcalidrawElement["id"]>();
+    const changedElements = isLiveScene
+      ? newContainersMap
+      : arrowOverlayMap ?? newContainersMap;
     for (const container of containersWithArrows) {
       updateBoundElements(container, app.scene, {
-        changedElements: updatedElementsMap,
+        changedElements,
         updatedArrowIds,
         renderEnvironment: app.renderEnvironment,
         informMutation: false,

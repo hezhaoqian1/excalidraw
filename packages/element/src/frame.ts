@@ -857,15 +857,20 @@ export const getFrameChildrenInsertionIndex = (
  * Adds elements and their bound elements to frame. Reorders added elements to
  * be just below frame, or just above its highest child (whichever is higher).
  *
+ * @param precomputedElementsMap optional map covering `elementsToAdd` and
+ *   their bound text elements (avoids rebuilding a full map from `allElements`).
  * @returns mutated allElements (same data structure)
  */
 export const addElementsToFrame = <T extends ElementsMapOrArray>(
   allElements: T,
   elementsToAdd: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
+  precomputedElementsMap?: ElementsMap,
 ): T => {
   const elementsMap =
-    allElements instanceof Map ? allElements : arrayToMap(allElements);
+    allElements instanceof Map
+      ? allElements
+      : precomputedElementsMap ?? arrayToMap(allElements);
   const commonFrameId = getCommonFrameId(elementsToAdd);
 
   const finalElementsToAdd = new Map<
@@ -1084,14 +1089,29 @@ export const removeArrowsWithoutEndInFrame = (
   removeElementsFromFrame(arrowsToRemove, elementsMap);
 };
 
+/**
+ * @param precomputedElementsMap optional map covering `frame`'s children and
+ *   their bound text elements (avoids rebuilding a full map from `allElements`).
+ */
 export const removeAllElementsFromFrame = <T extends ExcalidrawElement>(
   allElements: readonly T[],
   frame: ExcalidrawFrameLikeElement,
+  precomputedElementsMap?: ElementsMap,
 ) => {
-  const elementsInFrame = getNonDeletedElements(
-    getFrameChildren(allElements, frame.id),
+  const elementsInFrame: NonDeleted<T>[] = [];
+  for (let i = 0; i < allElements.length; i++) {
+    const el = allElements[i];
+    if (!el.isDeleted && el.frameId === frame.id) {
+      elementsInFrame.push(el as NonDeleted<T>);
+    }
+  }
+  if (elementsInFrame.length === 0) {
+    return allElements;
+  }
+  removeElementsFromFrame(
+    elementsInFrame,
+    precomputedElementsMap ?? arrayToMap(allElements),
   );
-  removeElementsFromFrame(elementsInFrame, arrayToMap(allElements));
   return allElements;
 };
 

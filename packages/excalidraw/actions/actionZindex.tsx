@@ -193,7 +193,7 @@ export const actionSendToBack = register({
     }
 
     return {
-      elements: moveAllLeft(elements, appState),
+      elements: moveAllLeft(elements, appState, app.scene),
       appState,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
@@ -236,7 +236,7 @@ export const actionBringToFront = register({
     }
 
     return {
-      elements: moveAllRight(elements, appState),
+      elements: moveAllRight(elements, appState, app.scene),
       appState,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
