@@ -328,58 +328,115 @@ export const changeProperty = (
   }
 
   const selectedIds = appState.selectedElementIds;
+  const editingTextId = appState.editingTextElement?.id;
+
+  let selectedCount = 0;
+  let soleSelectedId: string | null = null;
+  for (const id in selectedIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+      selectedIds[id] === true
+    ) {
+      selectedCount++;
+      if (selectedCount === 1) {
+        soleSelectedId = id;
+      } else {
+        soleSelectedId = null;
+        break;
+      }
+    }
+  }
+
+  if (selectedCount === 0 && editingTextId === undefined) {
+    return elements.slice();
+  }
+
   let elementsMap: ReadonlyMap<
     ExcalidrawElement["id"],
     ExcalidrawElement
   > | null = precomputedElementsMap ?? null;
-  const editingTextId = appState.editingTextElement?.id;
-  const nextElements = new Array<ExcalidrawElement>(elements.length);
+  const nextElements = elements.slice();
 
-  for (let i = 0; i < elements.length; i++) {
-    const element = elements[i];
-    const isDirectlySelected = selectedIds[element.id] === true;
-    const isBoundTextOfSelected =
-      !isDirectlySelected &&
-      includeBoundText &&
-      isBoundToContainer(element) &&
-      isNonDeletedElement(element) &&
-      selectedIds[element.containerId] === true;
+  const applyUpdate = (element: ExcalidrawElement, i: number) => {
+    // selected & editing elements are non-deleted
+    if (!isNonDeletedElement(element)) {
+      // SAFETY: This should never happen, but log it just in case
+      console.error(
+        "[NONDELETED][INVARIANT] changeProperty(): skipping deleted selected/editing element",
+      );
+      return;
+    }
+    if (element.locked) {
+      return;
+    }
+    if (element.frameId || isBoundToContainer(element)) {
+      if (elementsMap === null) {
+        elementsMap = arrayToMap(elements);
+      }
+      if (isElementEffectivelyLocked(element, elementsMap)) {
+        return;
+      }
+    }
+    const nextElement = callback(element);
+    // sticky notes keep their data invariants (never-transparent colors,
+    // solid fill, minimum size) whatever property was written; a no-op
+    // normalization returns the same object
+    const normalized = isStickyNoteElement(nextElement)
+      ? normalizeStickyNote(nextElement)
+      : nextElement;
+    if (normalized !== element) {
+      nextElements[i] = normalized;
+    }
+  };
+
+  if (!includeBoundText || selectedCount === 0) {
     if (
-      isDirectlySelected ||
-      isBoundTextOfSelected ||
-      element.id === editingTextId
+      selectedCount === 0 ||
+      (selectedCount === 1 &&
+        (editingTextId === undefined || editingTextId === soleSelectedId))
     ) {
-      // selected & editing elements are non-deleted
-      if (!isNonDeletedElement(element)) {
-        // SAFETY: This should never happen, but log it just in case
-        console.error(
-          "[NONDELETED][INVARIANT] changeProperty(): skipping deleted selected/editing element",
-        );
-        nextElements[i] = element;
-        continue;
-      }
-      if (element.locked) {
-        nextElements[i] = element;
-        continue;
-      }
-      if (element.frameId || isBoundToContainer(element)) {
-        if (elementsMap === null) {
-          elementsMap = arrayToMap(elements);
-        }
-        if (isElementEffectivelyLocked(element, elementsMap)) {
-          nextElements[i] = element;
-          continue;
+      const soleTargetId =
+        selectedCount === 1 ? soleSelectedId! : editingTextId!;
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        if (element.id === soleTargetId) {
+          applyUpdate(element, i);
         }
       }
-      const nextElement = callback(element);
-      // sticky notes keep their data invariants (never-transparent colors,
-      // solid fill, minimum size) whatever property was written; a no-op
-      // normalization returns the same object
-      nextElements[i] = isStickyNoteElement(nextElement)
-        ? normalizeStickyNote(nextElement)
-        : nextElement;
     } else {
-      nextElements[i] = element;
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        if (selectedIds[element.id] === true || element.id === editingTextId) {
+          applyUpdate(element, i);
+        }
+      }
+    }
+  } else if (soleSelectedId !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      if (
+        element.id === soleSelectedId ||
+        element.id === editingTextId ||
+        (element.type === "text" &&
+          element.containerId === soleSelectedId &&
+          !element.isDeleted)
+      ) {
+        applyUpdate(element, i);
+      }
+    }
+  } else {
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      if (
+        selectedIds[element.id] === true ||
+        element.id === editingTextId ||
+        (element.type === "text" &&
+          element.containerId != null &&
+          !element.isDeleted &&
+          selectedIds[element.containerId] === true)
+      ) {
+        applyUpdate(element, i);
+      }
     }
   }
 

@@ -117,13 +117,21 @@ const getIndicesToMove = (
   if (sourceElements.length === 0) {
     return selectedIndices;
   }
-  const selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
-  for (let i = 0; i < sourceElements.length; i++) {
-    selectedElementIdSet.add(sourceElements[i].id);
+  const soleId = sourceElements.length === 1 ? sourceElements[0].id : null;
+  let selectedElementIdSet: Set<ExcalidrawElement["id"]> | null = null;
+  if (soleId === null) {
+    selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < sourceElements.length; i++) {
+      selectedElementIdSet.add(sourceElements[i].id);
+    }
   }
   for (let index = 0; index < elements.length; index++) {
     const element = elements[index];
-    if (selectedElementIdSet.has(element.id)) {
+    if (
+      soleId !== null
+        ? element.id === soleId
+        : selectedElementIdSet!.has(element.id)
+    ) {
       if (deletedIndices.length > 0) {
         for (let d = 0; d < deletedIndices.length; d++) {
           selectedIndices.push(deletedIndices[d]);
@@ -157,6 +165,20 @@ const toContiguousGroups = (array: number[]) => {
   return groups;
 };
 
+type ZIndexLookupBox = {
+  value: ZIndexLookup | null;
+};
+
+const getOrBuildZIndexLookup = (
+  elements: readonly ExcalidrawElement[],
+  lookupBox: ZIndexLookupBox,
+): ZIndexLookup => {
+  if (lookupBox.value === null) {
+    lookupBox.value = buildZIndexLookup(elements);
+  }
+  return lookupBox.value;
+};
+
 /**
  * @returns index of target element, consindering tightly-bound elements
  * (currently non-linear elements bound to a container) as a one unit.
@@ -166,14 +188,20 @@ const getTargetIndexAccountingForBinding = (
   nextElement: ExcalidrawElement,
   direction: "left" | "right",
   scene: Scene,
-  indexByElement: Map<ExcalidrawElement, number>,
+  elements: readonly ExcalidrawElement[],
+  lookupBox: ZIndexLookupBox,
 ) => {
+  const resolveIndex = (el: ExcalidrawElement) =>
+    lookupBox.value !== null
+      ? lookupBox.value.indexByElement.get(el) ?? -1
+      : elements.lastIndexOf(el);
+
   if ("containerId" in nextElement && nextElement.containerId) {
     // TODO: why not to get the container from the nextElements?
     const containerElement = scene.getElement(nextElement.containerId);
     if (containerElement) {
-      const containerIdx = indexByElement.get(containerElement) ?? -1;
-      const nextIdx = indexByElement.get(nextElement) ?? -1;
+      const containerIdx = resolveIndex(containerElement);
+      const nextIdx = resolveIndex(nextElement);
       return direction === "left"
         ? Math.min(containerIdx, nextIdx)
         : Math.max(containerIdx, nextIdx);
@@ -185,8 +213,8 @@ const getTargetIndexAccountingForBinding = (
     if (boundElementId) {
       const boundTextElement = scene.getElement(boundElementId);
       if (boundTextElement) {
-        const boundIdx = indexByElement.get(boundTextElement) ?? -1;
-        const nextIdx = indexByElement.get(nextElement) ?? -1;
+        const boundIdx = resolveIndex(boundTextElement);
+        const nextIdx = resolveIndex(nextElement);
         return direction === "left"
           ? Math.min(boundIdx, nextIdx)
           : Math.max(boundIdx, nextIdx);
@@ -481,7 +509,7 @@ const getTargetIndex = (
    */
   containingFrame: ExcalidrawFrameLikeElement["id"] | null,
   scene: Scene,
-  lookup: ZIndexLookup,
+  lookupBox: ZIndexLookupBox,
 ) => {
   const sourceElement = elements[boundaryIndex];
   const editingGroupId = appState.editingGroupId;
@@ -490,7 +518,7 @@ const getTargetIndex = (
   let scanMax = elements.length - 1;
   if (containingFrame) {
     const frameBounds = getLiveFrameSpanBoundsFromLookup(
-      lookup,
+      getOrBuildZIndexLookup(elements, lookupBox),
       containingFrame,
     );
     if (!frameBounds) {
@@ -499,7 +527,10 @@ const getTargetIndex = (
     scanMin = frameBounds.minIndex;
     scanMax = frameBounds.maxIndex;
   } else if (editingGroupId) {
-    const editBounds = getGroupSpanBoundsFromLookup(lookup, editingGroupId);
+    const editBounds = getGroupSpanBoundsFromLookup(
+      getOrBuildZIndexLookup(elements, lookupBox),
+      editingGroupId,
+    );
     if (!editBounds) {
       return -1;
     }
@@ -563,7 +594,7 @@ const getTargetIndex = (
         (nextElement.frameId || isFrameLikeElement(nextElement))
       ) {
         const frameBounds = getLiveFrameSpanBoundsFromLookup(
-          lookup,
+          getOrBuildZIndexLookup(elements, lookupBox),
           nextElement.frameId || nextElement.id,
         );
         if (frameBounds) {
@@ -577,7 +608,8 @@ const getTargetIndex = (
           nextElement,
           direction,
           scene,
-          lookup.indexByElement,
+          elements,
+          lookupBox,
         ) ?? candidateIndex
       );
     }
@@ -587,6 +619,7 @@ const getTargetIndex = (
     !containingFrame &&
     (nextElement.frameId || isFrameLikeElement(nextElement))
   ) {
+    const lookup = getOrBuildZIndexLookup(elements, lookupBox);
     const frameId = nextElement.frameId || nextElement.id;
     const frameOwner = isFrameLikeElement(nextElement)
       ? nextElement
@@ -627,7 +660,8 @@ const getTargetIndex = (
         nextElement,
         direction,
         scene,
-        lookup.indexByElement,
+        elements,
+        lookupBox,
       ) ?? candidateIndex
     );
   }
@@ -636,7 +670,10 @@ const getTargetIndex = (
     ? nextElement.groupIds[nextElement.groupIds.indexOf(editingGroupId) - 1]
     : nextElement.groupIds[nextElement.groupIds.length - 1];
 
-  const groupBounds = getGroupSpanBoundsFromLookup(lookup, siblingGroupId);
+  const groupBounds = getGroupSpanBoundsFromLookup(
+    getOrBuildZIndexLookup(elements, lookupBox),
+    siblingGroupId,
+  );
   if (groupBounds) {
     return direction === "left" ? groupBounds.minIndex : groupBounds.maxIndex;
   }
@@ -660,20 +697,45 @@ const hasSameElementIds = (
   prevElements: readonly ExcalidrawElement[],
   nextElements: readonly ExcalidrawElement[],
 ) => {
-  if (prevElements.length !== nextElements.length) {
+  const len = prevElements.length;
+  if (len !== nextElements.length) {
     console.error(
       "z-index reordering failed: resulting array have different lengths",
     );
     return false;
   }
 
+  // Common prefix/suffix with matching IDs cancel out identically in multiset
+  // equality (even when duplicate IDs exist), shrinking `[`/`]` validation from
+  // O(N) Map ops to O(window) (typically 2 entries).
+  let start = 0;
+  while (
+    start < len &&
+    (prevElements[start] === nextElements[start] ||
+      prevElements[start].id === nextElements[start].id)
+  ) {
+    start++;
+  }
+  if (start === len) {
+    return true;
+  }
+
+  let end = len - 1;
+  while (
+    end > start &&
+    (prevElements[end] === nextElements[end] ||
+      prevElements[end].id === nextElements[end].id)
+  ) {
+    end--;
+  }
+
   const prevElementIdCounts = new Map<ExcalidrawElement["id"], number>();
-  for (let i = 0; i < prevElements.length; i++) {
+  for (let i = start; i <= end; i++) {
     const id = prevElements[i].id;
     prevElementIdCounts.set(id, (prevElementIdCounts.get(id) || 0) + 1);
   }
 
-  for (let i = 0; i < nextElements.length; i++) {
+  for (let i = start; i <= end; i++) {
     const id = nextElements[i].id;
     const count = prevElementIdCounts.get(id);
     if (!count) {
@@ -716,8 +778,7 @@ const shiftElementsByOne = (
   }
 
   const nextElements = elements.slice();
-  const lookup = buildZIndexLookup(nextElements);
-  const indexByElement = lookup.indexByElement;
+  const lookupBox: ZIndexLookupBox = { value: null };
 
   for (let g = 0; g < groupedIndices.length; g++) {
     const indices = groupedIndices[g];
@@ -746,7 +807,7 @@ const shiftElementsByOne = (
       direction,
       containingFrame,
       scene,
-      lookup,
+      lookupBox,
     );
 
     if (targetIndex === -1 || boundaryIndex === targetIndex) {
@@ -777,8 +838,11 @@ const shiftElementsByOne = (
           nextElements[targetIndex + k] = run[k];
         }
       }
-      for (let k = targetIndex; k <= trailingIndex; k++) {
-        indexByElement.set(nextElements[k], k);
+      if (lookupBox.value !== null) {
+        const indexByElement = lookupBox.value.indexByElement;
+        for (let k = targetIndex; k <= trailingIndex; k++) {
+          indexByElement.set(nextElements[k], k);
+        }
       }
     } else {
       if (targetIndex <= trailingIndex) {
@@ -803,8 +867,11 @@ const shiftElementsByOne = (
           nextElements[leadingIndex + dispLen + k] = run[k];
         }
       }
-      for (let k = leadingIndex; k <= targetIndex; k++) {
-        indexByElement.set(nextElements[k], k);
+      if (lookupBox.value !== null) {
+        const indexByElement = lookupBox.value.indexByElement;
+        for (let k = leadingIndex; k <= targetIndex; k++) {
+          indexByElement.set(nextElements[k], k);
+        }
       }
     }
   }

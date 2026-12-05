@@ -17325,4 +17325,459 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       `[BENCH-DETAIL] Perf Shot #23 Baseline: 31a(textHoverHash=${textHoverHash31a}), 31b(frameHotHash=${frameHotHash31b}), 31c(lassoHotHash=${lassoHotHash31c}), 31d(keyDownHash=${keyDownHash31d})`,
     );
   }, 60_000);
+
+  it("32. Phase-3 Shot #24 Baseline (duplicateElements in-place 10k + zindex step/end + actionDeleteSelected/Eraser + changeProperty/SearchMenu)", () => {
+    const hashNum32 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr32 = (h: number, s: string) => {
+      let acc = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState32: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Build shared 10k scene:
+    // - 2,000 labeled containers (rect + bound text = 4,000 elements)
+    // - 1,000 standalone texts
+    // - 5,000 shapes (first 40 in editing groups of 4, 200 arrows, rest unrotated/rotated shapes)
+    const rawEls32: Mutable<NonDeletedExcalidrawElement>[] = [];
+    const labeledRects32: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    const plainRects32: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    const groupRects32: NonDeleted<ExcalidrawRectangleElement>[] = [];
+
+    for (let i = 0; i < 2_000; i++) {
+      const rx = (i % 50) * 140;
+      const ry = Math.floor(i / 50) * 100;
+      const rectId = `s24-lrect-${i}`;
+      const textId = `s24-ltext-${i}`;
+      const rect = newElement({
+        type: "rectangle",
+        x: rx,
+        y: ry,
+        width: 110,
+        height: 60,
+        boundElements: [{ id: textId, type: "text" }],
+        seed: 970_000 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = rectId;
+      const label = i % 250 === 7 ? `AlphaTarget Node ${i}` : `Label Box ${i}`;
+      const txt = newTextElement({
+        x: rx + 10,
+        y: ry + 20,
+        text: label,
+        originalText: label,
+        containerId: rectId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 970_001 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = textId;
+      txt.width = 90;
+      txt.height = 20;
+      labeledRects32.push(rect);
+      rawEls32.push(rect, txt);
+    }
+
+    for (let i = 0; i < 1_000; i++) {
+      const label = `Standalone Note ${i} ${WORDS[i % WORDS.length]}`;
+      const txt = newTextElement({
+        x: (i % 40) * 180,
+        y: 5_000 + Math.floor(i / 40) * 60,
+        text: label,
+        originalText: label,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 18,
+        seed: 975_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      txt.id = `s24-stext-${i}`;
+      txt.width = 140;
+      txt.height = 24;
+      rawEls32.push(txt);
+    }
+
+    for (let i = 0; i < 200; i++) {
+      const arr = newArrowElement({
+        type: "arrow",
+        x: (i % 20) * 160,
+        y: 7_000 + Math.floor(i / 20) * 90,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 30)],
+        seed: 977_000 + i,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      arr.id = `s24-arr-${i}`;
+      rawEls32.push(arr);
+    }
+
+    for (let i = rawEls32.length; i < 10_000; i++) {
+      const idx = i - 5_200;
+      const gIds: GroupId[] =
+        idx < 40 ? [`s24-grp-${Math.floor(idx / 4)}` as GroupId] : [];
+      const r = newElement({
+        type: "rectangle",
+        x: (idx % 80) * 110,
+        y: 8_200 + Math.floor(idx / 80) * 80,
+        width: 75,
+        height: 48,
+        angle: (idx % 12 === 0 ? 0.25 : 0) as Radians,
+        groupIds: gIds,
+        seed: 980_000 + idx,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s24-rect-${idx}`;
+      if (idx < 40) {
+        groupRects32.push(r);
+      } else {
+        plainRects32.push(r);
+      }
+      rawEls32.push(r);
+    }
+
+    const scene32 = new Scene(syncInvalidIndices(rawEls32), {
+      skipValidation: true,
+    });
+    const allEls32 = scene32.getElementsIncludingDeleted();
+    const nonDel32 = scene32.getNonDeletedElements();
+    expect(allEls32).toHaveLength(10_000);
+
+    // -------------------------------------------------------------------------
+    // 32a. duplicateElements in-place (10x on 10k: plain + labeled) +
+    //      AppDuplicate.duplicateDraggedSelection (4x on 10k)
+    // -------------------------------------------------------------------------
+    let dup10kHash32a = 0;
+    const bench32a = measureBenchmark(
+      "32a. duplicateElements in-place (10x on 10k) + AppDuplicate.duplicateDraggedSelection (4x)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 10; i++) {
+          const idsMap = new Map<string, ExcalidrawElement>();
+          if (i % 2 === 0) {
+            const p1 = plainRects32[100 + i * 5];
+            const p2 = plainRects32[2_000 + i * 5];
+            idsMap.set(p1.id, p1);
+            idsMap.set(p2.id, p2);
+          } else {
+            const lr = labeledRects32[50 + i * 7];
+            idsMap.set(lr.id, lr);
+          }
+          const res = duplicateElements({
+            type: "in-place",
+            elements: allEls32,
+            appState: {
+              editingGroupId: null,
+              selectedGroupIds: {},
+            },
+            idsOfElementsToDuplicate: idsMap,
+            randomizeSeed: false,
+          });
+          h = hashNum32(h, res.duplicatedElements.length);
+          h = hashNum32(h, res.elementsWithDuplicates.length);
+          h = hashNum32(h, res.origIdToDuplicateId.size);
+          for (let j = 0; j < res.elementsWithDuplicates.length; j++) {
+            const el = res.elementsWithDuplicates[j];
+            if (res.duplicateElementsMap.has(el.id)) {
+              const origId = res.duplicateIdToOrigId.get(el.id) ?? "";
+              h = hashNum32(h, j);
+              h = hashStr32(h, origId);
+              h = hashNum32(h, el.x);
+              h = hashNum32(h, el.y);
+            }
+          }
+        }
+
+        const dragTarget = plainRects32[500];
+        for (let i = 0; i < 4; i++) {
+          const dupScene = new Scene(allEls32, { skipValidation: true });
+          let dupAppState: AppState = {
+            ...baseState32,
+            selectedElementIds: { [dragTarget.id]: true },
+          };
+          const dupApp = {
+            scene: dupScene,
+            props: {},
+            renderEnvironment: undefined,
+            get state() {
+              return dupAppState;
+            },
+            setState: (
+              updater:
+                | Partial<AppState>
+                | ((prev: AppState) => Partial<AppState> | null),
+            ) => {
+              const patch =
+                typeof updater === "function" ? updater(dupAppState) : updater;
+              if (patch) {
+                dupAppState = { ...dupAppState, ...patch };
+              }
+            },
+            maybeCacheSnapData: () => {},
+          } as unknown as App;
+          const ctrl = new AppDuplicate(dupApp, { getPointerCount: () => 1 });
+          const pds = {
+            originalElements: new Map<string, NonDeletedExcalidrawElement>([
+              [dragTarget.id, { ...dragTarget, x: dragTarget.x - 12 }],
+            ]),
+            hit: {
+              element: dragTarget,
+              hasBeenDuplicated: false,
+              wasAddedToSelection: false,
+              editedTextId: null,
+              allHitElements: [dragTarget],
+              advancedListMarkers: [],
+            },
+            drag: { origin: { x: 0, y: 0 } },
+          } as unknown as PointerDownState;
+          ctrl.duplicateDraggedSelection(pds, {
+            clientX: 120,
+            clientY: 120,
+          } as unknown as PointerEvent);
+          h = hashNum32(h, dupScene.getElementsIncludingDeleted().length);
+          h = hashNum32(h, Object.keys(dupAppState.selectedElementIds).length);
+        }
+        dup10kHash32a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 32b. zindex.ts (10x moveOneRight + 10x moveOneLeft + 3x moveAllRight +
+    //      3x moveAllLeft on 10k)
+    // -------------------------------------------------------------------------
+    const zTargetPlain = plainRects32[1_000];
+    const zTargetNearLabeled = labeledRects32[500];
+    let zStepHash32b = 0;
+    const bench32b = measureBenchmark(
+      "32b. zindex.ts (20x moveOneLeft/Right + 6x moveAllLeft/Right on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        let cur: readonly ExcalidrawElement[] = allEls32;
+        const zStatePlain: AppState = {
+          ...baseState32,
+          selectedElementIds: { [zTargetPlain.id]: true },
+        };
+        for (let i = 0; i < 10; i++) {
+          cur = moveOneRight(cur, zStatePlain, scene32);
+          const idx = cur.findIndex((el) => el.id === zTargetPlain.id);
+          h = hashNum32(h, idx);
+        }
+        for (let i = 0; i < 10; i++) {
+          cur = moveOneLeft(cur, zStatePlain, scene32);
+          const idx = cur.findIndex((el) => el.id === zTargetPlain.id);
+          h = hashNum32(h, idx);
+        }
+        const zStateLabeled: AppState = {
+          ...baseState32,
+          selectedElementIds: { [zTargetNearLabeled.id]: true },
+        };
+        for (let i = 0; i < 3; i++) {
+          cur = moveAllRight(cur, zStateLabeled);
+          h = hashStr32(h, cur[cur.length - 1].id);
+          cur = moveAllLeft(cur, zStateLabeled);
+          h = hashStr32(h, cur[0].id);
+        }
+        zStepHash32b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 32c. actionDeleteSelected.perform (10x ungrouped + 10x editingGroupId on 10k)
+    //      + EraserTrail (30x 60Hz moves across 3,000 visible elements)
+    // -------------------------------------------------------------------------
+    const delApp32 = {
+      scene: scene32,
+      state: baseState32,
+    } as unknown as AppClassProperties;
+    const eraserVisible32 = nonDel32.slice(5_000, 8_000);
+    const eraserApp32 = {
+      scene: scene32,
+      state: baseState32,
+      visibleElements: eraserVisible32,
+      canvas: document.createElement("canvas"),
+      ownerWindow: window,
+    } as unknown as App;
+
+    let delEraseHash32c = 0;
+    const bench32c = measureBenchmark(
+      "32c. actionDeleteSelected (20x on 10k) + EraserTrail (30x moves over 3k visible)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 10; i++) {
+          const target = plainRects32[200 + i];
+          const res = actionDeleteSelected.perform(
+            allEls32,
+            {
+              ...baseState32,
+              selectedElementIds: { [target.id]: true },
+            },
+            null,
+            delApp32,
+          );
+          if (res && "elements" in res && res.elements) {
+            h = hashNum32(h, res.elements.length);
+            const delEl = res.elements.find((e) => e.id === target.id);
+            h = hashNum32(h, delEl?.isDeleted ? 1 : 0);
+          }
+        }
+        for (let i = 0; i < 10; i++) {
+          const target = groupRects32[i * 4];
+          const res = actionDeleteSelected.perform(
+            allEls32,
+            {
+              ...baseState32,
+              editingGroupId: target.groupIds[0],
+              selectedElementIds: { [target.id]: true },
+            },
+            null,
+            delApp32,
+          );
+          if (res && "elements" in res && res.elements && res.appState) {
+            h = hashStr32(h, res.appState.editingGroupId ?? "none");
+            h = hashNum32(
+              h,
+              Object.keys(res.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+
+        const trail = new EraserTrail(eraserApp32);
+        trail.startPath(50, 8_210);
+        for (let m = 1; m <= 30; m++) {
+          const erased = trail.addPointToPath(50 + m * 25, 8_210 + (m % 5) * 8);
+          h = hashNum32(h, erased.length);
+          if (erased.length > 0) {
+            h = hashStr32(h, erased[erased.length - 1]);
+          }
+        }
+        trail.endPath();
+        delEraseHash32c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 32d. actionProperties.changeProperty (40x on 10k: 1-sel, 3-sel, 0-sel,
+    //      includeBoundText=false/true) + SearchMenu.executeSearch (20x on 10k)
+    // -------------------------------------------------------------------------
+    const allElsMap32 = scene32.getElementsMapIncludingDeleted();
+    const propState1: AppState = {
+      ...baseState32,
+      selectedElementIds: { [labeledRects32[100].id]: true },
+    };
+    const propState3: AppState = {
+      ...baseState32,
+      selectedElementIds: {
+        [plainRects32[10].id]: true,
+        [plainRects32[500].id]: true,
+        [plainRects32[900].id]: true,
+      },
+    };
+    const propState0: AppState = {
+      ...baseState32,
+      selectedElementIds: {},
+    };
+    const searchApp32 = {
+      scene: scene32,
+      state: baseState32,
+      visibleElements: nonDel32,
+      renderEnvironment: undefined,
+    } as unknown as AppClassProperties;
+
+    let propSearchHash32d = 0;
+    const bench32d = measureBenchmark(
+      "32d. changeProperty (40x on 10k) + SearchMenu.executeSearch (20x on 10k w/ 3k texts)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 15; i++) {
+          const next = changeProperty(
+            allEls32,
+            i % 2 === 0 ? propState1 : propState3,
+            (el) => newElementWith(el, { strokeWidth: 2 }),
+            false,
+            allElsMap32,
+          );
+          h = hashNum32(h, next.length);
+          h = hashNum32(h, next[200].strokeWidth);
+        }
+        for (let i = 0; i < 15; i++) {
+          const next = changeProperty(
+            allEls32,
+            i % 2 === 0 ? propState1 : propState3,
+            (el) => newElementWith(el, { opacity: 80 }),
+            true,
+            allElsMap32,
+          );
+          h = hashNum32(h, next.length);
+          h = hashNum32(h, next[201].opacity);
+        }
+        for (let i = 0; i < 10; i++) {
+          const next = changeProperty(
+            allEls32,
+            propState0,
+            (el) => newElementWith(el, { opacity: 50 }),
+            true,
+            allElsMap32,
+          );
+          h = hashNum32(h, next.length);
+        }
+        const onHitSearch32 = (
+          items: readonly { element: { id: string } }[],
+          focusIdx: number | null,
+        ) => {
+          h = hashNum32(h, items.length);
+          h = hashNum32(h, focusIdx ?? -1);
+          if (items.length > 0) {
+            h = hashStr32(h, items[0].element.id);
+          }
+        };
+        const onMissSearch32 = (
+          items: readonly { element: { id: string } }[],
+          focusIdx: number | null,
+        ) => {
+          h = hashNum32(h, items.length);
+          h = hashNum32(h, focusIdx ?? -1);
+        };
+        for (let i = 0; i < 10; i++) {
+          executeSearch(
+            "alphatarget" as SearchQuery,
+            searchApp32,
+            onHitSearch32,
+          );
+          executeSearch(
+            "zzzz_nomatch_token" as SearchQuery,
+            searchApp32,
+            onMissSearch32,
+          );
+        }
+        propSearchHash32d = h;
+      },
+    );
+
+    expect(bench32a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench32b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench32c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench32d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(dup10kHash32a).not.toBe(0);
+    expect(zStepHash32b).not.toBe(0);
+    expect(delEraseHash32c).not.toBe(0);
+    expect(propSearchHash32d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #24 Baseline: 32a(dup10kHash=${dup10kHash32a}), 32b(zStepHash=${zStepHash32b}), 32c(delEraseHash=${delEraseHash32c}), 32d(propSearchHash=${propSearchHash32d})`,
+    );
+  }, 60_000);
 });
