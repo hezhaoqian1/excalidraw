@@ -71,7 +71,7 @@ export class WorkerPool<T, R> {
   ): Promise<R> {
     let worker: IdleWorker;
 
-    const idleWorker = Array.from(this.idleWorkers).shift();
+    const idleWorker = this.idleWorkers.values().next().value;
     if (idleWorker) {
       this.idleWorkers.delete(idleWorker);
       worker = idleWorker;
@@ -79,16 +79,65 @@ export class WorkerPool<T, R> {
       worker = await this.createWorker();
     }
 
-    return new Promise((resolve, reject) => {
-      worker.instance.onmessage = this.onMessageHandler(worker, resolve);
-      worker.instance.onerror = this.onErrorHandler(worker, reject);
+    return new Promise<R>((resolve, reject) => {
+      let settled = false;
 
-      worker.instance.postMessage(data, options);
-      worker.debounceTerminate(() =>
-        reject(
-          new Error(`Active worker did not respond for ${this.workerTTL}ms!`),
-        ),
-      );
+      const onError = (e: ErrorEvent | MessageEvent) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.detachHandlers(worker);
+        worker.debounceTerminate.cancel();
+        this.idleWorkers.delete(worker);
+        worker.instance.terminate();
+        // clear the worker pool in case there are some idle workers left
+        this.clear();
+        reject(e);
+      };
+
+      worker.instance.onmessage = (e: MessageEvent<R>) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.detachHandlers(worker);
+        this.idleWorkers.add(worker);
+        this.attachIdleErrorHandler(worker);
+        worker.debounceTerminate();
+        resolve(e.data);
+      };
+      worker.instance.onerror = onError;
+      worker.instance.onmessageerror = onError;
+
+      try {
+        worker.instance.postMessage(data, options);
+      } catch (error) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.detachHandlers(worker);
+        worker.debounceTerminate.cancel();
+        this.idleWorkers.delete(worker);
+        worker.instance.terminate();
+        reject(error);
+        return;
+      }
+
+      if (!settled) {
+        worker.debounceTerminate(() => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          this.detachHandlers(worker);
+          this.idleWorkers.delete(worker);
+          reject(
+            new Error(`Active worker did not respond for ${this.workerTTL}ms!`),
+          );
+        });
+      }
     });
   }
 
@@ -97,6 +146,7 @@ export class WorkerPool<T, R> {
    */
   public async clear() {
     for (const worker of this.idleWorkers) {
+      this.detachHandlers(worker);
       worker.debounceTerminate.cancel();
       worker.instance.terminate();
     }
@@ -111,6 +161,7 @@ export class WorkerPool<T, R> {
     const worker = new IdleWorker(this.workerUrl);
 
     worker.debounceTerminate = debounce((reject?: () => void) => {
+      this.detachHandlers(worker);
       worker.instance.terminate();
 
       if (this.idleWorkers.has(worker)) {
@@ -130,25 +181,20 @@ export class WorkerPool<T, R> {
     return worker;
   }
 
-  private onMessageHandler(worker: IdleWorker, resolve: (value: R) => void) {
-    return (e: { data: R }) => {
-      worker.debounceTerminate();
-      this.idleWorkers.add(worker);
-      resolve(e.data);
-    };
+  private detachHandlers(worker: IdleWorker) {
+    worker.instance.onmessage = null;
+    worker.instance.onerror = null;
+    worker.instance.onmessageerror = null;
   }
 
-  private onErrorHandler(
-    worker: IdleWorker,
-    reject: (reason: ErrorEvent) => void,
-  ) {
-    return (e: ErrorEvent) => {
-      // terminate the worker immediately before rejection
-      worker.debounceTerminate(() => reject(e));
-      worker.debounceTerminate.flush();
-
-      // clear the worker pool in case there are some idle workers left
-      this.clear();
+  private attachIdleErrorHandler(worker: IdleWorker) {
+    const onIdleError = () => {
+      this.detachHandlers(worker);
+      worker.debounceTerminate.cancel();
+      this.idleWorkers.delete(worker);
+      worker.instance.terminate();
     };
+    worker.instance.onerror = onIdleError;
+    worker.instance.onmessageerror = onIdleError;
   }
 }

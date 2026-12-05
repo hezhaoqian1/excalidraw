@@ -75,18 +75,30 @@ export const subsetWoff2GlyphsByCodepoints = async (
 let subsetWorker: Promise<typeof import("./subset-worker.chunk")> | null = null;
 let subsetShared: Promise<typeof import("./subset-shared.chunk")> | null = null;
 
-const lazyLoadWorkerSubsetChunk = async () => {
+const lazyLoadWorkerSubsetChunk = () => {
   if (!subsetWorker) {
-    subsetWorker = import("./subset-worker.chunk");
+    const pending = import("./subset-worker.chunk").catch((error) => {
+      if (subsetWorker === pending) {
+        subsetWorker = null;
+      }
+      throw error;
+    });
+    subsetWorker = pending;
   }
 
   return subsetWorker;
 };
 
-const lazyLoadSharedSubsetChunk = async () => {
+const lazyLoadSharedSubsetChunk = () => {
   if (!subsetShared) {
     // load dynamically to force create a shared chunk reused between main thread and the worker thread
-    subsetShared = import("./subset-shared.chunk");
+    const pending = import("./subset-shared.chunk").catch((error) => {
+      if (subsetShared === pending) {
+        subsetShared = null;
+      }
+      throw error;
+    });
+    subsetShared = pending;
   }
 
   return subsetShared;
@@ -114,7 +126,7 @@ let workerPool: Promise<
 const getOrCreateWorkerPool = () => {
   if (!workerPool) {
     // immediate concurrent-friendly return, to ensure we have only one pool instance
-    workerPool = promiseTry(async () => {
+    const pending = promiseTry(async () => {
       const { WorkerUrl } = await lazyLoadWorkerSubsetChunk();
 
       const pool = WorkerPool.create<
@@ -123,7 +135,13 @@ const getOrCreateWorkerPool = () => {
       >(WorkerUrl);
 
       return pool;
+    }).catch((error) => {
+      if (workerPool === pending) {
+        workerPool = null;
+      }
+      throw error;
     });
+    workerPool = pending;
   }
 
   return workerPool;
