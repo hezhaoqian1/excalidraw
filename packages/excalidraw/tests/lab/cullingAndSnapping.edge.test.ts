@@ -133,6 +133,7 @@ import {
   orderByFractionalIndex,
   parseTokens,
   redrawTextBoundingBox,
+  removeAllElementsFromFrame,
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
@@ -231,7 +232,13 @@ import {
   actionAlignTop,
   alignActionsPredicate,
 } from "../../actions/actionAlign";
-import { wrapTextsInContainers } from "../../actions/actionBoundText";
+import {
+  actionUnbindText,
+  bindTextToContainer,
+  pushContainerBelowText,
+  pushTextAboveContainer,
+  wrapTextsInContainers,
+} from "../../actions/actionBoundText";
 import {
   actionZoomToFit,
   actionZoomToFitSelection,
@@ -33494,6 +33501,1577 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         cjkIds = items.map((m) => m.element.id);
       });
       expect(cjkIds).toEqual([tUnicode.id]);
+    });
+  });
+
+  describe("44. Phase-3 Shot #25 — O(K) Selection/Scene, Zero-Alloc defragmentGroups, Fused actionGroup/Ungroup, actionDuplicateSelection, zindex Cyclic-Shift, Align/Distribute, Frame & BoundText", () => {
+    it("44a. verifies selection.ts/Scene O(K) selection order, defragmentGroups fast-verify, actionGroup/actionUngroup all branches, and actionDuplicateSelection", () => {
+      // 1. Scene.getSelectedElements O(K) fast path (>64 live elements, out-of-order keys, cacheIdx 0 & 2, duplicate IDs, deleted invariant)
+      const manyEls: Mutable<NonDeletedExcalidrawElement>[] = [];
+      for (let i = 0; i < 80; i++) {
+        const r = newElement({
+          type: "rectangle",
+          x: i * 50,
+          y: 0,
+          width: 40,
+          height: 30,
+          seed: 44_000 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s44-r-${i}`;
+        manyEls.push(r);
+      }
+      // Attach a bound text to r-10 and r-20, plus a frame containing r-30
+      const bt10 = newTextElement({
+        x: 505,
+        y: 5,
+        text: "T10",
+        originalText: "T10",
+        containerId: manyEls[10].id,
+        seed: 44_100,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      bt10.id = "s44-bt-10";
+      manyEls[10].boundElements = [{ id: bt10.id, type: "text" }];
+
+      const bt20 = newTextElement({
+        x: 1005,
+        y: 5,
+        text: "T20",
+        originalText: "T20",
+        containerId: manyEls[20].id,
+        seed: 44_101,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      bt20.id = "s44-bt-20";
+      manyEls[20].boundElements = [{ id: bt20.id, type: "text" }];
+
+      const freeTxt = newTextElement({
+        x: 0,
+        y: 100,
+        text: "Free",
+        originalText: "Free",
+        seed: 44_102,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      freeTxt.id = "s44-free-txt";
+
+      const fr80 = newFrameElement({
+        x: 1450,
+        y: -20,
+        width: 140,
+        height: 80,
+        seed: 44_103,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      fr80.id = "s44-fr-80";
+      manyEls[30].frameId = fr80.id;
+
+      const full80: ExcalidrawElement[] = [
+        ...manyEls.slice(0, 11),
+        bt10,
+        ...manyEls.slice(11, 21),
+        bt20,
+        ...manyEls.slice(21, 31),
+        fr80,
+        ...manyEls.slice(31),
+        freeTxt,
+      ];
+      const scene80 = new Scene(syncInvalidIndices(full80), {
+        skipValidation: true,
+      });
+
+      // Out-of-order 1, 2, 3, and 4+ keys must return exact scene z-order
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: { [manyEls[70].id]: true },
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[70].id]);
+
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: {
+              [manyEls[70].id]: true,
+              [manyEls[5].id]: true,
+            },
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[5].id, manyEls[70].id]);
+
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: {
+              [manyEls[60].id]: true,
+              [manyEls[3].id]: true,
+              [manyEls[25].id]: true,
+            },
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[3].id, manyEls[25].id, manyEls[60].id]);
+
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: {
+              [manyEls[75].id]: true,
+              [manyEls[1].id]: true,
+              [manyEls[40].id]: true,
+              [manyEls[12].id]: true,
+            },
+          })
+          .map((e) => e.id),
+      ).toEqual([
+        manyEls[1].id,
+        manyEls[12].id,
+        manyEls[40].id,
+        manyEls[75].id,
+      ]);
+
+      // cacheIdx === 2 with non-frame selection uses O(K) fast path; with frame falls back & pulls child
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: {
+              [manyEls[50].id]: true,
+              [manyEls[2].id]: true,
+            },
+            includeElementsInFrames: true,
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[2].id, manyEls[50].id]);
+
+      expect(
+        scene80
+          .getSelectedElements({
+            selectedElementIds: {
+              [fr80.id]: true,
+              [manyEls[2].id]: true,
+            },
+            includeElementsInFrames: true,
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[2].id, manyEls[30].id, fr80.id]);
+
+      // selection.ts: includeBoundTextElement for 1, 2, 3, 4+ containers (Array & Map inputs)
+      const idSets: Readonly<Record<string, true>>[] = [
+        { [manyEls[10].id]: true },
+        { [manyEls[20].id]: true, [manyEls[10].id]: true },
+        {
+          [manyEls[20].id]: true,
+          [manyEls[10].id]: true,
+          [manyEls[5].id]: true,
+        },
+        {
+          [manyEls[20].id]: true,
+          [manyEls[10].id]: true,
+          [manyEls[5].id]: true,
+          [manyEls[40].id]: true,
+        },
+      ];
+      for (const ids of idSets) {
+        const fromArr = getSelectedElements(
+          scene80.getNonDeletedElements(),
+          { selectedElementIds: ids },
+          { includeBoundTextElement: true },
+        ).map((e) => e.id);
+        const fromMap = getSelectedElements(
+          scene80.getNonDeletedElementsMap(),
+          { selectedElementIds: ids },
+          { includeBoundTextElement: true },
+        ).map((e) => e.id);
+        expect(fromArr).toEqual(fromMap);
+        expect(fromArr).toContain(bt10.id);
+        expect(fromArr).not.toContain(freeTxt.id);
+      }
+
+      // Duplicate IDs in Scene triggers hasDuplicateElementIds fallback cleanly
+      // for BOTH single-ID (cacheIdx === 2) and multi-ID selections!
+      const dupEls = [...manyEls.slice(0, 68), { ...manyEls[5], x: 999 }];
+      const dupScene = new Scene(syncInvalidIndices(dupEls), {
+        skipValidation: true,
+      });
+      expect(
+        dupScene
+          .getSelectedElements({
+            selectedElementIds: { [manyEls[5].id]: true },
+            includeElementsInFrames: true,
+          })
+          .map((e) => `${e.id}:${e.x}`),
+      ).toEqual(
+        getSelectedElements(
+          dupScene.getNonDeletedElements(),
+          { selectedElementIds: { [manyEls[5].id]: true } },
+          { includeElementsInFrames: true },
+        ).map((e) => `${e.id}:${e.x}`),
+      );
+      expect(
+        dupScene
+          .getSelectedElements({
+            selectedElementIds: {
+              [manyEls[60].id]: true,
+              [manyEls[5].id]: true,
+            },
+          })
+          .map((e) => e.id),
+      ).toEqual([manyEls[5].id, manyEls[60].id]);
+
+      // In-place mutated isDeleted element logs invariant & is skipped on O(K) path
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        (manyEls[71] as Mutable<ExcalidrawElement>).isDeleted = true;
+        expect(
+          scene80
+            .getSelectedElements({
+              selectedElementIds: {
+                [manyEls[71].id]: true,
+                [manyEls[5].id]: true,
+              },
+            })
+            .map((e) => e.id),
+        ).toEqual([manyEls[5].id]);
+        expect(errSpy).toHaveBeenCalled();
+      } finally {
+        (manyEls[71] as Mutable<ExcalidrawElement>).isDeleted = false;
+        errSpy.mockRestore();
+      }
+
+      // 2. sortElements.ts: defragmentGroups O(N) fast-verify vs fragmented/anomalous fallback
+      const dg1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["gA"],
+        seed: 44_200,
+      });
+      const dg2 = newElement({
+        type: "rectangle",
+        x: 30,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["gA"],
+        seed: 44_201,
+      });
+      const dgPlain = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 0,
+        width: 20,
+        height: 20,
+        seed: 44_202,
+      });
+      const dgN1 = newElement({
+        type: "rectangle",
+        x: 90,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["in1", "out1"],
+        seed: 44_203,
+      });
+      const dgN2 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["in1", "out1"],
+        seed: 44_204,
+      });
+      const dgN3 = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["in2", "out1"],
+        seed: 44_205,
+      });
+
+      const contiguousGroups = [dg1, dg2, dgPlain, dgN1, dgN2, dgN3];
+      // Fast-verify returns exact input reference when already defragmented!
+      expect(normalizeElementOrder(contiguousGroups)).toBe(contiguousGroups);
+
+      // Fragmented single-level group must fall back & group together
+      const fragSingle = [dg1, dgPlain, dg2];
+      expect(normalizeElementOrder(fragSingle).map((e) => e.id)).toEqual([
+        dg1.id,
+        dg2.id,
+        dgPlain.id,
+      ]);
+
+      // Fragmented inner group inside outer group must fall back & defragment
+      const fragInner = [dgN1, dgN3, dgN2];
+      expect(normalizeElementOrder(fragInner).map((e) => e.id)).toEqual([
+        dgN1.id,
+        dgN2.id,
+        dgN3.id,
+      ]);
+
+      // Fragmented outer group must fall back & defragment
+      const fragOuter = [dgN1, dgPlain, dgN3];
+      expect(normalizeElementOrder(fragOuter).map((e) => e.id)).toEqual([
+        dgN1.id,
+        dgN3.id,
+        dgPlain.id,
+      ]);
+
+      // Self-duplicate groupId on same element falls back safely without throwing
+      const dupGidEl = newElement({
+        type: "rectangle",
+        x: 180,
+        y: 0,
+        width: 20,
+        height: 20,
+        groupIds: ["dupG", "dupG"],
+        seed: 44_206,
+      });
+      expect(
+        normalizeElementOrder([dupGidEl, dgPlain]).map((e) => e.id),
+      ).toEqual([dupGidEl.id, dgPlain.id]);
+
+      // 3. actionGroup & actionUngroup: fused live-scene path, cross-frame unframing,
+      //    populated frame contiguity, container+boundText guard, framed ungroup + arrow,
+      //    outer group / linear element compact-map gates, detached & tombstone fallbacks.
+      const gFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+        seed: 44_300,
+      });
+      const gChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: gFrame.id,
+        seed: 44_301,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const gChildTxt = newTextElement({
+        x: 25,
+        y: 25,
+        text: "FC",
+        originalText: "FC",
+        containerId: gChild.id,
+        frameId: gFrame.id,
+        seed: 44_302,
+      });
+      gChild.boundElements = [{ id: gChildTxt.id, type: "text" }];
+
+      const gGuardBox = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 60,
+        height: 40,
+        seed: 44_303,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const gGuardTxt = newTextElement({
+        x: 310,
+        y: 10,
+        text: "Guard",
+        originalText: "Guard",
+        containerId: gGuardBox.id,
+        seed: 44_304,
+      });
+      gGuardBox.boundElements = [{ id: gGuardTxt.id, type: "text" }];
+
+      const gOutA = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 0,
+        width: 40,
+        height: 30,
+        seed: 44_305,
+      });
+      const gOutB = newElement({
+        type: "rectangle",
+        x: 460,
+        y: 0,
+        width: 40,
+        height: 30,
+        seed: 44_306,
+      });
+      const gOutC = newElement({
+        type: "rectangle",
+        x: 520,
+        y: 0,
+        width: 40,
+        height: 30,
+        seed: 44_307,
+      });
+      const gOutD = newElement({
+        type: "rectangle",
+        x: 580,
+        y: 0,
+        width: 40,
+        height: 30,
+        seed: 44_308,
+      });
+
+      const gScene = new Scene(
+        syncInvalidIndices([
+          gChild,
+          gChildTxt,
+          gFrame,
+          gOutA,
+          gGuardBox,
+          gGuardTxt,
+          gOutB,
+          gOutC,
+          gOutD,
+        ]),
+        { skipValidation: true },
+      );
+      const gEls = gScene.getElementsIncludingDeleted();
+      const gApp = {
+        scene: gScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+        duplicate: { advanceListMarkers: () => {} },
+      } as unknown as AppClassProperties;
+
+      // 3a. Cross-frame grouping (gChild inside gFrame + gOutA outside): unframes gChild & gChildTxt,
+      //     and places group above gFrame without splitting gGuardBox/gGuardTxt.
+      const crossRes = actionGroup.perform(
+        gEls,
+        createAppState({
+          selectedElementIds: { [gChild.id]: true, [gOutA.id]: true },
+        }),
+        null,
+        gApp,
+      );
+      expect(
+        crossRes && "elements" in crossRes && crossRes.elements,
+      ).toBeTruthy();
+      if (crossRes && "elements" in crossRes && crossRes.elements) {
+        const resChild = crossRes.elements.find((e) => e.id === gChild.id)!;
+        const resChildTxt = crossRes.elements.find(
+          (e) => e.id === gChildTxt.id,
+        )!;
+        expect(resChild.frameId).toBeNull();
+        expect(resChildTxt.frameId).toBeNull();
+        expect(resChild.groupIds.length).toBe(1);
+        const gbIdx = crossRes.elements.findIndex((e) => e.id === gGuardBox.id);
+        const gtIdx = crossRes.elements.findIndex((e) => e.id === gGuardTxt.id);
+        expect(gtIdx).toBe(gbIdx + 1);
+      }
+
+      // 3b. 4-element fused live-scene group (exercises selectedElementIdSet > 3 path)
+      const fourRes = actionGroup.perform(
+        gEls,
+        createAppState({
+          selectedElementIds: {
+            [gOutA.id]: true,
+            [gOutB.id]: true,
+            [gOutC.id]: true,
+            [gOutD.id]: true,
+          },
+        }),
+        null,
+        gApp,
+      );
+      expect(fourRes && "elements" in fourRes && fourRes.elements).toBeTruthy();
+      if (
+        fourRes &&
+        "elements" in fourRes &&
+        fourRes.elements &&
+        fourRes.appState
+      ) {
+        const newGid = Object.keys(fourRes.appState.selectedGroupIds ?? {})[0];
+        expect(newGid).toBeTruthy();
+        for (const id of [gOutA.id, gOutB.id, gOutC.id, gOutD.id]) {
+          expect(fourRes.elements.find((e) => e.id === id)!.groupIds).toContain(
+            newGid,
+          );
+        }
+        // Detached array fallback parity on same selection
+        const detachedRes = actionGroup.perform(
+          gEls.slice(),
+          createAppState({
+            selectedElementIds: {
+              [gOutA.id]: true,
+              [gOutB.id]: true,
+              [gOutC.id]: true,
+              [gOutD.id]: true,
+            },
+          }),
+          null,
+          gApp,
+        );
+        expect(
+          detachedRes &&
+            "elements" in detachedRes &&
+            detachedRes.elements?.map((e) => e.id),
+        ).toEqual(fourRes.elements.map((e) => e.id));
+      }
+
+      // 3c. Grouping populated frame + outside shape keeps children contiguous before frame
+      const frameGrpRes = actionGroup.perform(
+        gEls,
+        createAppState({
+          selectedElementIds: { [gFrame.id]: true, [gOutD.id]: true },
+        }),
+        null,
+        gApp,
+      );
+      expect(
+        frameGrpRes && "elements" in frameGrpRes && frameGrpRes.elements,
+      ).toBeTruthy();
+      if (frameGrpRes && "elements" in frameGrpRes && frameGrpRes.elements) {
+        const ids = frameGrpRes.elements.map((e) => e.id);
+        const fIdx = ids.indexOf(gFrame.id);
+        expect(ids[fIdx - 2]).toBe(gChild.id);
+        expect(ids[fIdx - 1]).toBe(gChildTxt.id);
+      }
+
+      // 3d. actionUngroup: live-scene O(K) unframed path vs framed ungroup (overlap stays, outside + boundText + boundArrow unframe)
+      //     vs nested outer group & lone linear element compact-map gates vs tombstones/detached fallback.
+      const uFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+        seed: 44_320,
+      });
+      const uInside = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: uFrame.id,
+        groupIds: ["uFrmGrp"],
+        seed: 44_321,
+      });
+      const uOutside = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 30,
+        frameId: uFrame.id,
+        groupIds: ["uFrmGrp"],
+        seed: 44_322,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      const uOutsideTxt = newTextElement({
+        x: 505,
+        y: 505,
+        text: "Out",
+        originalText: "Out",
+        containerId: uOutside.id,
+        frameId: uFrame.id,
+        groupIds: ["uFrmGrp"],
+        seed: 44_323,
+      });
+      const uArrow = newArrowElement({
+        type: "arrow",
+        x: 540,
+        y: 515,
+        width: 100,
+        height: 0,
+        frameId: uFrame.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 44_324,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      uArrow.startBinding = {
+        elementId: uOutside.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      uOutside.boundElements = [
+        { id: uOutsideTxt.id, type: "text" },
+        { id: uArrow.id, type: "arrow" },
+      ];
+
+      const uPlain1 = newElement({
+        type: "rectangle",
+        x: 800,
+        y: 0,
+        width: 30,
+        height: 30,
+        groupIds: ["uPlainGrp"],
+        seed: 44_325,
+      });
+      const uPlain2 = newElement({
+        type: "rectangle",
+        x: 850,
+        y: 0,
+        width: 30,
+        height: 30,
+        groupIds: ["uPlainGrp"],
+        seed: 44_326,
+      });
+      const uNest1 = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 0,
+        width: 30,
+        height: 30,
+        groupIds: ["uInner", "uOuter"],
+        seed: 44_327,
+      });
+      const uNest2 = newElement({
+        type: "rectangle",
+        x: 950,
+        y: 0,
+        width: 30,
+        height: 30,
+        groupIds: ["uInner", "uOuter"],
+        seed: 44_328,
+      });
+      const uLine = newLinearElement({
+        type: "line",
+        x: 1000,
+        y: 0,
+        width: 50,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 0)],
+        groupIds: ["uLineGrp"],
+        seed: 44_329,
+      });
+      const uLinePeer = newElement({
+        type: "rectangle",
+        x: 1080,
+        y: 0,
+        width: 30,
+        height: 30,
+        groupIds: ["uLineGrp"],
+        seed: 44_330,
+      });
+
+      const uScene = new Scene(
+        syncInvalidIndices([
+          uInside,
+          uOutside,
+          uOutsideTxt,
+          uArrow,
+          uFrame,
+          uPlain1,
+          uPlain2,
+          uNest1,
+          uNest2,
+          uLine,
+          uLinePeer,
+        ]),
+        { skipValidation: true },
+      );
+      const uEls = uScene.getElementsIncludingDeleted();
+      const uApp = {
+        scene: uScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+
+      // Live unframed O(K) ungroup
+      const uPlainRes = actionUngroup.perform(
+        uEls,
+        createAppState({
+          selectedGroupIds: { uPlainGrp: true },
+          selectedElementIds: { [uPlain1.id]: true, [uPlain2.id]: true },
+        }),
+        null,
+        uApp,
+      );
+      expect(
+        uPlainRes && "elements" in uPlainRes && uPlainRes.elements,
+      ).toBeTruthy();
+      if (
+        uPlainRes &&
+        "elements" in uPlainRes &&
+        uPlainRes.elements &&
+        uPlainRes.appState
+      ) {
+        expect(
+          uPlainRes.elements.find((e) => e.id === uPlain1.id)!.groupIds,
+        ).toEqual([]);
+        expect(
+          uPlainRes.elements.find((e) => e.id === uPlain2.id)!.groupIds,
+        ).toEqual([]);
+        expect(uPlainRes.appState.selectedGroupIds).toEqual({});
+        expect(uPlainRes.appState.selectedElementIds).toEqual({
+          [uPlain1.id]: true,
+          [uPlain2.id]: true,
+        });
+      }
+
+      // Framed ungroup: uInside stays framed; uOutside + uOutsideTxt + bound uArrow unframe!
+      const uFrmRes = actionUngroup.perform(
+        uEls,
+        createAppState({
+          selectedGroupIds: { uFrmGrp: true },
+          selectedElementIds: { [uInside.id]: true, [uOutside.id]: true },
+        }),
+        null,
+        uApp,
+      );
+      expect(uFrmRes && "elements" in uFrmRes && uFrmRes.elements).toBeTruthy();
+      if (uFrmRes && "elements" in uFrmRes && uFrmRes.elements) {
+        expect(uFrmRes.elements.find((e) => e.id === uInside.id)!.frameId).toBe(
+          uFrame.id,
+        );
+        expect(
+          uFrmRes.elements.find((e) => e.id === uOutside.id)!.frameId,
+        ).toBeNull();
+        expect(
+          uFrmRes.elements.find((e) => e.id === uOutsideTxt.id)!.frameId,
+        ).toBeNull();
+        expect(
+          uFrmRes.elements.find((e) => e.id === uArrow.id)!.frameId,
+        ).toBeNull();
+      }
+
+      // Nested ungroup keeps inner group selected (canUseCompactSelectionMap = false)
+      const uNestRes = actionUngroup.perform(
+        uEls,
+        createAppState({
+          selectedGroupIds: { uOuter: true },
+          selectedElementIds: { [uNest1.id]: true, [uNest2.id]: true },
+        }),
+        null,
+        uApp,
+      );
+      expect(
+        uNestRes &&
+          "appState" in uNestRes &&
+          uNestRes.appState?.selectedGroupIds,
+      ).toEqual({
+        uInner: true,
+      });
+
+      // Ungrouping when only the linear element is selected attaches LinearElementEditor
+      const uLineRes = actionUngroup.perform(
+        uEls,
+        createAppState({
+          selectedGroupIds: { uLineGrp: true },
+          selectedElementIds: { [uLine.id]: true },
+        }),
+        null,
+        uApp,
+      );
+      expect(
+        uLineRes &&
+          "appState" in uLineRes &&
+          uLineRes.appState?.selectedLinearElement?.elementId,
+      ).toBe(uLine.id);
+
+      // Detached array fallback parity on unframed ungroup
+      const uDetachedRes = actionUngroup.perform(
+        uEls.slice(),
+        createAppState({
+          selectedGroupIds: { uPlainGrp: true },
+          selectedElementIds: { [uPlain1.id]: true, [uPlain2.id]: true },
+        }),
+        null,
+        uApp,
+      );
+      expect(
+        uDetachedRes &&
+          "appState" in uDetachedRes &&
+          uDetachedRes.appState?.selectedElementIds,
+      ).toEqual({ [uPlain1.id]: true, [uPlain2.id]: true });
+
+      // 4. actionDuplicateSelection: live elementsMap parity, grouped duplicate, onDuplicate override/veto, detached fallback
+      const dupLiveRes = actionDuplicateSelection.perform(
+        uEls,
+        createAppState({ selectedElementIds: { [uPlain1.id]: true } }),
+        null,
+        {
+          ...uApp,
+          duplicate: { advanceListMarkers: () => {} },
+        } as unknown as AppClassProperties,
+      );
+      expect(
+        dupLiveRes && "elements" in dupLiveRes && dupLiveRes.elements,
+      ).toBeTruthy();
+      if (
+        dupLiveRes &&
+        "elements" in dupLiveRes &&
+        dupLiveRes.elements &&
+        dupLiveRes.appState
+      ) {
+        expect(dupLiveRes.elements.length).toBe(uEls.length + 1);
+        expect(
+          Object.keys(dupLiveRes.appState.selectedElementIds ?? {}),
+        ).toHaveLength(1);
+      }
+
+      // Grouped duplicate must still select new group (canReuseDuplicateMapForSelection = false)
+      const dupGrpRes = actionDuplicateSelection.perform(
+        uEls,
+        createAppState({
+          selectedGroupIds: { uPlainGrp: true },
+          selectedElementIds: { [uPlain1.id]: true, [uPlain2.id]: true },
+        }),
+        null,
+        {
+          ...uApp,
+          duplicate: { advanceListMarkers: () => {} },
+        } as unknown as AppClassProperties,
+      );
+      expect(
+        dupGrpRes &&
+          "appState" in dupGrpRes &&
+          Object.keys(dupGrpRes.appState?.selectedGroupIds ?? {}).length,
+      ).toBe(1);
+
+      // Host onDuplicate veto returns false cleanly
+      const vetoApp = {
+        ...uApp,
+        props: { onDuplicate: () => [] },
+        duplicate: {
+          advanceListMarkers: () => {},
+          runOnDuplicate: () => ({ elements: uEls, duplicatedElements: [] }),
+        },
+      } as unknown as AppClassProperties;
+      expect(
+        actionDuplicateSelection.perform(
+          uEls,
+          createAppState({ selectedElementIds: { [uPlain1.id]: true } }),
+          null,
+          vetoApp,
+        ),
+      ).toBe(false);
+    });
+
+    it("44b. verifies zindex cyclic-shift & scene threading, actionAlign/Distribute live-scene & frame-join, frame/actionFrame, actionBoundText, and fractionalIndex", () => {
+      // 1. zindex.ts + actionZindex: >16 element window triggers cyclic-rotation fast path in hasSameElementIds,
+      //    plus contiguous single/pair vs non-contiguous multi-selection, scene param parity, frame bounds.
+      const zElsRaw: Mutable<NonDeletedExcalidrawElement>[] = [];
+      for (let i = 0; i < 24; i++) {
+        const r = newElement({
+          type: "rectangle",
+          x: i * 40,
+          y: 0,
+          width: 30,
+          height: 25,
+          seed: 44_400 + i,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `z44-${i}`;
+        zElsRaw.push(r);
+      }
+      // Make z44-12 a container with bound text right after it
+      const zLbl = newTextElement({
+        x: 485,
+        y: 5,
+        text: "Z12",
+        originalText: "Z12",
+        containerId: zElsRaw[12].id,
+        seed: 44_450,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      zLbl.id = "z44-12-lbl";
+      zElsRaw[12].boundElements = [{ id: zLbl.id, type: "text" }];
+
+      // Add a frame with 3 children at the end
+      const zFrame = newFrameElement({
+        x: 2000,
+        y: 0,
+        width: 200,
+        height: 100,
+        seed: 44_460,
+      });
+      const zFc0 = newElement({
+        type: "rectangle",
+        x: 2010,
+        y: 10,
+        width: 20,
+        height: 20,
+        frameId: zFrame.id,
+        seed: 44_461,
+      });
+      const zFc1 = newElement({
+        type: "rectangle",
+        x: 2040,
+        y: 10,
+        width: 20,
+        height: 20,
+        frameId: zFrame.id,
+        seed: 44_462,
+      });
+      const zFc2 = newElement({
+        type: "rectangle",
+        x: 2070,
+        y: 10,
+        width: 20,
+        height: 20,
+        frameId: zFrame.id,
+        seed: 44_463,
+      });
+
+      const zList: ExcalidrawElement[] = [
+        ...zElsRaw.slice(0, 13),
+        zLbl,
+        ...zElsRaw.slice(13),
+        zFc0,
+        zFc1,
+        zFc2,
+        zFrame,
+      ];
+      const zScene = new Scene(syncInvalidIndices(zList), {
+        skipValidation: true,
+      });
+      const zAll = zScene.getElementsIncludingDeleted();
+      const zApp = {
+        scene: zScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+
+      // Single element SendToBack (left-shift > 16 window) & BringToFront (right-shift > 16 window)
+      const zStateSingle = createAppState({
+        selectedElementIds: { [zElsRaw[20].id]: true },
+      });
+      const backWithScene = moveAllLeft(zAll, zStateSingle, zScene);
+      const backNoScene = moveAllLeft(zAll.slice(), zStateSingle);
+      expect(backWithScene.map((e) => e.id)).toEqual(
+        backNoScene.map((e) => e.id),
+      );
+      expect(backWithScene[0].id).toBe(zElsRaw[20].id);
+
+      const frontActionRes = actionBringToFront.perform(
+        zAll,
+        createAppState({ selectedElementIds: { [zElsRaw[2].id]: true } }),
+        null,
+        zApp,
+      );
+      expect(
+        frontActionRes &&
+          "elements" in frontActionRes &&
+          frontActionRes.elements?.[frontActionRes.elements.length - 1].id,
+      ).toBe(zElsRaw[2].id);
+
+      // Contiguous container+boundText pair moves together cleanly
+      const pairBack = actionSendToBack.perform(
+        zAll,
+        createAppState({ selectedElementIds: { [zElsRaw[12].id]: true } }),
+        null,
+        zApp,
+      );
+      expect(
+        pairBack && "elements" in pairBack && pairBack.elements,
+      ).toBeTruthy();
+      if (pairBack && "elements" in pairBack && pairBack.elements) {
+        expect(pairBack.elements[0].id).toBe(zElsRaw[12].id);
+        expect(pairBack.elements[1].id).toBe(zLbl.id);
+      }
+
+      // Non-contiguous multi-selection uses displacedElements branch identically with/without scene
+      const multiState = createAppState({
+        selectedElementIds: {
+          [zElsRaw[5].id]: true,
+          [zElsRaw[18].id]: true,
+        },
+      });
+      expect(moveAllLeft(zAll, multiState, zScene).map((e) => e.id)).toEqual(
+        moveAllLeft(zAll.slice(), multiState).map((e) => e.id),
+      );
+
+      // Frame child stays bounded inside its frame on moveAllLeft
+      const fcBack = moveAllLeft(
+        zAll,
+        createAppState({ selectedElementIds: { [zFc2.id]: true } }),
+        zScene,
+      );
+      const fIds = fcBack.map((e) => e.id);
+      expect(fIds.indexOf(zFc2.id)).toBe(fIds.indexOf(zFc0.id) - 1);
+      expect(fIds.indexOf(zFc2.id)).toBeGreaterThan(20);
+
+      // 2. actionAlign + actionDistribute: live-scene allSameRef path INCLUDING leaving a frame + detached fallback
+      const alFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 150,
+        seed: 44_500,
+      });
+      const alIn = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: alFrame.id,
+        seed: 44_501,
+      });
+      const alAbove = newElement({
+        type: "rectangle",
+        x: 100,
+        y: -300, // far above alFrame; aligning Top pulls alIn out of alFrame!
+        width: 40,
+        height: 30,
+        seed: 44_502,
+      });
+      const alThird = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 20,
+        width: 40,
+        height: 30,
+        frameId: alFrame.id,
+        seed: 44_503,
+      });
+      const alScene = new Scene(
+        syncInvalidIndices([alIn, alThird, alFrame, alAbove]),
+        { skipValidation: true },
+      );
+      const alEls = alScene.getElementsIncludingDeleted();
+      const alApp = {
+        scene: alScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+
+      // AlignTop pulls alIn & alThird out of alFrame -> updateFrameMembershipOfSelectedElements unframes both!
+      const alignRes = actionAlignTop.perform(
+        alEls,
+        createAppState({
+          selectedElementsAreBeingDragged: true,
+          selectedElementIds: {
+            [alIn.id]: true,
+            [alAbove.id]: true,
+            [alThird.id]: true,
+          },
+        }),
+        null,
+        alApp,
+      );
+      expect(
+        alignRes && "elements" in alignRes && alignRes.elements,
+      ).toBeTruthy();
+      if (alignRes && "elements" in alignRes && alignRes.elements) {
+        expect(alIn.y).toBe(-300);
+        expect(alThird.y).toBe(-300);
+        expect(alIn.frameId).toBeNull();
+        expect(alThird.frameId).toBeNull();
+        expect(alignRes.elements).not.toBe(alEls);
+      }
+
+      // Detached array fallback parity on actionAlignTop
+      const detR1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 100,
+        width: 40,
+        height: 30,
+        seed: 44_504,
+      });
+      const detR2 = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 20,
+        width: 40,
+        height: 30,
+        seed: 44_505,
+      });
+      const detScene = new Scene(syncInvalidIndices([detR1, detR2]), {
+        skipValidation: true,
+      });
+      const detApp = {
+        scene: detScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+      const detAlignRes = actionAlignTop.perform(
+        detScene.getElementsIncludingDeleted().slice(),
+        createAppState({
+          selectedElementIds: { [detR1.id]: true, [detR2.id]: true },
+        }),
+        null,
+        detApp,
+      );
+      expect(
+        detAlignRes && "elements" in detAlignRes && detAlignRes.elements,
+      ).toBeTruthy();
+      expect(detR1.y).toBe(20);
+
+      // DistributeHorizontally live-scene & detached parity
+      const distEls1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 500,
+        width: 40,
+        height: 30,
+        seed: 44_510,
+      });
+      const distEls2 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 500,
+        width: 40,
+        height: 30,
+        seed: 44_511,
+      });
+      const distEls3 = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 500,
+        width: 40,
+        height: 30,
+        seed: 44_512,
+      });
+      const distScene = new Scene(
+        syncInvalidIndices([distEls1, distEls2, distEls3]),
+        { skipValidation: true },
+      );
+      const distApp = {
+        scene: distScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+      const distRes = distributeHorizontally.perform(
+        distScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: {
+            [distEls1.id]: true,
+            [distEls2.id]: true,
+            [distEls3.id]: true,
+          },
+        }),
+        null,
+        distApp,
+      );
+      expect(distRes && "elements" in distRes && distRes.elements).toBeTruthy();
+      expect(distEls2.x).toBe(100);
+
+      // 3. frame.ts + actionFrame.ts: removeAllElementsFromFrame 0-child early exit + precomputedElementsMap,
+      //    addElementsToFrame precomputedElementsMap, actionSelectAllElementsInFrame, wrapInFrame, unwrapFrame.
+      const emptyFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        seed: 44_600,
+      });
+      const fPlain1 = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 300,
+        width: 50,
+        height: 40,
+        seed: 44_601,
+      });
+      const fPlain2 = newElement({
+        type: "rectangle",
+        x: 370,
+        y: 300,
+        width: 50,
+        height: 40,
+        seed: 44_602,
+      });
+      const fScene = new Scene(
+        syncInvalidIndices([emptyFrame, fPlain1, fPlain2]),
+        { skipValidation: true },
+      );
+      const fAll = fScene.getElementsIncludingDeleted();
+      // 0-child early exit returns exact same array reference
+      expect(
+        removeAllElementsFromFrame(
+          fAll,
+          emptyFrame,
+          fScene.getElementsMapIncludingDeleted(),
+        ),
+      ).toBe(fAll);
+
+      // addElementsToFrame with precomputedElementsMap
+      const addedRes = addElementsToFrame(
+        fAll,
+        [fPlain1],
+        emptyFrame,
+        fScene.getElementsMapIncludingDeleted(),
+      );
+      expect(fPlain1.frameId).toBe(emptyFrame.id);
+      expect(addedRes.findIndex((e) => e.id === fPlain1.id)).toBeLessThan(
+        addedRes.findIndex((e) => e.id === emptyFrame.id),
+      );
+      fScene.replaceAllElements(addedRes);
+
+      const fApp = {
+        scene: fScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+      const selInFr = actionSelectAllElementsInFrame.perform(
+        fScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [emptyFrame.id]: true } }),
+        null,
+        fApp,
+      );
+      expect(
+        selInFr &&
+          "appState" in selInFr &&
+          selInFr.appState?.selectedElementIds,
+      ).toEqual({ [fPlain1.id]: true });
+
+      const rmFr = actionRemoveAllElementsFromFrame.perform(
+        fScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [emptyFrame.id]: true } }),
+        null,
+        fApp,
+      );
+      expect(rmFr && "elements" in rmFr).toBe(true);
+      expect(fPlain1.frameId).toBeNull();
+
+      // wrapInFrame single-pass + frameSelectionMap + unwrapFrame
+      const wrapRes = wrapInFrame(
+        fScene.getElementsIncludingDeleted(),
+        createAppState(),
+        [fPlain1, fPlain2],
+        fApp,
+      );
+      expect(wrapRes && "elements" in wrapRes && wrapRes.elements).toBeTruthy();
+      if (
+        wrapRes &&
+        "elements" in wrapRes &&
+        wrapRes.elements &&
+        wrapRes.appState
+      ) {
+        const newFrId = Object.keys(
+          wrapRes.appState.selectedElementIds ?? {},
+        )[0];
+        const newFr = wrapRes.elements.find((e) => e.id === newFrId)!;
+        expect(isFrameLikeElement(newFr)).toBe(true);
+        expect(fPlain1.frameId).toBe(newFrId);
+        expect(fPlain2.frameId).toBe(newFrId);
+        fScene.replaceAllElements(wrapRes.elements);
+        if (isFrameLikeElement(newFr)) {
+          const unwrapRes = unwrapFrame(
+            fScene.getElementsIncludingDeleted(),
+            createAppState({ selectedElementIds: { [newFr.id]: true } }),
+            newFr,
+            fApp,
+          );
+          expect(
+            unwrapRes &&
+              "appState" in unwrapRes &&
+              unwrapRes.appState?.selectedElementIds,
+          ).toEqual({ [fPlain1.id]: true, [fPlain2.id]: true });
+          expect(newFr.isDeleted).toBe(true);
+        }
+      }
+
+      // 4. actionBoundText.tsx: pushTextAboveContainer / pushContainerBelowText all branches,
+      //    wrapTextsInContainers arrow-free AND with bound arrow connecting two wrapped texts,
+      //    actionUnbindText & bindTextToContainer live elementsMap threading.
+      const btR0 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 44_700,
+      });
+      const btR1 = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 44_701,
+      });
+      const btR2 = newElement({
+        type: "rectangle",
+        x: 160,
+        y: 0,
+        width: 50,
+        height: 40,
+        seed: 44_702,
+      });
+      const btT = newTextElement({
+        x: 85,
+        y: 10,
+        text: "Hi",
+        originalText: "Hi",
+        seed: 44_703,
+      });
+      const btMissing = newTextElement({
+        x: 0,
+        y: 0,
+        text: "Ghost",
+        originalText: "Ghost",
+        seed: 44_704,
+      });
+
+      // Missing element returns exact input ref
+      const btBase = syncInvalidIndices([btT, btR0, btR1, btR2]);
+      expect(pushTextAboveContainer(btBase, btR1, btMissing)).toBe(btBase);
+      expect(pushContainerBelowText(btBase, btR1, btMissing)).toBe(btBase);
+
+      // tIdx < cIdx
+      const aboveFromBefore = pushTextAboveContainer(btBase, btR1, btT);
+      expect(aboveFromBefore.map((e) => e.id)).toEqual([
+        btR0.id,
+        btR1.id,
+        btT.id,
+        btR2.id,
+      ]);
+      // Already adjacent (tIdx === cIdx + 1)
+      const aboveAdjacent = pushTextAboveContainer(aboveFromBefore, btR1, btT);
+      expect(aboveAdjacent.map((e) => e.id)).toEqual([
+        btR0.id,
+        btR1.id,
+        btT.id,
+        btR2.id,
+      ]);
+      // tIdx > cIdx + 1
+      const btAfter = syncInvalidIndices([btR0, btR1, btR2, btT]);
+      const aboveFromAfter = pushTextAboveContainer(btAfter, btR0, btT);
+      expect(aboveFromAfter.map((e) => e.id)).toEqual([
+        btR0.id,
+        btT.id,
+        btR1.id,
+        btR2.id,
+      ]);
+
+      // pushContainerBelowText: cIdx < tIdx - 1, cIdx > tIdx, and already adjacent
+      const belowFromBefore = pushContainerBelowText(btAfter, btR0, btT);
+      expect(belowFromBefore.map((e) => e.id)).toEqual([
+        btR1.id,
+        btR2.id,
+        btR0.id,
+        btT.id,
+      ]);
+      const belowAdjacent = pushContainerBelowText(belowFromBefore, btR0, btT);
+      expect(belowAdjacent.map((e) => e.id)).toEqual([
+        btR1.id,
+        btR2.id,
+        btR0.id,
+        btT.id,
+      ]);
+      const belowFromAfter = pushContainerBelowText(btBase, btR2, btT);
+      expect(belowFromAfter.map((e) => e.id)).toEqual([
+        btR2.id,
+        btT.id,
+        btR0.id,
+        btR1.id,
+      ]);
+
+      // wrapTextsInContainers WITH an arrow connecting TWO wrapped texts (arrowOverlayMap + newContainersMap)
+      const wTxtA = newTextElement({
+        x: 50,
+        y: 50,
+        text: "Node A",
+        originalText: "Node A",
+        seed: 44_710,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      wTxtA.width = 60;
+      wTxtA.height = 20;
+      const wTxtB = newTextElement({
+        x: 260,
+        y: 50,
+        text: "Node B",
+        originalText: "Node B",
+        seed: 44_711,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      wTxtB.width = 60;
+      wTxtB.height = 20;
+      const wArrow = newArrowElement({
+        type: "arrow",
+        x: 110,
+        y: 60,
+        width: 150,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(150, 0)],
+        seed: 44_712,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      wArrow.startBinding = {
+        elementId: wTxtA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      wArrow.endBinding = {
+        elementId: wTxtB.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5],
+      };
+      wTxtA.boundElements = [{ id: wArrow.id, type: "arrow" }];
+      wTxtB.boundElements = [{ id: wArrow.id, type: "arrow" }];
+      const wTxtPlain = newTextElement({
+        x: 50,
+        y: 200,
+        text: "Solo",
+        originalText: "Solo",
+        seed: 44_713,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      wTxtPlain.width = 45;
+      wTxtPlain.height = 20;
+
+      const wScene = new Scene(
+        syncInvalidIndices([wTxtA, wTxtB, wArrow, wTxtPlain]),
+        { skipValidation: true },
+      );
+      const wApp = {
+        scene: wScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+
+      // Arrow-free wrap (no 10k Map clone)
+      const soloWrap = wrapTextsInContainers(
+        wScene.getElementsIncludingDeleted(),
+        createAppState(),
+        [wTxtPlain],
+        wApp,
+      );
+      expect(
+        soloWrap && "elements" in soloWrap && soloWrap.elements,
+      ).toBeTruthy();
+      expect(wTxtPlain.containerId).toBeTruthy();
+
+      // Dual-text arrow wrap re-anchors BOTH ends to the two new containers
+      const arrowWrap = wrapTextsInContainers(
+        wScene.getElementsIncludingDeleted(),
+        createAppState(),
+        [wTxtA, wTxtB],
+        wApp,
+      );
+      expect(
+        arrowWrap && "elements" in arrowWrap && arrowWrap.elements,
+      ).toBeTruthy();
+      expect(wTxtA.containerId).toBeTruthy();
+      expect(wTxtB.containerId).toBeTruthy();
+      expect(wArrow.startBinding?.elementId).toBe(wTxtA.containerId);
+      expect(wArrow.endBinding?.elementId).toBe(wTxtB.containerId);
+
+      // Detached-array wrapTextsInContainers with bound arrow uses arrowOverlayMap in Pass 2
+      const detWTxt = newTextElement({
+        x: 50,
+        y: 350,
+        text: "Detached",
+        originalText: "Detached",
+        seed: 44_714,
+      }) as Mutable<NonDeleted<ExcalidrawTextElement>>;
+      detWTxt.width = 70;
+      detWTxt.height = 20;
+      const detWArrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 360,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 44_715,
+      }) as Mutable<NonDeleted<ExcalidrawArrowElement>>;
+      detWArrow.startBinding = {
+        elementId: detWTxt.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      detWTxt.boundElements = [{ id: detWArrow.id, type: "arrow" }];
+      const detWrapped = wrapTextsInContainers(
+        syncInvalidIndices([detWTxt, detWArrow]),
+        createAppState(),
+        [detWTxt],
+        wApp,
+      );
+      expect(
+        detWrapped && "elements" in detWrapped && detWrapped.elements,
+      ).toBeTruthy();
+      expect(detWArrow.startBinding?.elementId).toBe(detWTxt.containerId);
+
+      // bindTextToContainer + actionUnbindText live elementsMap threading
+      const bindRect = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 100,
+        height: 60,
+        seed: 44_720,
+      }) as NonDeleted<ExcalidrawRectangleElement>;
+      const bindTxt = newTextElement({
+        x: 510,
+        y: 510,
+        text: "BindMe",
+        originalText: "BindMe",
+        seed: 44_721,
+      });
+      const bindScene = new Scene(syncInvalidIndices([bindTxt, bindRect]), {
+        skipValidation: true,
+      });
+      const bindApp = {
+        scene: bindScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+      } as unknown as AppClassProperties;
+      const boundRes = bindTextToContainer(
+        bindScene.getElementsIncludingDeleted(),
+        createAppState(),
+        bindTxt,
+        bindRect,
+        bindApp,
+      );
+      expect(
+        boundRes && "elements" in boundRes && boundRes.elements,
+      ).toBeTruthy();
+      if (boundRes && "elements" in boundRes && boundRes.elements) {
+        expect(boundRes.elements.map((e) => e.id)).toEqual([
+          bindRect.id,
+          bindTxt.id,
+        ]);
+        bindScene.replaceAllElements(boundRes.elements);
+        const unbindRes = actionUnbindText.perform(
+          bindScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [bindRect.id]: true } }),
+          null,
+          bindApp,
+        );
+        expect(
+          unbindRes &&
+            "appState" in unbindRes &&
+            unbindRes.appState?.selectedElementIds,
+        ).toEqual({
+          [bindRect.id]: true,
+          [bindTxt.id]: true,
+        });
+        expect(bindTxt.containerId).toBeNull();
+      }
+
+      // 5. fractionalIndex.ts: syncInvalidIndices (EMPTY_ELEMENTS_MAP) + syncMovedIndices movedSize 0,1,2,3,4
+      const fiEls = Array.from({ length: 10 }, (_, idx) => {
+        const el = newElement({
+          type: "rectangle",
+          x: idx * 20,
+          y: 0,
+          width: 15,
+          height: 15,
+          seed: 44_800 + idx,
+        }) as Mutable<ExcalidrawElement>;
+        el.index = null;
+        return el;
+      });
+      syncInvalidIndices(fiEls);
+      expect(() =>
+        validateFractionalIndices(fiEls, {
+          shouldThrow: true,
+          includeBoundTextValidation: false,
+          ignoreLogs: true,
+        }),
+      ).not.toThrow();
+
+      for (const movedCount of [0, 1, 2, 3, 4]) {
+        const copy = fiEls.map((el) => ({ ...el }));
+        const moved = copy.slice(0, movedCount);
+        const rotated = [...copy.slice(movedCount), ...moved];
+        syncMovedIndices(rotated, arrayToMap(moved));
+        expect(() =>
+          validateFractionalIndices(rotated, {
+            shouldThrow: true,
+            includeBoundTextValidation: false,
+            ignoreLogs: true,
+          }),
+        ).not.toThrow();
+      }
     });
   });
 });

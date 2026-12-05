@@ -729,6 +729,61 @@ const hasSameElementIds = (
     end--;
   }
 
+  // Zero-allocation bijection check for contiguous cyclic rotations (the common
+  // `Send to Back` / `Bring to Front` path): if `next[start..end]` is an exact
+  // cyclic shift of `prev[start..end]`, multiset ID equality holds provably
+  // (even with duplicate IDs) without allocating a 10k Map.
+  const windowLen = end - start + 1;
+  if (windowLen > 16) {
+    const firstPrev = prevElements[start];
+    const lastPrev = prevElements[end];
+    let shiftK = -1;
+    // Check small right-shift of prefix (i.e. small block moved left to `start`)
+    const maxProbe = Math.min(windowLen - 1, 64);
+    for (let k = 1; k <= maxProbe; k++) {
+      const cand = nextElements[start + k];
+      if (cand === firstPrev || cand.id === firstPrev.id) {
+        shiftK = k;
+        break;
+      }
+    }
+    if (shiftK === -1) {
+      // Check small left-shift of suffix (i.e. small block moved right to `end`)
+      for (let m = 1; m <= maxProbe; m++) {
+        const cand = nextElements[end - m];
+        if (cand === lastPrev || cand.id === lastPrev.id) {
+          shiftK = windowLen - m;
+          break;
+        }
+      }
+    }
+    if (shiftK > 0 && shiftK < windowLen) {
+      let isCyclicBijection = true;
+      const split = windowLen - shiftK;
+      for (let j = 0; j < split; j++) {
+        const a = prevElements[start + j];
+        const b = nextElements[start + j + shiftK];
+        if (a !== b && a.id !== b.id) {
+          isCyclicBijection = false;
+          break;
+        }
+      }
+      if (isCyclicBijection) {
+        for (let j = 0; j < shiftK; j++) {
+          const a = prevElements[start + split + j];
+          const b = nextElements[start + j];
+          if (a !== b && a.id !== b.id) {
+            isCyclicBijection = false;
+            break;
+          }
+        }
+      }
+      if (isCyclicBijection) {
+        return true;
+      }
+    }
+  }
+
   const prevElementIdCounts = new Map<ExcalidrawElement["id"], number>();
   for (let i = start; i <= end; i++) {
     const id = prevElements[i].id;
@@ -887,7 +942,8 @@ const shiftElementsByOne = (
 
 const getIndicesToMoveInRange = (
   elements: readonly ExcalidrawElement[],
-  selectedElementIdSet: ReadonlySet<ExcalidrawElement["id"]>,
+  selectedElementIdSet: ReadonlySet<ExcalidrawElement["id"]> | null,
+  soleId: ExcalidrawElement["id"] | null,
   rangeStart: number,
   rangeEnd: number,
 ) => {
@@ -896,7 +952,11 @@ const getIndicesToMoveInRange = (
   let includeDeletedIndex: number | null = null;
   for (let index = rangeStart; index <= rangeEnd; index++) {
     const element = elements[index];
-    if (selectedElementIdSet.has(element.id)) {
+    if (
+      soleId !== null
+        ? element.id === soleId
+        : selectedElementIdSet!.has(element.id)
+    ) {
       if (deletedIndices.length > 0) {
         for (let d = 0; d < deletedIndices.length; d++) {
           selectedIndices.push(deletedIndices[d]);
@@ -928,9 +988,14 @@ const shiftElementsToEndInPlace = (
     return;
   }
 
-  const selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
-  for (let i = 0; i < elementsToBeMoved.length; i++) {
-    selectedElementIdSet.add(elementsToBeMoved[i].id);
+  const soleId =
+    elementsToBeMoved.length === 1 ? elementsToBeMoved[0].id : null;
+  let selectedElementIdSet: Set<ExcalidrawElement["id"]> | null = null;
+  if (soleId === null) {
+    selectedElementIdSet = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < elementsToBeMoved.length; i++) {
+      selectedElementIdSet.add(elementsToBeMoved[i].id);
+    }
   }
 
   const rangeStart = knownFrameSpan ? knownFrameSpan.minIndex : 0;
@@ -941,6 +1006,7 @@ const shiftElementsToEndInPlace = (
   const indicesToMove = getIndicesToMoveInRange(
     elements,
     selectedElementIdSet,
+    soleId,
     rangeStart,
     rangeEnd,
   );
@@ -1018,31 +1084,61 @@ const shiftElementsToEndInPlace = (
     return;
   }
 
-  const displacedElements: ExcalidrawElement[] = [];
-  let moveCursor = 0;
   const moveLen = indicesToMove.length;
-  for (let index = leadingIndex; index <= trailingIndex; index++) {
-    if (moveCursor < moveLen && indicesToMove[moveCursor] === index) {
-      moveCursor++;
+  const firstMoveIdx = indicesToMove[0];
+  const lastMoveIdx = indicesToMove[moveLen - 1];
+  if (lastMoveIdx - firstMoveIdx + 1 === moveLen) {
+    // Contiguous run fast path: shift in place with only an O(moveLen) temp
+    // copy, avoiding allocating an up-to-10k `displacedElements` array.
+    if (direction === "left") {
+      const dispLen = firstMoveIdx - leadingIndex;
+      if (dispLen > 0) {
+        const movedRun = elements.slice(firstMoveIdx, lastMoveIdx + 1);
+        for (let k = dispLen - 1; k >= 0; k--) {
+          elements[leadingIndex + moveLen + k] = elements[leadingIndex + k];
+        }
+        for (let k = 0; k < moveLen; k++) {
+          elements[leadingIndex + k] = movedRun[k];
+        }
+      }
     } else {
-      displacedElements.push(elements[index]);
-    }
-  }
-
-  let out = leadingIndex;
-  if (direction === "left") {
-    for (const el of targetElementsMap.values()) {
-      elements[out++] = el;
-    }
-    for (let i = 0; i < displacedElements.length; i++) {
-      elements[out++] = displacedElements[i];
+      const dispLen = trailingIndex - lastMoveIdx;
+      if (dispLen > 0) {
+        const movedRun = elements.slice(firstMoveIdx, lastMoveIdx + 1);
+        for (let k = 0; k < dispLen; k++) {
+          elements[leadingIndex + k] = elements[lastMoveIdx + 1 + k];
+        }
+        for (let k = 0; k < moveLen; k++) {
+          elements[leadingIndex + dispLen + k] = movedRun[k];
+        }
+      }
     }
   } else {
-    for (let i = 0; i < displacedElements.length; i++) {
-      elements[out++] = displacedElements[i];
+    const displacedElements: ExcalidrawElement[] = [];
+    let moveCursor = 0;
+    for (let index = leadingIndex; index <= trailingIndex; index++) {
+      if (moveCursor < moveLen && indicesToMove[moveCursor] === index) {
+        moveCursor++;
+      } else {
+        displacedElements.push(elements[index]);
+      }
     }
-    for (const el of targetElementsMap.values()) {
-      elements[out++] = el;
+
+    let out = leadingIndex;
+    if (direction === "left") {
+      for (const el of targetElementsMap.values()) {
+        elements[out++] = el;
+      }
+      for (let i = 0; i < displacedElements.length; i++) {
+        elements[out++] = displacedElements[i];
+      }
+    } else {
+      for (let i = 0; i < displacedElements.length; i++) {
+        elements[out++] = displacedElements[i];
+      }
+      for (const el of targetElementsMap.values()) {
+        elements[out++] = el;
+      }
     }
   }
 
@@ -1055,23 +1151,43 @@ function shiftElementsAccountingForFrames(
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
   direction: "left" | "right",
+  scene?: Scene,
 ) {
-  const selected = getSelectedElements(allElements, appState, {
-    includeBoundTextElement: true,
-    includeElementsInFrames: true,
-  });
+  const selected =
+    scene &&
+    typeof scene.getSelectedElements === "function" &&
+    (allElements === scene.getElementsIncludingDeleted() ||
+      allElements === scene.getNonDeletedElements())
+      ? scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        })
+      : getSelectedElements(allElements, appState, {
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        });
   if (selected.length === 0) {
     return allElements;
   }
 
-  const elementsToMoveIds = new Set<ExcalidrawElement["id"]>();
-  const fullySelectedFrames = new Set<ExcalidrawFrameLikeElement["id"]>();
-  for (let i = 0; i < selected.length; i++) {
-    const el = selected[i];
-    elementsToMoveIds.add(el.id);
-    if (isFrameLikeElement(el)) {
-      fullySelectedFrames.add(el.id);
+  const soleSelectedId = selected.length === 1 ? selected[0].id : null;
+  let elementsToMoveIds: Set<ExcalidrawElement["id"]> | null = null;
+  let fullySelectedFrames: Set<ExcalidrawFrameLikeElement["id"]> | null = null;
+  if (soleSelectedId === null) {
+    elementsToMoveIds = new Set<ExcalidrawElement["id"]>();
+    for (let i = 0; i < selected.length; i++) {
+      const el = selected[i];
+      elementsToMoveIds.add(el.id);
+      if (isFrameLikeElement(el)) {
+        if (fullySelectedFrames === null) {
+          fullySelectedFrames = new Set();
+        }
+        fullySelectedFrames.add(el.id);
+      }
     }
+  } else if (isFrameLikeElement(selected[0])) {
+    fullySelectedFrames = new Set([soleSelectedId]);
   }
 
   const regularElements: ExcalidrawElement[] = [];
@@ -1082,11 +1198,16 @@ function shiftElementsAccountingForFrames(
 
   for (let i = 0; i < allElements.length; i++) {
     const element = allElements[i];
-    if (elementsToMoveIds.has(element.id)) {
+    if (
+      soleSelectedId !== null
+        ? element.id === soleSelectedId
+        : elementsToMoveIds!.has(element.id)
+    ) {
       if (
         isFrameLikeElement(element) ||
-        (element.frameId && fullySelectedFrames.has(element.frameId)) ||
-        !element.frameId
+        !element.frameId ||
+        (fullySelectedFrames !== null &&
+          fullySelectedFrames.has(element.frameId))
       ) {
         regularElements.push(element);
       } else {
@@ -1199,13 +1320,20 @@ export const moveOneRight = (
 export const moveAllLeft = (
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
+  scene?: Scene,
 ) => {
-  return shiftElementsAccountingForFrames(allElements, appState, "left");
+  return shiftElementsAccountingForFrames(allElements, appState, "left", scene);
 };
 
 export const moveAllRight = (
   allElements: readonly ExcalidrawElement[],
   appState: AppState,
+  scene?: Scene,
 ) => {
-  return shiftElementsAccountingForFrames(allElements, appState, "right");
+  return shiftElementsAccountingForFrames(
+    allElements,
+    appState,
+    "right",
+    scene,
+  );
 };

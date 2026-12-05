@@ -89,10 +89,11 @@ export const actionSelectAllElementsInFrame = register({
       return false;
     }
 
-    const nonDeletedElements =
-      elements === app.scene.getElementsIncludingDeleted()
-        ? app.scene.getNonDeletedElements()
-        : getNonDeletedElements(elements);
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const nonDeletedElements = isLiveSceneElements
+      ? app.scene.getNonDeletedElements()
+      : getNonDeletedElements(elements);
     const elementsInFrame: NonDeletedExcalidrawElement[] = [];
     for (let i = 0; i < nonDeletedElements.length; i++) {
       const element = nonDeletedElements[i];
@@ -109,10 +110,18 @@ export const actionSelectAllElementsInFrame = register({
       elements,
       appState: {
         ...appState,
-        ...getSelectionStateForElements(elementsInFrame, nonDeletedElements, {
-          ...appState,
-          editingGroupId: null,
-        }),
+        ...getSelectionStateForElements(
+          elementsInFrame,
+          nonDeletedElements,
+          {
+            ...appState,
+            editingGroupId: null,
+          },
+          undefined,
+          isLiveSceneElements
+            ? app.scene.getNonDeletedElementsMap()
+            : undefined,
+        ),
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
@@ -148,7 +157,13 @@ export const actionRemoveAllElementsFromFrame = register({
     }
 
     return {
-      elements: removeAllElementsFromFrame(elements, selectedElement),
+      elements: removeAllElementsFromFrame(
+        elements,
+        selectedElement,
+        elements === app.scene.getElementsIncludingDeleted()
+          ? app.scene.getElementsMapIncludingDeleted()
+          : undefined,
+      ),
       appState: {
         ...appState,
         selectedElementIds: {
@@ -293,10 +308,11 @@ export const unwrapFrame = (
     return false;
   }
 
-  const preNonDeletedElements =
-    elements === app.scene.getElementsIncludingDeleted()
-      ? app.scene.getNonDeletedElements()
-      : getNonDeletedElements(elements);
+  const isLiveSceneElements =
+    elements === app.scene.getElementsIncludingDeleted();
+  const preNonDeletedElements = isLiveSceneElements
+    ? app.scene.getNonDeletedElements()
+    : getNonDeletedElements(elements);
   const children: NonDeletedExcalidrawElement[] = [];
   for (let i = 0; i < preNonDeletedElements.length; i++) {
     const el = preNonDeletedElements[i];
@@ -305,9 +321,17 @@ export const unwrapFrame = (
     }
   }
 
-  removeAllElementsFromFrame(elements, frame);
+  removeAllElementsFromFrame(
+    elements,
+    frame,
+    isLiveSceneElements
+      ? app.scene.getElementsMapIncludingDeleted()
+      : undefined,
+  );
   app.scene.mutateElement(frame, { isDeleted: true });
   fixBindingsAfterDeletion(elements, [frame]);
+
+  const nextNonDeleted = getNonDeletedElements(elements);
 
   return {
     elements,
@@ -315,8 +339,10 @@ export const unwrapFrame = (
       ...appState,
       ...getSelectionStateForElements(
         children,
-        getNonDeletedElements(elements),
+        nextNonDeleted,
         { ...appState, editingGroupId: null },
+        undefined,
+        isLiveSceneElements ? elementsMap : undefined,
       ),
     },
     captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -492,12 +518,23 @@ export const wrapInFrame = (
     }
   }
 
+  // Single pass over `sceneElements` collecting live `frameRanges`, the first
+  // child index (`frameIndex`), and `orderedChildren` (replacing 3 separate
+  // 10k passes).
   const frameRanges = new Map<
     ExcalidrawElement["id"],
     { start: number; end: number }
   >();
+  let frameIndex = -1;
+  const orderedChildren: ExcalidrawElement[] = [];
   for (let i = 0; i < sceneElements.length; i++) {
     const element = sceneElements[i];
+    if (children.has(element)) {
+      if (frameIndex === -1) {
+        frameIndex = i;
+      }
+      orderedChildren.push(element);
+    }
     if (element.isDeleted || movedChildIds.has(element.id)) {
       continue;
     }
@@ -521,7 +558,6 @@ export const wrapInFrame = (
     }
   }
 
-  let frameIndex = sceneElements.findIndex((element) => children.has(element));
   if (frameIndex === -1) {
     frameIndex = sceneElements.length;
   }
@@ -529,10 +565,12 @@ export const wrapInFrame = (
   let advanced = true;
   while (advanced) {
     advanced = false;
-    for (const range of frameRanges.values()) {
-      if (range.start < frameIndex && range.end >= frameIndex) {
-        frameIndex = range.end + 1;
-        advanced = true;
+    if (frameRanges.size > 0) {
+      for (const range of frameRanges.values()) {
+        if (range.start < frameIndex && range.end >= frameIndex) {
+          frameIndex = range.end + 1;
+          advanced = true;
+        }
       }
     }
     while (frameIndex > 0 && frameIndex < sceneElements.length) {
@@ -572,18 +610,21 @@ export const wrapInFrame = (
     elementsWithFrame[i + 1] = sceneElements[i];
   }
 
-  const orderedChildren: ExcalidrawElement[] = [];
-  for (let i = 0; i < sceneElements.length; i++) {
-    const el = sceneElements[i];
-    if (children.has(el)) {
-      orderedChildren.push(el);
-    }
-  }
-
+  // `addElementsToFrame` only reads `elementsMap` for `orderedChildren` & their
+  // bound text (never `frame.id`), so reusing `app.scene.getElementsMapIncludingDeleted()`
+  // skips a 10k `arrayToMap(elementsWithFrame)` rebuild on every wrapInFrame!
   const nextElements = addElementsToFrame(
     syncMovedIndices(elementsWithFrame, arrayToMap([frame])),
     orderedChildren,
     frame,
+    app.scene.getElementsMapIncludingDeleted(),
+  );
+
+  const hasNoDeletedSource =
+    sceneElements.length === app.scene.getNonDeletedElements().length;
+
+  const frameSelectionMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>(
+    [[frame.id, frame]],
   );
 
   return {
@@ -593,8 +634,12 @@ export const wrapInFrame = (
       // dropping the line editor of a framed arrow
       ...getSelectionStateForElements(
         [frame],
-        getNonDeletedElements(nextElements),
+        hasNoDeletedSource
+          ? (nextElements as readonly NonDeletedExcalidrawElement[])
+          : getNonDeletedElements(nextElements),
         appState,
+        undefined,
+        frameSelectionMap,
       ),
     },
     captureUpdate: CaptureUpdateAction.IMMEDIATELY,

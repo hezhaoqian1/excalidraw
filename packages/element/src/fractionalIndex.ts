@@ -287,9 +287,8 @@ export const syncInvalidIndices = <T extends ExcalidrawElement>(
     return elements as Ordered<T>[];
   }
 
-  const elementsMap = arrayToMap(elements);
   for (const [element, { index }] of elementsUpdates) {
-    mutateElement(element, elementsMap, { index });
+    mutateElement(element, EMPTY_ELEMENTS_MAP, { index });
   }
 
   return elements as Ordered<T>[];
@@ -418,14 +417,59 @@ const getMovedIndicesGroups = (
   movedElements: ElementsMap,
 ) => {
   const indicesGroups: number[][] = [];
+  const movedSize = movedElements.size;
+  if (movedSize === 0) {
+    return indicesGroups;
+  }
 
   let i = 0;
+  const len = elements.length;
 
-  while (i < elements.length) {
+  if (movedSize <= 3) {
+    let id0 = "";
+    let id1 = "";
+    let id2 = "";
+    let k = 0;
+    for (const id of movedElements.keys()) {
+      if (k === 0) {
+        id0 = id;
+        id1 = id;
+        id2 = id;
+      } else if (k === 1) {
+        id1 = id;
+      } else {
+        id2 = id;
+      }
+      k++;
+    }
+    while (i < len) {
+      const elId = elements[i].id;
+      if (elId === id0 || elId === id1 || elId === id2) {
+        const indicesGroup = [i - 1, i]; // push the lower bound index as the first item
+
+        while (++i < len) {
+          const nextId = elements[i].id;
+          if (nextId !== id0 && nextId !== id1 && nextId !== id2) {
+            break;
+          }
+
+          indicesGroup.push(i);
+        }
+
+        indicesGroup.push(i); // push the upper bound index as the last item
+        indicesGroups.push(indicesGroup);
+      } else {
+        i++;
+      }
+    }
+    return indicesGroups;
+  }
+
+  while (i < len) {
     if (movedElements.has(elements[i].id)) {
       const indicesGroup = [i - 1, i]; // push the lower bound index as the first item
 
-      while (++i < elements.length) {
+      while (++i < len) {
         if (!movedElements.has(elements[i].id)) {
           break;
         }

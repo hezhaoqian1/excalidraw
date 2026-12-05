@@ -77,9 +77,11 @@ export const actionDuplicateSelection = register({
       }
     }
 
-    const isLiveSceneElements =
-      elements === app.scene.getElementsIncludingDeleted() ||
-      elements === app.scene.getNonDeletedElements();
+    const isLiveIncludingDeleted =
+      elements === app.scene.getElementsIncludingDeleted();
+    const isLiveNonDeleted =
+      !isLiveIncludingDeleted && elements === app.scene.getNonDeletedElements();
+    const isLiveSceneElements = isLiveIncludingDeleted || isLiveNonDeleted;
     const selectedToDuplicate = isLiveSceneElements
       ? app.scene.getSelectedElements({
           selectedElementIds: appState.selectedElementIds,
@@ -94,6 +96,11 @@ export const actionDuplicateSelection = register({
     const duplication = duplicateElements({
       type: "in-place",
       elements,
+      elementsMap: isLiveIncludingDeleted
+        ? app.scene.getElementsMapIncludingDeleted()
+        : isLiveNonDeleted
+        ? app.scene.getNonDeletedElementsMap()
+        : undefined,
       idsOfElementsToDuplicate: arrayToMap(selectedToDuplicate),
       appState,
       randomizeSeed: true,
@@ -134,17 +141,32 @@ export const actionDuplicateSelection = register({
       ? (elementsWithDuplicates as readonly NonDeletedExcalidrawElement[])
       : getNonDeletedElements(elementsWithDuplicates);
 
+    const movedDuplicatesMap = app.props.onDuplicate
+      ? arrayToMap(duplicatedElements)
+      : duplication.duplicateElementsMap;
+
+    let canReuseDuplicateMapForSelection = !app.props.onDuplicate;
+    if (canReuseDuplicateMapForSelection) {
+      for (let i = 0; i < duplicatedElements.length; i++) {
+        if (duplicatedElements[i].groupIds.length > 0) {
+          canReuseDuplicateMapForSelection = false;
+          break;
+        }
+      }
+    }
+
     return {
-      elements: syncMovedIndices(
-        elementsWithDuplicates,
-        arrayToMap(duplicatedElements),
-      ),
+      elements: syncMovedIndices(elementsWithDuplicates, movedDuplicatesMap),
       appState: {
         ...appState,
         ...getSelectionStateForElements(
           duplicatedElements,
           nonDeletedWithDuplicates,
           appState,
+          undefined,
+          canReuseDuplicateMapForSelection
+            ? duplication.duplicateElementsMap
+            : undefined,
         ),
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,

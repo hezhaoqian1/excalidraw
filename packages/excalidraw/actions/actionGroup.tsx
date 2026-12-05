@@ -20,7 +20,6 @@ import { KEYS, randomId, arrayToMap } from "@excalidraw/common";
 import {
   getSelectedGroupIds,
   selectGroup,
-  getElementsInGroup,
   addToGroup,
   removeFromSelectedGroups,
   isElementInGroup,
@@ -147,23 +146,36 @@ export const actionGroup = register({
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
     // if everything is already grouped into 1 group, there is nothing to do
     const selectedGroupIds = getSelectedGroupIds(appState);
     if (selectedGroupIds.length === 1) {
       const selectedGroupId = selectedGroupIds[0];
-      const elementIdsInGroup = new Set(
-        getElementsInGroup(elements, selectedGroupId).map(
-          (element) => element.id,
-        ),
-      );
-      const selectedElementIds = new Set(
-        selectedElements.map((element) => element.id),
-      );
-      const combinedSet = new Set([
-        ...Array.from(elementIdsInGroup),
-        ...Array.from(selectedElementIds),
-      ]);
-      if (combinedSet.size === elementIdsInGroup.size) {
+      let allAlreadyInGroup = true;
+      if (isLiveSceneElements) {
+        for (let i = 0; i < selectedElements.length; i++) {
+          if (!isElementInGroup(selectedElements[i], selectedGroupId)) {
+            allAlreadyInGroup = false;
+            break;
+          }
+        }
+      } else {
+        const elementIdsInGroup = new Set<ExcalidrawElement["id"]>();
+        for (let i = 0; i < elements.length; i++) {
+          const el = elements[i];
+          if (isElementInGroup(el, selectedGroupId)) {
+            elementIdsInGroup.add(el.id);
+          }
+        }
+        for (let i = 0; i < selectedElements.length; i++) {
+          if (!elementIdsInGroup.has(selectedElements[i].id)) {
+            allAlreadyInGroup = false;
+            break;
+          }
+        }
+      }
+      if (allAlreadyInGroup) {
         // no incremental ids in the selected ids
         return {
           appState,
@@ -173,12 +185,16 @@ export const actionGroup = register({
       }
     }
 
-    let nextElements = [...elements];
-
     // this includes the case where we are grouping elements inside a frame
     // and elements outside that frame
-    const groupingElementsFromDifferentFrames =
-      new Set(selectedElements.map((element) => element.frameId)).size > 1;
+    let groupingElementsFromDifferentFrames = false;
+    const firstSelectedFrameId = selectedElements[0].frameId;
+    for (let i = 1; i < selectedElements.length; i++) {
+      if (selectedElements[i].frameId !== firstSelectedFrameId) {
+        groupingElementsFromDifferentFrames = true;
+        break;
+      }
+    }
 
     const sourceFrameIdByElementId = new Map<
       ExcalidrawElement["id"],
@@ -209,138 +225,262 @@ export const actionGroup = register({
     }
 
     const newGroupId = randomId();
-    const selectElementIds = arrayToMap(selectedElements);
-
-    nextElements = nextElements.map((element) => {
-      const shouldGroup = Boolean(selectElementIds.get(element.id));
-      const shouldUnframe = unframeElementIds.has(element.id);
-      if (!shouldGroup && !shouldUnframe) {
-        return element;
+    let sid0 = "";
+    let sid1 = "";
+    let sid2 = "";
+    let selectedElementIdSet: Set<ExcalidrawElement["id"]> | null = null;
+    let hasSelectedFrame = false;
+    for (let i = 0; i < selectedElements.length; i++) {
+      const el = selectedElements[i];
+      const id = el.id;
+      if (isFrameLikeElement(el)) {
+        hasSelectedFrame = true;
       }
-      return newElementWith(element, {
-        ...(shouldGroup
-          ? {
-              groupIds: addToGroup(
-                element.groupIds,
-                newGroupId,
-                appState.editingGroupId,
-              ),
-            }
-          : {}),
-        ...(shouldUnframe ? { frameId: null } : {}),
-      });
-    });
-
-    // Keep the z-order within the group the same and move the group to the
-    // z-level of its highest element, while keeping populated frames contiguous
-    // with their children and never wedging unframed groups inside other frames.
-    const elementsInGroup = getElementsInGroup(
-      nextElements,
-      newGroupId,
-    ) as OrderedExcalidrawElement[];
-    if (elementsInGroup.length === 0) {
-      return {
-        appState,
-        elements,
-        captureUpdate: CaptureUpdateAction.EVENTUALLY,
-      };
-    }
-
-    const groupedFrameIds = new Set<string>();
-    for (const element of elementsInGroup) {
-      if (isFrameLikeElement(element)) {
-        groupedFrameIds.add(element.id);
-      }
-    }
-
-    const groupedFrameChildren = new Map<string, OrderedExcalidrawElement[]>();
-    if (groupedFrameIds.size > 0) {
-      for (const element of nextElements) {
-        if (
-          element.frameId &&
-          groupedFrameIds.has(element.frameId) &&
-          !isElementInGroup(element, newGroupId)
-        ) {
-          const children = groupedFrameChildren.get(element.frameId) ?? [];
-          children.push({ ...element } as OrderedExcalidrawElement);
-          groupedFrameChildren.set(element.frameId, children);
+      if (i === 0) {
+        sid0 = id;
+        sid1 = id;
+        sid2 = id;
+      } else if (i === 1) {
+        sid1 = id;
+      } else if (i === 2) {
+        sid2 = id;
+      } else {
+        if (selectedElementIdSet === null) {
+          selectedElementIdSet = new Set<ExcalidrawElement["id"]>([
+            sid0,
+            sid1,
+            sid2,
+          ]);
         }
+        selectedElementIdSet.add(id);
       }
     }
+    const hasUnframeIds = unframeElementIds.size > 0;
 
-    // Emit each grouped frame's children immediately before their frame so
-    // populated frames stay contiguous with their children as an atomic unit.
+    const elementsInGroup: OrderedExcalidrawElement[] = [];
     const movedElements: OrderedExcalidrawElement[] = [];
-    for (const element of elementsInGroup) {
-      if (isFrameLikeElement(element)) {
-        const children = groupedFrameChildren.get(element.id);
-        if (children) {
-          movedElements.push(...children);
-        }
-      }
-      movedElements.push(element);
-    }
-
-    const movedElementIds = new Set(movedElements.map((el) => el.id));
-    const lastElementInGroup = elementsInGroup[elementsInGroup.length - 1];
-    const lastGroupElementIndex = nextElements.lastIndexOf(lastElementInGroup);
-
+    const movedElementsMap = new Map<
+      ExcalidrawElement["id"],
+      OrderedExcalidrawElement
+    >();
+    let frameRanges: Map<string, { start: number; end: number }> | null = null;
     const remainingElements: OrderedExcalidrawElement[] = [];
     let insertionIndex = 0;
-    for (let i = 0; i < nextElements.length; i++) {
-      const element = nextElements[i] as OrderedExcalidrawElement;
-      if (!movedElementIds.has(element.id)) {
-        remainingElements.push(element);
+
+    if (!hasSelectedFrame && isLiveSceneElements) {
+      // Single fused O(N) pass for the common non-frame live-scene group:
+      // sparsely clones only grouped/unframed elements while partitioning into
+      // `remainingElements`, recording `frameRanges` and `insertionIndex`
+      // without allocating an intermediate 10k `elements.slice()`.
+      const trackFrameRanges =
+        groupingElementsFromDifferentFrames || firstSelectedFrameId === null;
+      if (trackFrameRanges) {
+        frameRanges = new Map();
       }
-      if (i === lastGroupElementIndex) {
-        insertionIndex = remainingElements.length;
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        const elId = element.id;
+        const shouldGroup =
+          selectedElementIdSet !== null
+            ? selectedElementIdSet.has(elId)
+            : elId === sid0 || elId === sid1 || elId === sid2;
+        const shouldUnframe = hasUnframeIds && unframeElementIds.has(elId);
+        if (shouldGroup) {
+          const nextEl = newElementWith(element, {
+            groupIds: addToGroup(
+              element.groupIds,
+              newGroupId,
+              appState.editingGroupId,
+            ),
+            ...(shouldUnframe ? { frameId: null } : {}),
+          }) as OrderedExcalidrawElement;
+          elementsInGroup.push(nextEl);
+          movedElements.push(nextEl);
+          movedElementsMap.set(nextEl.id, nextEl);
+          insertionIndex = remainingElements.length;
+        } else {
+          const outEl = (
+            shouldUnframe ? newElementWith(element, { frameId: null }) : element
+          ) as OrderedExcalidrawElement;
+          const remIdx = remainingElements.length;
+          remainingElements.push(outEl);
+          if (frameRanges !== null && !outEl.isDeleted) {
+            const fid = isFrameLikeElement(outEl) ? outEl.id : outEl.frameId;
+            if (fid) {
+              const range = frameRanges.get(fid);
+              if (range) {
+                range.end = remIdx;
+              } else {
+                frameRanges.set(fid, { start: remIdx, end: remIdx });
+              }
+            }
+          }
+        }
+      }
+      if (elementsInGroup.length === 0) {
+        return {
+          appState,
+          elements,
+          captureUpdate: CaptureUpdateAction.EVENTUALLY,
+        };
+      }
+    } else {
+      // General path (grouped frames whose children move along, or detached
+      // `elements` arrays): sparsely clone onto `elements.slice()`, collect
+      // grouped frame children, then partition into `remainingElements`.
+      const nextElements = elements.slice();
+      let groupedFrameIds: Set<string> | null = null;
+      let lastGroupElementIndex = -1;
+
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        const elId = element.id;
+        const shouldGroup =
+          selectedElementIdSet !== null
+            ? selectedElementIdSet.has(elId)
+            : elId === sid0 || elId === sid1 || elId === sid2;
+        const shouldUnframe = hasUnframeIds && unframeElementIds.has(elId);
+        if (!shouldGroup && !shouldUnframe) {
+          continue;
+        }
+        const nextEl = newElementWith(element, {
+          ...(shouldGroup
+            ? {
+                groupIds: addToGroup(
+                  element.groupIds,
+                  newGroupId,
+                  appState.editingGroupId,
+                ),
+              }
+            : {}),
+          ...(shouldUnframe ? { frameId: null } : {}),
+        }) as OrderedExcalidrawElement;
+        nextElements[i] = nextEl;
+        if (shouldGroup) {
+          elementsInGroup.push(nextEl);
+          lastGroupElementIndex = i;
+          if (isFrameLikeElement(nextEl)) {
+            if (groupedFrameIds === null) {
+              groupedFrameIds = new Set();
+            }
+            groupedFrameIds.add(nextEl.id);
+          }
+        }
+      }
+
+      if (elementsInGroup.length === 0) {
+        return {
+          appState,
+          elements,
+          captureUpdate: CaptureUpdateAction.EVENTUALLY,
+        };
+      }
+
+      const groupedFrameChildren = new Map<
+        string,
+        OrderedExcalidrawElement[]
+      >();
+      if (groupedFrameIds !== null && groupedFrameIds.size > 0) {
+        for (let i = 0; i < nextElements.length; i++) {
+          const element = nextElements[i];
+          if (
+            element.frameId &&
+            groupedFrameIds.has(element.frameId) &&
+            !isElementInGroup(element, newGroupId)
+          ) {
+            let children = groupedFrameChildren.get(element.frameId);
+            if (!children) {
+              children = [];
+              groupedFrameChildren.set(element.frameId, children);
+            }
+            children.push({ ...element } as OrderedExcalidrawElement);
+          }
+        }
+      }
+
+      // Emit each grouped frame's children immediately before their frame so
+      // populated frames stay contiguous with their children as an atomic unit.
+      for (let i = 0; i < elementsInGroup.length; i++) {
+        const element = elementsInGroup[i];
+        if (isFrameLikeElement(element)) {
+          const children = groupedFrameChildren.get(element.id);
+          if (children) {
+            for (let j = 0; j < children.length; j++) {
+              const child = children[j];
+              movedElements.push(child);
+              movedElementsMap.set(child.id, child);
+            }
+          }
+        }
+        movedElements.push(element);
+        movedElementsMap.set(element.id, element);
+      }
+
+      let commonGroupFrameId: ExcalidrawElement["frameId"] = null;
+      if (!groupingElementsFromDifferentFrames && elementsInGroup[0].frameId) {
+        const firstFid = elementsInGroup[0].frameId;
+        let allSameFrame = true;
+        for (let i = 1; i < elementsInGroup.length; i++) {
+          if (elementsInGroup[i].frameId !== firstFid) {
+            allSameFrame = false;
+            break;
+          }
+        }
+        if (allSameFrame) {
+          commonGroupFrameId = firstFid;
+        }
+      }
+
+      if (commonGroupFrameId === null) {
+        frameRanges = new Map();
+      }
+
+      for (let i = 0; i < nextElements.length; i++) {
+        const element = nextElements[i] as OrderedExcalidrawElement;
+        if (!movedElementsMap.has(element.id)) {
+          const remIdx = remainingElements.length;
+          remainingElements.push(element);
+          if (frameRanges !== null && !element.isDeleted) {
+            const fid = isFrameLikeElement(element)
+              ? element.id
+              : element.frameId;
+            if (fid) {
+              const range = frameRanges.get(fid);
+              if (range) {
+                range.end = remIdx;
+              } else {
+                frameRanges.set(fid, { start: remIdx, end: remIdx });
+              }
+            }
+          }
+        }
+        if (i === lastGroupElementIndex) {
+          insertionIndex = remainingElements.length;
+        }
       }
     }
 
-    const commonGroupFrameId =
-      !groupingElementsFromDifferentFrames &&
-      elementsInGroup[0].frameId !== null &&
-      elementsInGroup.every(
-        (element) => element.frameId === elementsInGroup[0].frameId,
-      )
-        ? elementsInGroup[0].frameId
-        : null;
+    const lastElementInGroup = elementsInGroup[elementsInGroup.length - 1];
 
-    if (commonGroupFrameId === null && remainingElements.length > 0) {
-      const frameRanges = new Map<string, { start: number; end: number }>();
-      for (let i = 0; i < remainingElements.length; i++) {
-        const element = remainingElements[i];
-        if (element.isDeleted) {
-          continue;
-        }
-        const fid = isFrameLikeElement(element) ? element.id : element.frameId;
-        if (!fid) {
-          continue;
-        }
-        const range = frameRanges.get(fid);
-        if (range) {
-          range.end = i;
-        } else {
-          frameRanges.set(fid, { start: i, end: i });
-        }
-      }
-
+    if (frameRanges !== null && remainingElements.length > 0) {
       const lastElementSourceFrameId =
         sourceFrameIdByElementId.get(lastElementInGroup.id) ?? null;
 
       let advanced = true;
       while (advanced) {
         advanced = false;
-        for (const [fid, range] of frameRanges) {
-          const straddles =
-            range.start < insertionIndex && range.end >= insertionIndex;
-          const unframedSourceAbove =
-            removedFromFrameIds.has(fid) &&
-            lastElementSourceFrameId === fid &&
-            range.end >= insertionIndex;
-          if (straddles || unframedSourceAbove) {
-            insertionIndex = range.end + 1;
-            advanced = true;
+        if (frameRanges.size > 0) {
+          for (const [fid, range] of frameRanges) {
+            const straddles =
+              range.start < insertionIndex && range.end >= insertionIndex;
+            const unframedSourceAbove =
+              removedFromFrameIds.has(fid) &&
+              lastElementSourceFrameId === fid &&
+              range.end >= insertionIndex;
+            if (straddles || unframedSourceAbove) {
+              insertionIndex = range.end + 1;
+              advanced = true;
+            }
           }
         }
         if (insertionIndex > 0 && insertionIndex < remainingElements.length) {
@@ -357,13 +497,23 @@ export const actionGroup = register({
       }
     }
 
+    const assembledElements = new Array<OrderedExcalidrawElement>(
+      remainingElements.length + movedElements.length,
+    );
+    let writeIdx = 0;
+    for (let i = 0; i < insertionIndex; i++) {
+      assembledElements[writeIdx++] = remainingElements[i];
+    }
+    for (let i = 0; i < movedElements.length; i++) {
+      assembledElements[writeIdx++] = movedElements[i];
+    }
+    for (let i = insertionIndex; i < remainingElements.length; i++) {
+      assembledElements[writeIdx++] = remainingElements[i];
+    }
+
     const reorderedElements = syncMovedIndices(
-      [
-        ...remainingElements.slice(0, insertionIndex),
-        ...movedElements,
-        ...remainingElements.slice(insertionIndex),
-      ],
-      arrayToMap(movedElements),
+      assembledElements,
+      movedElementsMap,
     );
 
     return {
@@ -372,7 +522,7 @@ export const actionGroup = register({
         ...selectGroup(
           newGroupId,
           { ...appState, selectedGroupIds: {} },
-          getNonDeletedElements(reorderedElements),
+          getNonDeletedElements(elementsInGroup),
         ),
       },
       elements: reorderedElements,
@@ -473,30 +623,67 @@ export const actionUngroup = register({
       return false;
     }
 
+    const selectedGroupIdsList = getSelectedGroupIds(appState);
+    const soleSelectedGroupId =
+      selectedGroupIdsList.length === 1 ? selectedGroupIdsList[0] : null;
+    const selectedGroupIdSet =
+      soleSelectedGroupId === null ? new Set(selectedGroupIdsList) : null;
+
     const nextGroupIdsByElementId = new Map<
       ExcalidrawElement["id"],
       readonly ExcalidrawElement["groupIds"][number][]
     >();
-    const previewElements = new Array<ExcalidrawElement>(elements.length);
+    const ungroupTargets: Array<{
+      index: number;
+      element: OrderedExcalidrawElement;
+      nextGroupIds: readonly ExcalidrawElement["groupIds"][number][];
+    }> = [];
+    let hasFramedUngrouped = false;
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i];
-      if (element.isDeleted) {
-        previewElements[i] = element;
+      if (element.isDeleted || element.groupIds.length === 0) {
         continue;
       }
-      const nextGroupIds = removeFromSelectedGroups(
-        element.groupIds,
-        appState.selectedGroupIds,
-      );
-      if (nextGroupIds.length === element.groupIds.length) {
-        previewElements[i] = element;
+      const gids = element.groupIds;
+      let hasMatchingGroup = false;
+      if (soleSelectedGroupId !== null) {
+        if (gids.length === 1) {
+          hasMatchingGroup = gids[0] === soleSelectedGroupId;
+        } else {
+          for (let g = 0; g < gids.length; g++) {
+            if (gids[g] === soleSelectedGroupId) {
+              hasMatchingGroup = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (let g = 0; g < gids.length; g++) {
+          if (selectedGroupIdSet!.has(gids[g])) {
+            hasMatchingGroup = true;
+            break;
+          }
+        }
+      }
+      if (!hasMatchingGroup) {
+        continue;
+      }
+      const nextGroupIds =
+        gids.length === 1
+          ? []
+          : removeFromSelectedGroups(gids, appState.selectedGroupIds);
+      if (nextGroupIds.length === gids.length) {
         continue;
       }
       nextGroupIdsByElementId.set(element.id, nextGroupIds);
-      previewElements[i] = {
-        ...element,
-        groupIds: nextGroupIds,
-      };
+      ungroupTargets.push({ index: i, element, nextGroupIds });
+      if (
+        element.frameId &&
+        !isFrameLikeElement(element) &&
+        !isBoundToContainer(element)
+      ) {
+        hasFramedUngrouped = true;
+      }
     }
 
     if (nextGroupIdsByElementId.size === 0) {
@@ -507,198 +694,301 @@ export const actionUngroup = register({
       };
     }
 
-    // Re-evaluate frame membership ONLY for ungrouped elements already in a
-    // live frame (never hijacking unframed overlays or mutating untouched
-    // siblings / deleted tombstones).
-    const previewNonDeleted: ExcalidrawElement[] = [];
-    const previewMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
-    for (let i = 0; i < previewElements.length; i++) {
-      const el = previewElements[i];
-      if (!el.isDeleted) {
-        previewNonDeleted.push(el);
-        previewMap.set(el.id, el);
-      }
-    }
+    // Re-evaluate frame membership ONLY when at least one ungrouped non-frame,
+    // non-bound element lives in a frame. In the common unframed case this
+    // skips allocating 10k `previewNonDeleted` and 10k `previewMap` completely.
     const idsToUnframe = new Set<ExcalidrawElement["id"]>();
-    const checkedRemainingGroups = new Map<string, boolean>();
-    let frameGroupMembersMap: Map<string, ExcalidrawElement[]> | null = null;
-
-    for (const elementId of nextGroupIdsByElementId.keys()) {
-      const element = previewMap.get(elementId);
-      if (
-        !element ||
-        !element.frameId ||
-        isFrameLikeElement(element) ||
-        isBoundToContainer(element)
-      ) {
-        continue;
+    if (hasFramedUngrouped) {
+      const previewNonDeleted: ExcalidrawElement[] = [];
+      const previewMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>();
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
+        if (el.isDeleted) {
+          continue;
+        }
+        const nextGroupIds = nextGroupIdsByElementId.get(el.id);
+        const previewEl = nextGroupIds ? { ...el, groupIds: nextGroupIds } : el;
+        previewNonDeleted.push(previewEl);
+        previewMap.set(previewEl.id, previewEl);
       }
-      const frame = previewMap.get(element.frameId);
-      if (!frame || !isFrameLikeElement(frame)) {
-        continue;
-      }
+      const checkedRemainingGroups = new Map<string, boolean>();
+      let frameGroupMembersMap: Map<string, ExcalidrawElement[]> | null = null;
 
-      let staysInFrame = false;
-      if (element.groupIds.length > 0) {
-        const outerGid = element.groupIds[element.groupIds.length - 1];
-        const cacheKey = `${frame.id}:${outerGid}`;
-        const cached = checkedRemainingGroups.get(cacheKey);
-        if (cached !== undefined) {
-          staysInFrame = cached;
-        } else {
-          // Lazily index all framed non-bound group members once in O(N)
-          // instead of scanning `previewNonDeleted` per distinct remaining group.
-          if (frameGroupMembersMap === null) {
-            frameGroupMembersMap = new Map();
-            for (let i = 0; i < previewNonDeleted.length; i++) {
-              const member = previewNonDeleted[i];
-              if (
-                !member.frameId ||
-                member.groupIds.length === 0 ||
-                isBoundToContainer(member)
-              ) {
-                continue;
-              }
-              for (let j = 0; j < member.groupIds.length; j++) {
-                const key = `${member.frameId}:${member.groupIds[j]}`;
-                let list = frameGroupMembersMap.get(key);
-                if (!list) {
-                  list = [member];
-                  frameGroupMembersMap.set(key, list);
-                } else {
-                  list.push(member);
+      for (const elementId of nextGroupIdsByElementId.keys()) {
+        const element = previewMap.get(elementId);
+        if (
+          !element ||
+          !element.frameId ||
+          isFrameLikeElement(element) ||
+          isBoundToContainer(element)
+        ) {
+          continue;
+        }
+        const frame = previewMap.get(element.frameId);
+        if (!frame || !isFrameLikeElement(frame)) {
+          continue;
+        }
+
+        let staysInFrame = false;
+        if (element.groupIds.length > 0) {
+          const outerGid = element.groupIds[element.groupIds.length - 1];
+          const cacheKey = `${frame.id}:${outerGid}`;
+          const cached = checkedRemainingGroups.get(cacheKey);
+          if (cached !== undefined) {
+            staysInFrame = cached;
+          } else {
+            // Lazily index all framed non-bound group members once in O(N)
+            // instead of scanning `previewNonDeleted` per distinct remaining group.
+            if (frameGroupMembersMap === null) {
+              frameGroupMembersMap = new Map();
+              for (let i = 0; i < previewNonDeleted.length; i++) {
+                const member = previewNonDeleted[i];
+                if (
+                  !member.frameId ||
+                  member.groupIds.length === 0 ||
+                  isBoundToContainer(member)
+                ) {
+                  continue;
+                }
+                for (let j = 0; j < member.groupIds.length; j++) {
+                  const key = `${member.frameId}:${member.groupIds[j]}`;
+                  let list = frameGroupMembersMap.get(key);
+                  if (!list) {
+                    list = [member];
+                    frameGroupMembersMap.set(key, list);
+                  } else {
+                    list.push(member);
+                  }
                 }
               }
             }
-          }
-          const groupMembers = frameGroupMembersMap.get(cacheKey);
-          if (groupMembers) {
-            for (let i = 0; i < groupMembers.length; i++) {
-              if (
-                elementOverlapsWithFrame(groupMembers[i], frame, previewMap)
-              ) {
-                staysInFrame = true;
-                break;
+            const groupMembers = frameGroupMembersMap.get(cacheKey);
+            if (groupMembers) {
+              for (let i = 0; i < groupMembers.length; i++) {
+                if (
+                  elementOverlapsWithFrame(groupMembers[i], frame, previewMap)
+                ) {
+                  staysInFrame = true;
+                  break;
+                }
               }
             }
+            checkedRemainingGroups.set(cacheKey, staysInFrame);
           }
-          checkedRemainingGroups.set(cacheKey, staysInFrame);
+        } else if (isArrowElement(element)) {
+          // Ungrouped arrows are evaluated after non-arrow unframing below so
+          // arrows bound to unframed targets leave the frame too.
+          staysInFrame = true;
+        } else {
+          staysInFrame = elementOverlapsWithFrame(element, frame, previewMap);
         }
-      } else if (isArrowElement(element)) {
-        // Ungrouped arrows are evaluated after non-arrow unframing below so
-        // arrows bound to unframed targets leave the frame too.
-        staysInFrame = true;
-      } else {
-        staysInFrame = elementOverlapsWithFrame(element, frame, previewMap);
-      }
 
-      if (!staysInFrame) {
-        idsToUnframe.add(element.id);
-        const boundTextId = getBoundTextElementId(element);
-        const boundText = boundTextId ? previewMap.get(boundTextId) : null;
-        if (boundText && boundText.frameId === frame.id) {
-          idsToUnframe.add(boundText.id);
-        }
-      }
-    }
-
-    // Re-evaluate ungrouped arrows and arrows bound to newly unframed elements
-    // against post-unframe membership. Skip cloning the entire 10k Map when no
-    // elements were unframed.
-    const postUnframeMap =
-      idsToUnframe.size > 0 ? new Map(previewMap) : previewMap;
-    if (idsToUnframe.size > 0) {
-      for (const id of idsToUnframe) {
-        const el = postUnframeMap.get(id);
-        if (el) {
-          postUnframeMap.set(id, { ...el, frameId: null });
-        }
-      }
-    }
-
-    const candidateArrowIds = new Set<ExcalidrawElement["id"]>();
-    for (const elementId of nextGroupIdsByElementId.keys()) {
-      const el = postUnframeMap.get(elementId);
-      if (el && isArrowElement(el) && el.frameId && el.groupIds.length === 0) {
-        candidateArrowIds.add(el.id);
-      }
-    }
-    for (const unframedId of idsToUnframe) {
-      const el = previewMap.get(unframedId);
-      for (const bound of el?.boundElements ?? []) {
-        if (bound.type === "arrow") {
-          const arrow = postUnframeMap.get(bound.id);
-          if (
-            arrow &&
-            isArrowElement(arrow) &&
-            arrow.frameId &&
-            arrow.groupIds.length === 0
-          ) {
-            candidateArrowIds.add(arrow.id);
+        if (!staysInFrame) {
+          idsToUnframe.add(element.id);
+          const boundTextId = getBoundTextElementId(element);
+          const boundText = boundTextId ? previewMap.get(boundTextId) : null;
+          if (boundText && boundText.frameId === frame.id) {
+            idsToUnframe.add(boundText.id);
           }
         }
       }
-    }
 
-    for (const arrowId of candidateArrowIds) {
-      const arrow = postUnframeMap.get(arrowId);
-      if (
-        !arrow ||
-        !isArrowElement(arrow) ||
-        !arrow.frameId ||
-        arrow.locked ||
-        isElementOrBoundTextLocked(arrow, postUnframeMap)
-      ) {
-        continue;
+      // Re-evaluate ungrouped arrows and arrows bound to newly unframed elements
+      // against post-unframe membership. Skip cloning the entire 10k Map when no
+      // elements were unframed.
+      const postUnframeMap =
+        idsToUnframe.size > 0 ? new Map(previewMap) : previewMap;
+      if (idsToUnframe.size > 0) {
+        for (const id of idsToUnframe) {
+          const el = postUnframeMap.get(id);
+          if (el) {
+            postUnframeMap.set(id, { ...el, frameId: null });
+          }
+        }
       }
-      const frame = postUnframeMap.get(arrow.frameId);
-      if (
-        frame &&
-        !frame.locked &&
-        isFrameLikeElement(frame) &&
-        !isArrowEndInFrame(arrow, frame, postUnframeMap)
-      ) {
-        idsToUnframe.add(arrow.id);
-        const boundTextId = getBoundTextElementId(arrow);
-        const boundText = boundTextId ? postUnframeMap.get(boundTextId) : null;
-        if (boundText && boundText.frameId === frame.id) {
-          idsToUnframe.add(boundText.id);
+
+      const candidateArrowIds = new Set<ExcalidrawElement["id"]>();
+      for (const elementId of nextGroupIdsByElementId.keys()) {
+        const el = postUnframeMap.get(elementId);
+        if (
+          el &&
+          isArrowElement(el) &&
+          el.frameId &&
+          el.groupIds.length === 0
+        ) {
+          candidateArrowIds.add(el.id);
+        }
+      }
+      for (const unframedId of idsToUnframe) {
+        const el = previewMap.get(unframedId);
+        for (const bound of el?.boundElements ?? []) {
+          if (bound.type === "arrow") {
+            const arrow = postUnframeMap.get(bound.id);
+            if (
+              arrow &&
+              isArrowElement(arrow) &&
+              arrow.frameId &&
+              arrow.groupIds.length === 0
+            ) {
+              candidateArrowIds.add(arrow.id);
+            }
+          }
+        }
+      }
+
+      for (const arrowId of candidateArrowIds) {
+        const arrow = postUnframeMap.get(arrowId);
+        if (
+          !arrow ||
+          !isArrowElement(arrow) ||
+          !arrow.frameId ||
+          arrow.locked ||
+          isElementOrBoundTextLocked(arrow, postUnframeMap)
+        ) {
+          continue;
+        }
+        const frame = postUnframeMap.get(arrow.frameId);
+        if (
+          frame &&
+          !frame.locked &&
+          isFrameLikeElement(frame) &&
+          !isArrowEndInFrame(arrow, frame, postUnframeMap)
+        ) {
+          idsToUnframe.add(arrow.id);
+          const boundTextId = getBoundTextElementId(arrow);
+          const boundText = boundTextId
+            ? postUnframeMap.get(boundTextId)
+            : null;
+          if (boundText && boundText.frameId === frame.id) {
+            idsToUnframe.add(boundText.id);
+          }
         }
       }
     }
 
-    const nextElements = new Array<ExcalidrawElement>(elements.length);
-    const nonDeletedNextElements: NonDeletedExcalidrawElement[] = [];
+    const hasIdsToUnframe = idsToUnframe.size > 0;
+    const isLiveNoDeletedScene =
+      elements === app.scene.getElementsIncludingDeleted() &&
+      elements.length === app.scene.getNonDeletedElements().length &&
+      elements.length === app.scene.getNonDeletedElementsMap().size;
+    const nextElements = elements.slice();
+    let nonDeletedNextElements: readonly NonDeletedExcalidrawElement[];
     const nextSelectedElements: NonDeletedExcalidrawElement[] = [];
-    for (let i = 0; i < elements.length; i++) {
-      const element = elements[i];
-      if (element.isDeleted) {
-        nextElements[i] = element;
-        continue;
+
+    if (!hasIdsToUnframe && isLiveNoDeletedScene) {
+      // O(K) unframed ungroup path: sparsely clone only the K ungrouped
+      // elements onto `elements.slice()` and resolve `nextSelectedElements`
+      // from `app.scene.getSelectedElements` (keyed by original element ref so
+      // even duplicate IDs stay exact), avoiding a 10k scan + copy.
+      const updatedByOrigRef = new Map<ExcalidrawElement, ExcalidrawElement>();
+      for (let t = 0; t < ungroupTargets.length; t++) {
+        const target = ungroupTargets[t];
+        const nextEl = newElementWith(target.element, {
+          groupIds: target.nextGroupIds,
+        });
+        nextElements[target.index] = nextEl;
+        updatedByOrigRef.set(target.element, nextEl);
       }
-      const nextGroupIds = nextGroupIdsByElementId.get(element.id);
-      const shouldUnframe = idsToUnframe.has(element.id);
-      const nextEl =
-        !nextGroupIds && !shouldUnframe
-          ? element
-          : newElementWith(element, {
-              ...(nextGroupIds ? { groupIds: nextGroupIds } : null),
-              ...(shouldUnframe ? { frameId: null } : null),
-            });
-      nextElements[i] = nextEl;
-      const liveEl = nextEl as NonDeletedExcalidrawElement;
-      nonDeletedNextElements.push(liveEl);
+      nonDeletedNextElements =
+        nextElements as readonly NonDeletedExcalidrawElement[];
+      const rawSelected = app.scene.getSelectedElements(appState);
+      for (let i = 0; i < rawSelected.length; i++) {
+        const orig = rawSelected[i];
+        const liveEl = (updatedByOrigRef.get(orig) ??
+          orig) as NonDeletedExcalidrawElement;
+        if (!isBoundToContainer(liveEl)) {
+          nextSelectedElements.push(liveEl);
+        }
+      }
+    } else {
+      const selectedIds = appState.selectedElementIds;
+      let selId0 = "";
+      let selId1 = "";
+      let selId2 = "";
+      let selCount = 0;
+      let selectedIdSet: Set<ExcalidrawElement["id"]> | null = null;
+      for (const id in selectedIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+          selectedIds[id]
+        ) {
+          selCount++;
+          if (selCount === 1) {
+            selId0 = id;
+            selId1 = id;
+            selId2 = id;
+          } else if (selCount === 2) {
+            selId1 = id;
+          } else if (selCount === 3) {
+            selId2 = id;
+          } else {
+            if (selectedIdSet === null) {
+              selectedIdSet = new Set<ExcalidrawElement["id"]>([
+                selId0,
+                selId1,
+                selId2,
+              ]);
+            }
+            selectedIdSet.add(id);
+          }
+        }
+      }
+      const nonDeletedList: NonDeletedExcalidrawElement[] = [];
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        if (element.isDeleted) {
+          continue;
+        }
+        const nextGroupIds =
+          element.groupIds.length > 0
+            ? nextGroupIdsByElementId.get(element.id)
+            : undefined;
+        const shouldUnframe = hasIdsToUnframe && idsToUnframe.has(element.id);
+        let nextEl: OrderedExcalidrawElement = element;
+        if (nextGroupIds || shouldUnframe) {
+          nextEl = newElementWith(element, {
+            ...(nextGroupIds ? { groupIds: nextGroupIds } : null),
+            ...(shouldUnframe ? { frameId: null } : null),
+          });
+          nextElements[i] = nextEl;
+        }
+        const liveEl = nextEl as NonDeletedExcalidrawElement;
+        nonDeletedList.push(liveEl);
+        if (
+          selCount > 0 &&
+          (selectedIdSet !== null
+            ? selectedIdSet.has(liveEl.id)
+            : liveEl.id === selId0 ||
+              liveEl.id === selId1 ||
+              liveEl.id === selId2) &&
+          !isBoundToContainer(liveEl)
+        ) {
+          nextSelectedElements.push(liveEl);
+        }
+      }
+      nonDeletedNextElements = nonDeletedList;
+    }
+    let canUseCompactSelectionMap = true;
+    for (let i = 0; i < nextSelectedElements.length; i++) {
+      const selEl = nextSelectedElements[i];
       if (
-        appState.selectedElementIds[liveEl.id] &&
-        !isBoundToContainer(liveEl)
+        selEl.groupIds.length > 0 ||
+        selEl.type === "arrow" ||
+        selEl.type === "line"
       ) {
-        nextSelectedElements.push(liveEl);
+        canUseCompactSelectionMap = false;
+        break;
       }
     }
+    const compactSelectionMap = canUseCompactSelectionMap
+      ? arrayToMap(nextSelectedElements)
+      : undefined;
     const updateAppState = getSelectionStateForElements(
       nextSelectedElements,
       nonDeletedNextElements,
       appState,
+      undefined,
+      compactSelectionMap,
     );
 
     return {

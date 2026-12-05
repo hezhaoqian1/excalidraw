@@ -232,16 +232,30 @@ export const getSelectedElements = (
   },
 ) => {
   const selectedIds = appState.selectedElementIds;
-  let singleSelectedId: ExcalidrawElement["id"] | null = null;
+  let id0 = "";
+  let id1 = "";
+  let id2 = "";
   let selectedCount = 0;
+  let selectedIdSet: Set<ExcalidrawElement["id"]> | null = null;
   for (const id in selectedIds) {
-    if (selectedIds[id]) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+      selectedIds[id]
+    ) {
       selectedCount++;
       if (selectedCount === 1) {
-        singleSelectedId = id;
+        id0 = id;
+        id1 = id;
+        id2 = id;
+      } else if (selectedCount === 2) {
+        id1 = id;
+      } else if (selectedCount === 3) {
+        id2 = id;
       } else {
-        singleSelectedId = null;
-        break;
+        if (selectedIdSet === null) {
+          selectedIdSet = new Set<ExcalidrawElement["id"]>([id0, id1, id2]);
+        }
+        selectedIdSet.add(id);
       }
     }
   }
@@ -253,12 +267,12 @@ export const getSelectedElements = (
   const includeElementsInFrames = Boolean(opts?.includeElementsInFrames);
 
   if (
-    singleSelectedId !== null &&
+    selectedCount === 1 &&
     !includeBoundTextElement &&
     !includeElementsInFrames &&
     elements instanceof Map
   ) {
-    const element = elements.get(singleSelectedId);
+    const element = elements.get(id0);
     if (!element) {
       return [];
     }
@@ -280,15 +294,16 @@ export const getSelectedElements = (
   if (Array.isArray(elements)) {
     for (let i = 0, len = elements.length; i < len; i++) {
       const element = elements[i];
+      const elId = element.id;
       if (
-        singleSelectedId !== null
-          ? element.id === singleSelectedId
-          : selectedIds[element.id]
+        selectedIdSet !== null
+          ? selectedIdSet.has(elId)
+          : elId === id0 || elId === id1 || elId === id2
       ) {
         if (isNonDeletedElement(element)) {
           selectedElements.push(element as NonDeletedExcalidrawElement);
           if (addedElements) {
-            addedElements.add(element.id);
+            addedElements.add(elId);
           }
         } else {
           console.error(
@@ -299,29 +314,34 @@ export const getSelectedElements = (
       }
       if (
         includeBoundTextElement &&
-        isBoundToContainer(element) &&
+        element.type === "text" &&
+        element.containerId !== null &&
+        element.containerId !== undefined &&
         isNonDeletedElement(element) &&
-        (singleSelectedId !== null
-          ? element.containerId === singleSelectedId
-          : selectedIds[element.containerId])
+        (selectedIdSet !== null
+          ? selectedIdSet.has(element.containerId)
+          : element.containerId === id0 ||
+            element.containerId === id1 ||
+            element.containerId === id2)
       ) {
         selectedElements.push(element as NonDeletedExcalidrawElement);
         if (addedElements) {
-          addedElements.add(element.id);
+          addedElements.add(elId);
         }
       }
     }
   } else {
     for (const element of elements.values()) {
+      const elId = element.id;
       if (
-        singleSelectedId !== null
-          ? element.id === singleSelectedId
-          : selectedIds[element.id]
+        selectedIdSet !== null
+          ? selectedIdSet.has(elId)
+          : elId === id0 || elId === id1 || elId === id2
       ) {
         if (isNonDeletedElement(element)) {
           selectedElements.push(element as NonDeletedExcalidrawElement);
           if (addedElements) {
-            addedElements.add(element.id);
+            addedElements.add(elId);
           }
         } else {
           console.error(
@@ -332,15 +352,19 @@ export const getSelectedElements = (
       }
       if (
         includeBoundTextElement &&
-        isBoundToContainer(element) &&
+        element.type === "text" &&
+        element.containerId !== null &&
+        element.containerId !== undefined &&
         isNonDeletedElement(element) &&
-        (singleSelectedId !== null
-          ? element.containerId === singleSelectedId
-          : selectedIds[element.containerId])
+        (selectedIdSet !== null
+          ? selectedIdSet.has(element.containerId)
+          : element.containerId === id0 ||
+            element.containerId === id1 ||
+            element.containerId === id2)
       ) {
         selectedElements.push(element as NonDeletedExcalidrawElement);
         if (addedElements) {
-          addedElements.add(element.id);
+          addedElements.add(elId);
         }
       }
     }
