@@ -2114,6 +2114,8 @@ export const getElementBounds = (
   return ElementBounds.getBounds(element, elementsMap, nonRotated);
 };
 
+const EMPTY_ELEMENTS_MAP_FOR_BOUNDS: ElementsMap = new Map();
+
 export const getCommonBounds = (
   elements: ElementsMapOrArray,
   elementsMap?: ElementsMap,
@@ -2127,15 +2129,150 @@ export const getCommonBounds = (
   let minY = Infinity;
   let maxY = -Infinity;
 
-  const _elementsMap = elementsMap || arrayToMap(elements);
+  let _elementsMap: ElementsMap | null =
+    elementsMap ?? (elements instanceof Map ? elements : null);
+  let hasAnyArrow = false;
+  let deferredBoundTexts: ExcalidrawElement[] | null = null;
 
-  elements.forEach((element) => {
+  const foldElement = (element: ExcalidrawElement) => {
+    const type = element.type;
+    if (type === "arrow") {
+      hasAnyArrow = true;
+    }
+    if (type === "text" && element.containerId != null) {
+      if (_elementsMap === null) {
+        if (deferredBoundTexts === null) {
+          deferredBoundTexts = [element];
+        } else {
+          deferredBoundTexts.push(element);
+        }
+        return;
+      }
+      const container = _elementsMap.get(element.containerId);
+      if (container && container.type === "arrow") {
+        const [x1, y1, x2, y2] = getElementBounds(element, _elementsMap);
+        minX = Math.min(minX, x1);
+        minY = Math.min(minY, y1);
+        maxX = Math.max(maxX, x2);
+        maxY = Math.max(maxY, y2);
+        return;
+      }
+      // Non-arrow bound text derives its bounds strictly from its own geometry.
+      if (element.angle === 0) {
+        const x1 = element.x;
+        const y1 = element.y;
+        const x2 = x1 + element.width;
+        const y2 = y1 + element.height;
+        if (
+          Number.isFinite(x1) &&
+          Number.isFinite(y1) &&
+          Number.isFinite(x2) &&
+          Number.isFinite(y2)
+        ) {
+          const lx1 = x1 <= x2 ? x1 : x2;
+          const ly1 = y1 <= y2 ? y1 : y2;
+          const lx2 = x1 <= x2 ? x2 : x1;
+          const ly2 = y1 <= y2 ? y2 : y1;
+          minX = Math.min(minX, lx1);
+          minY = Math.min(minY, ly1);
+          maxX = Math.max(maxX, lx2);
+          maxY = Math.max(maxY, ly2);
+          return;
+        }
+      }
+      const [x1, y1, x2, y2] = getElementBounds(element, _elementsMap);
+      minX = Math.min(minX, x1);
+      minY = Math.min(minY, y1);
+      maxX = Math.max(maxX, x2);
+      maxY = Math.max(maxY, y2);
+      return;
+    }
+
+    if (
+      element.angle === 0 &&
+      type !== "line" &&
+      type !== "arrow" &&
+      type !== "freedraw"
+    ) {
+      const x1 = element.x;
+      const y1 = element.y;
+      const x2 = x1 + element.width;
+      const y2 = y1 + element.height;
+      if (
+        Number.isFinite(x1) &&
+        Number.isFinite(y1) &&
+        Number.isFinite(x2) &&
+        Number.isFinite(y2)
+      ) {
+        const lx1 = x1 <= x2 ? x1 : x2;
+        const ly1 = y1 <= y2 ? y1 : y2;
+        const lx2 = x1 <= x2 ? x2 : x1;
+        const ly2 = y1 <= y2 ? y2 : y1;
+        minX = Math.min(minX, lx1);
+        minY = Math.min(minY, ly1);
+        maxX = Math.max(maxX, lx2);
+        maxY = Math.max(maxY, ly2);
+        return;
+      }
+    }
+
+    if (_elementsMap === null) {
+      _elementsMap = arrayToMap(elements);
+    }
     const [x1, y1, x2, y2] = getElementBounds(element, _elementsMap);
     minX = Math.min(minX, x1);
     minY = Math.min(minY, y1);
     maxX = Math.max(maxX, x2);
     maxY = Math.max(maxY, y2);
-  });
+  };
+
+  if (Array.isArray(elements)) {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      foldElement(elements[i]);
+    }
+  } else {
+    for (const element of elements.values()) {
+      foldElement(element);
+    }
+  }
+
+  const deferred = deferredBoundTexts as ExcalidrawElement[] | null;
+  if (deferred !== null) {
+    if (hasAnyArrow && _elementsMap === null) {
+      _elementsMap = arrayToMap(elements);
+    }
+    const resolvedMap = _elementsMap ?? EMPTY_ELEMENTS_MAP_FOR_BOUNDS;
+    for (let i = 0; i < deferred.length; i++) {
+      const bt = deferred[i];
+      if (!hasAnyArrow && bt.angle === 0) {
+        const x1 = bt.x;
+        const y1 = bt.y;
+        const x2 = x1 + bt.width;
+        const y2 = y1 + bt.height;
+        if (
+          Number.isFinite(x1) &&
+          Number.isFinite(y1) &&
+          Number.isFinite(x2) &&
+          Number.isFinite(y2)
+        ) {
+          const lx1 = x1 <= x2 ? x1 : x2;
+          const ly1 = y1 <= y2 ? y1 : y2;
+          const lx2 = x1 <= x2 ? x2 : x1;
+          const ly2 = y1 <= y2 ? y2 : y1;
+          minX = Math.min(minX, lx1);
+          minY = Math.min(minY, ly1);
+          maxX = Math.max(maxX, lx2);
+          maxY = Math.max(maxY, ly2);
+          continue;
+        }
+      }
+      const [x1, y1, x2, y2] = getElementBounds(bt, resolvedMap);
+      minX = Math.min(minX, x1);
+      minY = Math.min(minY, y1);
+      maxX = Math.max(maxX, x2);
+      maxY = Math.max(maxY, y2);
+    }
+  }
 
   return [minX, minY, maxX, maxY];
 };

@@ -241,6 +241,7 @@ import {
   actionChangeArrowType,
   actionChangeArrowhead,
   actionChangeBackgroundColor,
+  actionChangeFontFamily,
   actionChangeFontSize,
   actionChangeOpacity,
   actionChangeStrokeColor,
@@ -266,7 +267,9 @@ import { AppDuplicate } from "../../components/App.duplicate";
 import { AppFlowchart } from "../../components/App.flowchart";
 import {
   AppSelection,
+  getSelectionStateAddingElements,
   getSelectionStateForElements,
+  getSelectionStateRemovingElements,
   selectGroupsForSelectedElements,
 } from "../../components/App.selection";
 import { AppSelectionTool } from "../../components/App.selectionTool";
@@ -18304,6 +18307,550 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, zEnd=${last33bZEndMs.toFixed(
         2,
       )}ms, dupZEndHash=${dupZEndHash33b}), 33c(alignDistHash=${alignDistHash33c}), 33d(frameBoundHash=${frameBoundHash33d})`,
+    );
+  }, 60_000);
+
+  it("34. Phase-3 Shot #26 Baseline (Scene cacheIdx 1/3 + getCommonBounds + actionProperties/stickyNote + actionStyles/ElementLock + App.selection on 10k)", () => {
+    const hashNum34 = (h: number, n: number) =>
+      Math.imul(h ^ (Math.round(n * 100) | 0), 16777619) >>> 0;
+    const hashStr34 = (h: number, s: string) => {
+      let out = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return out;
+    };
+
+    const baseState34: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Build shared 10k scene:
+    // - 10 unlocked sticky notes with bound text labels (20)
+    // - 20 frames with 5 children each (120)
+    // - 100 unframed groups of 3 elements (300)
+    // - 500 labeled rectangles (1,000)
+    // - 100 locked plain rectangles (100)
+    // - 8,460 unlocked plain rectangles
+    const rawEls34: Mutable<NonDeletedExcalidrawElement>[] = [];
+    for (let s = 0; s < 10; s++) {
+      const note = newStickyNoteElement({
+        type: "stickynote",
+        x: s * 160,
+        y: -300,
+        width: 120,
+        height: 120,
+        strokeColor: "#1e1e1e",
+        seed: 995_000 + s * 2,
+      }) as Mutable<NonDeleted<ExcalidrawStickyNoteElement>>;
+      note.id = `s26-note-${s}`;
+      const lbl = newTextElement({
+        x: s * 160 + 12,
+        y: -288,
+        text: `Note ${s}`,
+        originalText: `Note ${s}`,
+        containerId: note.id,
+        strokeColor: "#1e1e1e",
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 995_001 + s * 2,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      lbl.id = `s26-nlbl-${s}`;
+      note.boundElements = [{ id: lbl.id, type: "text" }];
+      rawEls34.push(note, lbl);
+    }
+
+    const frames34: NonDeleted<ExcalidrawFrameElement>[] = [];
+    const frameChildren34: NonDeleted<ExcalidrawRectangleElement>[][] = [];
+    for (let f = 0; f < 20; f++) {
+      const fId = `s26-frame-${f}` as ExcalidrawFrameLikeElement["id"];
+      const children: NonDeleted<ExcalidrawRectangleElement>[] = [];
+      for (let c = 0; c < 5; c++) {
+        const ch = newElement({
+          type: "rectangle",
+          x: f * 340 + 15 + c * 48,
+          y: 20,
+          width: 38,
+          height: 34,
+          frameId: fId,
+          seed: 995_100 + f * 10 + c,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        ch.id = `s26-f${f}-c${c}`;
+        children.push(ch);
+        rawEls34.push(ch);
+      }
+      const frame = newFrameElement({
+        x: f * 340,
+        y: 0,
+        width: 280,
+        height: 120,
+        name: `F26-${f}`,
+        seed: 995_500 + f,
+      }) as Mutable<NonDeleted<ExcalidrawFrameElement>>;
+      frame.id = fId;
+      frames34.push(frame);
+      frameChildren34.push(children);
+      rawEls34.push(frame);
+    }
+
+    const groupedSets34: NonDeleted<ExcalidrawRectangleElement>[][] = [];
+    for (let g = 0; g < 100; g++) {
+      const gid = `s26-grp-${g}` as GroupId;
+      const members: NonDeleted<ExcalidrawRectangleElement>[] = [];
+      for (let m = 0; m < 3; m++) {
+        const r = newElement({
+          type: "rectangle",
+          x: (g % 25) * 180 + m * 44,
+          y: 260 + Math.floor(g / 25) * 85,
+          width: 34,
+          height: 28,
+          groupIds: [gid],
+          seed: 996_000 + g * 3 + m,
+        }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+        r.id = `s26-g${g}-m${m}`;
+        members.push(r);
+        rawEls34.push(r);
+      }
+      groupedSets34.push(members);
+    }
+
+    const labeledPairs34: Array<{
+      rect: NonDeleted<ExcalidrawRectangleElement>;
+      text: NonDeleted<ExcalidrawTextElementWithContainer>;
+    }> = [];
+    for (let i = 0; i < 500; i++) {
+      const rx = (i % 50) * 130;
+      const ry = 800 + Math.floor(i / 50) * 90;
+      const rId = `s26-lrect-${i}`;
+      const tId = `s26-ltxt-${i}`;
+      const rect = newElement({
+        type: "rectangle",
+        x: rx,
+        y: ry,
+        width: 90,
+        height: 50,
+        boundElements: [{ id: tId, type: "text" }],
+        seed: 997_000 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      rect.id = rId;
+      const txt = newTextElement({
+        x: rx + 10,
+        y: ry + 15,
+        text: `Label ${i}`,
+        originalText: `Label ${i}`,
+        containerId: rId,
+        fontFamily: DEFAULT_FONT_FAMILY as FontFamilyValues,
+        fontSize: 16,
+        seed: 997_001 + i * 2,
+      }) as Mutable<NonDeleted<ExcalidrawTextElementWithContainer>>;
+      txt.id = tId;
+      txt.width = 60;
+      txt.height = 20;
+      labeledPairs34.push({ rect, text: txt });
+      rawEls34.push(rect, txt);
+    }
+
+    const lockedRects34: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    for (let i = 0; i < 100; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 25) * 90,
+        y: 2_000 + Math.floor(i / 25) * 60,
+        width: 60,
+        height: 36,
+        locked: true,
+        seed: 998_500 + i,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s26-locked-${i}`;
+      lockedRects34.push(r);
+      rawEls34.push(r);
+    }
+
+    const plainRects34: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    for (let i = rawEls34.length; i < 10_000; i++) {
+      const idx = i - 1_540;
+      const r = newElement({
+        type: "rectangle",
+        x: (idx % 100) * 110,
+        y: 2_600 + Math.floor(idx / 100) * 80,
+        width: 70,
+        height: 44,
+        seed: 999_000 + idx,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s26-rect-${idx}`;
+      plainRects34.push(r);
+      rawEls34.push(r);
+    }
+
+    const scene34 = new Scene(syncInvalidIndices(rawEls34), {
+      skipValidation: true,
+    });
+    const allEls34 = scene34.getElementsIncludingDeleted();
+    const nonDelEls34 = scene34.getNonDeletedElements();
+    const nonDelMap34 = scene34.getNonDeletedElementsMap();
+    expect(allEls34).toHaveLength(10_000);
+
+    const app34 = {
+      scene: scene34,
+      state: baseState34,
+      props: {},
+      renderEnvironment: undefined,
+      ownerDocument: {
+        fonts: {
+          check: () => true,
+        },
+      },
+      isNavigationEnabled: () => true,
+      requestUnfollow: () => {},
+      viewport: {
+        getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+      },
+    } as unknown as AppClassProperties;
+
+    // -------------------------------------------------------------------------
+    // 34a. Scene.getSelectedElements (cacheIdx 1 & 3, 40x each on 10k) +
+    //      getCommonBounds (20x unmapped + 20x mapped on 10k) +
+    //      actionZoomToFitSelectionInViewport (20x subset on 10k)
+    // -------------------------------------------------------------------------
+    let selBoundsHash34a = 0;
+    let last34aSelMs = 0;
+    let last34aBoundsMs = 0;
+    const bench34a = measureBenchmark(
+      "34a. Scene.getSelectedElements (cacheIdx 1/3, 80x) + getCommonBounds (40x on 10k) + ZoomToFitSelection (20x)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          const pair = labeledPairs34[i * 5];
+          const plain = plainRects34[100 + i * 50];
+          const selIds = { [pair.rect.id]: true, [plain.id]: true } as const;
+          const r1 = scene34.getSelectedElements({
+            selectedElementIds: selIds,
+            includeBoundTextElement: true,
+          });
+          const r3 = scene34.getSelectedElements({
+            selectedElementIds: selIds,
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          });
+          h = hashNum34(h, r1.length);
+          h = hashStr34(h, r1[1]?.id ?? "");
+          h = hashNum34(h, r3.length);
+          h = hashStr34(h, r3[2]?.id ?? "");
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const b1 = getCommonBounds(nonDelEls34);
+          const b2 = getCommonBounds(nonDelEls34, nonDelMap34);
+          h = hashNum34(h, b1[0] + b1[1] + b1[2] + b1[3]);
+          h = hashNum34(h, b2[0] + b2[1] + b2[2] + b2[3]);
+          const zState: AppState = {
+            ...baseState34,
+            selectedElementIds: {
+              [plainRects34[i * 10].id]: true,
+              [plainRects34[i * 10 + 1].id]: true,
+              [labeledPairs34[i].rect.id]: true,
+            },
+          };
+          const zRes = actionZoomToFitSelectionInViewport.perform(
+            allEls34,
+            zState,
+            null,
+            app34,
+          );
+          if (zRes && "appState" in zRes && zRes.appState) {
+            h = hashNum34(h, zRes.appState.scrollX ?? 0);
+            h = hashNum34(h, zRes.appState.scrollY ?? 0);
+          }
+        }
+        last34aSelMs = t1 - t0;
+        last34aBoundsMs = performance.now() - t1;
+        selBoundsHash34a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 34b. actionChangeFontSize (10x on labeled rects) +
+    //      actionChangeFontFamily (10x on labeled rects) +
+    //      actionChangeStrokeColor w/ 10 sticky notes (syncStickyNoteInk, 20x)
+    // -------------------------------------------------------------------------
+    let propsStickyHash34b = 0;
+    let last34bFontMs = 0;
+    let last34bStickyMs = 0;
+    const bench34b = measureBenchmark(
+      "34b. actionChangeFontSize (10x) + actionChangeFontFamily (10x) + actionChangeStrokeColor/syncStickyNoteInk (20x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const p1 = labeledPairs34[10 + i * 2];
+          const p2 = labeledPairs34[200 + i * 2];
+          const fState: AppState = {
+            ...baseState34,
+            selectedElementIds: { [p1.rect.id]: true, [p2.rect.id]: true },
+          };
+          const fsRes = actionChangeFontSize.perform(
+            allEls34,
+            fState,
+            24,
+            app34,
+          );
+          if (fsRes && "elements" in fsRes && fsRes.elements) {
+            h = hashNum34(h, fsRes.elements.length);
+            const t1El = fsRes.elements.find((e) => e.id === p1.text.id);
+            h = hashNum34(h, t1El && isTextElement(t1El) ? t1El.fontSize : 0);
+          }
+          const ffRes = actionChangeFontFamily.perform(
+            allEls34,
+            fState,
+            { currentItemFontFamily: 2 as FontFamilyValues },
+            app34,
+          );
+          if (ffRes && "elements" in ffRes && ffRes.elements) {
+            h = hashNum34(h, ffRes.elements.length);
+            const t2El = ffRes.elements.find((e) => e.id === p2.text.id);
+            h = hashNum34(h, t2El && isTextElement(t2El) ? t2El.fontFamily : 0);
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const r1 = plainRects34[500 + i * 15];
+          const r2 = plainRects34[3_500 + i * 15];
+          const sState: AppState = {
+            ...baseState34,
+            selectedElementIds: { [r1.id]: true, [r2.id]: true },
+          };
+          const scRes = actionChangeStrokeColor.perform(
+            allEls34,
+            sState,
+            { color: "#e03131" },
+            app34,
+          );
+          if (scRes && "elements" in scRes && scRes.elements) {
+            h = hashNum34(h, scRes.elements.length);
+            const idx1 = scene34.getElementIndex(r1.id);
+            h = hashStr34(h, scRes.elements[idx1].strokeColor);
+          }
+        }
+        last34bFontMs = t1 - t0;
+        last34bStickyMs = performance.now() - t1;
+        propsStickyHash34b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 34c. actionCopyStyles (20x) + actionPasteStyles on labeled rects (10x) +
+    //      actionToggleElementLock (15x lock + 15x unlock) +
+    //      actionUnlockAllElements (6x) on 10k
+    // -------------------------------------------------------------------------
+    // Prime copiedStyles once from a styled labeled rect
+    const styleSourcePair = labeledPairs34[0];
+    actionCopyStyles.perform(
+      allEls34,
+      {
+        ...baseState34,
+        selectedElementIds: { [styleSourcePair.rect.id]: true },
+      },
+      null,
+      app34,
+    );
+
+    let stylesLockHash34c = 0;
+    let last34cStylesMs = 0;
+    let last34cLockMs = 0;
+    const bench34c = measureBenchmark(
+      "34c. actionCopyStyles (20x) + actionPasteStyles (10x labeled) + actionToggleElementLock (30x) + unlockAll (6x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const src = labeledPairs34[5 + i];
+          const cRes = actionCopyStyles.perform(
+            allEls34,
+            { ...baseState34, selectedElementIds: { [src.rect.id]: true } },
+            null,
+            app34,
+          );
+          if (cRes && "appState" in cRes && cRes.appState) {
+            h = hashNum34(h, cRes.appState.toast ? 1 : 0);
+          }
+        }
+        for (let i = 0; i < 10; i++) {
+          const p1 = labeledPairs34[60 + i * 2];
+          const p2 = labeledPairs34[260 + i * 2];
+          const pRes = actionPasteStyles.perform(
+            allEls34,
+            {
+              ...baseState34,
+              selectedElementIds: { [p1.rect.id]: true, [p2.rect.id]: true },
+            },
+            null,
+            app34,
+          );
+          if (pRes && "elements" in pRes && pRes.elements) {
+            h = hashNum34(h, pRes.elements.length);
+            const idx1 = scene34.getElementIndex(p1.rect.id);
+            h = hashStr34(h, pRes.elements[idx1].strokeColor);
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 15; i++) {
+          const u1 = plainRects34[1_000 + i * 7];
+          const u2 = plainRects34[4_000 + i * 7];
+          const lRes = actionToggleElementLock.perform(
+            allEls34,
+            {
+              ...baseState34,
+              selectedElementIds: { [u1.id]: true, [u2.id]: true },
+            },
+            null,
+            app34,
+          );
+          if (lRes && "elements" in lRes && lRes.elements) {
+            const idx1 = scene34.getElementIndex(u1.id);
+            h = hashNum34(h, lRes.elements[idx1].locked ? 1 : 0);
+          }
+          const lk1 = lockedRects34[i * 2];
+          const lk2 = lockedRects34[i * 2 + 1];
+          const ulRes = actionToggleElementLock.perform(
+            allEls34,
+            {
+              ...baseState34,
+              selectedElementIds: { [lk1.id]: true, [lk2.id]: true },
+            },
+            null,
+            app34,
+          );
+          if (
+            ulRes &&
+            "elements" in ulRes &&
+            ulRes.elements &&
+            ulRes.appState
+          ) {
+            const idx1 = scene34.getElementIndex(lk1.id);
+            h = hashNum34(h, ulRes.elements[idx1].locked ? 1 : 0);
+            h = hashNum34(
+              h,
+              Object.keys(ulRes.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        for (let i = 0; i < 6; i++) {
+          const allRes = actionUnlockAllElements.perform(
+            allEls34,
+            baseState34,
+            null,
+            app34,
+          );
+          if (allRes && "appState" in allRes && allRes.appState) {
+            h = hashNum34(
+              h,
+              Object.keys(allRes.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        last34cStylesMs = t1 - t0;
+        last34cLockMs = performance.now() - t1;
+        stylesLockHash34c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 34d. App.selection.ts: getSelectionStateAddingElements (40x adding frame
+    //      over selected children) + getSelectionStateRemovingElements (40x
+    //      Shift-deselecting grouped elements) on 10k
+    // -------------------------------------------------------------------------
+    let appSelHash34d = 0;
+    const bench34d = measureBenchmark(
+      "34d. App.selection (40x addFrame over selected children + 40x Shift-remove grouped elements on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 40; i++) {
+          const fIdx = i % frames34.length;
+          const fr = frames34[fIdx];
+          const ch0 = frameChildren34[fIdx][0];
+          const ch1 = frameChildren34[fIdx][1];
+          const outside = plainRects34[200 + i];
+          const addRes = getSelectionStateAddingElements(
+            [fr],
+            nonDelEls34,
+            {
+              ...baseState34,
+              selectedElementIds: {
+                [ch0.id]: true,
+                [ch1.id]: true,
+                [outside.id]: true,
+              },
+            },
+            nonDelMap34,
+          );
+          h = hashNum34(h, Object.keys(addRes.selectedElementIds ?? {}).length);
+          h = hashNum34(h, addRes.selectedElementIds[fr.id] ? 1 : 0);
+          h = hashNum34(h, addRes.selectedElementIds[ch0.id] ? 1 : 0);
+
+          const grp = groupedSets34[i];
+          const gid = grp[0].groupIds[0];
+          const remRes = getSelectionStateRemovingElements(
+            [grp[0]],
+            nonDelEls34,
+            {
+              ...baseState34,
+              selectedGroupIds: { [gid]: true },
+              selectedElementIds: {
+                [grp[0].id]: true,
+                [grp[1].id]: true,
+                [grp[2].id]: true,
+                [outside.id]: true,
+              },
+            },
+            nonDelMap34,
+          );
+          h = hashNum34(h, Object.keys(remRes.selectedElementIds ?? {}).length);
+          h = hashNum34(h, remRes.selectedElementIds[outside.id] ? 1 : 0);
+          h = hashNum34(h, remRes.selectedElementIds[grp[1].id] ? 1 : 0);
+        }
+        appSelHash34d = h;
+      },
+    );
+
+    expect(bench34a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench34b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench34c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench34d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(selBoundsHash34a).not.toBe(0);
+    expect(propsStickyHash34b).not.toBe(0);
+    expect(stylesLockHash34c).not.toBe(0);
+    expect(appSelHash34d).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #26 Baseline: 34a(sel=${last34aSelMs.toFixed(
+        2,
+      )}ms, bounds=${last34aBoundsMs.toFixed(
+        2,
+      )}ms, selBoundsHash=${selBoundsHash34a}), 34b(font=${last34bFontMs.toFixed(
+        2,
+      )}ms, sticky=${last34bStickyMs.toFixed(
+        2,
+      )}ms, propsStickyHash=${propsStickyHash34b}), 34c(styles=${last34cStylesMs.toFixed(
+        2,
+      )}ms, lock=${last34cLockMs.toFixed(
+        2,
+      )}ms, stylesLockHash=${stylesLockHash34c}), 34d(appSelHash=${appSelHash34d})`,
     );
   }, 60_000);
 });

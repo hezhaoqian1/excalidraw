@@ -70,7 +70,12 @@ export const actionCopyStyles = register({
   trackEvent: { category: "element" },
   perform: (elements, appState, formData, app) => {
     const elementsCopied = [];
-    const element = elements.find((el) => appState.selectedElementIds[el.id]);
+    const element =
+      elements === app.scene.getElementsIncludingDeleted() &&
+      elements.length === app.scene.getNonDeletedElements().length &&
+      elements.length === app.scene.getNonDeletedElementsMap().size
+        ? app.scene.getSelectedElements(appState)[0]
+        : elements.find((el) => appState.selectedElementIds[el.id]);
     elementsCopied.push(element);
     if (element && hasBoundTextElement(element)) {
       const boundTextElement = getBoundTextElement(
@@ -143,26 +148,16 @@ export const actionPasteStyles = register({
 
     const restyledNonStickyTextIds = new Set<ExcalidrawElement["id"]>();
     const arrowheadsRestyledIds = new Set<ExcalidrawElement["id"]>();
+    const mutatedIndices: number[] = [];
     let hasAnyStickyInScene = false;
     let hasSelectedStickyTarget = false;
-    let hasRestyledContainerBoundText = false;
+    let hasArrowContainerBoundText = false;
 
     // Pass 1: apply style properties onto cloned selected elements (without
     // redrawing bound text or routing elbow arrows against stale scene bounds).
-    const pass1Elements = new Array<OrderedExcalidrawElement>(elements.length);
-    for (let i = 0; i < elements.length; i++) {
+    const pass1Elements = elements.slice() as OrderedExcalidrawElement[];
+    const applyPass1At = (i: number) => {
       const element = elements[i];
-      if (
-        !hasAnyStickyInScene &&
-        !element.isDeleted &&
-        isStickyNoteElement(element)
-      ) {
-        hasAnyStickyInScene = true;
-      }
-      if (!selectedElementIdSet.has(element.id)) {
-        pass1Elements[i] = element;
-        continue;
-      }
       let elementStylesToCopyFrom = pastedElement;
       if (isTextElement(element) && element.containerId) {
         elementStylesToCopyFrom = boundTextElement;
@@ -175,8 +170,7 @@ export const actionPasteStyles = register({
         ) {
           hasSelectedStickyTarget = true;
         }
-        pass1Elements[i] = element;
-        continue;
+        return;
       }
       const isSticky = isStickyNoteElement(element);
       if (isSticky) {
@@ -234,7 +228,10 @@ export const actionPasteStyles = register({
         } else {
           restyledNonStickyTextIds.add(newTextElement.id);
           if (newTextElement.containerId) {
-            hasRestyledContainerBoundText = true;
+            const containerEl = elementsMap.get(newTextElement.containerId);
+            if (containerEl && isArrowElement(containerEl)) {
+              hasArrowContainerBoundText = true;
+            }
           }
         }
       }
@@ -263,16 +260,60 @@ export const actionPasteStyles = register({
         newElement = normalizeStickyNote(newElement);
       }
 
-      pass1Elements[i] = newElement;
+      if (newElement !== element) {
+        pass1Elements[i] = newElement;
+        mutatedIndices.push(i);
+      }
+    };
+
+    const isLiveUniquePass1 =
+      isSceneElements &&
+      elements.length > 64 &&
+      selectedElementIdSet.size <= 64 &&
+      app.scene.hasUniqueIdsWithoutOrphanBoundText();
+
+    if (isLiveUniquePass1) {
+      hasAnyStickyInScene = app.scene.getNonDeletedStickyNotes().length > 0;
+      const targetIndices: number[] = [];
+      for (const id of selectedElementIdSet) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1) {
+          targetIndices.push(idx);
+        }
+      }
+      targetIndices.sort((a, b) => a - b);
+      for (let t = 0; t < targetIndices.length; t++) {
+        applyPass1At(targetIndices[t]);
+      }
+    } else {
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        if (
+          !hasAnyStickyInScene &&
+          !element.isDeleted &&
+          isStickyNoteElement(element)
+        ) {
+          hasAnyStickyInScene = true;
+        }
+        if (!selectedElementIdSet.has(element.id)) {
+          continue;
+        }
+        applyPass1At(i);
+      }
     }
 
     const styledElements = hasAnyStickyInScene
-      ? syncStickyNoteInk(pass1Elements, elementsMap)
+      ? syncStickyNoteInk(
+          pass1Elements,
+          elementsMap,
+          isSceneElements ? app.scene : undefined,
+        )
       : pass1Elements;
 
     // Pass 2: redraw non-sticky restyled text elements against cloned containers
     // in `pass2Elements` so container growth is preserved (not discarded onto
-    // stale pre-clone scene objects).
+    // stale pre-clone scene objects). Only build full 10k maps when an arrow
+    // container is involved; non-arrow containers use a compact `<= 2K` lookup.
     let pass2Elements: OrderedExcalidrawElement[];
     if (restyledNonStickyTextIds.size > 0) {
       pass2Elements =
@@ -280,7 +321,7 @@ export const actionPasteStyles = register({
       const pass2IndexById = new Map<ExcalidrawElement["id"], number>();
       const pass2NonDeletedElementsMap =
         toBrandedType<NonDeletedSceneElementsMap>(new Map());
-      if (hasRestyledContainerBoundText) {
+      if (hasArrowContainerBoundText) {
         for (let i = 0; i < pass2Elements.length; i++) {
           const el = pass2Elements[i];
           pass2IndexById.set(el.id, i);
@@ -289,12 +330,35 @@ export const actionPasteStyles = register({
           }
         }
       } else {
-        for (let i = 0; i < pass2Elements.length; i++) {
-          const el = pass2Elements[i];
-          if (restyledNonStickyTextIds.has(el.id)) {
-            pass2IndexById.set(el.id, i);
-            if (isNonDeletedElement(el)) {
-              pass2NonDeletedElementsMap.set(el.id, el);
+        const pass2TargetIds = new Set<ExcalidrawElement["id"]>();
+        for (const textId of restyledNonStickyTextIds) {
+          pass2TargetIds.add(textId);
+          const origText = elementsMap.get(textId);
+          if (origText && isTextElement(origText) && origText.containerId) {
+            pass2TargetIds.add(origText.containerId);
+          }
+        }
+        const isLiveUniqueScene =
+          isSceneElements && elements.length === elementsMap.size;
+        if (isLiveUniqueScene) {
+          for (const id of pass2TargetIds) {
+            const idx = app.scene.getElementIndex(id);
+            if (idx !== -1) {
+              const el = pass2Elements[idx];
+              pass2IndexById.set(id, idx);
+              if (isNonDeletedElement(el)) {
+                pass2NonDeletedElementsMap.set(id, el);
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < pass2Elements.length; i++) {
+            const el = pass2Elements[i];
+            if (pass2TargetIds.has(el.id)) {
+              pass2IndexById.set(el.id, i);
+              if (isNonDeletedElement(el)) {
+                pass2NonDeletedElementsMap.set(el.id, el);
+              }
             }
           }
         }
@@ -317,6 +381,7 @@ export const actionPasteStyles = register({
           const clonedText = { ...existingText };
           pass2Elements[textIdx] = clonedText;
           pass2NonDeletedElementsMap.set(clonedText.id, clonedText);
+          mutatedIndices.push(textIdx);
           textElement = clonedText;
         }
 
@@ -339,6 +404,7 @@ export const actionPasteStyles = register({
                 clonedContainer.id,
                 clonedContainer,
               );
+              mutatedIndices.push(containerIdx);
               resolvedContainer = clonedContainer;
             }
             container = resolvedContainer as ExcalidrawTextContainer;
@@ -371,11 +437,12 @@ export const actionPasteStyles = register({
 
     // Pass 4: route all affected bound arrows (both unselected and co-selected,
     // simple and elbow) against the settled post-paste geometry.
-    // First scan cheaply without cloning or building 3x 10k Maps when no
-    // resized bindable has bound arrows and no elbow arrowheads changed.
+    // When neither `syncStickyNoteInk` nor `relayoutStickyNotes` mutated any
+    // non-selected elements, inspect only `mutatedIndices` in O(K) instead of
+    // scanning all 10k elements.
     const resizedBindableIndices: number[] = [];
-    for (let i = 0; i < relaidOutElements.length; i++) {
-      const element = relaidOutElements[i];
+    const checkResizedBindable = (idx: number) => {
+      const element = relaidOutElements[idx];
       const prev = elementsMap.get(element.id);
       if (
         element === prev ||
@@ -387,16 +454,29 @@ export const actionPasteStyles = register({
           prev.x === element.x &&
           prev.y === element.y)
       ) {
-        continue;
+        return;
       }
       const boundElements = element.boundElements;
       if (boundElements) {
         for (let j = 0; j < boundElements.length; j++) {
           if (boundElements[j].type === "arrow") {
-            resizedBindableIndices.push(i);
+            resizedBindableIndices.push(idx);
             break;
           }
         }
+      }
+    };
+
+    if (!hasSelectedStickyTarget && styledElements === pass1Elements) {
+      for (let m = 0; m < mutatedIndices.length; m++) {
+        checkResizedBindable(mutatedIndices[m]);
+      }
+      if (resizedBindableIndices.length > 1) {
+        resizedBindableIndices.sort((a, b) => a - b);
+      }
+    } else {
+      for (let i = 0; i < relaidOutElements.length; i++) {
+        checkResizedBindable(i);
       }
     }
 

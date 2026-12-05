@@ -627,29 +627,82 @@ export const getSelectionStateAddingElements = (
 
   // deselect the previously selected children of those frames (and their
   // groups)
+  const fullElementsMap =
+    elementsMap !== undefined && elementsMap.size >= allElements.length
+      ? elementsMap
+      : undefined;
   if (addedFrameIds.size || framesInAddedGroups.size) {
     const deselectedGroupIds = new Set<string>();
-    for (const element of allElements) {
-      const { frameId } = element;
-      if (!frameId || !appState.selectedElementIds[element.id]) {
-        continue;
-      }
-      if (addedFrameIds.has(frameId)) {
-        delete nextSelectedElementIds[element.id];
-      }
-      if (framesInAddedGroups.has(frameId)) {
-        delete nextSelectedElementIds[element.id];
-        for (const groupId of element.groupIds) {
-          deselectedGroupIds.add(groupId);
+    if (fullElementsMap !== undefined) {
+      const prevSelectedIds = appState.selectedElementIds;
+      for (const id in prevSelectedIds) {
+        if (
+          !Object.prototype.hasOwnProperty.call(prevSelectedIds, id) ||
+          !prevSelectedIds[id]
+        ) {
+          continue;
+        }
+        const element = fullElementsMap.get(id);
+        if (!element || !isNonDeletedElement(element) || !element.frameId) {
+          continue;
+        }
+        const { frameId } = element;
+        if (addedFrameIds.has(frameId)) {
+          delete nextSelectedElementIds[id];
+        }
+        if (framesInAddedGroups.has(frameId)) {
+          delete nextSelectedElementIds[id];
+          for (const groupId of element.groupIds) {
+            deselectedGroupIds.add(groupId);
+          }
         }
       }
-    }
-    if (deselectedGroupIds.size) {
+      if (deselectedGroupIds.size) {
+        for (const id in nextSelectedElementIds) {
+          if (
+            !Object.prototype.hasOwnProperty.call(nextSelectedElementIds, id) ||
+            !nextSelectedElementIds[id]
+          ) {
+            continue;
+          }
+          const element = fullElementsMap.get(id);
+          if (
+            element &&
+            isNonDeletedElement(element) &&
+            element.groupIds.length > 0
+          ) {
+            for (let g = 0; g < element.groupIds.length; g++) {
+              if (deselectedGroupIds.has(element.groupIds[g])) {
+                delete nextSelectedElementIds[id];
+                break;
+              }
+            }
+          }
+        }
+      }
+    } else {
       for (const element of allElements) {
-        if (
-          element.groupIds.some((groupId) => deselectedGroupIds.has(groupId))
-        ) {
+        const { frameId } = element;
+        if (!frameId || !appState.selectedElementIds[element.id]) {
+          continue;
+        }
+        if (addedFrameIds.has(frameId)) {
           delete nextSelectedElementIds[element.id];
+        }
+        if (framesInAddedGroups.has(frameId)) {
+          delete nextSelectedElementIds[element.id];
+          for (const groupId of element.groupIds) {
+            deselectedGroupIds.add(groupId);
+          }
+        }
+      }
+      if (deselectedGroupIds.size) {
+        for (const element of allElements) {
+          if (
+            element.groupIds.some((groupId) => deselectedGroupIds.has(groupId))
+          ) {
+            delete nextSelectedElementIds[element.id];
+          }
         }
       }
     }
@@ -678,13 +731,13 @@ export const getSelectionStateAddingElements = (
     allElements,
     appState,
     null,
-    elementsMap,
+    fullElementsMap,
   );
   return withLinearElementEditor(
     selection,
     allElements,
     appState,
-    elementsMap,
+    fullElementsMap,
     resolvedSelectedElements,
   );
 };
@@ -702,6 +755,10 @@ export const getSelectionStateRemovingElements = (
   appState: AppState,
   elementsMap?: ElementsMap,
 ) => {
+  const fullElementsMap =
+    elementsMap !== undefined && elementsMap.size >= allElements.length
+      ? elementsMap
+      : undefined;
   const nextSelectedElementIds = { ...appState.selectedElementIds };
   const removedGroupIds = new Set<string>();
   for (const element of targetElements) {
@@ -712,9 +769,33 @@ export const getSelectionStateRemovingElements = (
     }
   }
   if (removedGroupIds.size) {
-    for (const element of allElements) {
-      if (element.groupIds.some((groupId) => removedGroupIds.has(groupId))) {
-        delete nextSelectedElementIds[element.id];
+    if (fullElementsMap !== undefined) {
+      for (const id in nextSelectedElementIds) {
+        if (
+          !Object.prototype.hasOwnProperty.call(nextSelectedElementIds, id) ||
+          !nextSelectedElementIds[id]
+        ) {
+          continue;
+        }
+        const element = fullElementsMap.get(id);
+        if (
+          element &&
+          isNonDeletedElement(element) &&
+          element.groupIds.length > 0
+        ) {
+          for (let g = 0; g < element.groupIds.length; g++) {
+            if (removedGroupIds.has(element.groupIds[g])) {
+              delete nextSelectedElementIds[id];
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      for (const element of allElements) {
+        if (element.groupIds.some((groupId) => removedGroupIds.has(groupId))) {
+          delete nextSelectedElementIds[element.id];
+        }
       }
     }
   }
@@ -727,13 +808,13 @@ export const getSelectionStateRemovingElements = (
     allElements,
     appState,
     null,
-    elementsMap,
+    fullElementsMap,
   );
   return withLinearElementEditor(
     selection,
     allElements,
     appState,
-    elementsMap,
+    fullElementsMap,
     resolvedSelectedElements,
   );
 };

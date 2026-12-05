@@ -9,6 +9,7 @@ import {
   toArray,
 } from "@excalidraw/common";
 import {
+  getBoundTextElementId,
   isFrameLikeElement,
   isNonDeletedElement,
   getElementsInGroup,
@@ -30,6 +31,7 @@ import type {
   NonDeleted,
   ExcalidrawFrameLikeElement,
   ExcalidrawIframeLikeElement,
+  ExcalidrawStickyNoteElement,
   ElementsMap,
   ElementsMapOrArray,
   SceneElementsMap,
@@ -108,10 +110,14 @@ export class Scene {
   private nonDeletedIframeLikes: readonly Ordered<
     NonDeleted<ExcalidrawIframeLikeElement>
   >[] = [];
+  private nonDeletedStickyNotes: readonly Ordered<
+    NonDeleted<ExcalidrawStickyNoteElement>
+  >[] = [];
   private frames: readonly ExcalidrawFrameLikeElement[] = [];
   private elementsMap = toBrandedType<SceneElementsMap>(new Map());
   private elementIndexById: Map<string, number> | null = null;
   private hasDuplicateElementIds = false;
+  private hasOrphanBoundText = false;
   private selectedElementsCache: {
     selectedElementIds: AppState["selectedElementIds"] | null;
     elements: readonly NonDeletedExcalidrawElement[] | null;
@@ -158,6 +164,10 @@ export class Scene {
     return this.frames;
   }
 
+  getNonDeletedStickyNotes() {
+    return this.nonDeletedStickyNotes;
+  }
+
   /**
    * Lightweight Scene factory for internal delta redraws over a small closure
    * of elements: skips fractional-index validation/sync and update callbacks
@@ -169,6 +179,9 @@ export class Scene {
     const scene = new Scene();
     const nextNonDeletedElements: Ordered<NonDeletedExcalidrawElement>[] = [];
     const nextNonDeletedElementsMap = new Map() as NonDeletedSceneElementsMap;
+    const nextNonDeletedStickyNotes: Ordered<
+      NonDeleted<ExcalidrawStickyNoteElement>
+    >[] = [];
 
     for (let i = 0, len = elements.length; i < len; i++) {
       const element = elements[i];
@@ -177,12 +190,18 @@ export class Scene {
         const nonDeleted = element as Ordered<NonDeletedExcalidrawElement>;
         nextNonDeletedElements.push(nonDeleted);
         nextNonDeletedElementsMap.set(nonDeleted.id, nonDeleted);
+        if (element.type === "stickynote") {
+          nextNonDeletedStickyNotes.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawStickyNoteElement>>,
+          );
+        }
       }
     }
 
     scene.elements = elements;
     scene.nonDeletedElements = nextNonDeletedElements;
     scene.nonDeletedElementsMap = nextNonDeletedElementsMap;
+    scene.nonDeletedStickyNotes = nextNonDeletedStickyNotes;
     return scene;
   }
 
@@ -231,11 +250,7 @@ export class Scene {
     }
 
     let selectedElements: NonDeletedExcalidrawElement[] | null = null;
-    if (
-      opts?.elements == null &&
-      (cacheIdx === 0 || cacheIdx === 2) &&
-      this.nonDeletedElementsMap.size > 64
-    ) {
+    if (opts?.elements == null && this.nonDeletedElementsMap.size > 64) {
       const selectedIds = opts.selectedElementIds;
       const smallIds: ExcalidrawElement["id"][] = [];
       let exceeded = false;
@@ -255,6 +270,7 @@ export class Scene {
         if (smallIds.length === 0) {
           selectedElements = [];
         } else if (
+          (cacheIdx === 0 || cacheIdx === 2) &&
           smallIds.length === 1 &&
           (cacheIdx === 0 ||
             this.nonDeletedElements.length === this.nonDeletedElementsMap.size)
@@ -272,9 +288,14 @@ export class Scene {
             );
             selectedElements = [];
           }
-        } else if (smallIds.length >= 2) {
+        } else {
+          const includeBoundText = cacheIdx === 1 || cacheIdx === 3;
+          const includeElementsInFrames = cacheIdx === 2 || cacheIdx === 3;
           const indexById = this.ensureElementIndexById();
-          if (!this.hasDuplicateElementIds) {
+          if (
+            !this.hasDuplicateElementIds &&
+            (!includeBoundText || !this.hasOrphanBoundText)
+          ) {
             const resolved: NonDeletedExcalidrawElement[] = [];
             let deletedSelectedCount = 0;
             let hasSelectedFrame = false;
@@ -284,7 +305,7 @@ export class Scene {
                 continue;
               }
               if (isNonDeletedElement(el)) {
-                if (cacheIdx === 2 && isFrameLikeElement(el)) {
+                if (includeElementsInFrames && isFrameLikeElement(el)) {
                   hasSelectedFrame = true;
                   break;
                 }
@@ -293,7 +314,42 @@ export class Scene {
                 deletedSelectedCount++;
               }
             }
-            if (!hasSelectedFrame) {
+            // If `includeBoundText` sees an in-place-deleted selected container,
+            // fall back to `getSelectedElements` so any live bound text pointing
+            // to it is still pulled in without double-logging invariants.
+            if (
+              !hasSelectedFrame &&
+              (!includeBoundText || deletedSelectedCount === 0)
+            ) {
+              if (includeBoundText) {
+                const baseCount = resolved.length;
+                for (let i = 0; i < baseCount; i++) {
+                  const el = resolved[i];
+                  if (el.boundElements && el.boundElements.length > 0) {
+                    const boundTextId = getBoundTextElementId(el);
+                    if (
+                      boundTextId &&
+                      !(
+                        Object.prototype.hasOwnProperty.call(
+                          selectedIds,
+                          boundTextId,
+                        ) && selectedIds[boundTextId]
+                      )
+                    ) {
+                      const boundText =
+                        this.nonDeletedElementsMap.get(boundTextId);
+                      if (
+                        boundText &&
+                        isNonDeletedElement(boundText) &&
+                        boundText.type === "text" &&
+                        boundText.containerId === el.id
+                      ) {
+                        resolved.push(boundText);
+                      }
+                    }
+                  }
+                }
+              }
               for (let d = 0; d < deletedSelectedCount; d++) {
                 console.error(
                   "[NONDELETED][INVARIANT] getSelectedElements skipping deleted selected element which should not be in the selection",
@@ -438,6 +494,9 @@ export class Scene {
     const nextNonDeletedIframeLikes: Ordered<
       NonDeleted<ExcalidrawIframeLikeElement>
     >[] = [];
+    const nextNonDeletedStickyNotes: Ordered<
+      NonDeleted<ExcalidrawStickyNoteElement>
+    >[] = [];
 
     for (let i = 0, len = syncedElements.length; i < len; i++) {
       const element = syncedElements[i];
@@ -457,6 +516,10 @@ export class Scene {
           nextNonDeletedIframeLikes.push(
             nonDeleted as Ordered<NonDeleted<ExcalidrawIframeLikeElement>>,
           );
+        } else if (type === "stickynote") {
+          nextNonDeletedStickyNotes.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawStickyNoteElement>>,
+          );
         }
       } else if (type === "frame" || type === "magicframe") {
         nextFrameLikes.push(element as ExcalidrawFrameLikeElement);
@@ -467,9 +530,11 @@ export class Scene {
     this.nonDeletedElementsMap = nextNonDeletedElementsMap;
     this.elementIndexById = null;
     this.hasDuplicateElementIds = false;
+    this.hasOrphanBoundText = false;
     this.frames = nextFrameLikes;
     this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
+    this.nonDeletedStickyNotes = nextNonDeletedStickyNotes;
 
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
@@ -513,10 +578,12 @@ export class Scene {
     );
     this.nonDeletedFramesLikes = [];
     this.nonDeletedIframeLikes = [];
+    this.nonDeletedStickyNotes = [];
     this.frames = [];
     this.elementsMap.clear();
     this.elementIndexById = null;
     this.hasDuplicateElementIds = false;
+    this.hasOrphanBoundText = false;
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
     this.selectedElementsCache.cache[0] = null;
@@ -570,23 +637,53 @@ export class Scene {
       const indexById = new Map<string, number>();
       const elements = this.elements;
       let hasDup = false;
+      let hasOrphan = this.hasOrphanBoundText;
       for (let i = 0; i < elements.length; i++) {
-        const id = elements[i].id;
+        const el = elements[i];
+        const id = el.id;
         // Preserve Array.prototype.findIndex first-seen semantics
         if (!indexById.has(id)) {
           indexById.set(id, i);
         } else {
           hasDup = true;
         }
+        if (
+          !hasOrphan &&
+          !el.isDeleted &&
+          el.type === "text" &&
+          el.containerId !== null &&
+          el.containerId !== undefined
+        ) {
+          const container = this.nonDeletedElementsMap.get(el.containerId);
+          if (
+            !container ||
+            container.isDeleted ||
+            getBoundTextElementId(container) !== id
+          ) {
+            hasOrphan = true;
+          }
+        }
       }
       this.elementIndexById = indexById;
       this.hasDuplicateElementIds = hasDup;
+      this.hasOrphanBoundText = hasOrphan;
     }
     return this.elementIndexById;
   }
 
   getElementIndex(elementId: string) {
     return this.ensureElementIndexById().get(elementId) ?? -1;
+  }
+
+  /**
+   * Returns true iff every element in `this.elements` has a unique ID and
+   * every live bound text element is bidirectionally referenced by its
+   * non-deleted container's `boundElements` (so O(K) lookups cannot miss
+   * duplicate-ID or orphan bound texts).
+   */
+  hasUniqueIdsWithoutOrphanBoundText() {
+    this.ensureElementIndexById();
+    return !this.hasDuplicateElementIds && !this.hasOrphanBoundText;
   }
 
   getContainerElement = (
@@ -642,6 +739,15 @@ export class Scene {
       updates,
       options,
     );
+
+    if (
+      prevVersion !== nextVersion &&
+      ("containerId" in updates ||
+        "boundElements" in updates ||
+        "isDeleted" in updates)
+    ) {
+      this.hasOrphanBoundText = true;
+    }
 
     if (
       options.informMutation &&

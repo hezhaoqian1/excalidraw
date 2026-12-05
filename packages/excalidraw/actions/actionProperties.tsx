@@ -322,6 +322,7 @@ export const changeProperty = (
     ExcalidrawElement["id"],
     ExcalidrawElement
   >,
+  scene?: Scene,
 ): ExcalidrawElement[] => {
   if (appState.viewModeEnabled) {
     return elements.slice();
@@ -331,7 +332,10 @@ export const changeProperty = (
   const editingTextId = appState.editingTextElement?.id;
 
   let selectedCount = 0;
-  let soleSelectedId: string | null = null;
+  let id0 = "";
+  let id1 = "";
+  let id2 = "";
+  let selectedIdSet: Set<ExcalidrawElement["id"]> | null = null;
   for (const id in selectedIds) {
     if (
       Object.prototype.hasOwnProperty.call(selectedIds, id) &&
@@ -339,10 +343,18 @@ export const changeProperty = (
     ) {
       selectedCount++;
       if (selectedCount === 1) {
-        soleSelectedId = id;
+        id0 = id;
+        id1 = id;
+        id2 = id;
+      } else if (selectedCount === 2) {
+        id1 = id;
+      } else if (selectedCount === 3) {
+        id2 = id;
       } else {
-        soleSelectedId = null;
-        break;
+        if (selectedIdSet === null) {
+          selectedIdSet = new Set<ExcalidrawElement["id"]>([id0, id1, id2]);
+        }
+        selectedIdSet.add(id);
       }
     }
   }
@@ -389,14 +401,99 @@ export const changeProperty = (
     }
   };
 
+  // O(K) sparse update on unique live scenes without orphan bound texts:
+  // resolves only the <= 2K targeted indices via `scene.getElementIndex(id)`
+  // and applies updates in exact ascending z-order without scanning 10k elements.
+  if (
+    scene &&
+    elements === scene.getElementsIncludingDeleted() &&
+    elements.length > 64 &&
+    selectedCount <= 64 &&
+    scene.hasUniqueIdsWithoutOrphanBoundText()
+  ) {
+    const targetIndices: number[] = [];
+    const seenIndices =
+      selectedCount > 1 || includeBoundText || editingTextId !== undefined
+        ? new Set<number>()
+        : null;
+    const addIndex = (idx: number) => {
+      if (idx === -1) {
+        return;
+      }
+      if (seenIndices !== null) {
+        if (seenIndices.has(idx)) {
+          return;
+        }
+        seenIndices.add(idx);
+      }
+      targetIndices.push(idx);
+    };
+    const addSelectedWithOptionalBoundText = (id: ExcalidrawElement["id"]) => {
+      const idx = scene.getElementIndex(id);
+      if (idx === -1) {
+        return;
+      }
+      addIndex(idx);
+      if (includeBoundText) {
+        const el = elements[idx];
+        const btId = getBoundTextElementId(el);
+        if (btId) {
+          const btIdx = scene.getElementIndex(btId);
+          if (btIdx !== -1) {
+            const bt = elements[btIdx];
+            if (
+              bt.type === "text" &&
+              bt.containerId === el.id &&
+              !bt.isDeleted
+            ) {
+              addIndex(btIdx);
+            }
+          }
+        }
+      }
+    };
+
+    if (selectedIdSet !== null) {
+      for (const id of selectedIdSet) {
+        addSelectedWithOptionalBoundText(id);
+      }
+    } else if (selectedCount > 0) {
+      addSelectedWithOptionalBoundText(id0);
+      if (selectedCount >= 2) {
+        addSelectedWithOptionalBoundText(id1);
+      }
+      if (selectedCount >= 3) {
+        addSelectedWithOptionalBoundText(id2);
+      }
+    }
+    if (editingTextId !== undefined) {
+      addIndex(scene.getElementIndex(editingTextId));
+    }
+
+    if (targetIndices.length === 2) {
+      if (targetIndices[0] > targetIndices[1]) {
+        const tmp = targetIndices[0];
+        targetIndices[0] = targetIndices[1];
+        targetIndices[1] = tmp;
+      }
+    } else if (targetIndices.length > 2) {
+      targetIndices.sort((a, b) => a - b);
+    }
+
+    for (let t = 0; t < targetIndices.length; t++) {
+      const idx = targetIndices[t];
+      applyUpdate(elements[idx], idx);
+    }
+    return nextElements;
+  }
+
   if (!includeBoundText || selectedCount === 0) {
     if (
       selectedCount === 0 ||
       (selectedCount === 1 &&
-        (editingTextId === undefined || editingTextId === soleSelectedId))
+        (editingTextId === undefined || editingTextId === id0))
     ) {
-      const soleTargetId =
-        selectedCount === 1 ? soleSelectedId! : editingTextId!;
+      const soleTargetId = selectedCount === 1 ? id0 : editingTextId!;
       for (let i = 0; i < elements.length; i++) {
         const element = elements[i];
         if (element.id === soleTargetId) {
@@ -406,19 +503,25 @@ export const changeProperty = (
     } else {
       for (let i = 0; i < elements.length; i++) {
         const element = elements[i];
-        if (selectedIds[element.id] === true || element.id === editingTextId) {
+        const elId = element.id;
+        if (
+          (selectedIdSet !== null
+            ? selectedIdSet.has(elId)
+            : elId === id0 || elId === id1 || elId === id2) ||
+          elId === editingTextId
+        ) {
           applyUpdate(element, i);
         }
       }
     }
-  } else if (soleSelectedId !== null) {
+  } else if (selectedCount === 1) {
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i];
       if (
-        element.id === soleSelectedId ||
+        element.id === id0 ||
         element.id === editingTextId ||
         (element.type === "text" &&
-          element.containerId === soleSelectedId &&
+          element.containerId === id0 &&
           !element.isDeleted)
       ) {
         applyUpdate(element, i);
@@ -427,13 +530,20 @@ export const changeProperty = (
   } else {
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i];
+      const elId = element.id;
       if (
-        selectedIds[element.id] === true ||
-        element.id === editingTextId ||
+        (selectedIdSet !== null
+          ? selectedIdSet.has(elId)
+          : elId === id0 || elId === id1 || elId === id2) ||
+        elId === editingTextId ||
         (element.type === "text" &&
           element.containerId != null &&
           !element.isDeleted &&
-          selectedIds[element.containerId] === true)
+          (selectedIdSet !== null
+            ? selectedIdSet.has(element.containerId)
+            : element.containerId === id0 ||
+              element.containerId === id1 ||
+              element.containerId === id2))
       ) {
         applyUpdate(element, i);
       }
@@ -735,10 +845,10 @@ const changeFontSize = (
   }
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const prevElementsMap: ElementsMap =
-    elements === app.scene.getNonDeletedElements() ||
-    (elements === app.scene.getElementsIncludingDeleted() &&
-      elements.length === elementsMap.size)
+    elements === app.scene.getNonDeletedElements()
       ? elementsMap
+      : elements === app.scene.getElementsIncludingDeleted()
+      ? app.scene.getElementsMapIncludingDeleted()
       : arrayToMap(elements);
   if (hasOnlyLockedTextSelection(elements, appState, prevElementsMap, app)) {
     return false as const;
@@ -766,24 +876,26 @@ const changeFontSize = (
     },
     true,
     prevElementsMap,
+    app.scene,
   );
 
   if (changedTextIds.size > 0) {
     // Pass 2: redraw text & cloned containers without mutating live scene objects
     // or firing premature mid-action scene.triggerUpdate() notifications.
-    // Check if any changed text needs container/arrow lookups before building
-    // full 10k index & element maps.
+    // Only build full 10k maps when a changed text is bound to an arrow container
+    // (whose label position depends on the arrow's bound targets); non-arrow
+    // containers & standalone texts only need a compact `<= 2K` lookup map.
     let needsFullSceneMaps = false;
+    const targetIds = new Set<ExcalidrawElement["id"]>();
     for (const textId of changedTextIds) {
+      targetIds.add(textId);
       const oldEl = prevElementsMap.get(textId);
-      if (
-        oldEl &&
-        isTextElement(oldEl) &&
-        (oldEl.containerId !== null ||
-          (oldEl.boundElements && oldEl.boundElements.length > 0))
-      ) {
-        needsFullSceneMaps = true;
-        break;
+      if (oldEl && isTextElement(oldEl) && oldEl.containerId !== null) {
+        targetIds.add(oldEl.containerId);
+        const oldContainer = prevElementsMap.get(oldEl.containerId);
+        if (oldContainer && isArrowElement(oldContainer)) {
+          needsFullSceneMaps = true;
+        }
       }
     }
 
@@ -792,6 +904,9 @@ const changeFontSize = (
       ExcalidrawElement["id"],
       NonDeletedExcalidrawElement
     >();
+    const isLiveUniqueScene =
+      elements === app.scene.getElementsIncludingDeleted() &&
+      elements.length === app.scene.getElementsMapIncludingDeleted().size;
     if (needsFullSceneMaps) {
       for (let i = 0; i < nextElements.length; i++) {
         const el = nextElements[i];
@@ -800,10 +915,21 @@ const changeFontSize = (
           nextNonDeletedElementsMap.set(el.id, el);
         }
       }
+    } else if (isLiveUniqueScene) {
+      for (const id of targetIds) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1) {
+          const el = nextElements[idx];
+          nextIndexById.set(id, idx);
+          if (isNonDeletedElement(el)) {
+            nextNonDeletedElementsMap.set(id, el);
+          }
+        }
+      }
     } else {
       for (let i = 0; i < nextElements.length; i++) {
         const el = nextElements[i];
-        if (changedTextIds.has(el.id)) {
+        if (targetIds.has(el.id)) {
           nextIndexById.set(el.id, i);
           if (isNonDeletedElement(el)) {
             nextNonDeletedElementsMap.set(el.id, el);
@@ -884,8 +1010,13 @@ const changeFontSize = (
         );
       }
 
-      if (needsFullSceneMaps) {
-        candidateBindableIds.add(container ? container.id : textElement.id);
+      const bindableTarget = container ?? textElement;
+      if (
+        bindableTarget.boundElements &&
+        bindableTarget.boundElements.length > 0 &&
+        bindableTarget.boundElements.some((b) => b.type === "arrow")
+      ) {
+        candidateBindableIds.add(bindableTarget.id);
       }
     }
 
@@ -974,6 +1105,7 @@ export const actionChangeStrokeColor = register<
         getSceneSelectedElements(elements, appState, app, true),
     });
 
+    const isLiveScene = elements === app.scene.getElementsIncludingDeleted();
     return {
       // a note and its label share one ink: coloring the label while editing
       // it (no selection) colors the note too — the footer paints with it
@@ -991,8 +1123,10 @@ export const actionChangeStrokeColor = register<
               : el,
           true,
           elementsMap,
+          app.scene,
         ),
         elementsMap,
+        isLiveScene ? app.scene : undefined,
       ),
       appState: {
         ...appState,
@@ -1122,6 +1256,7 @@ export const actionChangeBackgroundColor = register<
             : el,
         false,
         elementsMap,
+        app.scene,
       );
       // editing a note's label (no selection): the label has no fill, the
       // pick colors the note — text and background in one editing pass
@@ -1138,14 +1273,34 @@ export const actionChangeBackgroundColor = register<
         !isElementEffectivelyLocked(editingTarget, elementsMap) &&
         !isElementEffectivelyLocked(editingText, elementsMap)
       ) {
-        nextElements = nextElements.map((el) =>
-          el.id === editingTarget.id
-            ? newElementWith(
+        // `changeProperty` already returned a freshly allocated `nextElements`
+        // array, so update `editingTarget` sparsely without cloning 10k entries again.
+        const isLiveUniqueScene =
+          elements === app.scene.getElementsIncludingDeleted() &&
+          elements.length === app.scene.getElementsMapIncludingDeleted().size;
+        if (isLiveUniqueScene) {
+          const targetIdx = app.scene.getElementIndex(editingTarget.id);
+          if (
+            targetIdx !== -1 &&
+            nextElements[targetIdx]?.id === editingTarget.id
+          ) {
+            const el = nextElements[targetIdx];
+            nextElements[targetIdx] = newElementWith(
+              el,
+              getColorUpdate(el, "backgroundColor", color, elementsMap),
+            );
+          }
+        } else {
+          for (let i = 0; i < nextElements.length; i++) {
+            const el = nextElements[i];
+            if (el.id === editingTarget.id) {
+              nextElements[i] = newElementWith(
                 el,
                 getColorUpdate(el, "backgroundColor", color, elementsMap),
-              )
-            : el,
-        );
+              );
+            }
+          }
+        }
       }
     }
 
@@ -2107,6 +2262,7 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
         },
         true,
         prevElementsMap,
+        app.scene,
       );
 
       const nextNonDeletedElementsMap = new Map<
@@ -2116,12 +2272,52 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
       const candidateBindableIds = new Set<ExcalidrawElement["id"]>();
 
       if (changedTextIds.size > 0) {
+        let needsFullSceneMaps = false;
+        const targetIds = new Set<ExcalidrawElement["id"]>();
+        for (const textId of changedTextIds) {
+          targetIds.add(textId);
+          const oldEl = prevElementsMap.get(textId);
+          if (oldEl && isTextElement(oldEl) && oldEl.containerId !== null) {
+            targetIds.add(oldEl.containerId);
+            const oldContainer = prevElementsMap.get(oldEl.containerId);
+            if (oldContainer && isArrowElement(oldContainer)) {
+              needsFullSceneMaps = true;
+            }
+          }
+        }
+
         const nextIndexById = new Map<ExcalidrawElement["id"], number>();
-        for (let i = 0; i < nextElements.length; i++) {
-          const el = nextElements[i];
-          nextIndexById.set(el.id, i);
-          if (isNonDeletedElement(el)) {
-            nextNonDeletedElementsMap.set(el.id, el);
+        const isLiveUniqueScene =
+          elements === app.scene.getElementsIncludingDeleted() &&
+          elements.length === app.scene.getElementsMapIncludingDeleted().size;
+        if (needsFullSceneMaps) {
+          for (let i = 0; i < nextElements.length; i++) {
+            const el = nextElements[i];
+            nextIndexById.set(el.id, i);
+            if (isNonDeletedElement(el)) {
+              nextNonDeletedElementsMap.set(el.id, el);
+            }
+          }
+        } else if (isLiveUniqueScene) {
+          for (const id of targetIds) {
+            const idx = app.scene.getElementIndex(id);
+            if (idx !== -1) {
+              const el = nextElements[idx];
+              nextIndexById.set(id, idx);
+              if (isNonDeletedElement(el)) {
+                nextNonDeletedElementsMap.set(id, el);
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < nextElements.length; i++) {
+            const el = nextElements[i];
+            if (targetIds.has(el.id)) {
+              nextIndexById.set(el.id, i);
+              if (isNonDeletedElement(el)) {
+                nextNonDeletedElementsMap.set(el.id, el);
+              }
+            }
           }
         }
 
@@ -2193,7 +2389,14 @@ export const actionChangeFontFamily = register<ChangeFontFamilyData>({
           }
 
           elementContainerMapping.set(textElement, container);
-          candidateBindableIds.add(container ? container.id : textElement.id);
+          const bindableTarget = container ?? textElement;
+          if (
+            bindableTarget.boundElements &&
+            bindableTarget.boundElements.length > 0 &&
+            bindableTarget.boundElements.some((b) => b.type === "arrow")
+          ) {
+            candidateBindableIds.add(bindableTarget.id);
+          }
         }
       }
 
@@ -2607,6 +2810,7 @@ const applyTextAlignmentProperty = (
     },
     true,
     prevElementsMap,
+    app.scene,
   );
 
   if (!changedTextIds.size) {
