@@ -49,8 +49,14 @@ function getDialogSize(size: DialogSize): number {
 
 export const Dialog = (props: DialogProps) => {
   const [islandNode, setIslandNode] = useCallbackRefState<HTMLDivElement>();
-  const [lastActiveElement] = useState(document.activeElement);
-  const { id } = useExcalidrawContainer();
+  const { id, container } = useExcalidrawContainer();
+  const [lastActiveElement] = useState<Element | null>(
+    () =>
+      (
+        container?.ownerDocument ??
+        (typeof document !== "undefined" ? document : null)
+      )?.activeElement ?? null,
+  );
   const isFullscreen = useEditorInterface().formFactor === "phone";
 
   useEffect(() => {
@@ -58,19 +64,31 @@ export const Dialog = (props: DialogProps) => {
       return;
     }
 
-    const focusableElements = queryFocusableElements(islandNode);
+    const ownerWindow: Pick<typeof globalThis, "setTimeout" | "clearTimeout"> =
+      islandNode.ownerDocument.defaultView ?? globalThis;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
-    setTimeout(() => {
-      if (focusableElements.length > 0 && props.autofocus !== false) {
-        // If there's an element other than close, focus it.
-        (focusableElements[1] || focusableElements[0]).focus();
-      }
-    });
+    if (props.autofocus !== false) {
+      timerId = ownerWindow.setTimeout(() => {
+        timerId = null;
+        if (!islandNode.isConnected) {
+          return;
+        }
+        const focusableElements = queryFocusableElements(islandNode);
+        if (focusableElements.length > 0) {
+          // If there's an element other than close, focus it.
+          (focusableElements[1] || focusableElements[0]).focus();
+        }
+      });
+    }
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === KEYS.TAB) {
         const focusableElements = queryFocusableElements(islandNode);
-        const { activeElement } = document;
+        if (focusableElements.length === 0) {
+          return;
+        }
+        const { activeElement } = islandNode.ownerDocument;
         const currentIndex = focusableElements.findIndex(
           (element) => element === activeElement,
         );
@@ -90,7 +108,13 @@ export const Dialog = (props: DialogProps) => {
 
     islandNode.addEventListener("keydown", handleKeyDown);
 
-    return () => islandNode.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      if (timerId !== null) {
+        ownerWindow.clearTimeout(timerId);
+        timerId = null;
+      }
+      islandNode.removeEventListener("keydown", handleKeyDown);
+    };
   }, [islandNode, props.autofocus]);
 
   const setAppState = useExcalidrawSetAppState();
@@ -99,7 +123,13 @@ export const Dialog = (props: DialogProps) => {
   const onClose = () => {
     setAppState({ openMenu: null });
     setIsLibraryMenuOpen(false);
-    (lastActiveElement as HTMLElement).focus();
+    if (
+      lastActiveElement &&
+      "focus" in lastActiveElement &&
+      typeof lastActiveElement.focus === "function"
+    ) {
+      (lastActiveElement as HTMLElement).focus();
+    }
     props.onCloseRequest();
   };
 

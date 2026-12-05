@@ -87,41 +87,61 @@ if (isDevEnv()) {
 }
 
 let currentLang: Language = defaultLang;
-let currentLangData = {};
+let currentLangData: unknown = {};
+let languageRequestId = 0;
 
 export const setLanguage = async (lang: Language) => {
+  const requestId = ++languageRequestId;
   currentLang = lang;
-  document.documentElement.dir = currentLang.rtl ? "rtl" : "ltr";
-  document.documentElement.lang = currentLang.code;
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.dir = lang.rtl ? "rtl" : "ltr";
+    document.documentElement.lang = lang.code;
+  }
 
+  let nextLangData: unknown;
   if (lang.code.startsWith(TEST_LANG_CODE)) {
-    currentLangData = {};
+    nextLangData = {};
   } else {
     try {
-      currentLangData = await import(`./locales/${currentLang.code}.json`);
-    } catch (error: any) {
-      console.error(`Failed to load language ${lang.code}:`, error.message);
-      currentLangData = fallbackLangData;
+      nextLangData = await import(`./locales/${lang.code}.json`);
+    } catch (error: unknown) {
+      console.error(
+        `Failed to load language ${lang.code}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      nextLangData = fallbackLangData;
     }
   }
 
+  if (requestId !== languageRequestId) {
+    return;
+  }
+
+  currentLangData = nextLangData;
   editorJotaiStore.set(editorLangCodeAtom, lang.code);
 };
 
 export const getLanguage = () => currentLang;
 
-const findPartsForData = (data: any, parts: string[]) => {
+const findPartsForData = (
+  data: unknown,
+  parts: string[],
+): string | undefined => {
+  let current: unknown = data;
   for (let index = 0; index < parts.length; ++index) {
-    const part = parts[index];
-    if (data[part] === undefined) {
+    if (current === null || typeof current !== "object") {
       return undefined;
     }
-    data = data[part];
+    const part = parts[index];
+    if (!Object.prototype.hasOwnProperty.call(current, part)) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[part];
   }
-  if (typeof data !== "string") {
+  if (typeof current !== "string") {
     return undefined;
   }
-  return data;
+  return current;
 };
 
 export const t = (
@@ -138,8 +158,9 @@ export const t = (
 
   const parts = path.split(".");
   let translation =
-    findPartsForData(currentLangData, parts) ||
-    findPartsForData(fallbackLangData, parts) ||
+    (findPartsForData(currentLangData, parts) ||
+      findPartsForData(fallbackLangData, parts) ||
+      undefined) ??
     fallback;
   if (translation === undefined) {
     const errorMessage = `Can't find translation for ${path}`;
@@ -152,9 +173,13 @@ export const t = (
   }
 
   if (replacement) {
-    for (const key in replacement) {
-      translation = translation.replace(`{{${key}}}`, String(replacement[key]));
-    }
+    translation = translation.replace(
+      /\{\{([^{}]*)\}\}/g,
+      (match, key: string) =>
+        Object.prototype.hasOwnProperty.call(replacement, key)
+          ? String(replacement[key])
+          : match,
+    );
   }
   return translation;
 };
