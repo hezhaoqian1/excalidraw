@@ -17,12 +17,14 @@ import {
   isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
+  isLinearElement,
 } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/element";
 
 import type {
   ExcalidrawElement,
+  GroupId,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
@@ -142,6 +144,50 @@ export const isElementDeletionBlocked = (
   isElementEffectivelyLocked(element, elementsMap) ||
   lockedBoundContainerIds.has(element.id);
 
+const canUseCompactSelectionForDelete = (
+  targetElements: readonly NonDeletedExcalidrawElement[],
+  editingGroupId: AppState["editingGroupId"],
+): boolean => {
+  for (let i = 0; i < targetElements.length; i++) {
+    const el = targetElements[i];
+    if (isFrameLikeElement(el)) {
+      return false;
+    }
+    if (isLinearElement(el)) {
+      const firstPoint = el.points[0];
+      if (
+        firstPoint === undefined ||
+        firstPoint[0] !== 0 ||
+        firstPoint[1] !== 0
+      ) {
+        return false;
+      }
+    }
+    const gids = el.groupIds;
+    if (gids.length > 0) {
+      let targetIdx = gids.length - 1;
+      if (editingGroupId) {
+        const editingIdx = gids.indexOf(editingGroupId);
+        if (editingIdx > -1) {
+          targetIdx = editingIdx - 1;
+        }
+      }
+      if (targetIdx >= 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+type GroupEditingFastOpts = {
+  deletedIdSet: ReadonlySet<ExcalidrawElement["id"]>;
+  lockedBoundContainerIds: ReadonlySet<ExcalidrawElement["id"]>;
+  elementsMap: NonDeletedSceneElementsMap;
+  warmByGroup: ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>;
+  hasFramesDeleted: boolean;
+};
+
 const deleteSelectedElements = (
   elements: readonly ExcalidrawElement[],
   appState: AppState,
@@ -154,6 +200,16 @@ const deleteSelectedElements = (
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const isDeletionBlocked = (el: ExcalidrawElement) =>
     isElementDeletionBlocked(el, elementsMap, lockedBoundContainerIds);
+
+  const isLiveSceneElements =
+    elements === app.scene.getElementsIncludingDeleted();
+  const hasNoInPlaceDeleted =
+    typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+    !app.scene.hasInPlaceIsDeleted();
+  const hasUniqueLiveNonDel =
+    isLiveSceneElements &&
+    hasNoInPlaceDeleted &&
+    app.scene.getNonDeletedElements().length === elementsMap.size;
 
   const framesToBeDeleted = new Set<ExcalidrawElement["id"]>();
   if (precomputedSelected) {
@@ -180,6 +236,15 @@ const deleteSelectedElements = (
   const isChildOfDeletedFrame = (el: ExcalidrawElement) =>
     hasFramesToDelete && !!el.frameId && framesToBeDeleted.has(el.frameId);
 
+  const warmChildrenByFrameId =
+    hasFramesToDelete &&
+    hasUniqueLiveNonDel &&
+    typeof app.scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+    app.scene.hasNonDeletedChildrenByFrameIdCache() &&
+    typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+      ? app.scene.getNonDeletedChildrenByFrameId()
+      : null;
+
   const selectedElementIds: Record<ExcalidrawElement["id"], true> = {};
 
   const isNonBoundElementDeleted = (el: ExcalidrawElement) => {
@@ -192,34 +257,68 @@ const deleteSelectedElements = (
     return !!appState.selectedElementIds[el.id] && !isDeletionBlocked(el);
   };
 
-  // Single O(N) pass collecting unframed children of all deleted frames
-  // (replaces O(F * N) per-frame `getFrameChildren(elements, frameId)` scans).
+  // Collect unframed children of all deleted frames: O(children) via warm Scene
+  // frame-children index when available, else single O(N) pass (zero throwaway
+  // Map allocation on cold scenes).
   if (!withFrameChildren && hasFramesToDelete) {
     const processedElements = new Set<ExcalidrawElement["id"]>();
-    for (let i = 0; i < elements.length; i++) {
-      const el = elements[i];
-      if (
-        el.isDeleted ||
-        !el.frameId ||
-        !framesToBeDeleted.has(el.frameId) ||
-        processedElements.has(el.id)
-      ) {
-        continue;
-      }
-
-      if (isBoundToContainer(el)) {
-        const containerElement = getContainerElement(el, elementsMap);
-        if (
-          containerElement &&
-          !isDeletionBlocked(containerElement) &&
-          !isNonBoundElementDeleted(containerElement)
-        ) {
-          selectedElementIds[containerElement.id] = true;
+    if (warmChildrenByFrameId !== null) {
+      for (const frameId of framesToBeDeleted) {
+        const children = warmChildrenByFrameId.get(frameId);
+        if (!children) {
+          continue;
         }
-      } else if (!isDeletionBlocked(el)) {
-        selectedElementIds[el.id] = true;
+        for (let i = 0; i < children.length; i++) {
+          const el = children[i];
+          if (
+            el.isDeleted ||
+            el.frameId !== frameId ||
+            elementsMap.get(el.id) !== el ||
+            processedElements.has(el.id)
+          ) {
+            continue;
+          }
+          if (isBoundToContainer(el)) {
+            const containerElement = getContainerElement(el, elementsMap);
+            if (
+              containerElement &&
+              !isDeletionBlocked(containerElement) &&
+              !isNonBoundElementDeleted(containerElement)
+            ) {
+              selectedElementIds[containerElement.id] = true;
+            }
+          } else if (!isDeletionBlocked(el)) {
+            selectedElementIds[el.id] = true;
+          }
+          processedElements.add(el.id);
+        }
       }
-      processedElements.add(el.id);
+    } else {
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
+        if (
+          el.isDeleted ||
+          !el.frameId ||
+          !framesToBeDeleted.has(el.frameId) ||
+          processedElements.has(el.id)
+        ) {
+          continue;
+        }
+
+        if (isBoundToContainer(el)) {
+          const containerElement = getContainerElement(el, elementsMap);
+          if (
+            containerElement &&
+            !isDeletionBlocked(containerElement) &&
+            !isNonBoundElementDeleted(containerElement)
+          ) {
+            selectedElementIds[containerElement.id] = true;
+          }
+        } else if (!isDeletionBlocked(el)) {
+          selectedElementIds[el.id] = true;
+        }
+        processedElements.add(el.id);
+      }
     }
   }
 
@@ -229,39 +328,44 @@ const deleteSelectedElements = (
   let soleSelectedId: ExcalidrawElement["id"] | null = null;
   const smallSelectedIds: ExcalidrawElement["id"][] = [];
   let exceededSmallSelected = false;
-  if (!hasFramesToDelete) {
-    for (const id in selectedIds) {
-      if (
-        Object.prototype.hasOwnProperty.call(selectedIds, id) &&
-        selectedIds[id]
-      ) {
-        if (smallSelectedIds.length >= 64) {
-          exceededSmallSelected = true;
-          break;
-        }
-        smallSelectedIds.push(id);
+  for (const id in selectedIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+      selectedIds[id]
+    ) {
+      if (smallSelectedIds.length >= 64) {
+        exceededSmallSelected = true;
+        break;
       }
+      smallSelectedIds.push(id);
     }
-    if (!exceededSmallSelected && smallSelectedIds.length === 1) {
-      soleSelectedId = smallSelectedIds[0];
-    }
+  }
+  if (
+    !hasFramesToDelete &&
+    !exceededSmallSelected &&
+    smallSelectedIds.length === 1
+  ) {
+    soleSelectedId = smallSelectedIds[0];
   }
 
   const nextElements = elements.slice();
   const newlyDeletedElements: ExcalidrawElement[] = [];
 
-  // O(K) sparse delete fast path on unique live scenes without frames to delete
-  // or active group editing: avoids scanning all 10k elements and constructing
-  // the unused 10k `nonDeletedNextElements` array.
-  if (
-    !hasFramesToDelete &&
-    !appState.editingGroupId &&
+  const canUseWarmSparseDelete =
     !exceededSmallSelected &&
-    elements === app.scene.getElementsIncludingDeleted() &&
+    isLiveSceneElements &&
+    hasNoInPlaceDeleted &&
     elements.length > 64 &&
     typeof app.scene.hasElementIndexCache === "function" &&
     app.scene.hasElementIndexCache() &&
-    app.scene.hasUniqueIdsWithoutOrphanBoundText()
+    app.scene.hasUniqueIdsWithoutOrphanBoundText();
+
+  // Case A: O(K) sparse delete fast path on unique warm live scenes without
+  // frames to delete or active group editing.
+  if (
+    canUseWarmSparseDelete &&
+    !hasFramesToDelete &&
+    !appState.editingGroupId
   ) {
     if (smallSelectedIds.length > 0) {
       const targetIndices: number[] = [];
@@ -333,6 +437,7 @@ const deleteSelectedElements = (
       elements: nextElements,
       nonDeletedNextElements: undefined,
       newlyDeletedElements,
+      groupEditingFastOpts: undefined,
       appState: {
         ...appState,
         ...getSelectionStateForElements([], [], {
@@ -340,6 +445,406 @@ const deleteSelectedElements = (
           editingGroupId: null,
           selectedLinearElement: null,
         }),
+      },
+    };
+  }
+
+  // Case B: O(K + children) sparse delete fast path for deleting frames while
+  // keeping their children (`!withFrameChildren`) without active group editing.
+  if (
+    canUseWarmSparseDelete &&
+    hasFramesToDelete &&
+    !withFrameChildren &&
+    !appState.editingGroupId &&
+    warmChildrenByFrameId !== null
+  ) {
+    const targetIndices: number[] = [];
+    const seenIndices = new Set<number>();
+    const enqueueIdWithBoundText = (id: ExcalidrawElement["id"]) => {
+      const idx = app.scene.getElementIndex(id);
+      if (idx === -1) {
+        return;
+      }
+      const el = elements[idx];
+      if (el.isDeleted) {
+        return;
+      }
+      if (!seenIndices.has(idx)) {
+        seenIndices.add(idx);
+        targetIndices.push(idx);
+      }
+      const btId = getBoundTextElementId(el);
+      if (btId) {
+        const btIdx = app.scene.getElementIndex(btId);
+        if (btIdx !== -1 && !seenIndices.has(btIdx)) {
+          const bt = elements[btIdx];
+          if (!bt.isDeleted && bt.type === "text" && bt.containerId === el.id) {
+            seenIndices.add(btIdx);
+            targetIndices.push(btIdx);
+          }
+        }
+      }
+    };
+
+    for (let s = 0; s < smallSelectedIds.length; s++) {
+      enqueueIdWithBoundText(smallSelectedIds[s]);
+    }
+    for (const frameId of framesToBeDeleted) {
+      const children = warmChildrenByFrameId.get(frameId);
+      if (!children) {
+        continue;
+      }
+      for (let c = 0; c < children.length; c++) {
+        const child = children[c];
+        if (!child.isDeleted && child.frameId === frameId) {
+          enqueueIdWithBoundText(child.id);
+        }
+      }
+    }
+
+    if (targetIndices.length > 1) {
+      targetIndices.sort((a, b) => a - b);
+    }
+
+    for (let t = 0; t < targetIndices.length; t++) {
+      const idx = targetIndices[t];
+      const el = elements[idx];
+      if (el.isDeleted) {
+        continue;
+      }
+      let nextEl: ExcalidrawElement = el;
+      if (isBoundToContainer(el)) {
+        const containerElement = getContainerElement(el, elementsMap);
+        if (
+          !isDeletionBlocked(el) &&
+          containerElement &&
+          isNonBoundElementDeleted(containerElement)
+        ) {
+          nextEl = newElementWith(el, { isDeleted: true });
+        } else if (
+          isChildOfDeletedFrame(el) ||
+          (containerElement && isChildOfDeletedFrame(containerElement))
+        ) {
+          if (containerElement && !isDeletionBlocked(containerElement)) {
+            selectedElementIds[containerElement.id] = true;
+          }
+          nextEl = isChildOfDeletedFrame(el)
+            ? newElementWith(el, { frameId: null })
+            : el;
+        } else if (isDeletionBlocked(el)) {
+          nextEl = isChildOfDeletedFrame(el)
+            ? newElementWith(el, { frameId: null })
+            : el;
+        } else if (appState.selectedElementIds[el.id]) {
+          nextEl = newElementWith(el, { isDeleted: true });
+        }
+      } else if (isNonBoundElementDeleted(el)) {
+        nextEl = newElementWith(el, { isDeleted: true });
+      } else if (isChildOfDeletedFrame(el)) {
+        if (!isDeletionBlocked(el)) {
+          selectedElementIds[el.id] = true;
+        }
+        nextEl = newElementWith(el, { frameId: null });
+      }
+
+      if (nextEl !== el) {
+        nextElements[idx] = nextEl;
+      }
+      if (nextEl.isDeleted) {
+        newlyDeletedElements.push(nextEl);
+      }
+    }
+
+    const nextSelectedEntries: Array<{
+      idx: number;
+      el: NonDeletedExcalidrawElement;
+    }> = [];
+    for (const id in selectedElementIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+        selectedElementIds[id]
+      ) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1) {
+          const el = nextElements[idx];
+          if (el && !el.isDeleted) {
+            nextSelectedEntries.push({
+              idx,
+              el: el as NonDeletedExcalidrawElement,
+            });
+          }
+        }
+      }
+    }
+    if (nextSelectedEntries.length > 1) {
+      nextSelectedEntries.sort((a, b) => a.idx - b.idx);
+    }
+    const nextSelectedElements = nextSelectedEntries.map((entry) => entry.el);
+    const nextSelectionBaseState: AppState = {
+      ...appState,
+      editingGroupId: null,
+      selectedLinearElement: null,
+    };
+    if (canUseCompactSelectionForDelete(nextSelectedElements, null)) {
+      return {
+        elements: nextElements,
+        nonDeletedNextElements: undefined,
+        newlyDeletedElements,
+        groupEditingFastOpts: undefined,
+        appState: {
+          ...appState,
+          ...getSelectionStateForElements(
+            nextSelectedElements,
+            nextSelectedElements,
+            nextSelectionBaseState,
+            false,
+            arrayToMap(nextSelectedElements),
+          ),
+        },
+      };
+    }
+    const nonDeletedNextElements = getNonDeletedElements(nextElements);
+    return {
+      elements: nextElements,
+      nonDeletedNextElements,
+      newlyDeletedElements,
+      groupEditingFastOpts: undefined,
+      appState: {
+        ...appState,
+        ...getSelectionStateForElements(
+          nextSelectedElements,
+          nonDeletedNextElements,
+          nextSelectionBaseState,
+        ),
+      },
+    };
+  }
+
+  // Case C: O(K + group) sparse delete fast path when deleting inside an
+  // active `editingGroupId` without frames to delete on a warm live scene.
+  const warmByGroup =
+    canUseWarmSparseDelete &&
+    !hasFramesToDelete &&
+    !!appState.editingGroupId &&
+    hasUniqueLiveNonDel &&
+    typeof app.scene.hasNonDeletedElementsByGroupIdCache === "function" &&
+    app.scene.hasNonDeletedElementsByGroupIdCache() &&
+    typeof app.scene.getNonDeletedElementsByGroupId === "function"
+      ? app.scene.getNonDeletedElementsByGroupId()
+      : null;
+
+  if (
+    canUseWarmSparseDelete &&
+    !hasFramesToDelete &&
+    appState.editingGroupId &&
+    warmByGroup !== null
+  ) {
+    const deletedIdSet = new Set<ExcalidrawElement["id"]>();
+    if (smallSelectedIds.length > 0) {
+      const targetIndices: number[] = [];
+      const seenIndices = new Set<number>();
+      for (let s = 0; s < smallSelectedIds.length; s++) {
+        const idx = app.scene.getElementIndex(smallSelectedIds[s]);
+        if (idx === -1) {
+          continue;
+        }
+        const el = elements[idx];
+        if (!el.isDeleted && !seenIndices.has(idx)) {
+          seenIndices.add(idx);
+          targetIndices.push(idx);
+        }
+        if (!el.isDeleted) {
+          const btId = getBoundTextElementId(el);
+          if (btId) {
+            const btIdx = app.scene.getElementIndex(btId);
+            if (btIdx !== -1 && !seenIndices.has(btIdx)) {
+              const bt = elements[btIdx];
+              if (
+                !bt.isDeleted &&
+                bt.type === "text" &&
+                bt.containerId === el.id
+              ) {
+                seenIndices.add(btIdx);
+                targetIndices.push(btIdx);
+              }
+            }
+          }
+        }
+      }
+      if (targetIndices.length > 1) {
+        targetIndices.sort((a, b) => a - b);
+      }
+      for (let t = 0; t < targetIndices.length; t++) {
+        const idx = targetIndices[t];
+        const el = elements[idx];
+        if (el.isDeleted) {
+          continue;
+        }
+        let nextEl: ExcalidrawElement = el;
+        if (isBoundToContainer(el)) {
+          const containerElement = getContainerElement(el, elementsMap);
+          if (
+            !isDeletionBlocked(el) &&
+            containerElement &&
+            isNonBoundElementDeleted(containerElement)
+          ) {
+            nextEl = newElementWith(el, { isDeleted: true });
+          } else if (isDeletionBlocked(el)) {
+            nextEl = el;
+          } else if (appState.selectedElementIds[el.id]) {
+            nextEl = newElementWith(el, { isDeleted: true });
+          }
+        } else if (isNonBoundElementDeleted(el)) {
+          nextEl = newElementWith(el, { isDeleted: true });
+        }
+        if (nextEl !== el) {
+          nextElements[idx] = nextEl;
+        }
+        if (nextEl.isDeleted) {
+          newlyDeletedElements.push(nextEl);
+          deletedIdSet.add(nextEl.id);
+        }
+      }
+    }
+
+    let nextEditingGroupId: AppState["editingGroupId"] =
+      appState.editingGroupId;
+    const editingGroupId = appState.editingGroupId;
+    let remainingCount = 0;
+    let firstEligible: NonDeletedExcalidrawElement | null = null;
+    const editBucket = warmByGroup.get(editingGroupId);
+    if (editBucket) {
+      for (let i = 0; i < editBucket.length; i++) {
+        const el = editBucket[i];
+        if (
+          el.isDeleted ||
+          deletedIdSet.has(el.id) ||
+          isBoundToContainer(el) ||
+          !el.groupIds.includes(editingGroupId)
+        ) {
+          continue;
+        }
+        remainingCount++;
+        if (firstEligible === null && !isDeletionBlocked(el)) {
+          firstEligible = el;
+        }
+        if (firstEligible !== null && remainingCount > 1) {
+          break;
+        }
+      }
+    }
+    if (firstEligible !== null && remainingCount > 1) {
+      selectedElementIds[firstEligible.id] = true;
+    } else {
+      nextEditingGroupId = null;
+      if (firstEligible) {
+        selectedElementIds[firstEligible.id] = true;
+        const editingGroupIdx = firstEligible.groupIds.indexOf(editingGroupId);
+        const superGroupId = firstEligible.groupIds[editingGroupIdx + 1];
+        if (superGroupId) {
+          const superBucket = warmByGroup.get(superGroupId);
+          if (superBucket) {
+            let firstSuperEl: NonDeletedExcalidrawElement | null = null;
+            let superCount = 0;
+            for (let i = 0; i < superBucket.length; i++) {
+              const el = superBucket[i];
+              if (
+                el.isDeleted ||
+                deletedIdSet.has(el.id) ||
+                isBoundToContainer(el) ||
+                isDeletionBlocked(el) ||
+                !el.groupIds.includes(superGroupId)
+              ) {
+                continue;
+              }
+              superCount++;
+              if (superCount === 1) {
+                firstSuperEl = el;
+              } else {
+                if (superCount === 2) {
+                  nextEditingGroupId = superGroupId;
+                  selectedElementIds[firstSuperEl!.id] = true;
+                }
+                selectedElementIds[el.id] = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const nextSelectedEntries: Array<{
+      idx: number;
+      el: NonDeletedExcalidrawElement;
+    }> = [];
+    for (const id in selectedElementIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+        selectedElementIds[id]
+      ) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1) {
+          const el = nextElements[idx];
+          if (el && !el.isDeleted) {
+            nextSelectedEntries.push({
+              idx,
+              el: el as NonDeletedExcalidrawElement,
+            });
+          }
+        }
+      }
+    }
+    if (nextSelectedEntries.length > 1) {
+      nextSelectedEntries.sort((a, b) => a.idx - b.idx);
+    }
+    const nextSelectedElements = nextSelectedEntries.map((entry) => entry.el);
+    const nextSelectionBaseState: AppState = {
+      ...appState,
+      editingGroupId: nextEditingGroupId,
+      selectedLinearElement: null,
+    };
+    const groupEditingFastOpts: GroupEditingFastOpts = {
+      deletedIdSet,
+      lockedBoundContainerIds,
+      elementsMap,
+      warmByGroup,
+      hasFramesDeleted: false,
+    };
+
+    if (
+      canUseCompactSelectionForDelete(nextSelectedElements, nextEditingGroupId)
+    ) {
+      return {
+        elements: nextElements,
+        nonDeletedNextElements: undefined,
+        newlyDeletedElements,
+        groupEditingFastOpts,
+        appState: {
+          ...appState,
+          ...getSelectionStateForElements(
+            nextSelectedElements,
+            nextSelectedElements,
+            nextSelectionBaseState,
+            false,
+            arrayToMap(nextSelectedElements),
+          ),
+        },
+      };
+    }
+
+    const nonDeletedNextElements = getNonDeletedElements(nextElements);
+    return {
+      elements: nextElements,
+      nonDeletedNextElements,
+      newlyDeletedElements,
+      groupEditingFastOpts,
+      appState: {
+        ...appState,
+        ...getSelectionStateForElements(
+          nextSelectedElements,
+          nonDeletedNextElements,
+          nextSelectionBaseState,
+        ),
       },
     };
   }
@@ -512,6 +1017,7 @@ const deleteSelectedElements = (
     elements: nextElements,
     nonDeletedNextElements,
     newlyDeletedElements,
+    groupEditingFastOpts: undefined,
     appState: {
       ...appState,
       ...getSelectionStateForElements(
@@ -531,9 +1037,76 @@ const handleGroupEditingState = (
   appState: AppState,
   elements: readonly ExcalidrawElement[],
   precomputedNonDeleted?: readonly NonDeletedExcalidrawElement[],
+  fastOpts?: GroupEditingFastOpts,
 ): AppState => {
   if (appState.editingGroupId) {
     const editingGroupId = appState.editingGroupId;
+    if (fastOpts && !fastOpts.hasFramesDeleted) {
+      const bucket = fastOpts.warmByGroup.get(editingGroupId);
+      let firstEligibleSibling: NonDeletedExcalidrawElement | null = null;
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const el = bucket[i];
+          if (
+            el.isDeleted ||
+            fastOpts.deletedIdSet.has(el.id) ||
+            isBoundToContainer(el) ||
+            !el.groupIds.includes(editingGroupId)
+          ) {
+            continue;
+          }
+          if (
+            !isElementDeletionBlocked(
+              el,
+              fastOpts.elementsMap,
+              fastOpts.lockedBoundContainerIds,
+            )
+          ) {
+            firstEligibleSibling = el;
+            break;
+          }
+        }
+      }
+      if (!firstEligibleSibling) {
+        return {
+          ...appState,
+          editingGroupId: null,
+          selectedGroupIds: {},
+          selectedLinearElement: null,
+        };
+      }
+      if (
+        canUseCompactSelectionForDelete([firstEligibleSibling], editingGroupId)
+      ) {
+        return {
+          ...appState,
+          ...getSelectionStateForElements(
+            [firstEligibleSibling],
+            [firstEligibleSibling],
+            {
+              ...appState,
+              selectedLinearElement: null,
+            },
+            false,
+            arrayToMap([firstEligibleSibling]),
+          ),
+        };
+      }
+      const nonDeletedElements =
+        precomputedNonDeleted ?? getNonDeletedElements(elements);
+      return {
+        ...appState,
+        ...getSelectionStateForElements(
+          [firstEligibleSibling],
+          nonDeletedElements,
+          {
+            ...appState,
+            selectedLinearElement: null,
+          },
+        ),
+      };
+    }
+
     const nonDeletedElements =
       precomputedNonDeleted ?? getNonDeletedElements(elements);
 
@@ -843,7 +1416,26 @@ export const actionDeleteSelected = register<{
     let hasUnblockedSelected = false;
     const isLiveSceneElements =
       elements === app.scene.getElementsIncludingDeleted();
-    const precomputedSelected = isLiveSceneElements
+    let hasMultipleSelectedIds = false;
+    let seenSelectedKeyCount = 0;
+    for (const id in appState.selectedElementIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(appState.selectedElementIds, id) &&
+        appState.selectedElementIds[id]
+      ) {
+        seenSelectedKeyCount++;
+        if (seenSelectedKeyCount > 1) {
+          hasMultipleSelectedIds = true;
+          break;
+        }
+      }
+    }
+    const canUseSceneSelected =
+      isLiveSceneElements &&
+      (!hasMultipleSelectedIds ||
+        (typeof app.scene.hasElementIndexCache === "function" &&
+          app.scene.hasElementIndexCache()));
+    const precomputedSelected = canUseSceneSelected
       ? app.scene.getSelectedElements(appState)
       : undefined;
     if (precomputedSelected) {
@@ -882,6 +1474,7 @@ export const actionDeleteSelected = register<{
       elements: nextElements,
       nonDeletedNextElements,
       newlyDeletedElements,
+      groupEditingFastOpts,
       appState: nextAppState,
     } = deleteSelectedElements(
       elements,
@@ -902,6 +1495,7 @@ export const actionDeleteSelected = register<{
       nextAppState,
       nextElements,
       nonDeletedNextElements,
+      groupEditingFastOpts,
     );
 
     return {

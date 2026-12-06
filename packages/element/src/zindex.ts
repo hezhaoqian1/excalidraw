@@ -15,6 +15,7 @@ import type {
   ExcalidrawArrowElement,
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
+  GroupId,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
   OrderedExcalidrawElement,
@@ -100,23 +101,134 @@ const buildZIndexLookup = (
  * Specified elements (elementsToBeMoved) take precedence over
  * appState.selectedElementsIds
  */
+const canUseWarmSceneSelectedForZIndex = (
+  scene: Scene,
+  appState: AppState,
+): boolean => {
+  if (
+    typeof scene.hasElementIndexCache !== "function" ||
+    !scene.hasElementIndexCache() ||
+    (typeof scene.hasInPlaceIsDeleted === "function" &&
+      scene.hasInPlaceIsDeleted()) ||
+    typeof scene.getSelectedElements !== "function"
+  ) {
+    return false;
+  }
+  if (
+    typeof scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+    scene.hasNonDeletedChildrenByFrameIdCache()
+  ) {
+    return true;
+  }
+  // Avoid triggering a throwaway `nonDeletedChildrenByFrameId` 10k Map build
+  // right before `replaceAllElements()` when a frame is selected on a cold
+  // frame-children cache.
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const selectedIds = appState.selectedElementIds;
+  let count = 0;
+  for (const id in selectedIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+      selectedIds[id]
+    ) {
+      count++;
+      if (count > 64) {
+        return true;
+      }
+      const el = elementsMap.get(id);
+      if (el && isFrameLikeElement(el)) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
 const getIndicesToMove = (
   elements: readonly ExcalidrawElement[],
   appState: AppState,
   elementsToBeMoved?: readonly ExcalidrawElement[],
+  scene?: Scene,
 ) => {
   const selectedIndices: number[] = [];
   const deletedIndices: number[] = [];
   let includeDeletedIndex: number | null = null;
+  const isLiveSceneElements =
+    scene !== undefined && elements === scene.getElementsIncludingDeleted();
+  const hasNoInPlaceDeleted =
+    scene !== undefined &&
+    (typeof scene.hasInPlaceIsDeleted !== "function" ||
+      !scene.hasInPlaceIsDeleted());
+  const hasWarmIndexCache =
+    isLiveSceneElements &&
+    hasNoInPlaceDeleted &&
+    typeof scene.hasElementIndexCache === "function" &&
+    scene.hasElementIndexCache();
   const sourceElements =
     elementsToBeMoved ??
-    getSelectedElements(elements, appState, {
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    });
+    (hasWarmIndexCache && canUseWarmSceneSelectedForZIndex(scene, appState)
+      ? scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        })
+      : getSelectedElements(elements, appState, {
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        }));
   if (sourceElements.length === 0) {
     return selectedIndices;
   }
+
+  // O(K log K) warm index resolution on unique live scenes (gated on
+  // `hasElementIndexCache()` so cold scenes never build a throwaway 10k Map).
+  if (
+    hasWarmIndexCache &&
+    sourceElements.length <= 64 &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds()
+  ) {
+    const rawIndices: number[] = [];
+    let allFound = true;
+    for (let i = 0; i < sourceElements.length; i++) {
+      const idx = scene.getElementIndex(sourceElements[i].id);
+      if (idx === -1) {
+        allFound = false;
+        break;
+      }
+      rawIndices.push(idx);
+    }
+    if (allFound) {
+      if (rawIndices.length > 1) {
+        rawIndices.sort((a, b) => a - b);
+      }
+      let prevIdx = -1;
+      for (let i = 0; i < rawIndices.length; i++) {
+        const idx = rawIndices[i];
+        if (idx === prevIdx) {
+          continue;
+        }
+        if (prevIdx !== -1 && idx > prevIdx + 1) {
+          let allDeletedBetween = true;
+          for (let p = prevIdx + 1; p < idx; p++) {
+            if (!elements[p].isDeleted) {
+              allDeletedBetween = false;
+              break;
+            }
+          }
+          if (allDeletedBetween) {
+            for (let p = prevIdx + 1; p < idx; p++) {
+              selectedIndices.push(p);
+            }
+          }
+        }
+        selectedIndices.push(idx);
+        prevIdx = idx;
+      }
+      return selectedIndices;
+    }
+  }
+
   const soleId = sourceElements.length === 1 ? sourceElements[0].id : null;
   let selectedElementIdSet: Set<ExcalidrawElement["id"]> | null = null;
   if (soleId === null) {
@@ -190,11 +302,26 @@ const getTargetIndexAccountingForBinding = (
   scene: Scene,
   elements: readonly ExcalidrawElement[],
   lookupBox: ZIndexLookupBox,
+  sceneOrderValid = false,
 ) => {
-  const resolveIndex = (el: ExcalidrawElement) =>
-    lookupBox.value !== null
-      ? lookupBox.value.indexByElement.get(el) ?? -1
-      : elements.lastIndexOf(el);
+  const canUseSceneIdx =
+    sceneOrderValid &&
+    typeof scene.hasElementIndexCache === "function" &&
+    scene.hasElementIndexCache() &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds();
+  const resolveIndex = (el: ExcalidrawElement) => {
+    if (lookupBox.value !== null) {
+      return lookupBox.value.indexByElement.get(el) ?? -1;
+    }
+    if (canUseSceneIdx) {
+      const idx = scene.getElementIndex(el.id);
+      if (idx !== -1 && elements[idx] === el) {
+        return idx;
+      }
+    }
+    return elements.lastIndexOf(el);
+  };
 
   if ("containerId" in nextElement && nextElement.containerId) {
     // TODO: why not to get the container from the nextElements?
@@ -336,6 +463,157 @@ const getGroupSpanBoundsLinear = (
   return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
 };
 
+const getSingleLiveFrameSpanBounds = (
+  elements: readonly ExcalidrawElement[],
+  frameId: ExcalidrawFrameLikeElement["id"],
+  scene: Scene,
+  lookupBox: ZIndexLookupBox,
+  sceneOrderValid: boolean,
+  preferLookup: boolean,
+): { minIndex: number; maxIndex: number } | null => {
+  if (lookupBox.value !== null || preferLookup) {
+    return getLiveFrameSpanBoundsFromLookup(
+      getOrBuildZIndexLookup(elements, lookupBox),
+      frameId,
+    );
+  }
+  if (
+    sceneOrderValid &&
+    typeof scene.hasElementIndexCache === "function" &&
+    scene.hasElementIndexCache() &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds() &&
+    (typeof scene.hasInPlaceIsDeleted !== "function" ||
+      !scene.hasInPlaceIsDeleted()) &&
+    typeof scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+    scene.hasNonDeletedChildrenByFrameIdCache() &&
+    typeof scene.getNonDeletedChildrenByFrameId === "function"
+  ) {
+    const childrenByFrameId = scene.getNonDeletedChildrenByFrameId();
+    if (childrenByFrameId !== null) {
+      let minIndex = Infinity;
+      let maxIndex = -1;
+      const frameEl = scene.getNonDeletedElementsMap().get(frameId);
+      if (frameEl && !frameEl.isDeleted && isFrameLikeElement(frameEl)) {
+        const fIdx = scene.getElementIndex(frameId);
+        if (fIdx !== -1) {
+          minIndex = fIdx;
+          maxIndex = fIdx;
+        }
+      }
+      const children = childrenByFrameId.get(frameId);
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (!child.isDeleted && child.frameId === frameId) {
+            const cIdx = scene.getElementIndex(child.id);
+            if (cIdx !== -1) {
+              if (cIdx < minIndex) {
+                minIndex = cIdx;
+              }
+              if (cIdx > maxIndex) {
+                maxIndex = cIdx;
+              }
+            }
+          }
+        }
+      }
+      return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
+    }
+  }
+  let minIndex = Infinity;
+  let maxIndex = -1;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (
+      !el.isDeleted &&
+      (el.frameId === frameId || (el.id === frameId && isFrameLikeElement(el)))
+    ) {
+      if (i < minIndex) {
+        minIndex = i;
+      }
+      if (i > maxIndex) {
+        maxIndex = i;
+      }
+    }
+  }
+  return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
+};
+
+const getSingleLiveGroupSpanBounds = (
+  elements: readonly ExcalidrawElement[],
+  groupId: string,
+  scene: Scene,
+  lookupBox: ZIndexLookupBox,
+  sceneOrderValid: boolean,
+  preferLookup: boolean,
+): { minIndex: number; maxIndex: number } | null => {
+  if (lookupBox.value !== null || preferLookup) {
+    return getGroupSpanBoundsFromLookup(
+      getOrBuildZIndexLookup(elements, lookupBox),
+      groupId,
+    );
+  }
+  if (
+    sceneOrderValid &&
+    typeof scene.hasElementIndexCache === "function" &&
+    scene.hasElementIndexCache() &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds() &&
+    (typeof scene.hasInPlaceIsDeleted !== "function" ||
+      !scene.hasInPlaceIsDeleted()) &&
+    typeof scene.hasNonDeletedElementsByGroupIdCache === "function" &&
+    scene.hasNonDeletedElementsByGroupIdCache() &&
+    typeof scene.getNonDeletedElementsByGroupId === "function"
+  ) {
+    const byGroup = scene.getNonDeletedElementsByGroupId();
+    if (byGroup !== null) {
+      const members = byGroup.get(groupId as GroupId);
+      if (!members || members.length === 0) {
+        return null;
+      }
+      let minIndex = Infinity;
+      let maxIndex = -1;
+      for (let i = 0; i < members.length; i++) {
+        const el = members[i];
+        if (el.isDeleted || !el.groupIds.includes(groupId as GroupId)) {
+          continue;
+        }
+        const idx = scene.getElementIndex(el.id);
+        if (idx === -1) {
+          continue;
+        }
+        if (idx < minIndex) {
+          minIndex = idx;
+        }
+        if (idx > maxIndex) {
+          maxIndex = idx;
+        }
+        if (isFrameLikeElement(el)) {
+          const frameBounds = getSingleLiveFrameSpanBounds(
+            elements,
+            el.id,
+            scene,
+            lookupBox,
+            sceneOrderValid,
+            false,
+          );
+          if (frameBounds) {
+            if (frameBounds.minIndex < minIndex) {
+              minIndex = frameBounds.minIndex;
+            }
+            if (frameBounds.maxIndex > maxIndex) {
+              maxIndex = frameBounds.maxIndex;
+            }
+          }
+        }
+      }
+      return maxIndex >= minIndex ? { minIndex, maxIndex } : null;
+    }
+  }
+  return getGroupSpanBoundsLinear(elements, groupId);
+};
+
 /**
  * Moves the arrow element (and its bound text, if any) above any bindable
  * element it intersects with or hovers over, keeping target bound-text pairs
@@ -407,29 +685,100 @@ export const moveArrowAboveBindable = (
   const scanFrameId =
     targetFrameId && arrow.frameId !== targetFrameId ? targetFrameId : null;
 
+  const isLiveBase = baseElements === sceneElements;
+  const canUseWarmIndex =
+    isLiveBase &&
+    typeof scene.hasElementIndexCache === "function" &&
+    scene.hasElementIndexCache() &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds();
+
   let targetIdx = -1;
   let arrowIdx = -1;
   let frameEndIdx = -1;
   let arrowTextIdx = -1;
 
-  for (let i = 0, len = baseElements.length; i < len; i++) {
-    const el = baseElements[i];
-    const elId = el.id;
-    if (elId === id0 || elId === id1 || elId === id2) {
-      targetIdx = i;
+  if (canUseWarmIndex) {
+    const idx0 = scene.getElementIndex(id0);
+    if (idx0 > targetIdx) {
+      targetIdx = idx0;
     }
-    if (arrowIdx === -1 && elId === arrowId) {
-      arrowIdx = i;
+    if (id1 !== undefined) {
+      const idx1 = scene.getElementIndex(id1);
+      if (idx1 > targetIdx) {
+        targetIdx = idx1;
+      }
     }
-    if (
-      arrowTextId !== undefined &&
-      arrowTextIdx === -1 &&
-      elId === arrowTextId
-    ) {
-      arrowTextIdx = i;
+    if (id2 !== undefined) {
+      const idx2 = scene.getElementIndex(id2);
+      if (idx2 > targetIdx) {
+        targetIdx = idx2;
+      }
     }
-    if (scanFrameId !== null && isOfTargetFrame(el, scanFrameId)) {
-      frameEndIdx = i;
+    arrowIdx = scene.getElementIndex(arrowId);
+    if (arrowTextId !== undefined) {
+      arrowTextIdx = scene.getElementIndex(arrowTextId);
+    }
+    if (scanFrameId !== null) {
+      const frameSelfIdx = scene.getElementIndex(scanFrameId);
+      if (frameSelfIdx > frameEndIdx) {
+        frameEndIdx = frameSelfIdx;
+      }
+      const hasNoDeleted =
+        baseElements.length === scene.getNonDeletedElements().length &&
+        (typeof scene.hasInPlaceIsDeleted !== "function" ||
+          !scene.hasInPlaceIsDeleted());
+      const canBuildOrUseFrameIndex =
+        (typeof scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+          scene.hasNonDeletedChildrenByFrameIdCache()) ||
+        arrowIdx >= targetIdx;
+      const childrenByFrameId =
+        hasNoDeleted &&
+        canBuildOrUseFrameIndex &&
+        typeof scene.getNonDeletedChildrenByFrameId === "function"
+          ? scene.getNonDeletedChildrenByFrameId()
+          : null;
+      if (childrenByFrameId !== null) {
+        const children = childrenByFrameId.get(scanFrameId);
+        if (children) {
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (child.frameId === scanFrameId) {
+              const cIdx = scene.getElementIndex(child.id);
+              if (cIdx > frameEndIdx) {
+                frameEndIdx = cIdx;
+              }
+            }
+          }
+        }
+      } else {
+        for (let i = 0, len = baseElements.length; i < len; i++) {
+          if (isOfTargetFrame(baseElements[i], scanFrameId)) {
+            frameEndIdx = i;
+          }
+        }
+      }
+    }
+  } else {
+    for (let i = 0, len = baseElements.length; i < len; i++) {
+      const el = baseElements[i];
+      const elId = el.id;
+      if (elId === id0 || elId === id1 || elId === id2) {
+        targetIdx = i;
+      }
+      if (arrowIdx === -1 && elId === arrowId) {
+        arrowIdx = i;
+      }
+      if (
+        arrowTextId !== undefined &&
+        arrowTextIdx === -1 &&
+        elId === arrowTextId
+      ) {
+        arrowTextIdx = i;
+      }
+      if (scanFrameId !== null && isOfTargetFrame(el, scanFrameId)) {
+        frameEndIdx = i;
+      }
     }
   }
 
@@ -446,9 +795,9 @@ export const moveArrowAboveBindable = (
       elementsMap,
     );
     if (frameEndBoundText) {
-      const frameEndBoundTextIdx = baseElements.findIndex(
-        (el) => el.id === frameEndBoundText.id,
-      );
+      const frameEndBoundTextIdx = canUseWarmIndex
+        ? scene.getElementIndex(frameEndBoundText.id)
+        : baseElements.findIndex((el) => el.id === frameEndBoundText.id);
       if (frameEndBoundTextIdx > targetIdx) {
         targetIdx = frameEndBoundTextIdx;
       }
@@ -510,6 +859,8 @@ const getTargetIndex = (
   containingFrame: ExcalidrawFrameLikeElement["id"] | null,
   scene: Scene,
   lookupBox: ZIndexLookupBox,
+  sceneOrderValid = false,
+  preferLookup = false,
 ) => {
   const sourceElement = elements[boundaryIndex];
   const editingGroupId = appState.editingGroupId;
@@ -517,9 +868,13 @@ const getTargetIndex = (
   let scanMin = 0;
   let scanMax = elements.length - 1;
   if (containingFrame) {
-    const frameBounds = getLiveFrameSpanBoundsFromLookup(
-      getOrBuildZIndexLookup(elements, lookupBox),
+    const frameBounds = getSingleLiveFrameSpanBounds(
+      elements,
       containingFrame,
+      scene,
+      lookupBox,
+      sceneOrderValid,
+      preferLookup,
     );
     if (!frameBounds) {
       return -1;
@@ -527,9 +882,13 @@ const getTargetIndex = (
     scanMin = frameBounds.minIndex;
     scanMax = frameBounds.maxIndex;
   } else if (editingGroupId) {
-    const editBounds = getGroupSpanBoundsFromLookup(
-      getOrBuildZIndexLookup(elements, lookupBox),
+    const editBounds = getSingleLiveGroupSpanBounds(
+      elements,
       editingGroupId,
+      scene,
+      lookupBox,
+      sceneOrderValid,
+      preferLookup,
     );
     if (!editBounds) {
       return -1;
@@ -555,7 +914,7 @@ const getTargetIndex = (
 
   let candidateIndex = -1;
   if (direction === "left") {
-    const startIdx = Math.min(Math.max(0, boundaryIndex - 1), scanMax);
+    const startIdx = Math.min(boundaryIndex - 1, scanMax);
     for (let i = startIdx; i >= scanMin; i--) {
       if (indexFilter(elements[i])) {
         candidateIndex = i;
@@ -593,9 +952,13 @@ const getTargetIndex = (
         !containingFrame &&
         (nextElement.frameId || isFrameLikeElement(nextElement))
       ) {
-        const frameBounds = getLiveFrameSpanBoundsFromLookup(
-          getOrBuildZIndexLookup(elements, lookupBox),
+        const frameBounds = getSingleLiveFrameSpanBounds(
+          elements,
           nextElement.frameId || nextElement.id,
+          scene,
+          lookupBox,
+          sceneOrderValid,
+          preferLookup,
         );
         if (frameBounds) {
           return direction === "left"
@@ -610,6 +973,7 @@ const getTargetIndex = (
           scene,
           elements,
           lookupBox,
+          sceneOrderValid,
         ) ?? candidateIndex
       );
     }
@@ -619,11 +983,29 @@ const getTargetIndex = (
     !containingFrame &&
     (nextElement.frameId || isFrameLikeElement(nextElement))
   ) {
-    const lookup = getOrBuildZIndexLookup(elements, lookupBox);
     const frameId = nextElement.frameId || nextElement.id;
-    const frameOwner = isFrameLikeElement(nextElement)
-      ? nextElement
-      : lookup.liveElementById.get(frameId);
+    let frameOwner: ExcalidrawElement | undefined;
+    if (isFrameLikeElement(nextElement)) {
+      frameOwner = nextElement;
+    } else if (lookupBox.value !== null) {
+      frameOwner = lookupBox.value.liveElementById.get(frameId);
+    } else if (
+      sceneOrderValid &&
+      typeof scene.hasUniqueElementIds === "function" &&
+      scene.hasUniqueElementIds() &&
+      (typeof scene.hasInPlaceIsDeleted !== "function" ||
+        !scene.hasInPlaceIsDeleted())
+    ) {
+      frameOwner = scene.getNonDeletedElementsMap().get(frameId);
+    } else {
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
+        if (!el.isDeleted && el.id === frameId) {
+          frameOwner = el;
+          break;
+        }
+      }
+    }
     let frameSiblingGroupId: string | undefined;
     if (frameOwner?.groupIds.length) {
       if (editingGroupId) {
@@ -637,9 +1019,13 @@ const getTargetIndex = (
       }
     }
     if (frameSiblingGroupId) {
-      const groupBounds = getGroupSpanBoundsFromLookup(
-        lookup,
+      const groupBounds = getSingleLiveGroupSpanBounds(
+        elements,
         frameSiblingGroupId,
+        scene,
+        lookupBox,
+        sceneOrderValid,
+        preferLookup,
       );
       if (groupBounds) {
         return direction === "left"
@@ -647,7 +1033,14 @@ const getTargetIndex = (
           : groupBounds.maxIndex;
       }
     }
-    const frameBounds = getLiveFrameSpanBoundsFromLookup(lookup, frameId);
+    const frameBounds = getSingleLiveFrameSpanBounds(
+      elements,
+      frameId,
+      scene,
+      lookupBox,
+      sceneOrderValid,
+      preferLookup,
+    );
     if (frameBounds) {
       return direction === "left" ? frameBounds.minIndex : frameBounds.maxIndex;
     }
@@ -662,6 +1055,7 @@ const getTargetIndex = (
         scene,
         elements,
         lookupBox,
+        sceneOrderValid,
       ) ?? candidateIndex
     );
   }
@@ -670,9 +1064,13 @@ const getTargetIndex = (
     ? nextElement.groupIds[nextElement.groupIds.indexOf(editingGroupId) - 1]
     : nextElement.groupIds[nextElement.groupIds.length - 1];
 
-  const groupBounds = getGroupSpanBoundsFromLookup(
-    getOrBuildZIndexLookup(elements, lookupBox),
+  const groupBounds = getSingleLiveGroupSpanBounds(
+    elements,
     siblingGroupId,
+    scene,
+    lookupBox,
+    sceneOrderValid,
+    preferLookup,
   );
   if (groupBounds) {
     return direction === "left" ? groupBounds.minIndex : groupBounds.maxIndex;
@@ -812,7 +1210,7 @@ const shiftElementsByOne = (
   scene: Scene,
 ) => {
   const originalElements = elements;
-  const indicesToMove = getIndicesToMove(elements, appState);
+  const indicesToMove = getIndicesToMove(elements, appState, undefined, scene);
   if (indicesToMove.length === 0) {
     return originalElements;
   }
@@ -834,6 +1232,8 @@ const shiftElementsByOne = (
 
   const nextElements = elements.slice();
   const lookupBox: ZIndexLookupBox = { value: null };
+  let sceneOrderValid = elements === scene.getElementsIncludingDeleted();
+  const preferLookup = groupedIndices.length > 4;
 
   for (let g = 0; g < groupedIndices.length; g++) {
     const indices = groupedIndices[g];
@@ -863,6 +1263,8 @@ const shiftElementsByOne = (
       containingFrame,
       scene,
       lookupBox,
+      sceneOrderValid,
+      preferLookup,
     );
 
     if (targetIndex === -1 || boundaryIndex === targetIndex) {
@@ -874,6 +1276,7 @@ const shiftElementsByOne = (
       if (targetIndex >= leadingIndex) {
         continue;
       }
+      sceneOrderValid = false;
       const dispLen = leadingIndex - targetIndex;
       if (dispLen <= runLen) {
         const disp = nextElements.slice(targetIndex, leadingIndex);
@@ -903,6 +1306,7 @@ const shiftElementsByOne = (
       if (targetIndex <= trailingIndex) {
         continue;
       }
+      sceneOrderValid = false;
       const dispLen = targetIndex - trailingIndex;
       if (dispLen <= runLen) {
         const disp = nextElements.slice(trailingIndex + 1, targetIndex + 1);
@@ -1155,9 +1559,9 @@ function shiftElementsAccountingForFrames(
 ) {
   const selected =
     scene &&
-    typeof scene.getSelectedElements === "function" &&
     (allElements === scene.getElementsIncludingDeleted() ||
-      allElements === scene.getNonDeletedElements())
+      allElements === scene.getNonDeletedElements()) &&
+    canUseWarmSceneSelectedForZIndex(scene, appState)
       ? scene.getSelectedElements({
           selectedElementIds: appState.selectedElementIds,
           includeBoundTextElement: true,

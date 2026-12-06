@@ -1460,6 +1460,7 @@ export class AppSelectionTool {
 
       const nonDeletedElementsMap = this.app.scene.getNonDeletedElementsMap();
       const affectedGroupIds = new Set<string>();
+      const candidateTargets: ExcalidrawElement[] = [];
 
       for (const element of elements) {
         if (element.isDeleted) {
@@ -1473,7 +1474,60 @@ export class AppSelectionTool {
         for (let i = index; i < element.groupIds.length; i++) {
           affectedGroupIds.add(element.groupIds[i]);
         }
+        candidateTargets.push(element);
+      }
 
+      if (!affectedGroupIds.size) {
+        return;
+      }
+
+      // Snapshot affected group buckets BEFORE `mutateElement({ groupIds })`
+      // invalidates `Scene.nonDeletedElementsByGroupId`. Only read the index
+      // when already warm so cold scenes avoid building a throwaway group Map
+      // right before invalidation/replaceAllElements.
+      const nonDeletedElements = this.app.scene.getNonDeletedElements();
+      let preMutatedAffectedMembers: NonDeletedExcalidrawElement[] | null =
+        null;
+      if (
+        nonDeletedElements.length === nonDeletedElementsMap.size &&
+        typeof this.app.scene.hasNonDeletedElementsByGroupIdCache ===
+          "function" &&
+        this.app.scene.hasNonDeletedElementsByGroupIdCache() &&
+        typeof this.app.scene.getNonDeletedElementsByGroupId === "function"
+      ) {
+        const byGroup = this.app.scene.getNonDeletedElementsByGroupId();
+        if (byGroup !== null) {
+          const seen = new Set<NonDeletedExcalidrawElement>();
+          preMutatedAffectedMembers = [];
+          for (const gid of affectedGroupIds) {
+            const bucket = byGroup.get(gid as GroupId);
+            if (!bucket) {
+              continue;
+            }
+            for (let i = 0; i < bucket.length; i++) {
+              const cand = bucket[i];
+              if (
+                !cand.isDeleted &&
+                nonDeletedElementsMap.get(cand.id) === cand &&
+                !seen.has(cand)
+              ) {
+                seen.add(cand);
+                preMutatedAffectedMembers.push(cand);
+              }
+            }
+          }
+        }
+      }
+
+      for (let t = 0; t < candidateTargets.length; t++) {
+        const element = candidateTargets[t];
+        if (element.isDeleted) {
+          continue;
+        }
+        const index = element.groupIds.indexOf(editingGroupId);
+        if (index === -1) {
+          continue;
+        }
         const nextGroupIds = element.groupIds.slice(0, index);
         this.app.scene.mutateElement(
           element,
@@ -1491,26 +1545,31 @@ export class AppSelectionTool {
         }
       }
 
-      if (!affectedGroupIds.size) {
-        return;
-      }
-
-      const nonDeletedElements = this.app.scene.getNonDeletedElements();
       const liveGroupMemberCounts = new Map<string, number>();
-      for (const element of nonDeletedElements) {
+      const affectedCandidates: NonDeletedExcalidrawElement[] = [];
+      const membersToInspect = preMutatedAffectedMembers ?? nonDeletedElements;
+      for (let i = 0; i < membersToInspect.length; i++) {
+        const element = membersToInspect[i];
         if (
-          isBoundToContainer(element) &&
-          nonDeletedElementsMap.has(element.containerId)
+          !element.groupIds.length ||
+          (isBoundToContainer(element) &&
+            nonDeletedElementsMap.has(element.containerId))
         ) {
           continue;
         }
-        for (const groupId of element.groupIds) {
+        let hasAffected = false;
+        for (let g = 0; g < element.groupIds.length; g++) {
+          const groupId = element.groupIds[g];
           if (affectedGroupIds.has(groupId)) {
+            hasAffected = true;
             liveGroupMemberCounts.set(
               groupId,
               (liveGroupMemberCounts.get(groupId) ?? 0) + 1,
             );
           }
+        }
+        if (hasAffected) {
+          affectedCandidates.push(element);
         }
       }
 
@@ -1522,14 +1581,8 @@ export class AppSelectionTool {
       }
 
       if (singletonAffectedGroupIds.size > 0) {
-        for (const element of nonDeletedElements) {
-          if (
-            !element.groupIds.length ||
-            (isBoundToContainer(element) &&
-              nonDeletedElementsMap.has(element.containerId))
-          ) {
-            continue;
-          }
+        for (let i = 0; i < affectedCandidates.length; i++) {
+          const element = affectedCandidates[i];
           if (
             !element.groupIds.some((gid) => singletonAffectedGroupIds.has(gid))
           ) {
@@ -1622,6 +1675,10 @@ export class AppSelectionTool {
         nextElements,
         elementsToAdd,
         topLayerFrame,
+        undefined,
+        typeof this.app.scene.getFramesIncludingDeleted === "function"
+          ? this.app.scene.getFramesIncludingDeleted()
+          : undefined,
       );
     } else if (!topLayerFrame) {
       if (appState.editingGroupId) {
@@ -1870,36 +1927,88 @@ export class AppSelectionTool {
             // deselect the frame
             delete nextSelectedElementIds[hitElement.frameId!];
 
-            // deselect groups containing the frame and collect remaining selected
-            // elements in a single O(N) pass (replacing O(G * N) per-group scans)
+            // Deselect groups containing the frame and collect remaining
+            // selected elements in O(K + frameGroup members) via Scene's lazy
+            // group index when live & unique, falling back to a single O(N) pass.
             const frameGroupIds =
               this.app.scene.getElement(hitElement.frameId!)?.groupIds ?? [];
-            const frameGroupIdSet =
-              frameGroupIds.length > 0 ? new Set(frameGroupIds) : null;
             const nonDeletedElements = this.app.scene.getNonDeletedElements();
-            const remainingElements: NonDeletedExcalidrawElement[] = [];
-
-            for (let i = 0; i < nonDeletedElements.length; i++) {
-              const el = nonDeletedElements[i];
-              if (frameGroupIdSet && el.groupIds.length > 0) {
-                let inFrameGroup = false;
-                for (let g = 0; g < el.groupIds.length; g++) {
-                  if (frameGroupIdSet.has(el.groupIds[g])) {
-                    inFrameGroup = true;
-                    break;
-                  }
-                }
-                if (inFrameGroup) {
-                  delete nextSelectedElementIds[el.id];
-                  continue;
-                }
-              }
-              if (nextSelectedElementIds[el.id]) {
-                remainingElements.push(el);
-              }
-            }
             const nonDeletedElementsMap =
               this.app.scene.getNonDeletedElementsMap();
+            const remainingElements: NonDeletedExcalidrawElement[] = [];
+
+            const hasUniqueLiveNonDel =
+              nonDeletedElements.length === nonDeletedElementsMap.size &&
+              (typeof this.app.scene.hasInPlaceIsDeleted !== "function" ||
+                !this.app.scene.hasInPlaceIsDeleted());
+            const byGroup =
+              frameGroupIds.length > 0 &&
+              hasUniqueLiveNonDel &&
+              typeof this.app.scene.getNonDeletedElementsByGroupId ===
+                "function"
+                ? this.app.scene.getNonDeletedElementsByGroupId()
+                : null;
+
+            if (
+              hasUniqueLiveNonDel &&
+              (frameGroupIds.length === 0 || byGroup !== null)
+            ) {
+              if (byGroup !== null) {
+                for (let g = 0; g < frameGroupIds.length; g++) {
+                  const gid = frameGroupIds[g];
+                  const bucket = byGroup.get(gid);
+                  if (!bucket) {
+                    continue;
+                  }
+                  for (let i = 0; i < bucket.length; i++) {
+                    const el = bucket[i];
+                    if (
+                      !el.isDeleted &&
+                      nonDeletedElementsMap.get(el.id) === el &&
+                      el.groupIds.includes(gid)
+                    ) {
+                      delete nextSelectedElementIds[el.id];
+                    }
+                  }
+                }
+              }
+              for (const id in nextSelectedElementIds) {
+                if (
+                  Object.prototype.hasOwnProperty.call(
+                    nextSelectedElementIds,
+                    id,
+                  ) &&
+                  nextSelectedElementIds[id]
+                ) {
+                  const el = nonDeletedElementsMap.get(id);
+                  if (el && !el.isDeleted) {
+                    remainingElements.push(el);
+                  }
+                }
+              }
+            } else {
+              const frameGroupIdSet =
+                frameGroupIds.length > 0 ? new Set(frameGroupIds) : null;
+              for (let i = 0; i < nonDeletedElements.length; i++) {
+                const el = nonDeletedElements[i];
+                if (frameGroupIdSet && el.groupIds.length > 0) {
+                  let inFrameGroup = false;
+                  for (let g = 0; g < el.groupIds.length; g++) {
+                    if (frameGroupIdSet.has(el.groupIds[g])) {
+                      inFrameGroup = true;
+                      break;
+                    }
+                  }
+                  if (inFrameGroup) {
+                    delete nextSelectedElementIds[el.id];
+                    continue;
+                  }
+                }
+                if (nextSelectedElementIds[el.id]) {
+                  remainingElements.push(el);
+                }
+              }
+            }
             const selectionState = getSelectionStateForElements(
               remainingElements,
               nonDeletedElements,
