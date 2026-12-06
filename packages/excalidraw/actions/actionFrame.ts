@@ -365,7 +365,7 @@ export const unwrapFrame = (
     childrenByFrameId !== null &&
     elements.length === preNonDeletedElements.length &&
     elements.length === liveAllMap!.size
-      ? app.scene.getElementIndex(frame.id)
+      ? preNonDeletedElements.indexOf(frame as NonDeletedExcalidrawElement)
       : -1;
 
   removeAllElementsFromFrame(elements, frame, liveAllMap, children);

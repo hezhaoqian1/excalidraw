@@ -46,7 +46,7 @@ import {
 
 import { isNonDeletedElement } from ".";
 
-import type { ExcalidrawElementsIncludingDeleted } from "./Scene";
+import type { ExcalidrawElementsIncludingDeleted, Scene } from "./Scene";
 
 import type {
   ElementsMap,
@@ -999,6 +999,7 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
 export const removeElementsFromFrame = (
   elementsToRemove: ReadonlySetLike<ExcalidrawElement>,
   elementsMap: ElementsMap,
+  scene?: Scene,
 ) => {
   const _elementsToRemove = new Map<
     ExcalidrawElement["id"],
@@ -1026,6 +1027,9 @@ export const removeElementsFromFrame = (
     mutateElement(element, elementsMap, {
       frameId: null,
     });
+  }
+  if (_elementsToRemove.size > 0 && scene) {
+    scene.invalidateFrameChildrenIndex();
   }
 };
 
@@ -1063,6 +1067,7 @@ export const isArrowEndInFrame = (
 export const removeArrowsWithoutEndInFrame = (
   elements: Iterable<ExcalidrawElement>,
   elementsMap: ElementsMap,
+  scene?: Scene,
 ) => {
   const arrows = new Set<ExcalidrawArrowElement>();
   for (const element of elements) {
@@ -1090,7 +1095,7 @@ export const removeArrowsWithoutEndInFrame = (
       arrowsToRemove.push(arrow);
     }
   }
-  removeElementsFromFrame(arrowsToRemove, elementsMap);
+  removeElementsFromFrame(arrowsToRemove, elementsMap, scene);
 };
 
 /**

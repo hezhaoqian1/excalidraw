@@ -742,6 +742,40 @@ export class Scene {
   }
 
   /**
+   * Returns true iff the lazy `elementIndexById` map is already built (so
+   * one-shot commit paths can avoid allocating a throwaway 10k Map on cold scenes).
+   */
+  hasElementIndexCache() {
+    return this.elementIndexById !== null;
+  }
+
+  /**
+   * Returns true iff every element in `this.elements` has a unique ID.
+   */
+  hasUniqueElementIds() {
+    this.ensureElementIndexById();
+    return !this.hasDuplicateElementIds;
+  }
+
+  /**
+   * Returns true iff an in-place `isDeleted` mutation occurred since the last
+   * `replaceAllElements()` (meaning `this.elements.length === this.nonDeletedElements.length`
+   * no longer implies all elements are non-deleted).
+   */
+  hasInPlaceIsDeleted() {
+    return this.hasInPlaceIsDeletedMutation;
+  }
+
+  /**
+   * Drops the lazy `nonDeletedChildrenByFrameId` cache after standalone
+   * `mutateElement` frame-membership updates that do not call
+   * `scene.replaceAllElements()`.
+   */
+  invalidateFrameChildrenIndex() {
+    this.nonDeletedChildrenByFrameId = null;
+  }
+
+  /**
    * Returns true iff every element in `this.elements` has a unique ID and
    * every live bound text element is bidirectionally referenced by its
    * non-deleted container's `boundElements` (so O(K) lookups cannot miss
@@ -871,15 +905,11 @@ export class Scene {
   ) {
     const elementsMap = options.elementsMap ?? this.getNonDeletedElementsMap();
 
-    const { version: prevVersion } = element;
-    const { version: nextVersion } = mutateElement(
-      element,
-      elementsMap,
-      updates,
-      options,
-    );
+    const { version: prevVersion, versionNonce: prevVersionNonce } = element;
+    const { version: nextVersion, versionNonce: nextVersionNonce } =
+      mutateElement(element, elementsMap, updates, options);
 
-    if (prevVersion !== nextVersion) {
+    if (prevVersion !== nextVersion || prevVersionNonce !== nextVersionNonce) {
       if (
         "containerId" in updates ||
         "boundElements" in updates ||

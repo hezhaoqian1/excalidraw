@@ -3129,16 +3129,24 @@ export const fixBindingsAfterDeletion = (
   }
 
   let elements: ElementsMap | null = null;
+  const sceneAllElements = scene?.getElementsIncludingDeleted();
   if (
     scene &&
-    sceneElements.length === scene.getElementsIncludingDeleted().length &&
-    scene.hasUniqueIdsWithoutOrphanBoundText()
+    sceneAllElements &&
+    sceneElements.length === sceneAllElements.length &&
+    scene.hasElementIndexCache() &&
+    scene.hasUniqueElementIds()
   ) {
+    const isExactSceneArray = sceneElements === sceneAllElements;
     const indexedElements: ElementsMap = new Map();
     let indicesMatch = true;
     for (const id of neededIds) {
       const idx = scene.getElementIndex(id);
       if (idx === -1) {
+        if (!isExactSceneArray) {
+          indicesMatch = false;
+          break;
+        }
         continue;
       }
       const el = sceneElements[idx];

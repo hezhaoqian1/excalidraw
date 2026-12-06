@@ -135,6 +135,7 @@ import {
   parseTokens,
   redrawTextBoundingBox,
   removeAllElementsFromFrame,
+  removeArrowsWithoutEndInFrame,
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
@@ -37615,6 +37616,330 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       );
       expect(visFalseKey).toBe(true);
       expect(sFalseKey.selectedGroupIds).toEqual({ [gLive]: false });
+    });
+
+    it("46c. Retrospective audit regressions: unwrapFrame cold/warm index & fixBindingsAfterDeletion, external new-ID fallback, unlockAll hasInPlaceIsDeleted, same-version Scene.mutateElement & removeArrowsWithoutEndInFrame invalidation", () => {
+      // -----------------------------------------------------------------------
+      // 1. [P2-1] unwrapFrame: cold Scene avoids throwing away a 10k Map, while
+      //    warm Scene still hits O(K) fixBindingsAfterDeletion even after
+      //    scene.mutateElement(frame, { isDeleted: true }) sets hasOrphanBoundText
+      // -----------------------------------------------------------------------
+      const coldFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 160,
+      });
+      const coldChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: coldFrame.id,
+      });
+      const coldScene = new Scene(syncInvalidIndices([coldFrame, coldChild]), {
+        skipValidation: true,
+      });
+      expect(coldScene.hasElementIndexCache()).toBe(false);
+      // Warm only childrenByFrameId, leave elementIndexById cold
+      expect(coldScene.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      const coldApp = {
+        scene: coldScene,
+        state: createAppState({ selectedElementIds: { [coldFrame.id]: true } }),
+      } as unknown as AppClassProperties;
+      const coldUnwrapRes = unwrapFrame(
+        coldScene.getElementsIncludingDeleted(),
+        coldApp.state,
+        coldFrame,
+        coldApp,
+      );
+      expect(coldUnwrapRes).not.toBe(false);
+      expect(coldScene.hasElementIndexCache()).toBe(false);
+      expect(coldChild.frameId).toBeNull();
+
+      // Warm Scene with an arrow bound to the unwrapped frame: fixBindingsAfterDeletion
+      // MUST still take the O(K) scene.getElementIndex path after frame.isDeleted=true
+      const warmFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 160,
+      });
+      const warmArrow = newArrowElement({
+        type: "arrow",
+        x: 220,
+        y: 80,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      warmArrow.startBinding = {
+        elementId: warmFrame.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      (warmFrame as Mutable<ExcalidrawFrameElement>).boundElements = [
+        { id: warmArrow.id, type: "arrow" },
+      ];
+      const warmScene = new Scene(syncInvalidIndices([warmFrame, warmArrow]), {
+        skipValidation: true,
+      });
+      // Pre-warm elementIndexById
+      expect(warmScene.getElementIndex(warmFrame.id)).toBe(0);
+      expect(warmScene.hasElementIndexCache()).toBe(true);
+      const getIdxSpy = vi.spyOn(warmScene, "getElementIndex");
+      const warmApp = {
+        scene: warmScene,
+        state: createAppState({ selectedElementIds: { [warmFrame.id]: true } }),
+      } as unknown as AppClassProperties;
+      try {
+        unwrapFrame(
+          warmScene.getElementsIncludingDeleted(),
+          warmApp.state,
+          warmFrame,
+          warmApp,
+        );
+        expect(warmArrow.startBinding).toBeNull();
+        expect(getIdxSpy).toHaveBeenCalledWith(warmArrow.id);
+      } finally {
+        getIdxSpy.mockRestore();
+      }
+
+      // External caller passing same-length array with a newly introduced ID absent from scene
+      const extBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const extOther = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const extScene = new Scene(syncInvalidIndices([extBox, extOther]), {
+        skipValidation: true,
+      });
+      expect(extScene.getElementIndex(extBox.id)).toBe(0);
+      const newArr = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 30,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      newArr.startBinding = {
+        elementId: extBox.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      const deletedExtBox = {
+        ...extBox,
+        isDeleted: true,
+        boundElements: [{ id: newArr.id, type: "arrow" as const }],
+      };
+      // Same length (2) as extScene, but newArr.id is absent from extScene -> must fall back & unbind
+      fixBindingsAfterDeletion(
+        [deletedExtBox, newArr],
+        [deletedExtBox],
+        extScene,
+      );
+      expect(newArr.startBinding).toBeNull();
+
+      // External caller passing same-length array with newly introduced label ID to syncStickyNoteInk
+      const stOld = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 160,
+        backgroundColor: "#fff3bf",
+      });
+      const stOldLabel = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Old",
+        containerId: stOld.id,
+        strokeColor: "#1e1e1e",
+      });
+      (stOld as Mutable<ExcalidrawStickyNoteElement>).boundElements = [
+        { id: stOldLabel.id, type: "text" },
+      ];
+      const stScene = new Scene(syncInvalidIndices([stOld, stOldLabel]), {
+        skipValidation: true,
+      });
+      const stNewLabel = newTextElement({
+        x: 10,
+        y: 10,
+        text: "NewLabel",
+        containerId: stOld.id,
+        strokeColor: "#2f9e44",
+      });
+      const stUpdated = {
+        ...stOld,
+        strokeColor: "#1e1e1e",
+        boundElements: [{ id: stNewLabel.id, type: "text" as const }],
+      };
+      const syncedExt = syncStickyNoteInk(
+        [stUpdated, stNewLabel],
+        stScene.getElementsMapIncludingDeleted(),
+        stScene,
+      );
+      // Without [P2-1] fallback, resolveAtSceneIndex(stNewLabel.id) returned null and skipped ink sync
+      expect(syncedExt[0].strokeColor).toBe("#2f9e44");
+
+      // -----------------------------------------------------------------------
+      // 2. [P2-2] actionUnlockAllElements respects hasInPlaceIsDeleted() so a
+      //    deleted grouped frame never suppresses selection of unlocked children
+      // -----------------------------------------------------------------------
+      const gDelFrm = "g46c-del-frame" as GroupId;
+      const delGroupedFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 180,
+        groupIds: [gDelFrm],
+      });
+      const lockedChildInDelFrame = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 50,
+        frameId: delGroupedFrame.id,
+        locked: true,
+      });
+      const lockedGroupedSib = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 60,
+        height: 50,
+        groupIds: [gDelFrm],
+        locked: true,
+      });
+      const unlockScene = new Scene(
+        syncInvalidIndices([
+          delGroupedFrame,
+          lockedChildInDelFrame,
+          lockedGroupedSib,
+        ]),
+        { skipValidation: true },
+      );
+      // In-place delete frame without replaceAllElements -> elements.length === nonDeletedElements.length
+      unlockScene.mutateElement(
+        delGroupedFrame as Mutable<ExcalidrawFrameElement>,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(unlockScene.hasInPlaceIsDeleted()).toBe(true);
+      const unlockApp = {
+        scene: unlockScene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const unlockRes = actionUnlockAllElements.perform(
+        unlockScene.getElementsIncludingDeleted(),
+        createAppState(),
+        null,
+        unlockApp,
+      );
+      expect(unlockRes).not.toBe(false);
+      if (unlockRes && "appState" in unlockRes && unlockRes.appState) {
+        expect(
+          unlockRes.appState.selectedElementIds?.[lockedChildInDelFrame.id],
+        ).toBe(true);
+        expect(
+          unlockRes.appState.selectedElementIds?.[lockedGroupedSib.id],
+        ).toBe(true);
+        expect(
+          unlockRes.appState.selectedElementIds?.[delGroupedFrame.id],
+        ).toBeUndefined();
+      }
+
+      // -----------------------------------------------------------------------
+      // 3. [P2-3] Same-version Scene.mutateElement invalidates via versionNonce
+      //    & removeArrowsWithoutEndInFrame(..., scene) clears frame child index
+      // -----------------------------------------------------------------------
+      const gSv = "g46c-same-ver" as GroupId;
+      const svFrame = newFrameElement({ x: 0, y: 0, width: 150, height: 150 });
+      const svEl = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: svFrame.id,
+        groupIds: [gSv],
+      });
+      const svArrow = newArrowElement({
+        type: "arrow",
+        x: 500,
+        y: 500,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        frameId: svFrame.id,
+      });
+      const svScene = new Scene(syncInvalidIndices([svFrame, svEl, svArrow]), {
+        skipValidation: true,
+      });
+      expect(
+        svScene
+          .getNonDeletedChildrenByFrameId()!
+          .get(svFrame.id)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id, svArrow.id]);
+      expect(
+        svScene
+          .getNonDeletedElementsByGroupId()!
+          .get(gSv)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id]);
+
+      // Remove arrow outside frame via standalone removeArrowsWithoutEndInFrame(..., svScene)
+      removeArrowsWithoutEndInFrame(
+        [svArrow],
+        svScene.getNonDeletedElementsMap(),
+        svScene,
+      );
+      expect(svArrow.frameId).toBeNull();
+      expect(
+        svScene
+          .getNonDeletedChildrenByFrameId()!
+          .get(svFrame.id)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id]);
+
+      // Explicit same `version` with updated `frameId` & `groupIds` still invalidates via versionNonce
+      const curVer = svEl.version;
+      svScene.mutateElement(
+        svEl as Mutable<ExcalidrawRectangleElement>,
+        { version: curVer, frameId: null, groupIds: [] },
+        { informMutation: false, isDragging: false },
+      );
+      expect(svEl.version).toBe(curVer);
+      expect(
+        svScene.getNonDeletedChildrenByFrameId()!.get(svFrame.id),
+      ).toBeUndefined();
+      expect(
+        svScene.getNonDeletedElementsByGroupId()!.get(gSv),
+      ).toBeUndefined();
+
+      // Explicit same `version` with `isDeleted: true` sets hasInPlaceIsDeleted & nulls indexes
+      svScene.mutateElement(
+        svEl as Mutable<ExcalidrawRectangleElement>,
+        { version: curVer, isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(svScene.hasInPlaceIsDeleted()).toBe(true);
+      expect(svScene.getNonDeletedChildrenByFrameId()).toBeNull();
+      expect(svScene.getNonDeletedElementsByGroupId()).toBeNull();
+      expect(svScene.hasUniqueIdsWithoutOrphanBoundText()).toBe(false);
     });
   });
 });

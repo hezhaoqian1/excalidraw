@@ -19051,7 +19051,7 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
     }
 
     const plainStart35 = rawEls35.length;
-    while (rawEls35.length < 10_000) {
+    while (rawEls35.length < 9_997) {
       const idx = rawEls35.length;
       const r = newElement({
         type: "rectangle",
@@ -19062,6 +19062,23 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
         seed: 998_000 + idx,
       }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
       r.id = `s27-p-${idx}`;
+      rawEls35.push(r);
+    }
+    // Tail-placed group at indices 9,997..9,999 (eliminates front-of-array bias in 35e)
+    const grpIdTail = "s27-grp-tail" as GroupId;
+    const tailGroupMembers35: ExcalidrawRectangleElement[] = [];
+    for (let t = 0; t < 3; t++) {
+      const r = newElement({
+        type: "rectangle",
+        x: 35000 + t * 100,
+        y: 9000,
+        width: 80,
+        height: 50,
+        groupIds: [grpIdTail],
+        seed: 999_900 + t,
+      }) as Mutable<NonDeleted<ExcalidrawRectangleElement>>;
+      r.id = `s27-tail-${t}`;
+      tailGroupMembers35.push(r);
       rawEls35.push(r);
     }
 
@@ -19185,13 +19202,55 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       },
     );
 
-    // 35c: frame.ts + actionFrame.ts on 10k (20x getElementsOverlappingFrame + 10x replaceAllElementsInFrame + 10x unwrapFrame + 30x omitGroupsContainingFrameLikes)
+    // 35c: frame.ts + actionFrame.ts on 10k (20x getElementsOverlappingFrame + 10x replaceAllElementsInFrame + clean-scene unwrapFrame + 30x omitGroupsContainingFrameLikes)
+    // Pre-build 6 clean per-iteration Scene instances (1 warmup + 5 measured)
+    // outside the timed loop so `unwrapFrame`'s in-place `isDeleted: true`
+    // never poisons `scene35` across iterations or into `35d`.
+    const unwrapFrameTemplateIdx = ordered35.findIndex(
+      (e) => e.id === frames35[10].id,
+    );
+    const unwrapChildTemplateIndices = frameChildren35[10].map((c) =>
+      ordered35.findIndex((e) => e.id === c.id),
+    );
+    const unwrapRuns35: {
+      scene: Scene;
+      app: AppClassProperties;
+      frame: ExcalidrawFrameElement;
+    }[] = [];
+    for (let r = 0; r < 6; r++) {
+      const elsCopy: ExcalidrawElement[] = ordered35.slice();
+      const frCopy = { ...frames35[10] };
+      elsCopy[unwrapFrameTemplateIdx] = frCopy;
+      for (let c = 0; c < unwrapChildTemplateIndices.length; c++) {
+        elsCopy[unwrapChildTemplateIndices[c]] = { ...frameChildren35[10][c] };
+      }
+      const uScene = new Scene(elsCopy, { skipValidation: true });
+      // Pre-warm lazy frame-children index outside timing (steady-state frame selection)
+      if (
+        typeof (
+          uScene as unknown as {
+            getNonDeletedChildrenByFrameId?: () => unknown;
+          }
+        ).getNonDeletedChildrenByFrameId === "function"
+      ) {
+        (
+          uScene as unknown as { getNonDeletedChildrenByFrameId: () => unknown }
+        ).getNonDeletedChildrenByFrameId();
+      }
+      const uApp = {
+        ...app35,
+        scene: uScene,
+      } as unknown as AppClassProperties;
+      unwrapRuns35.push({ scene: uScene, app: uApp, frame: frCopy });
+    }
+
+    let unwrapRunCursor35 = 0;
     let frameOpsHash35c = 0;
     let last35cOverlapMs = 0;
     let last35cReplaceMs = 0;
     let last35cUnwrapMs = 0;
     const bench35c = measureBenchmark(
-      "35c. frame.ts/actionFrame.ts (20x overlap + 10x replaceAllElementsInFrame + 10x unwrapFrame + 30x omitGroups on 10k)",
+      "35c. frame.ts/actionFrame.ts (20x overlap + 10x replaceAllElementsInFrame + clean unwrapFrame + 30x omitGroups on 10k)",
       1,
       5,
       () => {
@@ -19225,26 +19284,36 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
           chs[4].frameId = fr.id;
         }
         const t2 = performance.now();
-        for (let i = 0; i < 10; i++) {
-          const fr = frames35[10 + i];
-          const chs = frameChildren35[10 + i];
-          const unRes = unwrapFrame(
-            liveEls,
-            { ...baseState35, selectedElementIds: { [fr.id]: true } },
-            fr,
-            app35,
+        const curUnwrap = unwrapRuns35[unwrapRunCursor35++];
+        if (
+          typeof (
+            curUnwrap.scene as unknown as {
+              getNonDeletedChildrenByFrameId?: () => unknown;
+            }
+          ).getNonDeletedChildrenByFrameId === "function"
+        ) {
+          expect(
+            (
+              curUnwrap.scene as unknown as {
+                getNonDeletedChildrenByFrameId: () => unknown;
+              }
+            ).getNonDeletedChildrenByFrameId(),
+          ).not.toBeNull();
+        }
+        const unRes = unwrapFrame(
+          curUnwrap.scene.getElementsIncludingDeleted(),
+          {
+            ...baseState35,
+            selectedElementIds: { [curUnwrap.frame.id]: true },
+          },
+          curUnwrap.frame,
+          curUnwrap.app,
+        );
+        if (unRes && "appState" in unRes && unRes.appState) {
+          h = hashNum35(
+            h,
+            Object.keys(unRes.appState.selectedElementIds ?? {}).length,
           );
-          if (unRes && "appState" in unRes && unRes.appState) {
-            h = hashNum35(
-              h,
-              Object.keys(unRes.appState.selectedElementIds ?? {}).length,
-            );
-          }
-          // Restore mutated frame/children in O(children)
-          fr.isDeleted = false;
-          for (let c = 0; c < chs.length; c++) {
-            chs[c].frameId = fr.id;
-          }
         }
         const t3 = performance.now();
         last35cOverlapMs = t1 - t0;
@@ -19254,12 +19323,7 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       },
     );
 
-    // Reset `scene35` after `35c`'s in-place `unwrapFrame` mutations (mirroring
-    // real Excalidraw where ActionManager commits via `replaceAllElements`) so
-    // `35d` measures a clean live Scene.
-    scene35.replaceAllElements(ordered35, { skipValidation: true });
-
-    // 35d: actionTextAutoResize (25x) + actionFlipHorizontal bound labeled elbow arrows (25x) on 10k
+    // 35d: actionTextAutoResize (25x) + actionFlipHorizontal bound labeled elbow arrows (25x) on 10k (clean unpoisoned scene35)
     let autoResizeFlipHash35d = 0;
     let last35dAutoResizeMs = 0;
     let last35dFlipMs = 0;
@@ -19310,11 +19374,10 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       },
     );
 
-    // 35e: delta.ts AppStateDelta.filterInvisibleChanges (30x group exit + 30x active group Undo/Redo on 10k)
+    // 35e: delta.ts AppStateDelta.filterInvisibleChanges (20x group exit + 20x tail-group with selectedElementIds + 10x tail-group fallback on 10k)
     let deltaHash35e = 0;
     const elementsMap35 = scene35.getElementsMapIncludingDeleted();
     const grpIdFirst = groupedSets35[0][0].groupIds[0];
-    const grpIdLast = groupedSets35[99][0].groupIds[0];
     const exitGroupDelta = AppStateDelta.calculate(
       {
         ...baseState35,
@@ -19327,16 +19390,32 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
         selectedGroupIds: {},
       },
     );
-    const enterGroupDelta = AppStateDelta.calculate(
+    const enterTailSelectedDelta = AppStateDelta.calculate(
       {
         ...baseState35,
+        selectedElementIds: {},
         editingGroupId: null,
         selectedGroupIds: {},
       },
       {
         ...baseState35,
-        editingGroupId: grpIdLast,
-        selectedGroupIds: { [grpIdLast]: true },
+        selectedElementIds: { [tailGroupMembers35[0].id]: true },
+        editingGroupId: grpIdTail,
+        selectedGroupIds: { [grpIdTail]: true },
+      },
+    );
+    const enterTailNoSelDelta = AppStateDelta.calculate(
+      {
+        ...baseState35,
+        selectedElementIds: {},
+        editingGroupId: null,
+        selectedGroupIds: {},
+      },
+      {
+        ...baseState35,
+        selectedElementIds: {},
+        editingGroupId: grpIdTail,
+        selectedGroupIds: { [grpIdTail]: true },
       },
     );
     const prevStateWithGroup: AppState = {
@@ -19345,24 +19424,32 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       selectedGroupIds: { [grpIdFirst]: true },
     };
     const bench35e = measureBenchmark(
-      "35e. AppStateDelta.applyTo group selection/editing Undo/Redo (60x on 10k)",
+      "35e. AppStateDelta.applyTo group Undo/Redo (20x exit + 20x tail selectedElementIds + 10x tail scan on 10k)",
       1,
       5,
       () => {
         let h = 2166136261;
-        for (let i = 0; i < 30; i++) {
+        for (let i = 0; i < 20; i++) {
           const [sExit, visExit] = exitGroupDelta.applyTo(
             prevStateWithGroup,
             elementsMap35,
           );
           h = hashNum35(h, visExit ? 1 : 0);
           h = hashNum35(h, sExit.editingGroupId === null ? 1 : 0);
-          const [sEnter, visEnter] = enterGroupDelta.applyTo(
+          const [sSel, visSel] = enterTailSelectedDelta.applyTo(
             baseState35,
             elementsMap35,
           );
-          h = hashNum35(h, visEnter ? 1 : 0);
-          h = hashNum35(h, sEnter.selectedGroupIds[grpIdLast] ? 1 : 0);
+          h = hashNum35(h, visSel ? 1 : 0);
+          h = hashNum35(h, sSel.selectedGroupIds[grpIdTail] ? 1 : 0);
+        }
+        for (let i = 0; i < 10; i++) {
+          const [sTail, visTail] = enterTailNoSelDelta.applyTo(
+            baseState35,
+            elementsMap35,
+          );
+          h = hashNum35(h, visTail ? 1 : 0);
+          h = hashNum35(h, sTail.selectedGroupIds[grpIdTail] ? 1 : 0);
         }
         deltaHash35e = h;
       },
