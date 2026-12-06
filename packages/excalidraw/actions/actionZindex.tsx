@@ -2,7 +2,9 @@ import { KEYS, CODES, arrayToMap, isDarwin } from "@excalidraw/common";
 
 import {
   CaptureUpdateAction,
+  getBoundTextElementId,
   getNonDeletedElements,
+  isBoundToContainer,
   isFrameLikeElement,
   moveOneLeft,
   moveOneRight,
@@ -41,10 +43,35 @@ const hasAnySelectedId = (
   return false;
 };
 
+const isFrameChildOrBoundTextLocked = (
+  child: ExcalidrawElement,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (isElementEffectivelyLocked(child, elementsMap)) {
+    return true;
+  }
+  if (!child.boundElements?.length) {
+    return false;
+  }
+  const boundTextId = getBoundTextElementId(child);
+  if (!boundTextId) {
+    return false;
+  }
+  const boundText = elementsMap.get(boundTextId);
+  return Boolean(
+    boundText &&
+      !boundText.isDeleted &&
+      isBoundToContainer(boundText) &&
+      boundText.containerId === child.id &&
+      isElementEffectivelyLocked(boundText, elementsMap),
+  );
+};
+
 const canReorderSelectedElements = (
   elements: readonly ExcalidrawElement[],
   appState: Pick<AppState, "viewModeEnabled" | "selectedElementIds">,
   app?: AppClassProperties,
+  onlyIfCacheWarm = false,
 ) => {
   if (
     appState.viewModeEnabled ||
@@ -58,38 +85,147 @@ const canReorderSelectedElements = (
     (elements === app.scene.getElementsIncludingDeleted() ||
       elements === app.scene.getNonDeletedElements())
   ) {
+    const nonDeletedElements = app.scene.getNonDeletedElements();
     const elementsMap = app.scene.getNonDeletedElementsMap();
-    const rawSelected = app.scene.getSelectedElements(appState);
-    if (rawSelected.length === 0) {
-      return false;
-    }
-    let hasSelectedFrame = false;
-    for (let i = 0; i < rawSelected.length; i++) {
-      if (isFrameLikeElement(rawSelected[i])) {
-        hasSelectedFrame = true;
-        break;
-      }
-    }
-    if (!hasSelectedFrame) {
-      const lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
-        app.scene,
-      );
-      for (let i = 0; i < rawSelected.length; i++) {
-        const el = rawSelected[i];
+    const hasNoInPlaceDeleted =
+      typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted();
+    if (hasNoInPlaceDeleted && nonDeletedElements.length === elementsMap.size) {
+      const selectedIds = appState.selectedElementIds;
+      let hasLiveSelected = false;
+      let hasMissingSelectedId = false;
+      let selectedFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+      let lockedBoundContainerIds: ReadonlySet<ExcalidrawElement["id"]> | null =
+        null;
+
+      for (const id in selectedIds) {
         if (
-          isElementEffectivelyLocked(el, elementsMap) ||
+          !Object.prototype.hasOwnProperty.call(selectedIds, id) ||
+          !selectedIds[id]
+        ) {
+          continue;
+        }
+        const el = elementsMap.get(id);
+        if (!el || el.isDeleted) {
+          hasMissingSelectedId = true;
+          continue;
+        }
+        hasLiveSelected = true;
+        if (isElementEffectivelyLocked(el, elementsMap)) {
+          return false;
+        }
+        if (lockedBoundContainerIds === null) {
+          lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
+            app.scene,
+          );
+        }
+        if (
+          lockedBoundContainerIds.size > 0 &&
           lockedBoundContainerIds.has(el.id)
         ) {
           return false;
         }
+        if (isFrameLikeElement(el)) {
+          if (selectedFrameIds === null) {
+            selectedFrameIds = new Set();
+          }
+          selectedFrameIds.add(el.id);
+        }
       }
+
+      if (hasMissingSelectedId) {
+        const textElements =
+          typeof app.scene.getNonDeletedTextElements === "function"
+            ? app.scene.getNonDeletedTextElements()
+            : nonDeletedElements;
+        for (let i = 0; i < textElements.length; i++) {
+          const textEl = textElements[i];
+          if (
+            !textEl.isDeleted &&
+            elementsMap.get(textEl.id) === textEl &&
+            isBoundToContainer(textEl) &&
+            Object.prototype.hasOwnProperty.call(
+              selectedIds,
+              textEl.containerId,
+            ) &&
+            selectedIds[textEl.containerId]
+          ) {
+            hasLiveSelected = true;
+            if (isElementEffectivelyLocked(textEl, elementsMap)) {
+              return false;
+            }
+          }
+        }
+      }
+
+      if (!hasLiveSelected) {
+        return false;
+      }
+
+      if (selectedFrameIds !== null) {
+        const childrenByFrameId =
+          (!onlyIfCacheWarm ||
+            (typeof app.scene.hasNonDeletedChildrenByFrameIdCache ===
+              "function" &&
+              app.scene.hasNonDeletedChildrenByFrameIdCache())) &&
+          typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+            ? app.scene.getNonDeletedChildrenByFrameId()
+            : null;
+        if (childrenByFrameId !== null) {
+          for (const frameId of selectedFrameIds) {
+            const children = childrenByFrameId.get(frameId);
+            if (!children) {
+              continue;
+            }
+            for (let i = 0; i < children.length; i++) {
+              const child = children[i];
+              if (
+                child.isDeleted ||
+                child.frameId !== frameId ||
+                elementsMap.get(child.id) !== child
+              ) {
+                continue;
+              }
+              if (isFrameChildOrBoundTextLocked(child, elementsMap)) {
+                return false;
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < nonDeletedElements.length; i++) {
+            const child = nonDeletedElements[i];
+            if (
+              child.isDeleted ||
+              !child.frameId ||
+              !selectedFrameIds.has(child.frameId)
+            ) {
+              continue;
+            }
+            if (isFrameChildOrBoundTextLocked(child, elementsMap)) {
+              return false;
+            }
+          }
+        }
+      }
+
       return true;
     }
-    const selectedElements = app.scene.getSelectedElements({
-      selectedElementIds: appState.selectedElementIds,
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    });
+
+    const canUseSceneSelected =
+      hasNoInPlaceDeleted &&
+      (!onlyIfCacheWarm ||
+        (typeof app.scene.hasElementIndexCache === "function" &&
+          app.scene.hasElementIndexCache()));
+    const selectedElements = canUseSceneSelected
+      ? app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        })
+      : getSelectedElements(nonDeletedElements, appState, {
+          includeBoundTextElement: true,
+          includeElementsInFrames: true,
+        });
     return (
       selectedElements.length > 0 &&
       !selectedElements.some((el) =>
@@ -118,7 +254,7 @@ export const actionSendBackward = register({
   icon: SendBackwardIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, value, app) => {
-    if (!canReorderSelectedElements(elements, appState, app)) {
+    if (!canReorderSelectedElements(elements, appState, app, true)) {
       return false;
     }
 
@@ -153,7 +289,7 @@ export const actionBringForward = register({
   icon: BringForwardIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, value, app) => {
-    if (!canReorderSelectedElements(elements, appState, app)) {
+    if (!canReorderSelectedElements(elements, appState, app, true)) {
       return false;
     }
 
@@ -188,7 +324,7 @@ export const actionSendToBack = register({
   icon: SendToBackIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, _, app) => {
-    if (!canReorderSelectedElements(elements, appState, app)) {
+    if (!canReorderSelectedElements(elements, appState, app, true)) {
       return false;
     }
 
@@ -231,7 +367,7 @@ export const actionBringToFront = register({
   trackEvent: { category: "element" },
 
   perform: (elements, appState, _, app) => {
-    if (!canReorderSelectedElements(elements, appState, app)) {
+    if (!canReorderSelectedElements(elements, appState, app, true)) {
       return false;
     }
 
