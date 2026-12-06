@@ -213,21 +213,29 @@ export class AppWrap {
       );
     }
 
-    const childrenByFrameId =
-      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
-      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
-        ? this.app.scene.getNonDeletedChildrenByFrameId()
-        : null;
+    let cachedChildrenByFrameId:
+      | ReturnType<App["scene"]["getNonDeletedChildrenByFrameId"]>
+      | undefined;
+    const getChildrenByFrameId = () => {
+      if (cachedChildrenByFrameId === undefined) {
+        cachedChildrenByFrameId =
+          this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+          typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+            ? this.app.scene.getNonDeletedChildrenByFrameId()
+            : null;
+      }
+      return cachedChildrenByFrameId;
+    };
     const frameToUnwrap = getFrameToUnwrap(
       selectedElements,
       elementsMap,
-      childrenByFrameId,
+      getChildrenByFrameId,
     );
     if (frameToUnwrap) {
       return !hasLockedFrameChild(
         frameToUnwrap.id,
         elementsMap,
-        childrenByFrameId,
+        getChildrenByFrameId(),
       );
     }
 
@@ -354,19 +362,31 @@ export class AppWrap {
       );
     }
 
-    const childrenByFrameId =
-      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
-      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
-        ? this.app.scene.getNonDeletedChildrenByFrameId()
-        : null;
+    let cachedChildrenByFrameId:
+      | ReturnType<App["scene"]["getNonDeletedChildrenByFrameId"]>
+      | undefined;
+    const getChildrenByFrameId = () => {
+      if (cachedChildrenByFrameId === undefined) {
+        cachedChildrenByFrameId =
+          this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+          typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+            ? this.app.scene.getNonDeletedChildrenByFrameId()
+            : null;
+      }
+      return cachedChildrenByFrameId;
+    };
     const frameToUnwrap = getFrameToUnwrap(
       selectedElements,
       elementsMap,
-      childrenByFrameId,
+      getChildrenByFrameId,
     );
     if (frameToUnwrap) {
       if (
-        hasLockedFrameChild(frameToUnwrap.id, elementsMap, childrenByFrameId)
+        hasLockedFrameChild(
+          frameToUnwrap.id,
+          elementsMap,
+          getChildrenByFrameId(),
+        )
       ) {
         return false;
       }

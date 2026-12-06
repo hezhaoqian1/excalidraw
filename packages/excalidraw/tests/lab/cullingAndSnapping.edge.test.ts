@@ -39042,5 +39042,676 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         sTxtB.id,
       ]);
     });
+
+    it("47c. cold-Scene lazy-index invariants (P1-1 drag-drop, P1-2 hover/resize/wrap/frame-actions, P1-3 marquee/lasso) & P2 hygiene", () => {
+      // -----------------------------------------------------------------------
+      // [P1-1] Plain/ungrouped drag-drop MUST NOT eagerly build 10k group index
+      // -----------------------------------------------------------------------
+      const bgGroup = "g47c-bg" as GroupId;
+      const bgG1 = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 900,
+        width: 40,
+        height: 40,
+        groupIds: [bgGroup],
+      });
+      const bgG2 = newElement({
+        type: "rectangle",
+        x: 960,
+        y: 900,
+        width: 40,
+        height: 40,
+        groupIds: [bgGroup],
+      });
+      const fHost = newFrameElement({ x: 0, y: 0, width: 240, height: 200 });
+      const rPlain = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 400,
+        width: 60,
+        height: 50,
+      });
+      const rFramed = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 50,
+        frameId: fHost.id,
+      });
+
+      const dragDropScene = new Scene(
+        syncInvalidIndices([bgG1, bgG2, fHost, rPlain, rFramed]),
+        { skipValidation: true },
+      );
+      const groupSpyDrag = vi.spyOn(
+        dragDropScene,
+        "getNonDeletedElementsByGroupId",
+      );
+
+      // Case B: plain ungrouped framed rect in updateFrameMembershipOfSelectedElements
+      const framedDragState = createAppState({
+        selectedElementIds: { [rFramed.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: fHost,
+      });
+      updateFrameMembershipOfSelectedElements(
+        dragDropScene.getElementsIncludingDeleted(),
+        framedDragState,
+        {
+          scene: dragDropScene,
+          state: framedDragState,
+        } as unknown as AppClassProperties,
+        [rFramed],
+      );
+      expect(rFramed.frameId).toBe(fHost.id);
+      expect(groupSpyDrag).not.toHaveBeenCalled();
+
+      // Case A: plain ungrouped rect drag-drop via handleSelectionDragOnPointerUp
+      const plainDragState = createAppState({
+        selectedElementIds: { [rPlain.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: null,
+        editingGroupId: null,
+      });
+      const mockDragApp = {
+        scene: dragDropScene,
+        state: plainDragState,
+        getEffectiveFrameToHighlight: () => null,
+        getTopLayerFrameAtSceneCoords: () => null,
+        setState: () => {},
+      } as unknown as App;
+      const dragSelTool = new AppSelectionTool(mockDragApp);
+      dragSelTool.handleSelectionDragOnPointerUp(
+        { clientX: 430, clientY: 425 } as unknown as PointerEvent,
+        null,
+      );
+      expect(groupSpyDrag).not.toHaveBeenCalled();
+      expect(dragDropScene.hasElementIndexCache()).toBe(false);
+      groupSpyDrag.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P1-2] Plain unframed hover/resize/context-menu/wrap MUST NOT eagerly
+      //        build 10k frame-children index
+      // -----------------------------------------------------------------------
+      const bgFrm = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const bgFrmChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: bgFrm.id,
+      });
+      const lockedFrm = newFrameElement({
+        x: 600,
+        y: 0,
+        width: 200,
+        height: 200,
+        locked: true,
+      });
+      const plainUnframed = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 320,
+        width: 80,
+        height: 60,
+      });
+      const coldFrameScene = new Scene(
+        syncInvalidIndices([bgFrm, bgFrmChild, lockedFrm, plainUnframed]),
+        { skipValidation: true },
+      );
+      const frameSpy = vi.spyOn(
+        coldFrameScene,
+        "getNonDeletedChildrenByFrameId",
+      );
+
+      const plainState = createAppState({
+        selectedElementIds: { [plainUnframed.id]: true },
+      });
+      const desktopIface: EditorInterface = {
+        formFactor: "desktop",
+        desktopUIMode: "full",
+        userAgent: {
+          isMobileDevice: false,
+          platform: "other",
+        },
+        isTouchScreen: false,
+        canFitSidebar: true,
+        isLandscape: true,
+      };
+      const hoverApp = {
+        scene: coldFrameScene,
+        state: plainState,
+        editorInterface: desktopIface,
+        setState: () => {},
+        runDirectCanvasFrame: () => false,
+      } as unknown as App;
+      const hoverTool = new AppSelectionTool(hoverApp);
+
+      // getTransformHandleAt in viewModeEnabled: true AND false on plain rect
+      (hoverApp as Mutable<App>).state = {
+        ...plainState,
+        viewModeEnabled: true,
+      };
+      expect(
+        hoverTool.getTransformHandleAt([plainUnframed], 320, 320, "mouse"),
+      ).toBeNull();
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      (hoverApp as Mutable<App>).state = plainState;
+      hoverTool.getTransformHandleAt([plainUnframed], 320, 320, "mouse");
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      // maybeHandleResize on plain rect (early return after lock check)
+      hoverTool.maybeHandleResize(
+        {
+          resize: { handleType: false, isResizing: false },
+          origin: { x: 320, y: 320 },
+          originalElements: new Map(),
+        } as unknown as PointerDownState,
+        {} as unknown as MouseEvent,
+      );
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      // actionWrapSelectionInFrame.label & .perform on plain rect
+      const wrapLabel =
+        typeof actionWrapSelectionInFrame.label === "function"
+          ? actionWrapSelectionInFrame.label(
+              coldFrameScene.getElementsIncludingDeleted(),
+              plainState,
+              hoverApp as unknown as AppClassProperties,
+            )
+          : actionWrapSelectionInFrame.label;
+      expect(wrapLabel).toBe("labels.wrapSelectionInFrame");
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      const wrapPerfRes = actionWrapSelectionInFrame.perform(
+        coldFrameScene.getElementsIncludingDeleted(),
+        plainState,
+        null,
+        hoverApp as unknown as AppClassProperties,
+      );
+      expect(wrapPerfRes).not.toBe(false);
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      // actionRemoveAllElementsFromFrame.perform on non-frame & on locked frame
+      expect(
+        actionRemoveAllElementsFromFrame.perform(
+          coldFrameScene.getElementsIncludingDeleted(),
+          plainState,
+          null,
+          hoverApp as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      expect(
+        actionRemoveAllElementsFromFrame.perform(
+          coldFrameScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [lockedFrm.id]: true } }),
+          null,
+          hoverApp as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+      expect(frameSpy).not.toHaveBeenCalled();
+
+      // AppWrap.canToggle & AppWrap.toggle on plain rect
+      const coldWrap = new AppWrap(hoverApp);
+      expect(coldWrap.canToggle(plainState)).toBe(true);
+      expect(frameSpy).not.toHaveBeenCalled();
+      expect(
+        coldWrap.toggle(
+          coldFrameScene.getElementsIncludingDeleted(),
+          plainState,
+        ),
+      ).not.toBe(false);
+      expect(frameSpy).not.toHaveBeenCalled();
+      frameSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P1-3] Cold Marquee & Cold Lasso MUST NOT eagerly build 10k group index
+      //        when no groups are touched or in "overlap" lasso (!editingGroupId)
+      // -----------------------------------------------------------------------
+      const mBgGroup = "g47c-marquee-bg" as GroupId;
+      const mG1 = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 60,
+        height: 60,
+        groupIds: [mBgGroup],
+      });
+      const mG2 = newElement({
+        type: "rectangle",
+        x: 600,
+        y: 500,
+        width: 60,
+        height: 60,
+        groupIds: [mBgGroup],
+      });
+      const mPlain = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 50,
+      });
+      const coldMarqueeScene = new Scene(
+        syncInvalidIndices([mG1, mG2, mPlain]),
+        { skipValidation: true },
+      );
+      const groupSpyMarquee = vi.spyOn(
+        coldMarqueeScene,
+        "getNonDeletedElementsByGroupId",
+      );
+
+      // Marquee over plain ungrouped rect (overlap + contain) & empty space
+      const boxOverPlain = newElement({
+        type: "selection",
+        x: 80,
+        y: 80,
+        width: 90,
+        height: 90,
+      });
+      const boxEmpty = newElement({
+        type: "selection",
+        x: 250,
+        y: 250,
+        width: 40,
+        height: 40,
+      });
+      expect(
+        getElementsWithinSelection(
+          coldMarqueeScene.getNonDeletedElements(),
+          boxOverPlain,
+          coldMarqueeScene.getNonDeletedElementsMap(),
+          false,
+          "overlap",
+          null,
+          coldMarqueeScene,
+        ).map((e) => e.id),
+      ).toEqual([mPlain.id]);
+      expect(
+        getElementsWithinSelection(
+          coldMarqueeScene.getNonDeletedElements(),
+          boxOverPlain,
+          coldMarqueeScene.getNonDeletedElementsMap(),
+          false,
+          "contain",
+          null,
+          coldMarqueeScene,
+        ).map((e) => e.id),
+      ).toEqual([mPlain.id]);
+      expect(
+        getElementsWithinSelection(
+          coldMarqueeScene.getNonDeletedElements(),
+          boxEmpty,
+          coldMarqueeScene.getNonDeletedElementsMap(),
+          false,
+          "overlap",
+          null,
+          coldMarqueeScene,
+        ),
+      ).toEqual([]);
+      expect(groupSpyMarquee).not.toHaveBeenCalled();
+
+      // LassoTrail in "overlap" mode (even overlapping grouped mG1!) & "contain" mode over mPlain
+      const lassoCanvas = document.createElement("canvas");
+      const lassoAppStateOverlap = createAppState({
+        boxSelectionMode: "overlap",
+        editingGroupId: null,
+      });
+      let lassoStateRef = lassoAppStateOverlap;
+      const mockLassoApp = {
+        scene: coldMarqueeScene,
+        get state() {
+          return lassoStateRef;
+        },
+        visibleElements: coldMarqueeScene.getNonDeletedElements(),
+        interactiveCanvas: lassoCanvas,
+        setState: (
+          updater:
+            | Partial<AppState>
+            | ((prev: AppState) => Partial<AppState> | null),
+        ) => {
+          const patch =
+            typeof updater === "function" ? updater(lassoStateRef) : updater;
+          if (patch) {
+            lassoStateRef = { ...lassoStateRef, ...patch };
+          }
+        },
+        requestAnimationFrame: () => {},
+        scheduleInteractiveCanvasRender: () => {},
+      } as unknown as App;
+      const lassoTrail = new LassoTrail(mockLassoApp);
+      // Overlap lasso over ungrouped mPlain (with background groups in scene) -> NEVER builds group index
+      lassoTrail.startPath(80, 80, false);
+      lassoTrail.addPointToPath(170, 80, false);
+      lassoTrail.addPointToPath(170, 170, false);
+      lassoTrail.addPointToPath(80, 170, false);
+      expect(lassoStateRef.selectedElementIds[mPlain.id]).toBe(true);
+      expect(groupSpyMarquee).not.toHaveBeenCalled();
+
+      // Direct getLassoSelectedElementIds in "overlap" mode crossing grouped mG1 -> NEVER invokes lazy getter
+      const directOverlapGetter = vi.fn(() =>
+        coldMarqueeScene.getNonDeletedElementsByGroupId(),
+      );
+      const overlapGroupedRes = getLassoSelectedElementIds({
+        lassoPath: [
+          pointFrom(490, 490),
+          pointFrom(570, 490),
+          pointFrom(570, 570),
+          pointFrom(490, 570),
+        ],
+        elements: coldMarqueeScene.getNonDeletedElements(),
+        elementsMap: coldMarqueeScene.getNonDeletedElementsMap(),
+        elementsSegments: new Map(),
+        intersectedElements: new Set(),
+        enclosedElements: new Set(),
+        mode: "overlap",
+        editingGroupId: null,
+        lazySegments: true,
+        getElementsByGroupId: directOverlapGetter,
+      });
+      expect(overlapGroupedRes.selectedElementIds).toContain(mG1.id);
+      expect(directOverlapGetter).not.toHaveBeenCalled();
+
+      // Contain lasso enclosing only ungrouped mPlain -> NEVER needs group index
+      lassoStateRef = createAppState({
+        boxSelectionMode: "contain",
+        editingGroupId: null,
+      });
+      lassoTrail.startPath(80, 80, false);
+      lassoTrail.addPointToPath(170, 80, false);
+      lassoTrail.addPointToPath(170, 170, false);
+      lassoTrail.addPointToPath(80, 170, false);
+      expect(lassoStateRef.selectedElementIds[mPlain.id]).toBe(true);
+      expect(groupSpyMarquee).not.toHaveBeenCalled();
+      lassoTrail.endPath();
+
+      // [P1-4] Selecting a plain ungrouped element via getSelectionStateForElements MUST NOT build group index
+      const selPlainState = getSelectionStateForElements(
+        [mPlain],
+        coldMarqueeScene.getNonDeletedElements(),
+        createAppState(),
+        false,
+        coldMarqueeScene.getNonDeletedElementsMap(),
+        coldMarqueeScene,
+      );
+      expect(selPlainState.selectedElementIds[mPlain.id]).toBe(true);
+      expect(groupSpyMarquee).not.toHaveBeenCalled();
+
+      // [P1-5] Resizing a frame enclosing only ungrouped elements MUST NOT build group index
+      const resizeFrm = newFrameElement({
+        x: 60,
+        y: 60,
+        width: 140,
+        height: 140,
+      });
+      const resizeUngrouped = getElementsInResizingFrame(
+        coldMarqueeScene.getNonDeletedElements(),
+        resizeFrm,
+        createAppState(),
+        coldMarqueeScene.getNonDeletedElementsMap(),
+        {
+          getElementsByGroupId: () =>
+            coldMarqueeScene.getNonDeletedElementsByGroupId(),
+        },
+      );
+      expect(resizeUngrouped.map((e) => e.id)).toEqual([mPlain.id]);
+      expect(groupSpyMarquee).not.toHaveBeenCalled();
+      groupSpyMarquee.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P2-1] Scene.createForRedraw populates nonDeletedFramesLikes
+      // -----------------------------------------------------------------------
+      const rdFrm = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 80,
+        name: "RedrawFrame",
+      });
+      const rdTxt = newTextElement({ x: 10, y: 10, text: "RedrawText" });
+      const redrawScene = Scene.createForRedraw(
+        syncInvalidIndices([rdFrm, rdTxt]),
+      );
+      expect(redrawScene.getNonDeletedFramesLikes().map((f) => f.id)).toEqual([
+        rdFrm.id,
+      ]);
+      expect(redrawScene.getNonDeletedTextElements().map((t) => t.id)).toEqual([
+        rdTxt.id,
+      ]);
+
+      // -----------------------------------------------------------------------
+      // [P2-2a] actionRemoveAllElementsFromFrame.perform invalidates Scene frame index
+      // -----------------------------------------------------------------------
+      const invFrm = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const invChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 50,
+        frameId: invFrm.id,
+      });
+      const invScene = new Scene(syncInvalidIndices([invFrm, invChild]), {
+        skipValidation: true,
+      });
+      expect(
+        invScene.getNonDeletedChildrenByFrameId()?.get(invFrm.id)?.length,
+      ).toBe(1);
+      const invRes = actionRemoveAllElementsFromFrame.perform(
+        invScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [invFrm.id]: true } }),
+        null,
+        { scene: invScene } as unknown as AppClassProperties,
+      );
+      expect(invRes).not.toBe(false);
+      expect(invChild.frameId).toBeNull();
+      expect(
+        invScene.getNonDeletedChildrenByFrameId()?.get(invFrm.id),
+      ).toBeUndefined();
+
+      // -----------------------------------------------------------------------
+      // [P2-2b] interactiveScene skips direct-mutated element whose groupIds dropped groupId
+      // -----------------------------------------------------------------------
+      const gStale = "g47c-stale" as GroupId;
+      const st1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gStale],
+      });
+      const st2 = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gStale],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const staleScene = new Scene(syncInvalidIndices([st1, st2]), {
+        skipValidation: true,
+      });
+      // Warm index, then mutate st2.groupIds directly bypassing Scene.mutateElement
+      expect(
+        staleScene.getNonDeletedElementsByGroupId()?.get(gStale)?.length,
+      ).toBe(2);
+      st2.groupIds = [];
+
+      const staleState = createAppState({
+        selectedElementIds: { [st1.id]: true },
+        selectedGroupIds: { [gStale]: true },
+      });
+      const staleCanvas = document.createElement("canvas");
+      staleCanvas.width = 800;
+      staleCanvas.height = 600;
+      const staleRenderCfg: InteractiveCanvasRenderConfig = {
+        remoteSelectedElementIds: new Map(),
+        remotePointerViewportCoords: new Map(),
+        remotePointerUserStates: new Map(),
+        remotePointerUsernames: new Map(),
+        remotePointerButton: new Map(),
+        selectionColor: "#6965db",
+        lastViewportPosition: { x: 0, y: 0 },
+        renderScrollbars: false,
+      };
+      const captureStaleBorders = (sceneObj: Scene) => {
+        const calls: string[] = [];
+        const orig = RendererHelpers.strokeRectWithRotation_simple;
+        const spy = vi
+          .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+          .mockImplementation(
+            (ctx, x, y, w, h, cx, cy, angle, fill = false, radius = 0) => {
+              calls.push(
+                `${Math.round(x)},${Math.round(y)},${Math.round(
+                  w,
+                )},${Math.round(h)}`,
+              );
+              orig(ctx, x, y, w, h, cx, cy, angle, fill, radius);
+            },
+          );
+        try {
+          const selEls = sceneObj.getSelectedElements(staleState);
+          const mapObj = sceneObj.getNonDeletedElementsMap();
+          InteractiveScene.renderInteractiveScene({
+            app: {
+              scene: sceneObj,
+              state: staleState,
+            } as unknown as AppClassProperties,
+            canvas: staleCanvas,
+            elementsMap: toBrandedType<RenderableElementsMap>(mapObj),
+            visibleElements: selEls,
+            selectedElements: selEls,
+            allElementsMap: mapObj,
+            scale: 1,
+            appState: staleState,
+            renderConfig: staleRenderCfg,
+            editorInterface: desktopIface,
+            callback: () => {},
+            deltaTime: 16,
+          });
+        } finally {
+          spy.mockRestore();
+        }
+        return calls;
+      };
+      const indexedStaleCalls = captureStaleBorders(staleScene);
+      const freshOracleScene = new Scene(syncInvalidIndices([st1, st2]), {
+        skipValidation: true,
+      });
+      const oracleStaleCalls = captureStaleBorders(freshOracleScene);
+      expect(indexedStaleCalls).toEqual(oracleStaleCalls);
+
+      // -----------------------------------------------------------------------
+      // [Main Red-Team P1] handleSelectionDragOnPointerUp MUST NOT bypass
+      // getTargetFrame() when frameToHighlight === null:
+      // 1) dragging [F1, unframedR1] (F1's child is NOT in selectedElementIds)
+      //    onto unselected F2 must leave F1's child in F1 and must NOT add
+      //    unframedR1 to F2 (0 version bump, 0 z-order reorder).
+      // 2) dragging a grouped element in editingGroupId with frameToHighlight:
+      //    null onto unselected F2 must NOT strip its groupIds via elementsToAdd.
+      // -----------------------------------------------------------------------
+      const dragF1 = newFrameElement({ x: 180, y: 0, width: 120, height: 120 });
+      const dragF2 = newFrameElement({ x: 200, y: 0, width: 200, height: 200 });
+      const dragChildOfF1 = newElement({
+        type: "rectangle",
+        x: 210,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: dragF1.id,
+      });
+      const dragR1 = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 30,
+        width: 50,
+        height: 50,
+        frameId: null,
+      });
+      const multiDragScene = new Scene(
+        syncInvalidIndices([dragF1, dragChildOfF1, dragF2, dragR1]),
+        { skipValidation: true },
+      );
+      const origR1Version = dragR1.version;
+      const origOrderIds = multiDragScene
+        .getNonDeletedElements()
+        .map((e) => e.id);
+      const multiDragState = createAppState({
+        selectedElementIds: {
+          [dragF1.id]: true,
+          [dragR1.id]: true,
+        },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: null,
+      });
+      const multiDragApp = {
+        scene: multiDragScene,
+        state: multiDragState,
+        getEffectiveFrameToHighlight: () => null,
+        getTopLayerFrameAtSceneCoords: () => dragF2,
+        setState: () => {},
+      } as unknown as App;
+      const multiDragTool = new AppSelectionTool(multiDragApp);
+      multiDragTool.handleSelectionDragOnPointerUp(
+        { clientX: 250, clientY: 50 } as unknown as PointerEvent,
+        null,
+      );
+      expect(dragChildOfF1.frameId).toBe(dragF1.id);
+      expect(dragR1.frameId).toBeNull();
+      expect(dragR1.version).toBe(origR1Version);
+      expect(multiDragScene.getNonDeletedElements().map((e) => e.id)).toEqual(
+        origOrderIds,
+      );
+
+      // editingGroupId + frameToHighlight: null over topLayerFrame dragF2
+      const gEditNoHl = "g47c-edit-no-hl" as GroupId;
+      const edR1 = newElement({
+        type: "rectangle",
+        x: 230,
+        y: 30,
+        width: 40,
+        height: 40,
+        groupIds: [gEditNoHl],
+      });
+      const edR2 = newElement({
+        type: "rectangle",
+        x: 280,
+        y: 30,
+        width: 40,
+        height: 40,
+        groupIds: [gEditNoHl],
+      });
+      const editNoHlScene = new Scene(
+        syncInvalidIndices([dragF2, edR1, edR2]),
+        { skipValidation: true },
+      );
+      const editNoHlState = createAppState({
+        selectedElementIds: { [edR1.id]: true },
+        editingGroupId: gEditNoHl,
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: null,
+      });
+      const editNoHlApp = {
+        scene: editNoHlScene,
+        state: editNoHlState,
+        getEffectiveFrameToHighlight: () => null,
+        getTopLayerFrameAtSceneCoords: () => dragF2,
+        setState: () => {},
+      } as unknown as App;
+      new AppSelectionTool(editNoHlApp).handleSelectionDragOnPointerUp(
+        { clientX: 250, clientY: 50 } as unknown as PointerEvent,
+        null,
+      );
+      expect(edR1.frameId).toBeNull();
+      expect(edR1.groupIds).toEqual([gEditNoHl]);
+      expect(edR2.groupIds).toEqual([gEditNoHl]);
+    });
   });
 });

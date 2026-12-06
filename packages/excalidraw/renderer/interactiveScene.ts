@@ -2103,7 +2103,11 @@ const _renderInteractiveScene = ({
           let allValid = true;
           for (let i = 0; i < indexed.length; i++) {
             const el = indexed[i];
-            if (el.isDeleted || elementsMap.get(el.id) !== el) {
+            if (
+              el.isDeleted ||
+              elementsMap.get(el.id) !== el ||
+              !el.groupIds.includes(groupId)
+            ) {
               allValid = false;
               break;
             }
@@ -2114,7 +2118,11 @@ const _renderInteractiveScene = ({
             const filtered: NonDeletedExcalidrawElement[] = [];
             for (let i = 0; i < indexed.length; i++) {
               const el = indexed[i];
-              if (!el.isDeleted && elementsMap.get(el.id) === el) {
+              if (
+                !el.isDeleted &&
+                elementsMap.get(el.id) === el &&
+                el.groupIds.includes(groupId)
+              ) {
                 filtered.push(el);
               }
             }

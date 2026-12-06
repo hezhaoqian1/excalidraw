@@ -81,6 +81,10 @@ export const getLassoSelectedElementIds = (input: {
     GroupId,
     readonly NonDeletedExcalidrawElement[]
   > | null;
+  getElementsByGroupId?: () => ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null;
 }): {
   selectedElementIds: string[];
 } => {
@@ -98,6 +102,7 @@ export const getLassoSelectedElementIds = (input: {
     groupMemberCounts,
     onGroupMemberCountsBuilt,
     elementsByGroupId = null,
+    getElementsByGroupId,
   } = input;
   // simplify the path to reduce the number of points
   let path: GlobalPoint[] = lassoPath;
@@ -144,14 +149,28 @@ export const getLassoSelectedElementIds = (input: {
     return cachedLassoSegments;
   };
 
+  let resolvedElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | null
+    | undefined = elementsByGroupId !== null ? elementsByGroupId : undefined;
+  const getResolvedElementsByGroupId = () => {
+    if (resolvedElementsByGroupId === undefined) {
+      resolvedElementsByGroupId = getElementsByGroupId
+        ? getElementsByGroupId()
+        : null;
+    }
+    return resolvedElementsByGroupId;
+  };
+
   let frameBoundsCache: Map<string, Bounds> | null = null;
-  const usingEditingGroupBucket =
-    Boolean(editingGroupId) &&
-    elementsByGroupId !== null &&
-    elements.length === elementsMap.size;
+  const editingGroupIndex =
+    editingGroupId && elements.length === elementsMap.size
+      ? getResolvedElementsByGroupId()
+      : null;
+  const usingEditingGroupBucket = editingGroupIndex !== null;
   const candidateElements: readonly ExcalidrawElement[] =
     usingEditingGroupBucket
-      ? elementsByGroupId!.get(editingGroupId!) ?? []
+      ? editingGroupIndex.get(editingGroupId!) ?? []
       : elements;
 
   for (let i = 0; i < candidateElements.length; i++) {
@@ -284,7 +303,7 @@ export const getLassoSelectedElementIds = (input: {
           editingGroupId,
           groupMemberCounts,
           onGroupMemberCountsBuilt,
-          elementsByGroupId,
+          getResolvedElementsByGroupId,
         )
       : [...intersectedElements, ...enclosedElements];
 
@@ -475,10 +494,13 @@ const excludeIncompleteGroups = (
   editingGroupId: GroupId | null = null,
   cachedGroupMemberCounts?: ReadonlyMap<GroupId, number>,
   onGroupMemberCountsBuilt?: (counts: Map<GroupId, number>) => void,
-  elementsByGroupId?: ReadonlyMap<
-    GroupId,
-    readonly NonDeletedExcalidrawElement[]
-  > | null,
+  elementsByGroupId?:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | (() => ReadonlyMap<
+        GroupId,
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ): ExcalidrawElement["id"][] => {
   let selectedCountByGroup: Map<GroupId, number> | null = null;
   for (let i = 0; i < selectedElementIds.length; i++) {
@@ -509,10 +531,14 @@ const excludeIncompleteGroups = (
 
   let totalCountByGroup = cachedGroupMemberCounts;
   if (!totalCountByGroup) {
-    if (elementsByGroupId != null) {
+    const resolvedElementsByGroupId =
+      typeof elementsByGroupId === "function"
+        ? elementsByGroupId()
+        : elementsByGroupId;
+    if (resolvedElementsByGroupId != null) {
       const incompleteGroupIds = new Set<GroupId>();
       for (const [groupId, selectedCount] of selectedCountByGroup) {
-        const bucket = elementsByGroupId.get(groupId);
+        const bucket = resolvedElementsByGroupId.get(groupId);
         if (!bucket) {
           continue;
         }

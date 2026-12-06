@@ -292,12 +292,14 @@ export class LassoTrail extends AnimatedTrail {
             }
           : undefined;
 
-      const elementsByGroupId =
+      const getElementsByGroupId =
+        (Boolean(editingGroupId) ||
+          this.app.state.boxSelectionMode === "contain") &&
         this.app.scene.getNonDeletedElements().length ===
           nonDeletedElementsMap.size &&
         typeof this.app.scene.getNonDeletedElementsByGroupId === "function"
-          ? this.app.scene.getNonDeletedElementsByGroupId()
-          : null;
+          ? () => this.app.scene.getNonDeletedElementsByGroupId()
+          : undefined;
 
       const { selectedElementIds } = getLassoSelectedElementIds({
         lassoPath,
@@ -312,7 +314,7 @@ export class LassoTrail extends AnimatedTrail {
         lazySegments: true,
         groupMemberCounts,
         onGroupMemberCountsBuilt,
-        elementsByGroupId,
+        getElementsByGroupId,
       });
 
       this.selectElementsFromIds(selectedElementIds);

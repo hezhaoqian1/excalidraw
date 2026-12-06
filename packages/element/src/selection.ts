@@ -99,13 +99,12 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
     elementsMap === scene.getNonDeletedElementsMap() &&
     elements.length === elementsMap.size &&
     typeof scene.getNonDeletedElementsByGroupId === "function";
-  const elementsByGroupId = useSceneIndex
-    ? scene.getNonDeletedElementsByGroupId()
-    : null;
+  const getElementsByGroupId = useSceneIndex
+    ? () => scene.getNonDeletedElementsByGroupId()
+    : undefined;
   const getElementIndex =
     useSceneIndex &&
     boxSelectionMode === "overlap" &&
-    elementsByGroupId !== null &&
     typeof scene.hasUniqueElementIds === "function" &&
     scene.hasUniqueElementIds()
       ? (id: ExcalidrawElement["id"]) => scene.getElementIndex(id)
@@ -119,7 +118,7 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
     shouldIgnoreElementFromSelection,
     excludeElementsInFrames,
     editingGroupId,
-    elementsByGroupId,
+    getElementsByGroupId,
     getElementIndex,
   });
 };

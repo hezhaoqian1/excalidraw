@@ -225,10 +225,13 @@ export const getElementsCompletelyInFrame = (
   elements: readonly ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
-  elementsByGroupId?: ReadonlyMap<
-    GroupId,
-    readonly NonDeletedExcalidrawElement[]
-  > | null,
+  elementsByGroupId?:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | (() => ReadonlyMap<
+        GroupId,
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ) =>
   omitGroupsContainingFrameLikes(
     // by their outlines (as the frame's other bounds checks), so that a frame
@@ -240,7 +243,10 @@ export const getElementsCompletelyInFrame = (
       type: "contain",
       shouldIgnoreElementFromSelection,
       includeStroke: false,
-      elementsByGroupId,
+      elementsByGroupId:
+        typeof elementsByGroupId === "function" ? null : elementsByGroupId,
+      getElementsByGroupId:
+        typeof elementsByGroupId === "function" ? elementsByGroupId : undefined,
     }),
   ).filter(
     (element) =>
@@ -496,9 +502,27 @@ export const getElementsInResizingFrame = (
       GroupId,
       readonly NonDeletedExcalidrawElement[]
     > | null;
+    getElementsByGroupId?: () => ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
   },
 ): ExcalidrawElement[] => {
   const canUseSceneIndexes = allElements.length === elementsMap.size;
+  let resolvedResizeElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | null
+    | undefined =
+    opts?.elementsByGroupId !== undefined ? opts.elementsByGroupId : undefined;
+  const getResizeElementsByGroupId = () => {
+    if (resolvedResizeElementsByGroupId === undefined) {
+      resolvedResizeElementsByGroupId =
+        canUseSceneIndexes && opts?.getElementsByGroupId
+          ? opts.getElementsByGroupId()
+          : null;
+    }
+    return resolvedResizeElementsByGroupId;
+  };
   let prevElementsInFrame: ExcalidrawElement[];
   if (canUseSceneIndexes && opts?.childrenByFrameId != null) {
     const indexed = opts.childrenByFrameId.get(frame.id);
@@ -527,7 +551,7 @@ export const getElementsInResizingFrame = (
       allElements,
       frame,
       elementsMap,
-      canUseSceneIndexes ? opts?.elementsByGroupId : null,
+      canUseSceneIndexes ? getResizeElementsByGroupId : null,
     ),
   );
   for (let i = 0; i < prevElementsInFrame.length; i++) {
@@ -618,8 +642,10 @@ export const getElementsInResizingFrame = (
     }
 
     if (selectedGroupIdSet !== null) {
-      if (canUseSceneIndexes && opts?.elementsByGroupId != null) {
-        const indexedByGroup = opts.elementsByGroupId;
+      const indexedByGroup = canUseSceneIndexes
+        ? getResizeElementsByGroupId()
+        : null;
+      if (indexedByGroup != null) {
         for (let i = 0; i < selectedGroupIdList.length; i++) {
           const gid = selectedGroupIdList[i];
           const indexed = indexedByGroup.get(gid);
@@ -704,10 +730,27 @@ export const getElementsInNewFrame = (
       GroupId,
       readonly NonDeletedExcalidrawElement[]
     > | null;
+    getElementsByGroupId?: () => ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
   },
 ) => {
-  const canUseGroupIndex =
-    opts?.elementsByGroupId != null && elements.length === elementsMap.size;
+  const canUseGroupIndex = elements.length === elementsMap.size;
+  let resolvedNewFrameGroupIndex:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | null
+    | undefined =
+    opts?.elementsByGroupId !== undefined ? opts.elementsByGroupId : undefined;
+  const getNewFrameGroupIndex = () => {
+    if (resolvedNewFrameGroupIndex === undefined) {
+      resolvedNewFrameGroupIndex =
+        canUseGroupIndex && opts?.getElementsByGroupId
+          ? opts.getElementsByGroupId()
+          : null;
+    }
+    return resolvedNewFrameGroupIndex;
+  };
   return omitPartialGroups(
     omitGroupsContainingFrameLikes(
       elements,
@@ -715,13 +758,13 @@ export const getElementsInNewFrame = (
         elements,
         frame,
         elementsMap,
-        canUseGroupIndex ? opts?.elementsByGroupId : null,
+        canUseGroupIndex ? getNewFrameGroupIndex : null,
       ),
       opts?.framesLikes,
     ),
     frame,
     elementsMap,
-    canUseGroupIndex ? opts?.elementsByGroupId : null,
+    canUseGroupIndex ? getNewFrameGroupIndex : null,
   );
 };
 
@@ -729,10 +772,13 @@ export const omitPartialGroups = (
   elements: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
   allElementsMap: ElementsMap,
-  precomputedElementsByGroupId?: ReadonlyMap<
-    GroupId,
-    readonly NonDeletedExcalidrawElement[]
-  > | null,
+  precomputedElementsByGroupId?:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | (() => ReadonlyMap<
+        GroupId,
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ) => {
   const candidateGroupIds = new Set<string>();
   for (let i = 0; i < elements.length; i++) {
@@ -746,9 +792,13 @@ export const omitPartialGroups = (
     return elements.slice();
   }
 
+  const resolvedPrecomputed =
+    typeof precomputedElementsByGroupId === "function"
+      ? precomputedElementsByGroupId()
+      : precomputedElementsByGroupId;
   let elementsByGroupId: ReadonlyMap<string, readonly ExcalidrawElement[]>;
-  if (precomputedElementsByGroupId != null) {
-    elementsByGroupId = precomputedElementsByGroupId;
+  if (resolvedPrecomputed != null) {
+    elementsByGroupId = resolvedPrecomputed;
   } else {
     const built = new Map<string, ExcalidrawElement[]>();
     for (const el of allElementsMap.values()) {
@@ -799,7 +849,7 @@ export const omitPartialGroups = (
           const rawBucket = elementsByGroupId.get(elGroupIds[0]);
           if (!rawBucket || rawBucket.length === 0) {
             allElementsInGroup = [];
-          } else if (precomputedElementsByGroupId == null) {
+          } else if (resolvedPrecomputed == null) {
             allElementsInGroup = rawBucket;
           } else {
             let allValid = true;
@@ -831,7 +881,7 @@ export const omitPartialGroups = (
               for (let j = 0; j < bucket.length; j++) {
                 const cand = bucket[j];
                 if (
-                  precomputedElementsByGroupId == null ||
+                  resolvedPrecomputed == null ||
                   (!cand.isDeleted && allElementsMap.get(cand.id) === cand)
                 ) {
                   uniqueMembers.add(cand);
@@ -1251,6 +1301,7 @@ export const removeAllElementsFromFrame = <T extends ExcalidrawElement>(
   frame: ExcalidrawFrameLikeElement,
   precomputedElementsMap?: ElementsMap,
   precomputedElementsInFrame?: readonly NonDeleted<ExcalidrawElement>[],
+  scene?: Scene,
 ) => {
   let elementsInFrame: readonly ExcalidrawElement[];
   if (precomputedElementsInFrame !== undefined) {
@@ -1271,6 +1322,7 @@ export const removeAllElementsFromFrame = <T extends ExcalidrawElement>(
   removeElementsFromFrame(
     elementsInFrame,
     precomputedElementsMap ?? arrayToMap(allElements),
+    scene,
   );
   return allElements;
 };
@@ -1604,9 +1656,9 @@ export const updateFrameMembershipOfSelectedElements = <
         !isElementInFrame(element, elementsMap, appState, {
           targetFrame,
           checkedGroups,
-          elementsByGroupId: canUseIndexForMap
-            ? getLiveElementsByGroupId()
-            : null,
+          getElementsByGroupId: canUseIndexForMap
+            ? getLiveElementsByGroupId
+            : undefined,
         })
       ) {
         if (elementsToRemove === null) {
@@ -1762,6 +1814,10 @@ export const isElementInFrame = (
       GroupId,
       readonly NonDeletedExcalidrawElement[]
     > | null;
+    getElementsByGroupId?: () => ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
   },
 ) => {
   const frame =
@@ -1815,8 +1871,12 @@ export const isElementInFrame = (
   const allElementsInGroup: ExcalidrawElement[] = [];
   const selectedIds = appState.selectedElementIds;
 
-  if (opts?.elementsByGroupId != null) {
-    const indexedByGroup = opts.elementsByGroupId;
+  const indexedByGroup =
+    opts?.elementsByGroupId !== undefined
+      ? opts.elementsByGroupId
+      : opts?.getElementsByGroupId?.() ?? null;
+
+  if (indexedByGroup != null) {
     const gids = _element.groupIds;
     if (gids.length === 1) {
       const bucket = indexedByGroup.get(gids[0]);

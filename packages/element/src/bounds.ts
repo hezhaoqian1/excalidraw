@@ -2555,6 +2555,7 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   includeStroke = true,
   editingGroupId = null,
   elementsByGroupId = null,
+  getElementsByGroupId,
   getElementIndex,
 }: {
   elements: readonly T[];
@@ -2578,6 +2579,14 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
    */
   elementsByGroupId?: ReadonlyMap<GroupId, readonly ExcalidrawElement[]> | null;
   /**
+   * Lazy supplier for `elementsByGroupId` so cold scenes avoid building a
+   * full group index when `!editingGroupId` and no grouped elements match.
+   */
+  getElementsByGroupId?: () => ReadonlyMap<
+    GroupId,
+    readonly ExcalidrawElement[]
+  > | null;
+  /**
    * Optional monotonic scene index lookup (`scene.getElementIndex`) used to
    * preserve exact scene z-order when expanding `"overlap"` groups via
    * `elementsByGroupId`.
@@ -2587,8 +2596,25 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   if (!elementsMap) {
     elementsMap = arrayToMap(elements) as ElementsMap;
   }
-  const canUseGroupIndex =
-    elementsByGroupId !== null && elements.length === elementsMap.size;
+  const hasUniqueElementsMap = elements.length === elementsMap.size;
+  let resolvedElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly ExcalidrawElement[]>
+    | null
+    | undefined =
+    elementsByGroupId !== null
+      ? hasUniqueElementsMap
+        ? elementsByGroupId
+        : null
+      : undefined;
+  const getResolvedElementsByGroupId = () => {
+    if (resolvedElementsByGroupId === undefined) {
+      resolvedElementsByGroupId =
+        hasUniqueElementsMap && getElementsByGroupId
+          ? getElementsByGroupId()
+          : null;
+    }
+    return resolvedElementsByGroupId;
+  };
   const selectionBounds = isExcalidrawElement(bounds)
     ? getElementBounds(bounds, elementsMap)
     : bounds;
@@ -2607,12 +2633,13 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   let lastFrame: ExcalidrawFrameLikeElement | null = null;
   let lastFrameAABB: Bounds | null = null;
 
-  const candidateElements: readonly T[] =
-    editingGroupId && canUseGroupIndex
-      ? (elementsByGroupId!.get(editingGroupId) as readonly T[] | undefined) ??
-        []
-      : elements;
-  const usingEditingGroupBucket = Boolean(editingGroupId) && canUseGroupIndex;
+  const editingGroupIndex = editingGroupId
+    ? getResolvedElementsByGroupId()
+    : null;
+  const usingEditingGroupBucket = editingGroupIndex !== null;
+  const candidateElements: readonly T[] = usingEditingGroupBucket
+    ? (editingGroupIndex.get(editingGroupId!) as readonly T[] | undefined) ?? []
+    : elements;
 
   for (let i = 0, len = candidateElements.length; i < len; i++) {
     const element = candidateElements[i];
@@ -3050,14 +3077,17 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   }
 
   if (type === "overlap") {
-    if (canUseGroupIndex && getElementIndex) {
+    const overlapGroupIndex = getElementIndex
+      ? getResolvedElementsByGroupId()
+      : null;
+    if (overlapGroupIndex !== null && getElementIndex) {
       let addedCount = 0;
       const expanded = new Set<T>(elementsInSelection);
       let overflowed = false;
       const maxIndexedResult = Math.max(64, elements.length >>> 2);
 
       for (const gid of touchedGroupIds) {
-        const bucket = elementsByGroupId!.get(gid);
+        const bucket = overlapGroupIndex.get(gid);
         if (!bucket) {
           continue;
         }
@@ -3128,9 +3158,10 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   // type === "contain": omit any group that has at least one selectable member
   // outside `elementsInSelection`.
   let incompleteGroupIds: Set<GroupId> | null = null;
-  if (canUseGroupIndex) {
+  const containGroupIndex = getResolvedElementsByGroupId();
+  if (containGroupIndex !== null) {
     for (const gid of touchedGroupIds) {
-      const bucket = elementsByGroupId!.get(gid);
+      const bucket = containGroupIndex.get(gid);
       if (!bucket) {
         continue;
       }

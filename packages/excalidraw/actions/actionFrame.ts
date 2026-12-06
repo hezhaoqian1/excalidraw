@@ -195,6 +195,9 @@ export const actionRemoveAllElementsFromFrame = register({
     const selectedElements = app.scene.getSelectedElements(appState);
     const selectedElement =
       selectedElements.length === 1 ? selectedElements[0] : null;
+    if (!isFrameLikeElement(selectedElement) || selectedElement.locked) {
+      return false;
+    }
     const elementsMap = app.scene.getNonDeletedElementsMap();
     const isLiveSceneElements =
       elements === app.scene.getElementsIncludingDeleted();
@@ -205,8 +208,6 @@ export const actionRemoveAllElementsFromFrame = register({
         : null;
 
     if (
-      !isFrameLikeElement(selectedElement) ||
-      selectedElement.locked ||
       hasLockedFrameChild(selectedElement.id, elementsMap, childrenByFrameId)
     ) {
       return false;
@@ -243,6 +244,7 @@ export const actionRemoveAllElementsFromFrame = register({
           ? app.scene.getElementsMapIncludingDeleted()
           : undefined,
         precomputedElementsInFrame,
+        isLiveSceneElements ? app.scene : undefined,
       ),
       appState: {
         ...appState,
@@ -306,10 +308,16 @@ const FRAME_PADDING = 16;
 export const getFrameToUnwrap = (
   selectedElements: readonly ExcalidrawElement[],
   elementsMap: ElementsMap,
-  childrenByFrameId?: ReadonlyMap<
-    ExcalidrawFrameLikeElement["id"],
-    readonly NonDeletedExcalidrawElement[]
-  > | null,
+  childrenByFrameId?:
+    | ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      >
+    | (() => ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ): ExcalidrawFrameLikeElement | null => {
   let selectedFrame: ExcalidrawFrameLikeElement | null = null;
   let firstNonBoundFrameId: ExcalidrawElement["frameId"] = null;
@@ -360,8 +368,12 @@ export const getFrameToUnwrap = (
   // frame itself is selected) whether all non-bound children are selected,
   // exiting early as soon as either invariant fails.
   let liveNonBoundChildCount = 0;
-  if (childrenByFrameId != null) {
-    const indexedChildren = childrenByFrameId.get(frame.id);
+  const resolvedChildrenByFrameId =
+    typeof childrenByFrameId === "function"
+      ? childrenByFrameId()
+      : childrenByFrameId;
+  if (resolvedChildrenByFrameId != null) {
+    const indexedChildren = resolvedChildrenByFrameId.get(frame.id);
     if (indexedChildren) {
       for (let i = 0; i < indexedChildren.length; i++) {
         const child = indexedChildren[i];
@@ -808,7 +820,7 @@ export const actionWrapSelectionInFrame = register({
   name: "wrapSelectionInFrame",
   label: (elements, appState, app) => {
     const elementsMap = app.scene.getNonDeletedElementsMap();
-    const childrenByFrameId =
+    const getChildrenByFrameId = () =>
       app.scene.getNonDeletedElements().length === elementsMap.size &&
       typeof app.scene.getNonDeletedChildrenByFrameId === "function"
         ? app.scene.getNonDeletedChildrenByFrameId()
@@ -816,7 +828,7 @@ export const actionWrapSelectionInFrame = register({
     return getFrameToUnwrap(
       app.scene.getSelectedElements(appState),
       elementsMap,
-      childrenByFrameId,
+      getChildrenByFrameId,
     )
       ? "labels.removeFrame"
       : "labels.wrapSelectionInFrame";
@@ -844,7 +856,7 @@ export const actionWrapSelectionInFrame = register({
         ? app.scene.getSelectedElements(appState)
         : getSelectedElements(elements, appState);
     const elementsMap = app.scene.getNonDeletedElementsMap();
-    const childrenByFrameId =
+    const getChildrenByFrameId = () =>
       app.scene.getNonDeletedElements().length === elementsMap.size &&
       typeof app.scene.getNonDeletedChildrenByFrameId === "function"
         ? app.scene.getNonDeletedChildrenByFrameId()
@@ -853,7 +865,7 @@ export const actionWrapSelectionInFrame = register({
     const frameToUnwrap = getFrameToUnwrap(
       selectedElements,
       elementsMap,
-      childrenByFrameId,
+      getChildrenByFrameId,
     );
 
     if (frameToUnwrap) {

@@ -197,6 +197,9 @@ export class Scene {
     const scene = new Scene();
     const nextNonDeletedElements: Ordered<NonDeletedExcalidrawElement>[] = [];
     const nextNonDeletedElementsMap = new Map() as NonDeletedSceneElementsMap;
+    const nextNonDeletedFrameLikes: Ordered<
+      NonDeleted<ExcalidrawFrameLikeElement>
+    >[] = [];
     const nextNonDeletedStickyNotes: Ordered<
       NonDeleted<ExcalidrawStickyNoteElement>
     >[] = [];
@@ -211,7 +214,11 @@ export class Scene {
         const nonDeleted = element as Ordered<NonDeletedExcalidrawElement>;
         nextNonDeletedElements.push(nonDeleted);
         nextNonDeletedElementsMap.set(nonDeleted.id, nonDeleted);
-        if (element.type === "stickynote") {
+        if (element.type === "frame" || element.type === "magicframe") {
+          nextNonDeletedFrameLikes.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawFrameLikeElement>>,
+          );
+        } else if (element.type === "stickynote") {
           nextNonDeletedStickyNotes.push(
             nonDeleted as Ordered<NonDeleted<ExcalidrawStickyNoteElement>>,
           );
@@ -226,6 +233,7 @@ export class Scene {
     scene.elements = elements;
     scene.nonDeletedElements = nextNonDeletedElements;
     scene.nonDeletedElementsMap = nextNonDeletedElementsMap;
+    scene.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     scene.nonDeletedStickyNotes = nextNonDeletedStickyNotes;
     scene.nonDeletedTextElements = nextNonDeletedTextElements;
     return scene;
