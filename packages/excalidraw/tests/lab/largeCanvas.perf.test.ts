@@ -107,6 +107,7 @@ import {
   resizeSingleElement,
   selectGroup,
   selectGroupsFromGivenElements,
+  showSelectedShapeActions,
   syncInvalidIndices,
   syncInvalidIndicesDeterministic,
   syncMovedIndices,
@@ -272,6 +273,7 @@ import {
   actionSendToBack,
 } from "../../actions/actionZindex";
 import { ActionManager } from "../../actions/manager";
+import { SelectedShapeActions } from "../../components/Actions";
 import * as AppModule from "../../components/App";
 import { resolveBucketFillInsertionIndex } from "../../components/App.bucketFill";
 import { AppDuplicate } from "../../components/App.duplicate";
@@ -22060,6 +22062,845 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}MB, heapUsed=${last39fHeapUsedMB.toFixed(
         1,
       )}MB, marqueeDragHash=${marqueeDragHash39f})`,
+    );
+  }, 60_000);
+
+  it("40. Phase-3 Shot #32 Baseline: 10k 5,000-Selected UI Per-Frame (showSelectedShapeActions + Actions/Predicates + interactiveScene), 5k Align/Distribute Grouping & Single-Element Rotation/StickyNote Batching", () => {
+    const hashNum40 = (h: number, v: number): number => {
+      const q = Math.round(v * 1000);
+      return Math.imul(h ^ (q | 0), 16777619) >>> 0 || 1;
+    };
+    const hashStr40 = (h: number, s: string): number => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0 || 1;
+      }
+      return acc;
+    };
+
+    // Build deterministic 10,000-element canvas:
+    // - indices 0..999: 1,000 children belonging to `lockedFrame40` (placed at index 9,990!)
+    // - indices 1,000..4,999: 4,000 unlocked shapes (default backgroundColor: "transparent",
+    //   250 groups of 10 + 1,500 ungrouped, spread over 10,000x10,000 grid)
+    // - indices 5,000..9,989: 4,990 unselected shapes (including 50 children of `unlockedFrame40`)
+    // - index 9,990: `lockedFrame40` (locked: true)
+    // - index 9,991: `unlockedFrame40` (locked: false, with 50 children at 5,000..5,049)
+    // - indices 9,992..9,999: 8 unlocked padding shapes
+    const lockedFrame40 = newFrameElement({
+      x: -200,
+      y: -200,
+      width: 3000,
+      height: 1500,
+      name: "Locked Frame 40",
+      locked: true,
+    });
+    const unlockedFrame40 = newFrameElement({
+      x: 4000,
+      y: 4000,
+      width: 1200,
+      height: 800,
+      name: "Unlocked Frame 40",
+      locked: false,
+    });
+
+    const rawEls40: NonDeletedExcalidrawElement[] = [];
+    const sel5kIds40: Record<string, true> = {};
+    const sel5kWithFrameIds40: Record<string, true> = {};
+    const sel5kUnlockedIds40: Record<string, true> = {};
+
+    for (let i = 0; i < 10_000; i++) {
+      if (i === 9_990) {
+        rawEls40.push(lockedFrame40);
+        continue;
+      }
+      if (i === 9_991) {
+        rawEls40.push(unlockedFrame40);
+        sel5kWithFrameIds40[unlockedFrame40.id] = true;
+        continue;
+      }
+      const col = i % 100;
+      const row = Math.floor(i / 100);
+      const isLockedChild = i < 1_000;
+      const isInSelected4k = i >= 1_000 && i < 5_000;
+      const isInUnlockedFrame = i >= 5_000 && i < 5_050;
+      const groupIds: GroupId[] =
+        i >= 1_000 && i < 3_500
+          ? [`shot32-grp-${Math.floor((i - 1_000) / 10)}` as GroupId]
+          : [];
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: col * 100,
+        y: row * 100,
+        width: 72,
+        height: 44,
+        backgroundColor: "transparent",
+        frameId: isLockedChild
+          ? lockedFrame40.id
+          : isInUnlockedFrame
+          ? unlockedFrame40.id
+          : null,
+        groupIds,
+      });
+      rawEls40.push(el);
+      if (isLockedChild || isInSelected4k) {
+        sel5kIds40[el.id] = true;
+        sel5kWithFrameIds40[el.id] = true;
+      }
+      if (isInSelected4k || (i >= 5_050 && i < 6_050)) {
+        sel5kUnlockedIds40[el.id] = true;
+      }
+    }
+
+    const syncedEls40 = syncInvalidIndices(rawEls40);
+    const scene40 = new Scene(syncedEls40, { skipValidation: true });
+    const nonDelEls40 = scene40.getNonDeletedElements();
+    const nonDelMap40 = scene40.getNonDeletedElementsMap();
+    expect(nonDelEls40).toHaveLength(10_000);
+
+    const baseState40: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+      selectedElementIds: sel5kIds40,
+      selectedGroupIds: {},
+      editingGroupId: null,
+    };
+    const app40 = {
+      scene: scene40,
+      state: baseState40,
+    } as unknown as AppClassProperties;
+
+    // Lightweight deterministic 2D canvas context folding coordinates into checksum
+    let canvasHashAcc = 2166136261;
+    let canvasStrokeCalls = 0;
+    const mockCtx40 = {
+      save: () => {},
+      restore: () => {},
+      scale: () => {},
+      translate: () => {},
+      rotate: () => {},
+      setTransform: () => {},
+      clearRect: () => {},
+      beginPath: () => {},
+      closePath: () => {},
+      moveTo: (x: number, y: number) => {
+        canvasHashAcc = hashNum40(hashNum40(canvasHashAcc, x), y);
+      },
+      lineTo: (x: number, y: number) => {
+        canvasHashAcc = hashNum40(hashNum40(canvasHashAcc, x), y);
+      },
+      rect: (x: number, y: number, w: number, h: number) => {
+        canvasHashAcc = hashNum40(
+          hashNum40(hashNum40(hashNum40(canvasHashAcc, x), y), w),
+          h,
+        );
+      },
+      strokeRect: (x: number, y: number, w: number, h: number) => {
+        canvasStrokeCalls++;
+        canvasHashAcc = hashNum40(
+          hashNum40(hashNum40(hashNum40(canvasHashAcc, x), y), w),
+          h,
+        );
+      },
+      fillRect: (x: number, y: number, w: number, h: number) => {
+        canvasHashAcc = hashNum40(
+          hashNum40(hashNum40(hashNum40(canvasHashAcc, x), y), w),
+          h,
+        );
+      },
+      arc: (x: number, y: number, r: number) => {
+        canvasHashAcc = hashNum40(hashNum40(hashNum40(canvasHashAcc, x), y), r);
+      },
+      quadraticCurveTo: () => {},
+      bezierCurveTo: () => {},
+      stroke: () => {
+        canvasStrokeCalls++;
+      },
+      fill: () => {},
+      clip: () => {},
+      getLineDash: () => [] as number[],
+      setLineDash: () => {},
+      lineWidth: 1,
+      lineDashOffset: 0,
+      strokeStyle: "#000",
+      fillStyle: "#fff",
+      globalAlpha: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+    } as unknown as CanvasRenderingContext2D;
+
+    const mockCanvas40 = {
+      width: 1400,
+      height: 900,
+      getContext: () => mockCtx40,
+      ownerDocument: document,
+    } as unknown as HTMLCanvasElement;
+
+    const editorInterface40: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: {
+        isMobileDevice: false,
+        platform: "other",
+      },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+    const renderConfig40: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: new Map(),
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+
+    // Pre-build 20 pan viewport slices (viewport-culled RenderableElementsMap of ~120-200 els)
+    const renderer40 = new Renderer(scene40);
+    const sel5kElements40 = scene40.getSelectedElements({
+      selectedElementIds: sel5kIds40,
+    });
+    const sel5kUnlockedEls40 = scene40.getSelectedElements({
+      selectedElementIds: sel5kUnlockedIds40,
+    });
+    expect(sel5kElements40).toHaveLength(5_000);
+    expect(sel5kUnlockedEls40).toHaveLength(5_000);
+
+    const panFrames40a = Array.from({ length: 5 }, (_, f) => {
+      const frameState: AppState = {
+        ...baseState40,
+        scrollX: -(f * 180),
+        scrollY: -(f * 120),
+        selectedElementIds: sel5kIds40,
+      };
+      const renderable = renderer40.getRenderableElements({
+        zoom: frameState.zoom,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: frameState.scrollX,
+        scrollY: frameState.scrollY,
+        width: frameState.width,
+        height: frameState.height,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: sel5kElements40,
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      });
+      return { frameState, renderable };
+    });
+
+    const panFrames40c = Array.from({ length: 20 }, (_, f) => {
+      const frameState: AppState = {
+        ...baseState40,
+        scrollX: -(1000 + f * 160),
+        scrollY: -(1000 + f * 90),
+        selectedElementIds: sel5kUnlockedIds40,
+      };
+      const renderable = renderer40.getRenderableElements({
+        zoom: frameState.zoom,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: frameState.scrollX,
+        scrollY: frameState.scrollY,
+        width: frameState.width,
+        height: frameState.height,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: sel5kUnlockedEls40,
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      });
+      return { frameState, renderable };
+    });
+
+    // -------------------------------------------------------------------------
+    // 40a. 10k Canvas Selecting 5,000 Elements — Full Per-Frame UI Timing
+    //      (showSelectedShapeActions + SelectedShapeActions + renderInteractiveScene)
+    // -------------------------------------------------------------------------
+    let ui5kHash40a = 0;
+    let last40aUiMsPerFrame = 0;
+    let last40aShowActionsMsPerFrame = 0;
+    let last40aPanelMsPerFrame = 0;
+    let last40aInteractiveMsPerFrame = 0;
+    let last40aHeapDeltaMB = 0;
+    let last40aHeapUsedMB = 0;
+    const bench40a = measureBenchmark(
+      "40a. 10k Canvas Selecting 5,000 Elements: 5 UI Frames (showSelectedShapeActions + SelectedShapeActions + interactiveScene) + Heap MB",
+      1,
+      4,
+      () => {
+        let h = 2166136261;
+        let renderedCount = 0;
+        const renderAction = (name: ActionName) => {
+          renderedCount++;
+          h = hashStr40(h, name);
+          return null;
+        };
+        let showMs = 0;
+        let panelMs = 0;
+        let interactiveMs = 0;
+        const heapBefore = process.memoryUsage().heapUsed;
+        const tStart = performance.now();
+
+        for (let f = 0; f < panFrames40a.length; f++) {
+          const { frameState, renderable } = panFrames40a[f];
+
+          const t0 = performance.now();
+          const show = showSelectedShapeActions(frameState, nonDelEls40);
+          const t1 = performance.now();
+          showMs += t1 - t0;
+          h = hashNum40(h, show ? 1 : 0);
+
+          if (show) {
+            renderedCount = 0;
+            SelectedShapeActions({
+              appState: frameState,
+              elementsMap: nonDelMap40,
+              renderAction,
+              app: app40,
+            });
+            h = hashNum40(h, renderedCount);
+          }
+          const t2 = performance.now();
+          panelMs += t2 - t1;
+
+          canvasHashAcc = 2166136261;
+          canvasStrokeCalls = 0;
+          renderInteractiveScene({
+            app: app40,
+            canvas: mockCanvas40,
+            elementsMap: renderable.elementsMap,
+            visibleElements: renderable.visibleElements,
+            selectedElements: sel5kElements40,
+            allElementsMap: nonDelMap40,
+            scale: 1,
+            appState: frameState,
+            renderConfig: renderConfig40,
+            editorInterface: editorInterface40,
+            callback: () => {},
+            deltaTime: 16,
+          });
+          const t3 = performance.now();
+          interactiveMs += t3 - t2;
+          h = hashNum40(hashNum40(h, canvasHashAcc), canvasStrokeCalls);
+        }
+
+        const totalMs = performance.now() - tStart;
+        const heapAfter = process.memoryUsage().heapUsed;
+        last40aUiMsPerFrame = totalMs / panFrames40a.length;
+        last40aShowActionsMsPerFrame = showMs / panFrames40a.length;
+        last40aPanelMsPerFrame = panelMs / panFrames40a.length;
+        last40aInteractiveMsPerFrame = interactiveMs / panFrames40a.length;
+        last40aHeapDeltaMB = (heapAfter - heapBefore) / (1024 * 1024);
+        last40aHeapUsedMB = heapAfter / (1024 * 1024);
+        ui5kHash40a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 40b. getShapeActionPredicates: 5x Cold 10k Scenes (5,000 transparent shapes
+    //      + 1 selected frame) + 20x Warm Re-Renders
+    // -------------------------------------------------------------------------
+    const coldScenes40b = Array.from(
+      { length: 25 },
+      () => new Scene(syncedEls40, { skipValidation: true }),
+    );
+    let coldCursor40b = 0;
+    const stateWithFrame40b: AppState = {
+      ...baseState40,
+      selectedElementIds: sel5kWithFrameIds40,
+    };
+    const target5kWithFrame40b = scene40
+      .getSelectedElements({
+        selectedElementIds: sel5kWithFrameIds40,
+        includeBoundTextElement: true,
+      })
+      .filter((el) => el.frameId !== lockedFrame40.id);
+
+    const hashPredicates40 = (
+      h: number,
+      p: ReturnType<typeof getShapeActionPredicates>,
+    ): number => {
+      const bits =
+        (p.hasSelection ? 1 : 0) |
+        (p.showExtraActions ? 2 : 0) |
+        (p.strokeColor ? 4 : 0) |
+        (p.backgroundColor ? 8 : 0) |
+        (p.fill ? 16 : 0) |
+        (p.strokeWidth ? 32 : 0) |
+        (p.freedrawMode ? 64 : 0) |
+        (p.strokeStyle ? 128 : 0) |
+        (p.sloppiness ? 256 : 0) |
+        (p.roundness ? 512 : 0) |
+        (p.arrowType ? 1024 : 0) |
+        (p.arrowheads ? 2048 : 0) |
+        (p.text ? 4096 : 0) |
+        (p.textAlign ? 8192 : 0) |
+        (p.verticalAlign ? 16384 : 0) |
+        (p.opacity ? 32768 : 0) |
+        (p.layers ? 65536 : 0) |
+        (p.align ? 131072 : 0) |
+        (p.distribute ? 262144 : 0) |
+        (p.link ? 524288 : 0) |
+        (p.linkSingleOnly ? 1048576 : 0) |
+        (p.cropEditor ? 2097152 : 0) |
+        (p.lineEditor ? 4194304 : 0);
+      return hashNum40(h, bits);
+    };
+
+    let predHash40b = 0;
+    let last40bColdMs = 0;
+    let last40bWarmMs = 0;
+    const bench40b = measureBenchmark(
+      "40b. getShapeActionPredicates: 5x Cold 10k Scenes (5k transparent + frame) + 20x Warm Re-renders",
+      1,
+      4,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 5; i++) {
+          const coldSc = coldScenes40b[coldCursor40b++ % coldScenes40b.length];
+          const coldMap = coldSc.getNonDeletedElementsMap();
+          const coldApp = {
+            scene: coldSc,
+            state: stateWithFrame40b,
+          } as unknown as AppClassProperties;
+          const p = getShapeActionPredicates(
+            stateWithFrame40b,
+            target5kWithFrame40b,
+            coldMap,
+            coldApp,
+          );
+          h = hashPredicates40(h, p);
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const p = getShapeActionPredicates(
+            stateWithFrame40b,
+            target5kWithFrame40b,
+            nonDelMap40,
+            app40,
+          );
+          h = hashPredicates40(h, p);
+        }
+        const t2 = performance.now();
+        last40bColdMs = t1 - t0;
+        last40bWarmMs = t2 - t1;
+        predHash40b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 40c. renderInteractiveScene: 20 Pan Frames on 10k w/ 5,000 Unlocked Selected
+    // -------------------------------------------------------------------------
+    let interactiveHash40c = 0;
+    let last40cPanMsPerFrame = 0;
+    let last40cHeapDeltaMB = 0;
+    const bench40c = measureBenchmark(
+      "40c. renderInteractiveScene: 20 Pan Frames on 10k Canvas w/ 5,000 Unlocked Selected (multi-select bounds + viewport-culled borders)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const heapBefore = process.memoryUsage().heapUsed;
+        const t0 = performance.now();
+        for (let f = 0; f < panFrames40c.length; f++) {
+          const { frameState, renderable } = panFrames40c[f];
+          canvasHashAcc = 2166136261;
+          canvasStrokeCalls = 0;
+          renderInteractiveScene({
+            app: app40,
+            canvas: mockCanvas40,
+            elementsMap: renderable.elementsMap,
+            visibleElements: renderable.visibleElements,
+            selectedElements: sel5kUnlockedEls40,
+            allElementsMap: nonDelMap40,
+            scale: 1,
+            appState: frameState,
+            renderConfig: renderConfig40,
+            editorInterface: editorInterface40,
+            callback: () => {},
+            deltaTime: 16,
+          });
+          h = hashNum40(hashNum40(h, canvasHashAcc), canvasStrokeCalls);
+        }
+        const elapsed = performance.now() - t0;
+        const heapAfter = process.memoryUsage().heapUsed;
+        last40cPanMsPerFrame = elapsed / panFrames40c.length;
+        last40cHeapDeltaMB = (heapAfter - heapBefore) / (1024 * 1024);
+        interactiveHash40c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 40d. 5,000-Element Bulk Align + Distribute (getSelectedElementsByGroup)
+    // -------------------------------------------------------------------------
+    const selectedGroupIds40d: Record<GroupId, boolean> = {};
+    for (let g = 0; g < 250; g++) {
+      selectedGroupIds40d[`shot32-grp-${g}` as GroupId] = true;
+    }
+    const groupAppState40d: AppState = {
+      ...baseState40,
+      selectedElementIds: sel5kUnlockedIds40,
+      selectedGroupIds: selectedGroupIds40d,
+      editingGroupId: null,
+    };
+
+    const alignScenes40d = Array.from({ length: 4 }, () => {
+      const sc = new Scene(
+        syncedEls40.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      const map = sc.getNonDeletedElementsMap();
+      const sel = sc.getSelectedElements({
+        selectedElementIds: sel5kUnlockedIds40,
+      });
+      return { sc, map, sel };
+    });
+    let alignCursor40d = 0;
+
+    let alignDist5kHash40d = 0;
+    let last40dByGroupMs = 0;
+    let last40dAlignDistMs = 0;
+    const bench40d = measureBenchmark(
+      "40d. 5,000-Element Bulk Grouping (getSelectedElementsByGroup 10x + alignElements 2x + distributeElements 2x)",
+      1,
+      3,
+      () => {
+        let h = 2166136261;
+        const {
+          sc: alignScene,
+          map: alignMap,
+          sel: alignSel,
+        } = alignScenes40d[alignCursor40d++ % alignScenes40d.length];
+
+        const t0 = performance.now();
+        for (let r = 0; r < 10; r++) {
+          const groups = getSelectedElementsByGroup(
+            alignSel,
+            alignMap,
+            groupAppState40d,
+          );
+          h = hashNum40(h, groups.length);
+          h = hashNum40(h, groups[0]?.length ?? 0);
+          h = hashNum40(h, groups[groups.length - 1]?.length ?? 0);
+        }
+        const t1 = performance.now();
+        const alignedLeft = alignElements(
+          alignSel,
+          { position: "start", axis: "x" },
+          alignScene,
+          groupAppState40d,
+        );
+        const alignedCenter = alignElements(
+          alignSel,
+          { position: "center", axis: "y" },
+          alignScene,
+          groupAppState40d,
+        );
+        const distX = distributeElements(
+          alignSel,
+          alignMap,
+          { space: "between", axis: "x" },
+          groupAppState40d,
+          alignScene,
+        );
+        const distY = distributeElements(
+          alignSel,
+          alignMap,
+          { space: "between", axis: "y" },
+          groupAppState40d,
+          alignScene,
+        );
+        const t2 = performance.now();
+        for (let i = 0; i < alignedLeft.length; i += 50) {
+          h = hashNum40(h, alignedLeft[i].x + alignedCenter[i].y);
+          h = hashNum40(h, distX[i].x + distY[i].y);
+        }
+        last40dByGroupMs = t1 - t0;
+        last40dAlignDistMs = t2 - t1;
+        alignDist5kHash40d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 40e. 60fps Single-Element Rotation (12 bound arrows + bound text) &
+    //      Sticky-Note Resize (bound text + 6 bound arrows) triggerUpdate Batching
+    // -------------------------------------------------------------------------
+    const rotHost40e = newElement({
+      type: "rectangle",
+      x: 400,
+      y: 300,
+      width: 180,
+      height: 100,
+    });
+    const rotText40e = newTextElement({
+      x: 430,
+      y: 335,
+      text: "Rotate Host",
+      containerId: rotHost40e.id,
+    });
+    const rotArrows40e: ExcalidrawArrowElement[] = [];
+    const rotTargets40e: NonDeletedExcalidrawElement[] = [];
+    for (let a = 0; a < 12; a++) {
+      const target = newElement({
+        type: "rectangle",
+        x: 400 + Math.cos((a * Math.PI) / 6) * 350,
+        y: 300 + Math.sin((a * Math.PI) / 6) * 350,
+        width: 80,
+        height: 50,
+      });
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 490,
+        y: 350,
+        width: target.x - 490,
+        height: target.y - 350,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(target.x - 490, target.y - 350),
+        ],
+      }) as Mutable<ExcalidrawArrowElement>;
+      arrow.startBinding = {
+        elementId: rotHost40e.id,
+        mode: "orbit",
+        fixedPoint: [0.5, 0.5],
+      };
+      arrow.endBinding = {
+        elementId: target.id,
+        mode: "orbit",
+        fixedPoint: [0.5, 0.5],
+      };
+      rotArrows40e.push(arrow);
+      rotTargets40e.push(target);
+      (rotHost40e as Mutable<ExcalidrawElement>).boundElements = [
+        ...(rotHost40e.boundElements ?? []),
+        { id: arrow.id, type: "arrow" },
+      ];
+      (target as Mutable<ExcalidrawElement>).boundElements = [
+        { id: arrow.id, type: "arrow" },
+      ];
+    }
+    (rotHost40e as Mutable<ExcalidrawElement>).boundElements = [
+      ...(rotHost40e.boundElements ?? []),
+      { id: rotText40e.id, type: "text" },
+    ];
+
+    const stickyHost40e = newStickyNoteElement({
+      type: "stickynote",
+      x: 1000,
+      y: 300,
+      width: 220,
+      height: 220,
+    });
+    const stickyText40e = newTextElement({
+      x: 1020,
+      y: 320,
+      text: "Sticky Note Layout Resize Perf Test",
+      containerId: stickyHost40e.id,
+    });
+    const stickyArrows40e: ExcalidrawArrowElement[] = [];
+    const stickyTargets40e: NonDeletedExcalidrawElement[] = [];
+    for (let a = 0; a < 6; a++) {
+      const target = newElement({
+        type: "rectangle",
+        x: 1000 + Math.cos((a * Math.PI) / 3) * 380,
+        y: 300 + Math.sin((a * Math.PI) / 3) * 380,
+        width: 80,
+        height: 50,
+      });
+      const arrow = newArrowElement({
+        type: "arrow",
+        x: 1110,
+        y: 410,
+        width: target.x - 1110,
+        height: target.y - 410,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(target.x - 1110, target.y - 410),
+        ],
+      }) as Mutable<ExcalidrawArrowElement>;
+      arrow.startBinding = {
+        elementId: stickyHost40e.id,
+        mode: "orbit",
+        fixedPoint: [0.5, 0.5],
+      };
+      arrow.endBinding = {
+        elementId: target.id,
+        mode: "orbit",
+        fixedPoint: [0.5, 0.5],
+      };
+      stickyArrows40e.push(arrow);
+      stickyTargets40e.push(target);
+      (stickyHost40e as Mutable<ExcalidrawElement>).boundElements = [
+        ...(stickyHost40e.boundElements ?? []),
+        { id: arrow.id, type: "arrow" },
+      ];
+      (target as Mutable<ExcalidrawElement>).boundElements = [
+        { id: arrow.id, type: "arrow" },
+      ];
+    }
+    (stickyHost40e as Mutable<ExcalidrawElement>).boundElements = [
+      ...(stickyHost40e.boundElements ?? []),
+      { id: stickyText40e.id, type: "text" },
+    ];
+
+    const baseEls40e = syncInvalidIndices([
+      rotHost40e,
+      rotText40e,
+      ...rotArrows40e,
+      ...rotTargets40e,
+      stickyHost40e,
+      stickyText40e,
+      ...stickyArrows40e,
+      ...stickyTargets40e,
+    ]);
+
+    let singleTransformHash40e = 0;
+    let last40eRotUpdates = 0;
+    let last40eStickyUpdates = 0;
+    const bench40e = measureBenchmark(
+      "40e. 60fps Single-Element Rotation (12 bound arrows + text) & StickyNote Resize (text + 6 arrows) triggerUpdate Batching",
+      1,
+      4,
+      () => {
+        const sc = new Scene(
+          baseEls40e.map((el) => ({ ...el })),
+          { skipValidation: true },
+        );
+        let updateCount = 0;
+        const unsub = sc.onUpdate(() => {
+          updateCount++;
+        });
+        const liveRotHost = sc.getElement(
+          rotHost40e.id,
+        ) as NonDeletedExcalidrawElement;
+        const liveRotText = sc.getElement(
+          rotText40e.id,
+        ) as NonDeletedExcalidrawElement;
+        const liveSticky = sc.getElement(
+          stickyHost40e.id,
+        ) as NonDeleted<ExcalidrawStickyNoteElement>;
+        const liveStickyText = sc.getElement(
+          stickyText40e.id,
+        ) as ExcalidrawTextElement;
+
+        const origMap = new Map<string, NonDeletedExcalidrawElement>(
+          sc.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+        );
+
+        let h = 2166136261;
+        for (let tick = 1; tick <= 60; tick++) {
+          const theta = (tick * Math.PI) / 30;
+          transformElements(
+            origMap,
+            "rotation",
+            [liveRotHost],
+            sc,
+            false,
+            false,
+            false,
+            490 + Math.cos(theta) * 200,
+            350 + Math.sin(theta) * 200,
+            490,
+            350,
+          );
+          h = hashNum40(h, liveRotHost.angle + liveRotText.x + liveRotText.y);
+        }
+        const rotUpdates = updateCount;
+        for (let a = 0; a < rotArrows40e.length; a++) {
+          const arr = sc.getElement(
+            rotArrows40e[a].id,
+          ) as ExcalidrawArrowElement;
+          h = hashNum40(h, arr.x + arr.y + arr.width + arr.height);
+        }
+
+        const stickyStartUpdates = updateCount;
+        const origSticky = origMap.get(stickyHost40e.id)!;
+        for (let tick = 1; tick <= 60; tick++) {
+          resizeSingleElement(
+            220 + tick * 2,
+            220 + tick * 1.5,
+            liveSticky,
+            origSticky,
+            origMap,
+            sc,
+            "se",
+            {
+              shouldMaintainAspectRatio: false,
+              shouldResizeFromCenter: false,
+            },
+          );
+          h = hashNum40(
+            h,
+            liveSticky.width +
+              liveSticky.height +
+              liveStickyText.fontSize +
+              liveStickyText.x +
+              liveStickyText.y,
+          );
+        }
+        const stickyUpdates = updateCount - stickyStartUpdates;
+        for (let a = 0; a < stickyArrows40e.length; a++) {
+          const arr = sc.getElement(
+            stickyArrows40e[a].id,
+          ) as ExcalidrawArrowElement;
+          h = hashNum40(h, arr.x + arr.y + arr.width + arr.height);
+        }
+        unsub();
+
+        last40eRotUpdates = rotUpdates;
+        last40eStickyUpdates = stickyUpdates;
+        singleTransformHash40e = h;
+      },
+    );
+
+    expect(bench40a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench40b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench40c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench40d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench40e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(ui5kHash40a).not.toBe(0);
+    expect(predHash40b).not.toBe(0);
+    expect(interactiveHash40c).not.toBe(0);
+    expect(alignDist5kHash40d).not.toBe(0);
+    expect(singleTransformHash40e).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #32 Baseline: 40a(ui5k=${last40aUiMsPerFrame.toFixed(
+        2,
+      )}ms/f, showActions=${last40aShowActionsMsPerFrame.toFixed(
+        2,
+      )}ms/f, panel=${last40aPanelMsPerFrame.toFixed(
+        2,
+      )}ms/f, interactive=${last40aInteractiveMsPerFrame.toFixed(
+        2,
+      )}ms/f, heapDelta=${last40aHeapDeltaMB.toFixed(
+        2,
+      )}MB, heapUsed=${last40aHeapUsedMB.toFixed(
+        1,
+      )}MB, ui5kHash=${ui5kHash40a}), 40b(cold5=${last40bColdMs.toFixed(
+        2,
+      )}ms, warm20=${last40bWarmMs.toFixed(
+        2,
+      )}ms, predHash=${predHash40b}), 40c(pan5k=${last40cPanMsPerFrame.toFixed(
+        2,
+      )}ms/f, heapDelta=${last40cHeapDeltaMB.toFixed(
+        2,
+      )}MB, interactiveHash=${interactiveHash40c}), 40d(byGroup10=${last40dByGroupMs.toFixed(
+        2,
+      )}ms, alignDist=${last40dAlignDistMs.toFixed(
+        2,
+      )}ms, alignDist5kHash=${alignDist5kHash40d}), 40e(rotUpdates=${last40eRotUpdates}, stickyUpdates=${last40eStickyUpdates}, singleTransformHash=${singleTransformHash40e})`,
     );
   }, 60_000);
 });

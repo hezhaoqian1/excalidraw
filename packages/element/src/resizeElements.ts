@@ -114,14 +114,21 @@ export const transformElements = (
     const [element] = selectedElements;
     if (transformHandleType === "rotation") {
       if (!isElbowArrow(element)) {
-        rotateSingleElement(
+        const didRotateMutate = rotateSingleElement(
           element,
           scene,
           pointerX,
           pointerY,
           shouldRotateWithDiscreteAngle,
+          false,
         );
-        updateBoundElements(element, scene, { renderEnvironment });
+        const didUpdateBound = updateBoundElements(element, scene, {
+          renderEnvironment,
+          informMutation: false,
+        });
+        if (didRotateMutate || didUpdateBound) {
+          scene.triggerUpdate();
+        }
       }
     } else if (transformHandleType) {
       const elementId = selectedElements[0].id;
@@ -218,7 +225,8 @@ const rotateSingleElement = (
   pointerX: number,
   pointerY: number,
   shouldRotateWithDiscreteAngle: boolean,
-) => {
+  informMutation = true,
+): boolean => {
   const [x1, y1, x2, y2] = getElementAbsoluteCoords(
     element,
     scene.getNonDeletedElementsMap(),
@@ -301,9 +309,10 @@ const rotateSingleElement = (
     }
   }
 
-  if (didMutateInScene) {
+  if (informMutation && didMutateInScene) {
     scene.triggerUpdate();
   }
+  return didMutateInScene;
 };
 
 const rescalePointsXY = (
@@ -1345,6 +1354,12 @@ export const resizeSingleElement = (
     }
 
     if (isStickyNoteElement(latestElement)) {
+      const stickyTextElement = getBoundTextElement(
+        latestElement,
+        scene.getNonDeletedElementsMap(),
+      );
+      const prevStickyVersion = latestElement.version;
+      const prevStickyTextVersion = stickyTextElement?.version;
       updateStickyNoteLayout(latestElement, scene, {
         ...getStickyNoteResizeIntent(
           latestElement,
@@ -1358,7 +1373,17 @@ export const resizeSingleElement = (
         // the arrow pass below is this function's — keep it single
         bindings: false,
         renderEnvironment,
+        informMutation: false,
       });
+      if (
+        (latestElement.version !== prevStickyVersion &&
+          scene.getElementsMapIncludingDeleted().has(latestElement.id)) ||
+        (stickyTextElement &&
+          stickyTextElement.version !== prevStickyTextVersion &&
+          scene.getElementsMapIncludingDeleted().has(stickyTextElement.id))
+      ) {
+        didMutateAuxInScene = true;
+      }
     } else {
       if (boundTextElement && boundTextFont != null) {
         const prevBoundTextVersion = boundTextElement.version;

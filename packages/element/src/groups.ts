@@ -485,8 +485,11 @@ export const getSelectedElementsByGroup = (
   elementsMap: ElementsMap,
   appState: Readonly<Pick<AppState, "selectedGroupIds" | "editingGroupId">>,
 ): NonDeletedExcalidrawElement[][] => {
-  const buckets = new Map<string, NonDeletedExcalidrawElement[]>();
+  const result: NonDeletedExcalidrawElement[][] = [];
+  let groupBuckets: Map<GroupId, NonDeletedExcalidrawElement[]> | null = null;
+  let soloBuckets: Map<string, NonDeletedExcalidrawElement[]> | null = null;
   const selectedGroupIds = getSelectedGroupIds(appState);
+  const hasAnySelectedGroup = selectedGroupIds.length > 0;
   const isSingleSelectedGroupCase =
     selectedGroupIds.length === 1 &&
     selectedElements.every((element) => isSelectedViaGroup(appState, element));
@@ -499,30 +502,34 @@ export const getSelectedElementsByGroup = (
       continue;
     }
 
-    let bucketKey: string;
-    const groupIds = element.groupIds;
-    let selectedGroupIndex = -1;
-    for (let g = 0; g < groupIds.length; g++) {
-      if (
-        Object.prototype.hasOwnProperty.call(selectedGroupFlags, groupIds[g]) &&
-        selectedGroupFlags[groupIds[g]]
-      ) {
-        selectedGroupIndex = g;
-        break;
+    let bucketGroupId: GroupId | null = null;
+    if (hasAnySelectedGroup) {
+      const groupIds = element.groupIds;
+      let selectedGroupIndex = -1;
+      for (let g = 0; g < groupIds.length; g++) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            selectedGroupFlags,
+            groupIds[g],
+          ) &&
+          selectedGroupFlags[groupIds[g]]
+        ) {
+          selectedGroupIndex = g;
+          break;
+        }
       }
-    }
 
-    if (selectedGroupIndex === -1) {
-      bucketKey = `${element.id}_element`;
-    } else {
-      // if only one group is selected, grouping is based on inner hierarchy
-      const keyIndex = isSingleSelectedGroupCase
-        ? selectedGroupIndex - 1
-        : selectedGroupIndex;
+      if (selectedGroupIndex !== -1) {
+        // if only one group is selected, grouping is based on inner hierarchy
+        const keyIndex = isSingleSelectedGroupCase
+          ? selectedGroupIndex - 1
+          : selectedGroupIndex;
 
-      // edge case: single selected group where element is non member of inner group
-      bucketKey =
-        keyIndex < 0 ? `${element.id}_element` : `${groupIds[keyIndex]}_group`;
+        // edge case: single selected group where element is non member of inner group
+        if (keyIndex >= 0) {
+          bucketGroupId = groupIds[keyIndex];
+        }
+      }
     }
 
     const boundTextElement =
@@ -530,19 +537,45 @@ export const getSelectedElementsByGroup = (
         ? getBoundTextElement(element, elementsMap)
         : null;
 
-    // preserve boundtext after container ordering
-    let currentBucketMembers = buckets.get(bucketKey);
-    if (!currentBucketMembers) {
-      currentBucketMembers = boundTextElement
-        ? [element, boundTextElement]
-        : [element];
-      buckets.set(bucketKey, currentBucketMembers);
+    // preserve boundtext after container ordering, using separate raw-key Maps
+    // to avoid `${id}_element` / `${gid}_group` string allocations while
+    // keeping identical insertion order, duplicate-ID merging, and namespace
+    // separation when an element.id matches a GroupId.
+    if (bucketGroupId !== null) {
+      if (groupBuckets === null) {
+        groupBuckets = new Map();
+      }
+      let currentBucketMembers = groupBuckets.get(bucketGroupId);
+      if (!currentBucketMembers) {
+        currentBucketMembers = boundTextElement
+          ? [element, boundTextElement]
+          : [element];
+        groupBuckets.set(bucketGroupId, currentBucketMembers);
+        result.push(currentBucketMembers);
+      } else {
+        currentBucketMembers.push(element);
+        if (boundTextElement) {
+          currentBucketMembers.push(boundTextElement);
+        }
+      }
     } else {
-      currentBucketMembers.push(element);
-      if (boundTextElement) {
-        currentBucketMembers.push(boundTextElement);
+      if (soloBuckets === null) {
+        soloBuckets = new Map();
+      }
+      let currentBucketMembers = soloBuckets.get(element.id);
+      if (!currentBucketMembers) {
+        currentBucketMembers = boundTextElement
+          ? [element, boundTextElement]
+          : [element];
+        soloBuckets.set(element.id, currentBucketMembers);
+        result.push(currentBucketMembers);
+      } else {
+        currentBucketMembers.push(element);
+        if (boundTextElement) {
+          currentBucketMembers.push(boundTextElement);
+        }
       }
     }
   }
-  return Array.from(buckets.values());
+  return result;
 };

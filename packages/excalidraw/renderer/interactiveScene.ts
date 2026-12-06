@@ -1682,6 +1682,23 @@ const appendElementSelectionBorder = (
   });
 };
 
+type InteractiveMultiSelectCacheEntry = {
+  sceneNonce: number;
+  selectedElements: readonly NonDeletedExcalidrawElement[];
+  isFrameSelected: boolean;
+  hasLocked: boolean;
+  hasUnlocked: boolean;
+  dependsOnRenderableMap: boolean;
+  selectedIdSet: Set<ExcalidrawElement["id"]> | null;
+  boundsElementsMap: RenderableElementsMap | null;
+  commonBounds: readonly [number, number, number, number] | null;
+};
+
+const interactiveMultiSelectCache = new WeakMap<
+  NonDeletedSceneElementsMap,
+  InteractiveMultiSelectCacheEntry
+>();
+
 const _renderInteractiveScene = ({
   app,
   canvas,
@@ -1853,9 +1870,81 @@ const _renderInteractiveScene = ({
     );
   }
 
-  const isFrameSelected = selectedElements.some((element) =>
-    isFrameLikeElement(element),
-  );
+  const hasNoInPlaceDeleted =
+    Boolean(app?.scene) &&
+    (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted());
+  const sceneNonce =
+    hasNoInPlaceDeleted && typeof app.scene.getSceneNonce === "function"
+      ? app.scene.getSceneNonce()
+      : undefined;
+  let multiSelectCache: InteractiveMultiSelectCacheEntry | null = null;
+  if (
+    selectedElements.length > 1 &&
+    sceneNonce !== undefined &&
+    (allElementsMap as unknown) === app.scene.getNonDeletedElementsMap() &&
+    typeof app.scene.isCachedSelectedElements === "function" &&
+    app.scene.isCachedSelectedElements(selectedElements)
+  ) {
+    const cached = interactiveMultiSelectCache.get(allElementsMap);
+    if (
+      cached !== undefined &&
+      cached.sceneNonce === sceneNonce &&
+      cached.selectedElements === selectedElements
+    ) {
+      multiSelectCache = cached;
+    } else {
+      let frameSelected = false;
+      let hasLocked = false;
+      let hasUnlocked = false;
+      let dependsOnRenderableMap = false;
+      for (let i = 0; i < selectedElements.length; i++) {
+        const el = selectedElements[i];
+        if (!frameSelected && isFrameLikeElement(el)) {
+          frameSelected = true;
+        }
+        if (el.locked) {
+          hasLocked = true;
+        } else {
+          hasUnlocked = true;
+        }
+        if (
+          !dependsOnRenderableMap &&
+          ((isLinearElement(el) &&
+            el.boundElements !== null &&
+            el.boundElements.length > 0) ||
+            isBoundToContainer(el))
+        ) {
+          dependsOnRenderableMap = true;
+        }
+        if (
+          frameSelected &&
+          hasLocked &&
+          hasUnlocked &&
+          dependsOnRenderableMap
+        ) {
+          break;
+        }
+      }
+      multiSelectCache = {
+        sceneNonce,
+        selectedElements,
+        isFrameSelected: frameSelected,
+        hasLocked,
+        hasUnlocked,
+        dependsOnRenderableMap,
+        selectedIdSet: null,
+        boundsElementsMap: null,
+        commonBounds: null,
+      };
+      interactiveMultiSelectCache.set(allElementsMap, multiSelectCache);
+    }
+  }
+
+  const isFrameSelected =
+    multiSelectCache !== null
+      ? multiSelectCache.isFrameSelected
+      : selectedElements.some((element) => isFrameLikeElement(element));
 
   // Getting the element using LinearElementEditor during collab mismatches version - being one head of visible elements due to
   // ShapeCache returns empty hence making sure that we get the
@@ -2142,9 +2231,20 @@ const _renderInteractiveScene = ({
         const singleLocalId = localCount === 1 ? selectedElements[0].id : null;
         let locallySelectedIds: Set<ExcalidrawElement["id"]> | null = null;
         if (localCount > 1) {
-          locallySelectedIds = new Set<ExcalidrawElement["id"]>();
-          for (let i = 0; i < localCount; i++) {
-            locallySelectedIds.add(selectedElements[i].id);
+          if (multiSelectCache !== null) {
+            if (multiSelectCache.selectedIdSet === null) {
+              const idSet = new Set<ExcalidrawElement["id"]>();
+              for (let i = 0; i < localCount; i++) {
+                idSet.add(selectedElements[i].id);
+              }
+              multiSelectCache.selectedIdSet = idSet;
+            }
+            locallySelectedIds = multiSelectCache.selectedIdSet;
+          } else {
+            locallySelectedIds = new Set<ExcalidrawElement["id"]>();
+            for (let i = 0; i < localCount; i++) {
+              locallySelectedIds.add(selectedElements[i].id);
+            }
           }
         }
 
@@ -2274,12 +2374,30 @@ const _renderInteractiveScene = ({
     } else if (
       selectedElements.length > 1 &&
       !appState.isRotating &&
-      !selectedElements.some((el) => el.locked)
+      !(multiSelectCache !== null
+        ? multiSelectCache.hasLocked
+        : selectedElements.some((el) => el.locked))
     ) {
       const dashedLinePadding =
         (DEFAULT_TRANSFORM_HANDLE_SPACING * 2) / appState.zoom.value;
       context.fillStyle = getThemedColor("#fff", appState.theme);
-      const [x1, y1, x2, y2] = getCommonBounds(selectedElements, elementsMap);
+      let commonBounds: readonly [number, number, number, number];
+      if (multiSelectCache !== null) {
+        if (
+          multiSelectCache.commonBounds !== null &&
+          (!multiSelectCache.dependsOnRenderableMap ||
+            multiSelectCache.boundsElementsMap === elementsMap)
+        ) {
+          commonBounds = multiSelectCache.commonBounds;
+        } else {
+          commonBounds = getCommonBounds(selectedElements, elementsMap);
+          multiSelectCache.commonBounds = commonBounds;
+          multiSelectCache.boundsElementsMap = elementsMap;
+        }
+      } else {
+        commonBounds = getCommonBounds(selectedElements, elementsMap);
+      }
+      const [x1, y1, x2, y2] = commonBounds;
       const initialLineDash = context.getLineDash();
       context.setLineDash([2 / appState.zoom.value]);
       const lineWidth = context.lineWidth;
@@ -2309,7 +2427,11 @@ const _renderInteractiveScene = ({
             }
           : getOmitSidesForEditorInterface(editorInterface),
       );
-      if (selectedElements.some((element) => !element.locked)) {
+      if (
+        multiSelectCache !== null
+          ? multiSelectCache.hasUnlocked
+          : selectedElements.some((element) => !element.locked)
+      ) {
         renderTransformHandles(
           context,
           renderConfig,

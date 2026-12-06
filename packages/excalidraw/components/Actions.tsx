@@ -133,6 +133,17 @@ const AlignFieldset = ({
   );
 };
 
+type TargetElementsPanelCacheEntry = {
+  sceneNonce: number;
+  selectedElementIds: UIAppState["selectedElementIds"];
+  result: ExcalidrawElement[];
+};
+
+const targetElementsForPanelCache = new WeakMap<
+  NonDeletedElementsMap | NonDeletedSceneElementsMap,
+  TargetElementsPanelCacheEntry
+>();
+
 /**
  * Full styles panel: the wide, always-expanded layout used on desktop when the
  * UI is in "full" mode.
@@ -146,18 +157,51 @@ const getTargetElementsForPanel = (
     !appState.editingTextElement &&
     !(appState.newElement && appState.activeTool.type !== "autoshape")
   ) {
-    const selectedElements =
-      elementsMap === app.scene.getNonDeletedElementsMap()
-        ? app.scene.getSelectedElements({
-            selectedElementIds: appState.selectedElementIds,
+    const isLiveSceneMap = elementsMap === app.scene.getNonDeletedElementsMap();
+    const hasNoInPlaceDeleted =
+      isLiveSceneMap &&
+      (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+        !app.scene.hasInPlaceIsDeleted());
+    const sceneNonce = hasNoInPlaceDeleted
+      ? app.scene.getSceneNonce()
+      : undefined;
+    if (sceneNonce !== undefined) {
+      const cached = targetElementsForPanelCache.get(elementsMap);
+      if (
+        cached !== undefined &&
+        cached.sceneNonce === sceneNonce &&
+        cached.selectedElementIds === appState.selectedElementIds
+      ) {
+        return cached.result;
+      }
+    }
+    const selectedElements = hasNoInPlaceDeleted
+      ? app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          includeBoundTextElement: true,
+        })
+      : getSelectedElements(
+          isLiveSceneMap ? app.scene.getNonDeletedElements() : elementsMap,
+          appState,
+          {
             includeBoundTextElement: true,
-          })
-        : getSelectedElements(elementsMap, appState, {
-            includeBoundTextElement: true,
-          });
-    return selectedElements.filter(
-      (element) => !isElementEffectivelyLocked(element, elementsMap),
-    );
+          },
+        );
+    const result: ExcalidrawElement[] = [];
+    for (let i = 0; i < selectedElements.length; i++) {
+      const element = selectedElements[i];
+      if (!isElementEffectivelyLocked(element, elementsMap)) {
+        result.push(element);
+      }
+    }
+    if (sceneNonce !== undefined) {
+      targetElementsForPanelCache.set(elementsMap, {
+        sceneNonce,
+        selectedElementIds: appState.selectedElementIds,
+        result,
+      });
+    }
+    return result;
   }
   return getTargetElements(elementsMap, appState);
 };
