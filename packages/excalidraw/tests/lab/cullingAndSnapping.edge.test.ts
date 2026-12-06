@@ -332,6 +332,8 @@ import StatsDragInput from "../../components/Stats/DragInput";
 import {
   buildStatsOriginalElementsMap,
   getAtomicUnits,
+  isPropertyEditable,
+  isStatsElementLocked,
   moveElementsWithBindings,
 } from "../../components/Stats/utils";
 import {
@@ -40201,6 +40203,1726 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         // Both duplicate-ID entries resolve to the same updated ref matching elements.map
         expect(dupFlipRes.elements[0]).toBe(dupFlipRes.elements[1]);
       }
+    });
+  });
+
+  describe("48. Phase-3 Shot #29 — actionGroup, Stats/utils, actionFrame, App.selectionTool, actionDeleteSelected & zindex Parity + Cold-Scene Guards", () => {
+    it("48a. preserves exact parity and cold-Scene zero-throwaway-Map guards across actionGroup, Stats/utils, actionFrame, and App.selectionTool", () => {
+      const makePad48 = (count: number, yBase = 4000) => {
+        const arr: ExcalidrawElement[] = [];
+        for (let i = 0; i < count; i++) {
+          arr.push(
+            newElement({
+              type: "rectangle",
+              x: (i % 20) * 60,
+              y: yBase + Math.floor(i / 20) * 60,
+              width: 30,
+              height: 30,
+            }),
+          );
+        }
+        return arr;
+      };
+
+      // -----------------------------------------------------------------------
+      // 1. actionGroup: enableActionGroup, canUngroup, warm & cold framed actionUngroup
+      // -----------------------------------------------------------------------
+      const grpFrmOk = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 220,
+      });
+      const grpFrmOkChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: grpFrmOk.id,
+      });
+      const grpFrmLockedChildFrm = newFrameElement({
+        x: 400,
+        y: 0,
+        width: 300,
+        height: 220,
+      });
+      const grpFrmLockedChild = newElement({
+        type: "rectangle",
+        x: 420,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: grpFrmLockedChildFrm.id,
+        locked: true,
+      });
+      const grpFrmLockedBtFrm = newFrameElement({
+        x: 800,
+        y: 0,
+        width: 300,
+        height: 220,
+      });
+      const grpFrmLockedBtBox = newElement({
+        type: "rectangle",
+        x: 820,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: grpFrmLockedBtFrm.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const grpFrmLockedBtTxt = newTextElement({
+        x: 830,
+        y: 30,
+        text: "locked label",
+        containerId: grpFrmLockedBtBox.id,
+        frameId: grpFrmLockedBtFrm.id,
+        locked: true,
+      });
+      grpFrmLockedBtBox.boundElements = [
+        { id: grpFrmLockedBtTxt.id, type: "text" },
+      ];
+      const grpSolo = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 300,
+        width: 50,
+        height: 50,
+      });
+
+      // Framed nested group for actionUngroup parity (inner group stays in frame,
+      // protruding box + its bound text + bound arrow leave frame)
+      const ugOuter = "g48-ug-outer" as GroupId;
+      const ugInner = "g48-ug-inner" as GroupId;
+      const ugLockedGrp = "g48-ug-locked" as GroupId;
+      const ugFrm = newFrameElement({
+        x: 1200,
+        y: 0,
+        width: 240,
+        height: 200,
+      });
+      const ugIn1 = newElement({
+        type: "rectangle",
+        x: 1220,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: ugFrm.id,
+        groupIds: [ugInner, ugOuter],
+      });
+      const ugIn2 = newElement({
+        type: "rectangle",
+        x: 1290,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: ugFrm.id,
+        groupIds: [ugInner, ugOuter],
+      });
+      const ugOut = newElement({
+        type: "rectangle",
+        x: 1520,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: ugFrm.id,
+        groupIds: [ugOuter],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const ugOutTxt = newTextElement({
+        x: 1530,
+        y: 30,
+        text: "protrude",
+        containerId: ugOut.id,
+        frameId: ugFrm.id,
+        groupIds: [ugOuter],
+      });
+      const ugOutArrow = newArrowElement({
+        type: "arrow",
+        x: 1580,
+        y: 40,
+        width: 80,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(80, 0)],
+        frameId: ugFrm.id,
+        groupIds: [ugOuter],
+      }) as Mutable<ExcalidrawArrowElement>;
+      ugOutArrow.startBinding = {
+        elementId: ugOut.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      ugOut.boundElements = [
+        { id: ugOutTxt.id, type: "text" },
+        { id: ugOutArrow.id, type: "arrow" },
+      ];
+      const ugLockA = newElement({
+        type: "rectangle",
+        x: 1220,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [ugLockedGrp],
+      });
+      const ugLockB = newElement({
+        type: "rectangle",
+        x: 1280,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [ugLockedGrp],
+        locked: true,
+      });
+
+      const grpSceneEls = syncInvalidIndices([
+        ...makePad48(80),
+        grpFrmOk,
+        grpFrmOkChild,
+        grpFrmLockedChildFrm,
+        grpFrmLockedChild,
+        grpFrmLockedBtFrm,
+        grpFrmLockedBtBox,
+        grpFrmLockedBtTxt,
+        grpSolo,
+        ugFrm,
+        ugIn1,
+        ugIn2,
+        ugOut,
+        ugOutTxt,
+        ugOutArrow,
+        ugLockA,
+        ugLockB,
+      ]);
+      const grpScene = new Scene(grpSceneEls, { skipValidation: true });
+      const grpApp = {
+        scene: grpScene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+
+      // Cold actionUngroup MUST NOT build throwaway group/index Maps
+      expect(grpScene.hasElementIndexCache()).toBe(false);
+      expect(grpScene.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      const ugState = createAppState({
+        selectedElementIds: {
+          [ugIn1.id]: true,
+          [ugIn2.id]: true,
+          [ugOut.id]: true,
+          [ugOutArrow.id]: true,
+        },
+        selectedGroupIds: { [ugOuter]: true },
+      });
+      const coldUngrpRes = actionUngroup.perform(
+        grpScene.getElementsIncludingDeleted(),
+        ugState,
+        null,
+        grpApp,
+      );
+      expect(coldUngrpRes).not.toBe(false);
+      expect(grpScene.hasElementIndexCache()).toBe(false);
+      expect(grpScene.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+
+      // Warm predicates + warm framed actionUngroup parity against detached copy oracle
+      expect(
+        actionGroup.predicate!(
+          grpScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [grpFrmOk.id]: true, [grpSolo.id]: true },
+          }),
+          {},
+          grpApp,
+        ),
+      ).toBe(true);
+      expect(
+        actionGroup.predicate!(
+          grpScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: {
+              [grpFrmLockedChildFrm.id]: true,
+              [grpSolo.id]: true,
+            },
+          }),
+          {},
+          grpApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionGroup.predicate!(
+          grpScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: {
+              [grpFrmLockedBtFrm.id]: true,
+              [grpSolo.id]: true,
+            },
+          }),
+          {},
+          grpApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionUngroup.predicate!(
+          grpScene.getElementsIncludingDeleted(),
+          ugState,
+          {},
+          grpApp,
+        ),
+      ).toBe(true);
+      expect(
+        actionUngroup.predicate!(
+          grpScene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [ugLockA.id]: true, [ugLockB.id]: true },
+            selectedGroupIds: { [ugLockedGrp]: true },
+          }),
+          {},
+          grpApp,
+        ),
+      ).toBe(false);
+
+      // Warm elementIndexById too so full warm path runs
+      expect(grpScene.getElementIndex(ugOut.id)).toBeGreaterThan(-1);
+      expect(grpScene.hasNonDeletedElementsByGroupIdCache()).toBe(true);
+      const warmUngrpRes = actionUngroup.perform(
+        grpScene.getElementsIncludingDeleted(),
+        ugState,
+        null,
+        grpApp,
+      );
+      const detachedUngrpRes = actionUngroup.perform(
+        grpScene.getElementsIncludingDeleted().slice(),
+        ugState,
+        null,
+        grpApp,
+      );
+      expect(warmUngrpRes).not.toBe(false);
+      expect(detachedUngrpRes).not.toBe(false);
+      if (
+        warmUngrpRes &&
+        detachedUngrpRes &&
+        warmUngrpRes.elements &&
+        detachedUngrpRes.elements
+      ) {
+        const snapSummary = (els: readonly ExcalidrawElement[]) =>
+          [ugIn1.id, ugIn2.id, ugOut.id, ugOutTxt.id, ugOutArrow.id].map(
+            (id) => {
+              const e = els.find((x) => x.id === id)!;
+              return { id, frameId: e.frameId, groupIds: e.groupIds };
+            },
+          );
+        expect(snapSummary(warmUngrpRes.elements)).toEqual(
+          snapSummary(detachedUngrpRes.elements),
+        );
+        expect(warmUngrpRes.appState?.selectedElementIds).toEqual(
+          detachedUngrpRes.appState?.selectedElementIds,
+        );
+        expect(warmUngrpRes.appState?.selectedGroupIds).toEqual(
+          detachedUngrpRes.appState?.selectedGroupIds,
+        );
+        expect(
+          warmUngrpRes.elements.find((e) => e.id === ugIn1.id)?.frameId,
+        ).toBe(ugFrm.id);
+        expect(
+          warmUngrpRes.elements.find((e) => e.id === ugOut.id)?.frameId,
+        ).toBeNull();
+        expect(
+          warmUngrpRes.elements.find((e) => e.id === ugOutTxt.id)?.frameId,
+        ).toBeNull();
+        expect(
+          warmUngrpRes.elements.find((e) => e.id === ugOutArrow.id)?.frameId,
+        ).toBeNull();
+      }
+
+      // -----------------------------------------------------------------------
+      // 2. Stats/utils: lazy childrenByFrameId + locked-child blocking
+      // -----------------------------------------------------------------------
+      const statsScene = new Scene(
+        syncInvalidIndices([
+          ...makePad48(80),
+          grpFrmOk,
+          grpFrmOkChild,
+          grpFrmLockedChildFrm,
+          grpFrmLockedChild,
+          grpSolo,
+        ]),
+        { skipValidation: true },
+      );
+      // Targeting non-frame MUST NOT warm nonDeletedChildrenByFrameId
+      const nonFrameSnap = buildStatsOriginalElementsMap([grpSolo], statsScene);
+      expect(nonFrameSnap.has(grpSolo.id)).toBe(true);
+      expect(statsScene.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+
+      // Targeting frame collects frame + children & honors locked child blocking
+      const okFrameSnap = buildStatsOriginalElementsMap([grpFrmOk], statsScene);
+      expect(okFrameSnap.has(grpFrmOk.id)).toBe(true);
+      expect(okFrameSnap.has(grpFrmOkChild.id)).toBe(true);
+      const statsMap = statsScene.getNonDeletedElementsMap();
+      const childrenIdx = statsScene.getNonDeletedChildrenByFrameId();
+      expect(isStatsElementLocked(grpFrmOk, statsMap, childrenIdx)).toBe(false);
+      expect(
+        isStatsElementLocked(grpFrmLockedChildFrm, statsMap, childrenIdx),
+      ).toBe(true);
+      expect(
+        isPropertyEditable(grpFrmLockedChildFrm, "x", statsMap, childrenIdx),
+      ).toBe(false);
+
+      const origFrm = okFrameSnap.get(
+        grpFrmOk.id,
+      )! as NonDeletedExcalidrawElement;
+      const beforeChildX = grpFrmOkChild.x;
+      moveElementsWithBindings(
+        [
+          {
+            originalElement: origFrm,
+            newTopLeftX: origFrm.x + 25,
+            newTopLeftY: origFrm.y,
+          },
+        ],
+        statsScene,
+        createAppState(),
+        okFrameSnap,
+        false,
+      );
+      expect(grpFrmOkChild.x).toBe(beforeChildX + 25);
+
+      // Locked child frame MUST NOT move
+      const lockedSnap = buildStatsOriginalElementsMap(
+        [grpFrmLockedChildFrm],
+        statsScene,
+      );
+      const origLockedFrm = lockedSnap.get(
+        grpFrmLockedChildFrm.id,
+      )! as NonDeletedExcalidrawElement;
+      const beforeLockedFrmX = grpFrmLockedChildFrm.x;
+      moveElementsWithBindings(
+        [
+          {
+            originalElement: origLockedFrm,
+            newTopLeftX: origLockedFrm.x + 25,
+            newTopLeftY: origLockedFrm.y,
+          },
+        ],
+        statsScene,
+        createAppState(),
+        lockedSnap,
+        false,
+      );
+      expect(grpFrmLockedChildFrm.x).toBe(beforeLockedFrmX);
+
+      // -----------------------------------------------------------------------
+      // 3. actionFrame wrapInFrame: cold-Scene zero-throwaway-Map + deleted-frame
+      //    tombstone group-omission parity
+      // -----------------------------------------------------------------------
+      const delFrmGrp = "g48-del-frame-grp" as GroupId;
+      const delFrmTomb = newFrameElement({
+        x: 3000,
+        y: 3000,
+        width: 100,
+        height: 100,
+        groupIds: [delFrmGrp],
+      }) as Mutable<ExcalidrawFrameElement>;
+      delFrmTomb.isDeleted = true;
+      expect(delFrmTomb.isDeleted).toBe(true);
+      const wrapSelA = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 50,
+        width: 40,
+        height: 40,
+      });
+      const wrapInDelFrmGrp = newElement({
+        type: "rectangle",
+        x: 110,
+        y: 50,
+        width: 40,
+        height: 40,
+        groupIds: [delFrmGrp],
+      });
+      const wrapSelB = newElement({
+        type: "rectangle",
+        x: 170,
+        y: 50,
+        width: 40,
+        height: 40,
+      });
+      const wrapScene = new Scene(
+        syncInvalidIndices([
+          ...makePad48(80),
+          delFrmTomb,
+          wrapSelA,
+          wrapInDelFrmGrp,
+          wrapSelB,
+        ]),
+        { skipValidation: true },
+      );
+      expect(wrapScene.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      const wrapRes = wrapInFrame(
+        wrapScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [wrapSelA.id]: true, [wrapSelB.id]: true },
+        }),
+        [wrapSelA, wrapSelB],
+        { scene: wrapScene } as unknown as AppClassProperties,
+      );
+      expect(wrapRes).not.toBe(false);
+      // Cold wrapInFrame MUST NOT build a throwaway nonDeletedElementsByGroupId Map
+      expect(wrapScene.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      // Because delFrmTomb (even though deleted) shares delFrmGrp, omitGroupsContainingFrameLikes
+      // MUST omit wrapInDelFrmGrp from the new frame (exact tombstone parity)
+      expect(wrapInDelFrmGrp.frameId).toBeNull();
+      expect(wrapSelA.frameId).not.toBeNull();
+      expect(wrapSelB.frameId).toBe(wrapSelA.frameId);
+
+      // -----------------------------------------------------------------------
+      // 4. App.selectionTool: updateGroupIdsAfterEditingGroup (warm & cold) +
+      //    Shift-click framed child (grouped vs ungrouped frame)
+      // -----------------------------------------------------------------------
+      const makeDragOutFixture = () => {
+        const gDrag = "g48-drag-edit" as GroupId;
+        const frm = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+        const moved = newElement({
+          type: "rectangle",
+          x: 400,
+          y: 400,
+          width: 40,
+          height: 40,
+          frameId: frm.id,
+          groupIds: [gDrag],
+        }) as Mutable<ExcalidrawRectangleElement>;
+        const movedBt = newTextElement({
+          x: 410,
+          y: 410,
+          text: "m",
+          containerId: moved.id,
+          frameId: frm.id,
+          groupIds: [gDrag],
+        });
+        moved.boundElements = [{ id: movedBt.id, type: "text" }];
+        const stay = newElement({
+          type: "rectangle",
+          x: 30,
+          y: 30,
+          width: 40,
+          height: 40,
+          frameId: frm.id,
+          groupIds: [gDrag],
+        }) as Mutable<ExcalidrawRectangleElement>;
+        const stayBt = newTextElement({
+          x: 40,
+          y: 40,
+          text: "s",
+          containerId: stay.id,
+          frameId: frm.id,
+          groupIds: [gDrag],
+        });
+        stay.boundElements = [{ id: stayBt.id, type: "text" }];
+        const sc = new Scene(
+          syncInvalidIndices([
+            ...makePad48(80),
+            frm,
+            moved,
+            movedBt,
+            stay,
+            stayBt,
+          ]),
+          { skipValidation: true },
+        );
+        return { gDrag, frm, moved, movedBt, stay, stayBt, sc };
+      };
+
+      // Warm path: pre-warm nonDeletedElementsByGroupId, verify singleton stripping
+      const warmDrag = makeDragOutFixture();
+      expect(warmDrag.sc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      const warmDragState = createAppState({
+        editingGroupId: warmDrag.gDrag,
+        selectedElementIds: { [warmDrag.moved.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: null,
+      });
+      new AppSelectionTool({
+        scene: warmDrag.sc,
+        state: warmDragState,
+        getEffectiveFrameToHighlight: () => null,
+        getTopLayerFrameAtSceneCoords: () => null,
+        setState: () => {},
+      } as unknown as App).handleSelectionDragOnPointerUp(
+        { clientX: 400, clientY: 400 } as unknown as PointerEvent,
+        null,
+      );
+      expect(warmDrag.moved.groupIds).toEqual([]);
+      expect(warmDrag.movedBt.groupIds).toEqual([]);
+      expect(warmDrag.stay.groupIds).toEqual([]);
+      expect(warmDrag.stayBt.groupIds).toEqual([]);
+
+      // Cold path: MUST NOT build throwaway nonDeletedElementsByGroupId
+      const coldDrag = makeDragOutFixture();
+      const coldDragGrpSpy = vi.spyOn(
+        coldDrag.sc,
+        "getNonDeletedElementsByGroupId",
+      );
+      const coldDragState = createAppState({
+        editingGroupId: coldDrag.gDrag,
+        selectedElementIds: { [coldDrag.moved.id]: true },
+        selectedElementsAreBeingDragged: true,
+        frameToHighlight: null,
+      });
+      new AppSelectionTool({
+        scene: coldDrag.sc,
+        state: coldDragState,
+        getEffectiveFrameToHighlight: () => null,
+        getTopLayerFrameAtSceneCoords: () => null,
+        setState: () => {},
+      } as unknown as App).handleSelectionDragOnPointerUp(
+        { clientX: 400, clientY: 400 } as unknown as PointerEvent,
+        null,
+      );
+      expect(coldDragGrpSpy).not.toHaveBeenCalled();
+      expect(coldDrag.moved.groupIds).toEqual([]);
+      expect(coldDrag.movedBt.groupIds).toEqual([]);
+      expect(coldDrag.stay.groupIds).toEqual([]);
+      expect(coldDrag.stayBt.groupIds).toEqual([]);
+      coldDragGrpSpy.mockRestore();
+
+      // Shift-click framed child: ungrouped frame MUST NOT warm group index;
+      // grouped frame deselects frame AND its group partner
+      const gShiftFrm = "g48-shift-frm" as GroupId;
+      const plainFrm = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const plainChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: plainFrm.id,
+      });
+      const groupedFrm = newFrameElement({
+        x: 300,
+        y: 0,
+        width: 200,
+        height: 200,
+        groupIds: [gShiftFrm],
+      });
+      const groupedChild = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: groupedFrm.id,
+      });
+      const groupedPartner = newElement({
+        type: "rectangle",
+        x: 600,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gShiftFrm],
+      });
+      const extraSelected = newElement({
+        type: "rectangle",
+        x: 800,
+        y: 20,
+        width: 40,
+        height: 40,
+      });
+      const shiftScene = new Scene(
+        syncInvalidIndices([
+          ...makePad48(80),
+          plainFrm,
+          plainChild,
+          groupedFrm,
+          groupedChild,
+          groupedPartner,
+          extraSelected,
+        ]),
+        { skipValidation: true },
+      );
+      let shiftCurState = createAppState({
+        selectedElementIds: { [plainFrm.id]: true, [extraSelected.id]: true },
+      });
+      let lastShiftSel: Record<string, true> = {};
+      const shiftApp = {
+        scene: shiftScene,
+        get state() {
+          return shiftCurState;
+        },
+        setState: (
+          updater:
+            | Partial<AppState>
+            | ((prev: AppState) => Partial<AppState> | null),
+        ) => {
+          const patch =
+            typeof updater === "function" ? updater(shiftCurState) : updater;
+          if (patch?.selectedElementIds) {
+            lastShiftSel = patch.selectedElementIds;
+          }
+        },
+        selection: { select: () => {}, remove: () => {}, clear: () => {} },
+        cursor: { set: () => {} },
+        getElementHitThreshold: () => 5,
+      } as unknown as App;
+      const shiftTool = new AppSelectionTool(shiftApp);
+      shiftTool.handleSelectionOnPointerUp(
+        { shiftKey: true } as unknown as PointerEvent,
+        {
+          origin: { x: plainChild.x, y: plainChild.y },
+          hit: {
+            element: plainChild,
+            cycleTarget: null,
+            wasAddedToSelection: false,
+          },
+          drag: { hasOccurred: false },
+          boxSelection: { hasOccurred: false },
+        } as unknown as PointerDownState,
+        shiftScene.getNonDeletedElementsMap(),
+      );
+      expect(shiftScene.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      expect(Object.keys(lastShiftSel).sort()).toEqual(
+        [plainChild.id, extraSelected.id].sort(),
+      );
+
+      // Now Shift-click child of grouped frame: deselects groupedFrm AND groupedPartner
+      shiftCurState = createAppState({
+        selectedElementIds: {
+          [groupedFrm.id]: true,
+          [groupedPartner.id]: true,
+          [extraSelected.id]: true,
+        },
+        selectedGroupIds: { [gShiftFrm]: true },
+      });
+      shiftTool.handleSelectionOnPointerUp(
+        { shiftKey: true } as unknown as PointerEvent,
+        {
+          origin: { x: groupedChild.x, y: groupedChild.y },
+          hit: {
+            element: groupedChild,
+            cycleTarget: null,
+            wasAddedToSelection: false,
+          },
+          drag: { hasOccurred: false },
+          boxSelection: { hasOccurred: false },
+        } as unknown as PointerDownState,
+        shiftScene.getNonDeletedElementsMap(),
+      );
+      expect(Object.keys(lastShiftSel).sort()).toEqual(
+        [groupedChild.id, extraSelected.id].sort(),
+      );
+    });
+
+    it("48b. preserves exact parity and cold-Scene zero-throwaway-Map guards across actionDeleteSelected and zindex", () => {
+      const makePad48b = (count: number) => {
+        const arr: ExcalidrawElement[] = [];
+        for (let i = 0; i < count; i++) {
+          arr.push(
+            newElement({
+              type: "rectangle",
+              x: (i % 20) * 60,
+              y: 4000 + Math.floor(i / 20) * 60,
+              width: 30,
+              height: 30,
+            }),
+          );
+        }
+        return arr;
+      };
+
+      // -----------------------------------------------------------------------
+      // 1. actionDeleteSelected Case B (delete frame !withFrameChildren) &
+      //    Case C (editingGroupId delete + supergroup + locked sibling)
+      // -----------------------------------------------------------------------
+      const delFrm = newFrameElement({ x: 0, y: 0, width: 300, height: 220 });
+      const delChildBox = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 50,
+        frameId: delFrm.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const delChildTxt = newTextElement({
+        x: 30,
+        y: 30,
+        text: "child-label",
+        containerId: delChildBox.id,
+        frameId: delFrm.id,
+      });
+      delChildBox.boundElements = [{ id: delChildTxt.id, type: "text" }];
+      const delChildLocked = newElement({
+        type: "rectangle",
+        x: 130,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: delFrm.id,
+        locked: true,
+      });
+
+      const gDelInner = "g48-del-inner" as GroupId;
+      const gDelSuper = "g48-del-super" as GroupId;
+      const delGrpLocked = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gDelInner, gDelSuper],
+        locked: true,
+      });
+      const delGrpA = newElement({
+        type: "rectangle",
+        x: 460,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gDelInner, gDelSuper],
+      });
+      const delGrpB = newElement({
+        type: "rectangle",
+        x: 520,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gDelInner, gDelSuper],
+      });
+      const delGrpC = newElement({
+        type: "rectangle",
+        x: 580,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gDelInner, gDelSuper],
+      });
+      const delSuperSib = newElement({
+        type: "rectangle",
+        x: 660,
+        y: 20,
+        width: 40,
+        height: 40,
+        groupIds: [gDelSuper],
+      });
+
+      const delAllEls = syncInvalidIndices([
+        ...makePad48b(80),
+        delFrm,
+        delChildBox,
+        delChildTxt,
+        delChildLocked,
+        delGrpLocked,
+        delGrpA,
+        delGrpB,
+        delGrpC,
+        delSuperSib,
+      ]);
+
+      // Cold Scene: neither frame delete nor editingGroupId delete may warm any cache
+      const coldDelSc = new Scene(delAllEls, { skipValidation: true });
+      const coldDelApp = {
+        scene: coldDelSc,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const coldFrmDel = actionDeleteSelected.perform(
+        coldDelSc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [delFrm.id]: true } }),
+        null,
+        coldDelApp,
+      );
+      expect(coldFrmDel).not.toBe(false);
+      expect(coldDelSc.hasElementIndexCache()).toBe(false);
+      expect(coldDelSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      expect(coldDelSc.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+
+      const coldGrpDel = actionDeleteSelected.perform(
+        coldDelSc.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: gDelInner,
+          selectedElementIds: { [delGrpA.id]: true, [delGrpB.id]: true },
+        }),
+        null,
+        coldDelApp,
+      );
+      expect(coldGrpDel).not.toBe(false);
+      expect(coldDelSc.hasElementIndexCache()).toBe(false);
+      expect(coldDelSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      expect(coldDelSc.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+
+      // Warm Scene: exact parity with detached copy oracle for Case B & Case C
+      const warmDelSc = new Scene(delAllEls, { skipValidation: true });
+      expect(warmDelSc.getElementIndex(delFrm.id)).toBeGreaterThan(-1);
+      expect(warmDelSc.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      expect(warmDelSc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      const warmDelApp = {
+        scene: warmDelSc,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+
+      const warmFrmDel = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [delFrm.id]: true } }),
+        null,
+        warmDelApp,
+      );
+      const oracleFrmDel = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted().slice(),
+        createAppState({ selectedElementIds: { [delFrm.id]: true } }),
+        null,
+        warmDelApp,
+      );
+      expect(warmFrmDel).not.toBe(false);
+      expect(oracleFrmDel).not.toBe(false);
+      if (
+        warmFrmDel &&
+        oracleFrmDel &&
+        "elements" in warmFrmDel &&
+        "elements" in oracleFrmDel &&
+        warmFrmDel.elements &&
+        oracleFrmDel.elements
+      ) {
+        expect(warmFrmDel.appState?.selectedElementIds).toEqual(
+          oracleFrmDel.appState?.selectedElementIds,
+        );
+        const frmSnap = (els: readonly ExcalidrawElement[]) =>
+          [delFrm.id, delChildBox.id, delChildTxt.id, delChildLocked.id].map(
+            (id) => {
+              const e = els.find((x) => x.id === id)!;
+              return { id, isDeleted: e.isDeleted, frameId: e.frameId };
+            },
+          );
+        expect(frmSnap(warmFrmDel.elements)).toEqual(
+          frmSnap(oracleFrmDel.elements),
+        );
+        expect(
+          warmFrmDel.elements.find((e) => e.id === delFrm.id)?.isDeleted,
+        ).toBe(true);
+        expect(
+          warmFrmDel.elements.find((e) => e.id === delChildBox.id)?.frameId,
+        ).toBeNull();
+        expect(
+          warmFrmDel.elements.find((e) => e.id === delChildLocked.id)?.frameId,
+        ).toBeNull();
+      }
+
+      // Case C1: deleting 1 member inside editingGroupId (locked sibling skipped -> selects delGrpB)
+      const warmGrpDel1 = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: gDelInner,
+          selectedElementIds: { [delGrpA.id]: true },
+        }),
+        null,
+        warmDelApp,
+      );
+      const oracleGrpDel1 = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted().slice(),
+        createAppState({
+          editingGroupId: gDelInner,
+          selectedElementIds: { [delGrpA.id]: true },
+        }),
+        null,
+        warmDelApp,
+      );
+      expect(warmGrpDel1).not.toBe(false);
+      expect(oracleGrpDel1).not.toBe(false);
+      if (
+        warmGrpDel1 &&
+        oracleGrpDel1 &&
+        "appState" in warmGrpDel1 &&
+        "appState" in oracleGrpDel1
+      ) {
+        expect(warmGrpDel1.appState?.selectedElementIds).toEqual(
+          oracleGrpDel1.appState?.selectedElementIds,
+        );
+        expect(warmGrpDel1.appState?.editingGroupId).toBe(
+          oracleGrpDel1.appState?.editingGroupId,
+        );
+        expect(warmGrpDel1.appState?.selectedElementIds).toEqual({
+          [delGrpB.id]: true,
+        });
+      }
+
+      // Case C2: deleting delGrpA + delGrpB + delGrpC (leaving only locked sibling -> exits editingGroupId)
+      const warmGrpDel2 = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: gDelInner,
+          selectedElementIds: {
+            [delGrpA.id]: true,
+            [delGrpB.id]: true,
+            [delGrpC.id]: true,
+          },
+        }),
+        null,
+        warmDelApp,
+      );
+      const oracleGrpDel2 = actionDeleteSelected.perform(
+        warmDelSc.getElementsIncludingDeleted().slice(),
+        createAppState({
+          editingGroupId: gDelInner,
+          selectedElementIds: {
+            [delGrpA.id]: true,
+            [delGrpB.id]: true,
+            [delGrpC.id]: true,
+          },
+        }),
+        null,
+        warmDelApp,
+      );
+      expect(warmGrpDel2).not.toBe(false);
+      expect(oracleGrpDel2).not.toBe(false);
+      if (
+        warmGrpDel2 &&
+        oracleGrpDel2 &&
+        "appState" in warmGrpDel2 &&
+        "appState" in oracleGrpDel2
+      ) {
+        expect(warmGrpDel2.appState?.editingGroupId).toBe(
+          oracleGrpDel2.appState?.editingGroupId,
+        );
+        expect(warmGrpDel2.appState?.selectedElementIds).toEqual(
+          oracleGrpDel2.appState?.selectedElementIds,
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // 2. zindex.ts: moveArrowAboveBindable (warm/cold + tombstone frameEndIdx)
+      //    and moveOneLeft/Right (warm/cold + contiguous deleted bridging + dup IDs)
+      // -----------------------------------------------------------------------
+      const zFrm = newFrameElement({ x: 0, y: 0, width: 300, height: 220 });
+      const zArrowBelow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 10,
+        width: 60,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(60, 0)],
+      });
+      const zFrmC1 = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: zFrm.id,
+      });
+      const zFrmC2 = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: zFrm.id,
+      });
+      const zFrmC3 = newElement({
+        type: "rectangle",
+        x: 140,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: zFrm.id,
+      });
+      const zFrmTomb = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: zFrm.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      zFrmTomb.isDeleted = true;
+      expect(zFrmTomb.isDeleted).toBe(true);
+
+      // Tombstone parity for moveArrowAboveBindable: deleted element with
+      // frameId === zFrm.id sits after zFrmC3; warm scene MUST still move
+      // zArrowBelow past zFrmTomb (matching cold/linear scan).
+      const zTombEls = syncInvalidIndices([
+        ...makePad48b(70),
+        zArrowBelow,
+        zFrm,
+        zFrmC1,
+        zFrmC2,
+        zFrmC3,
+        zFrmTomb,
+      ]);
+      const zTombWarmSc = new Scene(
+        zTombEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      expect(zTombWarmSc.getElementIndex(zFrm.id)).toBeGreaterThan(-1);
+      const zTombColdSc = new Scene(
+        zTombEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      expect(zTombColdSc.hasElementIndexCache()).toBe(false);
+      const zWarmOut = moveArrowAboveBindable(
+        pointFrom(40, 40),
+        zTombWarmSc.getElement(zArrowBelow.id) as ExcalidrawArrowElement,
+        zTombWarmSc.getElementsIncludingDeleted(),
+        zTombWarmSc.getNonDeletedElementsMap(),
+        zTombWarmSc,
+        zTombWarmSc.getNonDeletedElement(zFrmC1.id)!,
+      );
+      const zColdOut = moveArrowAboveBindable(
+        pointFrom(40, 40),
+        zTombColdSc.getElement(zArrowBelow.id) as ExcalidrawArrowElement,
+        zTombColdSc.getElementsIncludingDeleted(),
+        zTombColdSc.getNonDeletedElementsMap(),
+        zTombColdSc,
+        zTombColdSc.getNonDeletedElement(zFrmC1.id)!,
+      );
+      expect(zWarmOut.map((e) => e.id)).toEqual(zColdOut.map((e) => e.id));
+      expect(
+        zWarmOut.findIndex((e) => e.id === zArrowBelow.id),
+      ).toBeGreaterThan(zWarmOut.findIndex((e) => e.id === zFrmTomb.id));
+
+      // Cold moveArrowAboveBindable no-op MUST NOT warm elementIndexById
+      const zNoopSc = new Scene(
+        syncInvalidIndices([...makePad48b(70), zFrm, zFrmC1, zArrowBelow]),
+        { skipValidation: true },
+      );
+      expect(zNoopSc.hasElementIndexCache()).toBe(false);
+      moveArrowAboveBindable(
+        pointFrom(40, 40),
+        zNoopSc.getElement(zArrowBelow.id) as ExcalidrawArrowElement,
+        zNoopSc.getElementsIncludingDeleted(),
+        zNoopSc.getNonDeletedElementsMap(),
+        zNoopSc,
+        zNoopSc.getNonDeletedElement(zFrmC1.id)!,
+      );
+      expect(zNoopSc.hasElementIndexCache()).toBe(false);
+
+      // moveOneLeft / moveOneRight: warm vs detached oracle + contiguous deleted bridging + cold zero-Map
+      const gZEdit = "g48-z-edit" as GroupId;
+      const zG1 = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gZEdit],
+      });
+      const zDelMid1 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 300,
+        width: 40,
+        height: 40,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      zDelMid1.isDeleted = true;
+      const zDelMid2 = newElement({
+        type: "rectangle",
+        x: 110,
+        y: 300,
+        width: 40,
+        height: 40,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      zDelMid2.isDeleted = true;
+      expect(zDelMid1.isDeleted).toBe(true);
+      expect(zDelMid2.isDeleted).toBe(true);
+      const zG2 = newElement({
+        type: "rectangle",
+        x: 160,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gZEdit],
+      });
+      const zG3 = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gZEdit],
+      });
+      const zMoveEls = syncInvalidIndices([
+        ...makePad48b(70),
+        zFrm,
+        zFrmC1,
+        zFrmC2,
+        zFrmC3,
+        zG1,
+        zDelMid1,
+        zDelMid2,
+        zG2,
+        zG3,
+      ]);
+
+      // Cold Scene: moveOneRight in frame & in editingGroupId MUST NOT warm ANY of the 3 caches
+      const zColdSc = new Scene(
+        zMoveEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      const coldFrmMoved = moveOneRight(
+        zColdSc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [zFrmC2.id]: true } }),
+        zColdSc,
+      );
+      expect(zColdSc.hasElementIndexCache()).toBe(false);
+      expect(zColdSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      expect(zColdSc.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      expect(coldFrmMoved.findIndex((e) => e.id === zFrmC2.id)).toBeGreaterThan(
+        coldFrmMoved.findIndex((e) => e.id === zFrmC3.id),
+      );
+
+      const zColdGrpSc = new Scene(
+        zMoveEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      const coldGrpMoved = moveOneRight(
+        zColdGrpSc.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: gZEdit,
+          selectedElementIds: { [zG1.id]: true, [zG2.id]: true },
+        }),
+        zColdGrpSc,
+      );
+      expect(zColdGrpSc.hasElementIndexCache()).toBe(false);
+      expect(zColdGrpSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      expect(zColdGrpSc.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+
+      // Warm Scene: exact bit-for-bit order parity with cold/detached oracle
+      // including contiguous deleted-element bridging ([zG1, zDelMid1, zDelMid2, zG2])!
+      const zWarmGrpSc = new Scene(
+        zMoveEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      expect(zWarmGrpSc.getElementIndex(zG1.id)).toBeGreaterThan(-1);
+      expect(zWarmGrpSc.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      expect(zWarmGrpSc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      const warmGrpMoved = moveOneRight(
+        zWarmGrpSc.getElementsIncludingDeleted(),
+        createAppState({
+          editingGroupId: gZEdit,
+          selectedElementIds: { [zG1.id]: true, [zG2.id]: true },
+        }),
+        zWarmGrpSc,
+      );
+      expect(warmGrpMoved.map((e) => e.id)).toEqual(
+        coldGrpMoved.map((e) => e.id),
+      );
+      // Verify contiguous deleted elements stayed bridged between zG1 and zG2 after moving past zG3!
+      const idxG1 = warmGrpMoved.findIndex((e) => e.id === zG1.id);
+      const idxG3 = warmGrpMoved.findIndex((e) => e.id === zG3.id);
+      expect(idxG1).toBeGreaterThan(idxG3);
+      expect(warmGrpMoved[idxG1 + 1].id).toBe(zDelMid1.id);
+      expect(warmGrpMoved[idxG1 + 2].id).toBe(zDelMid2.id);
+      expect(warmGrpMoved[idxG1 + 3].id).toBe(zG2.id);
+
+      // Warm frame moveOneLeft matches detached oracle
+      const zWarmFrmSc = new Scene(
+        zMoveEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      expect(zWarmFrmSc.getElementIndex(zFrmC2.id)).toBeGreaterThan(-1);
+      expect(zWarmFrmSc.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      const warmFrmLeft = moveOneLeft(
+        zWarmFrmSc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [zFrmC2.id]: true } }),
+        zWarmFrmSc,
+      );
+      const zDetFrmSc = new Scene(
+        zMoveEls.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      const oracleFrmLeft = moveOneLeft(
+        zDetFrmSc.getElementsIncludingDeleted().slice(),
+        createAppState({ selectedElementIds: { [zFrmC2.id]: true } }),
+        zDetFrmSc,
+      );
+      expect(warmFrmLeft.map((e) => e.id)).toEqual(
+        oracleFrmLeft.map((e) => e.id),
+      );
+    });
+
+    it("48c. RED->GREEN regressions for R1 audit [P1-1..P1-5] and [P2-1..P2-2]", () => {
+      const makePad48c = (count: number) => {
+        const arr: ExcalidrawElement[] = [];
+        for (let i = 0; i < count; i++) {
+          arr.push(
+            newElement({
+              type: "rectangle",
+              x: (i % 20) * 60,
+              y: 6000 + Math.floor(i / 20) * 60,
+              width: 30,
+              height: 30,
+            }),
+          );
+        }
+        return arr;
+      };
+
+      // -----------------------------------------------------------------------
+      // [P1-1] Warm framed actionUngroup MUST include boundText.frameId in the
+      //        compact previewMap closure so an arrow whose bound text lives in
+      //        a separate locked frame is NOT illegally unframed.
+      // -----------------------------------------------------------------------
+      const p11Grp = "g48c-p11" as GroupId;
+      const p11FrameA = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 180,
+      });
+      const p11LockedFrameB = newFrameElement({
+        x: 500,
+        y: 0,
+        width: 200,
+        height: 180,
+        locked: true,
+      });
+      const p11InRect = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 40,
+        width: 50,
+        height: 40,
+        frameId: p11FrameA.id,
+        groupIds: [p11Grp],
+      });
+      const p11OutRect = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 40,
+        width: 50,
+        height: 40,
+        frameId: p11FrameA.id,
+        groupIds: [p11Grp],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const p11Arrow = newArrowElement({
+        type: "arrow",
+        x: 310,
+        y: 60,
+        width: 100,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(100, 0)],
+        frameId: p11FrameA.id,
+      }) as Mutable<ExcalidrawArrowElement>;
+      p11Arrow.startBinding = {
+        elementId: p11OutRect.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      const p11ArrowTxt = newTextElement({
+        x: 540,
+        y: 60,
+        text: "locked-frame-label",
+        containerId: p11Arrow.id,
+        frameId: p11LockedFrameB.id,
+      });
+      p11OutRect.boundElements = [{ id: p11Arrow.id, type: "arrow" }];
+      p11Arrow.boundElements = [{ id: p11ArrowTxt.id, type: "text" }];
+
+      const p11Scene = new Scene(
+        syncInvalidIndices([
+          ...makePad48c(80),
+          p11FrameA,
+          p11LockedFrameB,
+          p11InRect,
+          p11OutRect,
+          p11Arrow,
+          p11ArrowTxt,
+        ]),
+        { skipValidation: true },
+      );
+      // Warm group index & element index
+      expect(p11Scene.getNonDeletedElementsByGroupId()).not.toBeNull();
+      expect(p11Scene.getElementIndex(p11Arrow.id)).toBeGreaterThan(-1);
+      const p11State = createAppState({
+        selectedElementIds: {
+          [p11InRect.id]: true,
+          [p11OutRect.id]: true,
+        },
+        selectedGroupIds: { [p11Grp]: true },
+      });
+      const p11App = {
+        scene: p11Scene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const p11WarmRes = actionUngroup.perform(
+        p11Scene.getElementsIncludingDeleted(),
+        p11State,
+        null,
+        p11App,
+      );
+      const p11OracleRes = actionUngroup.perform(
+        p11Scene.getElementsIncludingDeleted().slice(),
+        p11State,
+        null,
+        p11App,
+      );
+      expect(p11WarmRes).not.toBe(false);
+      expect(p11OracleRes).not.toBe(false);
+      if (
+        p11WarmRes &&
+        p11OracleRes &&
+        p11WarmRes.elements &&
+        p11OracleRes.elements
+      ) {
+        const warmArr = p11WarmRes.elements.find((e) => e.id === p11Arrow.id)!;
+        const oracleArr = p11OracleRes.elements.find(
+          (e) => e.id === p11Arrow.id,
+        )!;
+        expect(oracleArr.frameId).toBe(p11FrameA.id);
+        expect(warmArr.frameId).toBe(p11FrameA.id);
+      }
+
+      // -----------------------------------------------------------------------
+      // [P1-2] Cold moveAllLeft/moveAllRight MUST NOT warm elementIndexById or
+      //        nonDeletedChildrenByFrameId (throwaway 10k Maps before commit)
+      // -----------------------------------------------------------------------
+      const p12Frm = newFrameElement({ x: 0, y: 0, width: 200, height: 150 });
+      const p12Child = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: p12Frm.id,
+      });
+      const p12ColdSc = new Scene(
+        syncInvalidIndices([...makePad48c(80), p12Frm, p12Child]),
+        { skipValidation: true },
+      );
+      expect(p12ColdSc.hasElementIndexCache()).toBe(false);
+      expect(p12ColdSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      const p12Moved = moveAllLeft(
+        p12ColdSc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [p12Frm.id]: true } }),
+        p12ColdSc,
+      );
+      expect([p12Moved[0].id, p12Moved[1].id]).toEqual([
+        p12Frm.id,
+        p12Child.id,
+      ]);
+      expect(p12ColdSc.hasElementIndexCache()).toBe(false);
+      expect(p12ColdSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+
+      // -----------------------------------------------------------------------
+      // [P1-3] actionUngroup when group cache is warm & elementIndexById is cold
+      //        MUST NOT call elements.indexOf() up to 8x (must do single scan).
+      // -----------------------------------------------------------------------
+      const p13Grp = "g48c-p13" as GroupId;
+      const p13Members = Array.from({ length: 4 }, (_, i) =>
+        newElement({
+          type: "rectangle",
+          x: i * 50,
+          y: 200,
+          width: 40,
+          height: 40,
+          groupIds: [p13Grp],
+        }),
+      );
+      const p13Sc = new Scene(
+        syncInvalidIndices([...makePad48c(80), ...p13Members]),
+        { skipValidation: true },
+      );
+      // Warm group cache ONLY; keep elementIndexById COLD
+      expect(p13Sc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      expect(p13Sc.hasElementIndexCache()).toBe(false);
+      const p13Els = p13Sc.getElementsIncludingDeleted();
+      const indexOfSpy = vi.spyOn(p13Els, "indexOf");
+      const p13Res = actionUngroup.perform(
+        p13Els,
+        createAppState({
+          selectedElementIds: Object.fromEntries(
+            p13Members.map((m) => [m.id, true] as const),
+          ),
+          selectedGroupIds: { [p13Grp]: true },
+        }),
+        null,
+        {
+          scene: p13Sc,
+          state: createAppState(),
+        } as unknown as AppClassProperties,
+      );
+      expect(p13Res).not.toBe(false);
+      expect(indexOfSpy).not.toHaveBeenCalled();
+      expect(p13Sc.hasElementIndexCache()).toBe(false);
+      indexOfSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P1-4] moveOneLeft at boundaryIndex === 0 MUST NOT evaluate elements[0]
+      //        against itself (0 self-binding lookups via scene.getElement).
+      // -----------------------------------------------------------------------
+      const p14Box = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 50,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const p14Txt = newTextElement({
+        x: 10,
+        y: 10,
+        text: "idx0",
+        containerId: p14Box.id,
+      });
+      p14Box.boundElements = [{ id: p14Txt.id, type: "text" }];
+      const p14Sc = new Scene(
+        syncInvalidIndices([p14Box, p14Txt, ...makePad48c(70)]),
+        { skipValidation: true },
+      );
+      const getElSpy = vi.spyOn(p14Sc, "getElement");
+      const p14Out = moveOneLeft(
+        p14Sc.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [p14Box.id]: true } }),
+        p14Sc,
+      );
+      expect(p14Out[0].id).toBe(p14Box.id);
+      expect(getElSpy).not.toHaveBeenCalled();
+      getElSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P1-5a] actionDeleteSelected Case C3: warm superBucket promotion when
+      //         deleting 1 of 2 unlocked members in nested gInner -> promotes
+      //         editingGroupId to gSuper matching detached oracle.
+      // -----------------------------------------------------------------------
+      const gSupInner = "g48c-sup-inner" as GroupId;
+      const gSupOuter = "g48c-sup-outer" as GroupId;
+      const supA = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 400,
+        width: 40,
+        height: 40,
+        groupIds: [gSupInner, gSupOuter],
+      });
+      const supB = newElement({
+        type: "rectangle",
+        x: 70,
+        y: 400,
+        width: 40,
+        height: 40,
+        groupIds: [gSupInner, gSupOuter],
+      });
+      const supC = newElement({
+        type: "rectangle",
+        x: 130,
+        y: 400,
+        width: 40,
+        height: 40,
+        groupIds: [gSupOuter],
+      });
+      const supSc = new Scene(
+        syncInvalidIndices([...makePad48c(80), supA, supB, supC]),
+        { skipValidation: true },
+      );
+      expect(supSc.getElementIndex(supA.id)).toBeGreaterThan(-1);
+      expect(supSc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      const supApp = {
+        scene: supSc,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const supState = createAppState({
+        editingGroupId: gSupInner,
+        selectedElementIds: { [supA.id]: true },
+      });
+      const supWarmRes = actionDeleteSelected.perform(
+        supSc.getElementsIncludingDeleted(),
+        supState,
+        null,
+        supApp,
+      );
+      const supOracleRes = actionDeleteSelected.perform(
+        supSc.getElementsIncludingDeleted().slice(),
+        supState,
+        null,
+        supApp,
+      );
+      expect(supWarmRes).not.toBe(false);
+      expect(supOracleRes).not.toBe(false);
+      if (
+        supWarmRes &&
+        supOracleRes &&
+        "appState" in supWarmRes &&
+        "appState" in supOracleRes
+      ) {
+        expect(supWarmRes.appState?.editingGroupId).toBe(gSupOuter);
+        expect(supWarmRes.appState?.editingGroupId).toBe(
+          supOracleRes.appState?.editingGroupId,
+        );
+        expect(supWarmRes.appState?.selectedElementIds).toEqual(
+          supOracleRes.appState?.selectedElementIds,
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // [P1-5b] Warm wrapInFrame (indexedByGroup !== null) parity with detached
+      //         clone oracle: pulls grouped neighbor in & omits deleted-frame group.
+      // -----------------------------------------------------------------------
+      const gWrapPull = "g48c-wrap-pull" as GroupId;
+      const gWrapTomb = "g48c-wrap-tomb" as GroupId;
+      const buildWrapPair = () => {
+        const tombFrm = newFrameElement({
+          x: 4000,
+          y: 4000,
+          width: 80,
+          height: 80,
+          groupIds: [gWrapTomb],
+        }) as Mutable<ExcalidrawFrameElement>;
+        tombFrm.isDeleted = true;
+        const wSel1 = newElement({
+          type: "rectangle",
+          x: 40,
+          y: 40,
+          width: 40,
+          height: 40,
+        });
+        const wSel2 = newElement({
+          type: "rectangle",
+          x: 200,
+          y: 40,
+          width: 40,
+          height: 40,
+        });
+        const wPull1 = newElement({
+          type: "rectangle",
+          x: 100,
+          y: 40,
+          width: 30,
+          height: 30,
+          groupIds: [gWrapPull],
+        });
+        const wPull2 = newElement({
+          type: "rectangle",
+          x: 140,
+          y: 40,
+          width: 30,
+          height: 30,
+          groupIds: [gWrapPull],
+        });
+        const wTombEl = newElement({
+          type: "rectangle",
+          x: 100,
+          y: 80,
+          width: 30,
+          height: 30,
+          groupIds: [gWrapTomb],
+        });
+        const sc = new Scene(
+          syncInvalidIndices([
+            ...makePad48c(80),
+            tombFrm,
+            wSel1,
+            wSel2,
+            wPull1,
+            wPull2,
+            wTombEl,
+          ]),
+          { skipValidation: true },
+        );
+        return { sc, wSel1, wSel2, wPull1, wPull2, wTombEl };
+      };
+      const warmWrap = buildWrapPair();
+      const coldWrap = buildWrapPair();
+      expect(warmWrap.sc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      expect(coldWrap.sc.hasNonDeletedElementsByGroupIdCache()).toBe(false);
+      wrapInFrame(
+        warmWrap.sc.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: {
+            [warmWrap.wSel1.id]: true,
+            [warmWrap.wSel2.id]: true,
+          },
+        }),
+        [warmWrap.wSel1, warmWrap.wSel2],
+        { scene: warmWrap.sc } as unknown as AppClassProperties,
+      );
+      wrapInFrame(
+        coldWrap.sc.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: {
+            [coldWrap.wSel1.id]: true,
+            [coldWrap.wSel2.id]: true,
+          },
+        }),
+        [coldWrap.wSel1, coldWrap.wSel2],
+        { scene: coldWrap.sc } as unknown as AppClassProperties,
+      );
+      expect(warmWrap.wPull1.frameId).toBe(warmWrap.wSel1.frameId);
+      expect(warmWrap.wPull2.frameId).toBe(warmWrap.wSel1.frameId);
+      expect(warmWrap.wTombEl.frameId).toBeNull();
+      expect(Boolean(warmWrap.wPull1.frameId)).toBe(
+        Boolean(coldWrap.wPull1.frameId),
+      );
+      expect(warmWrap.wTombEl.frameId).toBe(coldWrap.wTombEl.frameId);
+
+      // -----------------------------------------------------------------------
+      // [P2-1] moveArrowAboveBindable actual move on warm elementIndexById +
+      //        cold nonDeletedChildrenByFrameId MUST NOT allocate a throwaway
+      //        frame-children Map right before replaceAllElements().
+      // -----------------------------------------------------------------------
+      const p21Frm = newFrameElement({ x: 0, y: 0, width: 200, height: 150 });
+      const p21Child = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: p21Frm.id,
+      });
+      const p21Arrow = newArrowElement({
+        type: "arrow",
+        x: 10,
+        y: 10,
+        width: 50,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(50, 0)],
+      });
+      const p21Sc = new Scene(
+        syncInvalidIndices([...makePad48c(70), p21Arrow, p21Frm, p21Child]),
+        { skipValidation: true },
+      );
+      expect(p21Sc.getElementIndex(p21Arrow.id)).toBeGreaterThan(-1);
+      expect(p21Sc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      const p21FrmSpy = vi.spyOn(p21Sc, "getNonDeletedChildrenByFrameId");
+      const p21Moved = moveArrowAboveBindable(
+        pointFrom(30, 30),
+        p21Arrow,
+        p21Sc.getElementsIncludingDeleted(),
+        p21Sc.getNonDeletedElementsMap(),
+        p21Sc,
+        p21Child,
+      );
+      expect(p21Moved.findIndex((e) => e.id === p21Arrow.id)).toBeGreaterThan(
+        p21Moved.findIndex((e) => e.id === p21Child.id),
+      );
+      expect(p21FrmSpy).not.toHaveBeenCalled();
+      p21FrmSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P2-2] Cold actionGroup.perform with selected frame MUST NOT warm
+      //        nonDeletedChildrenByFrameId before replaceAllElements().
+      // -----------------------------------------------------------------------
+      const p22Frm = newFrameElement({ x: 0, y: 0, width: 200, height: 150 });
+      const p22Child = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: p22Frm.id,
+      });
+      const p22Solo = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 40,
+        height: 40,
+      });
+      const p22Sc = new Scene(
+        syncInvalidIndices([...makePad48c(80), p22Frm, p22Child, p22Solo]),
+        { skipValidation: true },
+      );
+      expect(p22Sc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      const p22Res = actionGroup.perform(
+        p22Sc.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [p22Frm.id]: true, [p22Solo.id]: true },
+        }),
+        null,
+        {
+          scene: p22Sc,
+          state: createAppState(),
+        } as unknown as AppClassProperties,
+      );
+      expect(p22Res).not.toBe(false);
+      expect(p22Sc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
     });
   });
 });

@@ -34,6 +34,7 @@ import type {
   ElementsMap,
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
+  GroupId,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -527,16 +528,47 @@ const getElementsFramedWithSelection = (
   selectionBounds: Bounds,
   app: AppClassProperties,
 ) => {
+  const nonDeletedElements = app.scene.getNonDeletedElements();
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const selected = new Set<ExcalidrawElement>(selectedElements);
   const overlapsSelection = (element: ExcalidrawElement) =>
     doBoundsIntersect(getElementBounds(element, elementsMap), selectionBounds);
 
+  const hasNoInPlaceDeleted =
+    typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+    !app.scene.hasInPlaceIsDeleted();
+  let cachedElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | null
+    | undefined;
+  const getElementsByGroupId = () => {
+    if (cachedElementsByGroupId === undefined) {
+      cachedElementsByGroupId =
+        hasNoInPlaceDeleted &&
+        nonDeletedElements.length === elementsMap.size &&
+        typeof app.scene.hasNonDeletedElementsByGroupIdCache === "function" &&
+        app.scene.hasNonDeletedElementsByGroupIdCache() &&
+        typeof app.scene.getNonDeletedElementsByGroupId === "function"
+          ? app.scene.getNonDeletedElementsByGroupId()
+          : null;
+    }
+    return cachedElementsByGroupId;
+  };
+  const framesLikes =
+    hasNoInPlaceDeleted &&
+    typeof app.scene.getNonDeletedFramesLikes === "function"
+      ? app.scene.getNonDeletedFramesLikes()
+      : undefined;
+
   // what drawing a frame around the padded selection would take in
   const candidates = getElementsInNewFrame(
-    app.scene.getNonDeletedElements(),
+    nonDeletedElements,
     newFrameElement(padBounds(selectionBounds, FRAME_PADDING)),
     elementsMap,
+    {
+      framesLikes,
+      getElementsByGroupId,
+    },
   );
 
   let candidateGroupIds: Set<string> | null = null;
@@ -550,23 +582,47 @@ const getElementsFramedWithSelection = (
     }
   }
 
-  // Index only candidate outermost groups in one O(N) pass instead of scanning
-  // the entire scene via `getElementsInGroup` per candidate (`O(G * N)`).
+  // Resolve candidate outermost groups via Scene group index when available,
+  // falling back to a single O(N) pass over `elementsMap.values()`.
   let groupMembersById: Map<string, NonDeletedExcalidrawElement[]> | null =
     null;
   if (candidateGroupIds !== null) {
+    const indexedByGroup = getElementsByGroupId();
     groupMembersById = new Map();
-    for (const el of elementsMap.values()) {
-      const groupIds = el.groupIds;
-      for (let g = 0; g < groupIds.length; g++) {
-        const gid = groupIds[g];
-        if (candidateGroupIds.has(gid)) {
-          let members = groupMembersById.get(gid);
-          if (!members) {
-            members = [];
-            groupMembersById.set(gid, members);
+    if (indexedByGroup !== null) {
+      for (const gid of candidateGroupIds) {
+        const bucket = indexedByGroup.get(gid as GroupId);
+        if (!bucket || bucket.length === 0) {
+          continue;
+        }
+        const members: NonDeletedExcalidrawElement[] = [];
+        for (let i = 0; i < bucket.length; i++) {
+          const el = bucket[i];
+          if (
+            !el.isDeleted &&
+            elementsMap.get(el.id) === el &&
+            el.groupIds.includes(gid as GroupId)
+          ) {
+            members.push(el);
           }
-          members.push(el);
+        }
+        if (members.length > 0) {
+          groupMembersById.set(gid, members);
+        }
+      }
+    } else {
+      for (const el of elementsMap.values()) {
+        const groupIds = el.groupIds;
+        for (let g = 0; g < groupIds.length; g++) {
+          const gid = groupIds[g];
+          if (candidateGroupIds.has(gid)) {
+            let members = groupMembersById.get(gid);
+            if (!members) {
+              members = [];
+              groupMembersById.set(gid, members);
+            }
+            members.push(el);
+          }
         }
       }
     }
@@ -780,6 +836,9 @@ export const wrapInFrame = (
     orderedChildren,
     frame,
     app.scene.getElementsMapIncludingDeleted(),
+    typeof app.scene.getFramesIncludingDeleted === "function"
+      ? app.scene.getFramesIncludingDeleted()
+      : undefined,
   );
 
   const hasNoDeletedSource =

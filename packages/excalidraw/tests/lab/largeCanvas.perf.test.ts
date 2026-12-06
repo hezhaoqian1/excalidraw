@@ -285,7 +285,11 @@ import {
 } from "../../components/Minimap/minimap-shared.chunk";
 import { executeSearch } from "../../components/SearchMenu";
 import StatsDragInput from "../../components/Stats/DragInput";
-import { getAtomicUnits } from "../../components/Stats/utils";
+import {
+  buildStatsOriginalElementsMap,
+  getAtomicUnits,
+  moveElementsWithBindings,
+} from "../../components/Stats/utils";
 import { getShapeActionPredicates } from "../../components/shapeActionPredicates";
 import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
@@ -20199,6 +20203,772 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, lasso=${last36dLassoMs.toFixed(
         2,
       )}ms, marqueeLassoHash=${marqueeLassoHash36d}), 36e(searchHash=${searchHash36e})`,
+    );
+  }, 60_000);
+
+  it("37. Phase-3 Shot #29 Baseline (actionGroup O(group/children) + Stats/utils O(children) + actionDeleteSelected frame/editingGroup + actionFrame/App.selectionTool + zindex.ts on 10k)", () => {
+    const hashNum37 = (h: number, n: number) =>
+      Math.imul(h ^ (Math.round(n * 100) | 0), 16777619) >>> 0;
+    const hashStr37 = (h: number, s: string) => {
+      let out = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return out;
+    };
+
+    const baseState37: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+    };
+
+    // Build shared 10,000-element scene outside measureBenchmark
+    const els37: ExcalidrawElement[] = [];
+
+    // 40 frames x 5 children = 240 elements
+    const frames37: ExcalidrawFrameElement[] = [];
+    const frameChildren37: ExcalidrawRectangleElement[][] = [];
+    for (let f = 0; f < 40; f++) {
+      const fx = (f % 10) * 320;
+      const fy = Math.floor(f / 10) * 260;
+      const gFrm = f === 5 ? (["g37-grouped-frame"] as GroupId[]) : [];
+      const frm = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 280,
+        height: 220,
+        groupIds: gFrm,
+      });
+      frames37.push(frm);
+      els37.push(frm);
+      const kids: ExcalidrawRectangleElement[] = [];
+      for (let c = 0; c < 5; c++) {
+        const kid = newElement({
+          type: "rectangle",
+          x: fx + 15 + c * 48,
+          y: fy + 25,
+          width: 40,
+          height: 40,
+          frameId: frm.id,
+        }) as ExcalidrawRectangleElement;
+        kids.push(kid);
+        els37.push(kid);
+      }
+      frameChildren37.push(kids);
+    }
+
+    // Companion element in grouped frame's group (for Shift-click test in 37d)
+    const groupedFrmPartner = newElement({
+      type: "rectangle",
+      x: 5000,
+      y: 0,
+      width: 60,
+      height: 60,
+      groupIds: ["g37-grouped-frame" as GroupId],
+    });
+    els37.push(groupedFrmPartner);
+
+    // Framed nested group for 37a ungroup: 1 frame + 1 inside rect + 1 protruding rect + 1 nested subgroup pair + 1 bound arrow
+    const ungroupFrm = newFrameElement({
+      x: 4000,
+      y: 0,
+      width: 240,
+      height: 200,
+    });
+    const gUngroupOuter = "g37-ungroup-outer" as GroupId;
+    const gUngroupInner = "g37-ungroup-inner" as GroupId;
+    const ugInside = newElement({
+      type: "rectangle",
+      x: 4020,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: ungroupFrm.id,
+      groupIds: [gUngroupInner, gUngroupOuter],
+    });
+    const ugInner2 = newElement({
+      type: "rectangle",
+      x: 4100,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: ungroupFrm.id,
+      groupIds: [gUngroupInner, gUngroupOuter],
+    });
+    const ugProtrude = newElement({
+      type: "rectangle",
+      x: 4320,
+      y: 20,
+      width: 60,
+      height: 50,
+      frameId: ungroupFrm.id,
+      groupIds: [gUngroupOuter],
+    });
+    const ugArrow = newArrowElement({
+      type: "arrow",
+      x: 4340,
+      y: 70,
+      width: 80,
+      height: 40,
+      points: [pointFrom(0, 0), pointFrom(80, 40)],
+      frameId: ungroupFrm.id,
+      groupIds: [gUngroupOuter],
+    }) as Mutable<ExcalidrawArrowElement>;
+    ugArrow.startBinding = {
+      elementId: ugProtrude.id,
+      mode: "orbit",
+      fixedPoint: [0.5, 1],
+    };
+    (ugProtrude as Mutable<ExcalidrawRectangleElement>).boundElements = [
+      { id: ugArrow.id, type: "arrow" },
+    ];
+    els37.push(ungroupFrm, ugInside, ugInner2, ugProtrude, ugArrow);
+
+    // Nested editingGroupId group for 37c delete & 37e zindex (placed near tail later, wait: create refs now)
+    const gEditSuper = "g37-edit-super" as GroupId;
+    const gEditInner = "g37-edit-inner" as GroupId;
+    const edM1 = newElement({
+      type: "rectangle",
+      x: 6000,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: [gEditInner, gEditSuper],
+    });
+    const edM2 = newElement({
+      type: "rectangle",
+      x: 6080,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: [gEditInner, gEditSuper],
+    });
+    const edM3 = newElement({
+      type: "rectangle",
+      x: 6160,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: [gEditInner, gEditSuper],
+    });
+    const edSuperSib = newElement({
+      type: "rectangle",
+      x: 6240,
+      y: 0,
+      width: 50,
+      height: 50,
+      groupIds: [gEditSuper],
+    });
+
+    // Elements for 37d wrapInFrame (2 selected unframed rects + 1 nearby grouped pair inside padded selection)
+    const gWrapNeighbor = "g37-wrap-neighbor" as GroupId;
+    const wrapSel1 = newElement({
+      type: "rectangle",
+      x: 7000,
+      y: 100,
+      width: 60,
+      height: 60,
+    });
+    const wrapSel2 = newElement({
+      type: "rectangle",
+      x: 7180,
+      y: 100,
+      width: 60,
+      height: 60,
+    });
+    const wrapNbr1 = newElement({
+      type: "rectangle",
+      x: 7080,
+      y: 110,
+      width: 30,
+      height: 30,
+      groupIds: [gWrapNeighbor],
+    });
+    const wrapNbr2 = newElement({
+      type: "rectangle",
+      x: 7120,
+      y: 110,
+      width: 30,
+      height: 30,
+      groupIds: [gWrapNeighbor],
+    });
+    els37.push(wrapSel1, wrapSel2, wrapNbr1, wrapNbr2);
+
+    // 150 background groups x 4 members = 600 elements
+    for (let g = 0; g < 150; g++) {
+      const gid = `g37-bg-${g}` as GroupId;
+      for (let m = 0; m < 4; m++) {
+        els37.push(
+          newElement({
+            type: "rectangle",
+            x: 8000 + (g % 25) * 100 + m * 20,
+            y: Math.floor(g / 25) * 120,
+            width: 16,
+            height: 16,
+            groupIds: [gid],
+          }),
+        );
+      }
+    }
+
+    // Pad to 9,990 with plain background shapes, then place zindex/edit targets near the tail
+    while (els37.length < 9990) {
+      const idx = els37.length;
+      els37.push(
+        newElement({
+          type: "rectangle",
+          x: (idx % 100) * 80,
+          y: 2000 + Math.floor(idx / 100) * 60,
+          width: 40,
+          height: 30,
+        }),
+      );
+    }
+
+    // Tail framed target & already-above arrow for 37e moveArrowAboveBindable no-op
+    const zTargetRect = newElement({
+      type: "rectangle",
+      x: 9000,
+      y: 0,
+      width: 60,
+      height: 60,
+      frameId: frames37[39].id,
+    });
+    const zAboveArrow = newArrowElement({
+      type: "arrow",
+      x: 9060,
+      y: 30,
+      width: 80,
+      height: 0,
+      points: [pointFrom(0, 0), pointFrom(80, 0)],
+    }) as Mutable<ExcalidrawArrowElement>;
+    zAboveArrow.startBinding = {
+      elementId: zTargetRect.id,
+      mode: "orbit",
+      fixedPoint: [1, 0.5],
+    };
+    (zTargetRect as Mutable<ExcalidrawRectangleElement>).boundElements = [
+      { id: zAboveArrow.id, type: "arrow" },
+    ];
+    els37.push(edM1, edM2, edM3, edSuperSib, zTargetRect, zAboveArrow);
+    while (els37.length < 10_000) {
+      els37.push(
+        newElement({
+          type: "rectangle",
+          x: 9500 + els37.length,
+          y: 9500,
+          width: 20,
+          height: 20,
+        }),
+      );
+    }
+
+    const scene37 = new Scene(syncInvalidIndices(els37), {
+      skipValidation: true,
+    });
+    const elsAll37 = scene37.getElementsIncludingDeleted();
+    const elsNonDel37 = scene37.getNonDeletedElements();
+    const elsMap37 = scene37.getNonDeletedElementsMap();
+    const app37 = {
+      scene: scene37,
+      state: baseState37,
+    } as unknown as AppClassProperties;
+
+    // -------------------------------------------------------------------------
+    // 37a. actionGroup.tsx: enableActionGroup (40x) + canUngroup (40x) + framed actionUngroup (15x)
+    // -------------------------------------------------------------------------
+    const groupPredState37a: AppState = {
+      ...baseState37,
+      selectedElementIds: {
+        [frames37[10].id]: true,
+        [wrapSel1.id]: true,
+      },
+    };
+    const ungroupState37a: AppState = {
+      ...baseState37,
+      selectedElementIds: {
+        [ugInside.id]: true,
+        [ugInner2.id]: true,
+        [ugProtrude.id]: true,
+        [ugArrow.id]: true,
+      },
+      selectedGroupIds: { [gUngroupOuter]: true },
+    };
+    const ugInsideIdx37 = scene37.getElementIndex(ugInside.id);
+    const ugProtrudeIdx37 = scene37.getElementIndex(ugProtrude.id);
+    const ugArrowIdx37 = scene37.getElementIndex(ugArrow.id);
+    // Reset scene37 via replaceAllElements? No, scene37 will stay warm for 37e;
+    // keep 37a-37d clean (note actionGroup/Stats/Delete/wrap don't depend on elementIndexById in BEFORE).
+    let groupActionsHash37a = 0;
+    let last37aPredMs = 0;
+    let last37aUngroupMs = 0;
+    const bench37a = measureBenchmark(
+      "37a. actionGroup.tsx enableActionGroup (40x) + canUngroup (40x) + framed actionUngroup (8x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          const canGrp = actionGroup.predicate!(
+            elsAll37,
+            groupPredState37a,
+            {},
+            app37,
+          );
+          const canUngrp = actionUngroup.predicate!(
+            elsAll37,
+            ungroupState37a,
+            {},
+            app37,
+          );
+          h = hashNum37(h, (canGrp ? 1 : 0) | (canUngrp ? 2 : 0));
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 8; i++) {
+          const res = actionUngroup.perform(
+            elsAll37,
+            ungroupState37a,
+            null,
+            app37,
+          );
+          if (res && res.elements && res.appState) {
+            const rInside = res.elements[ugInsideIdx37];
+            const rProt = res.elements[ugProtrudeIdx37];
+            const rArr = res.elements[ugArrowIdx37];
+            h = hashNum37(h, rInside.groupIds.length);
+            h = hashStr37(h, rInside.frameId ?? "null");
+            h = hashStr37(h, rProt.frameId ?? "null");
+            h = hashStr37(h, rArr.frameId ?? "null");
+            h = hashNum37(
+              h,
+              Object.keys(res.appState.selectedElementIds ?? {}).length,
+            );
+          }
+        }
+        const t2 = performance.now();
+        last37aPredMs = t1 - t0;
+        last37aUngroupMs = t2 - t1;
+        groupActionsHash37a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 37b. Stats/utils.ts: buildStatsOriginalElementsMap (40x) + moveElementsWithBindings frame (40x)
+    // -------------------------------------------------------------------------
+    const statsTargetFrame = frames37[12];
+    let statsFrameHash37b = 0;
+    let last37bSnapMs = 0;
+    let last37bMoveMs = 0;
+    const bench37b = measureBenchmark(
+      "37b. Stats/utils.ts buildStatsOriginalElementsMap (40x) + moveElementsWithBindings frame (40x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        let lastOrigMap: ElementsMap | null = null;
+        for (let i = 0; i < 40; i++) {
+          lastOrigMap = buildStatsOriginalElementsMap(
+            [statsTargetFrame],
+            scene37,
+          );
+          h = hashNum37(h, lastOrigMap.size);
+        }
+        const t1 = performance.now();
+        const origFrm = lastOrigMap!.get(
+          statsTargetFrame.id,
+        )! as NonDeletedExcalidrawElement;
+        for (let i = 0; i < 40; i++) {
+          const dx = i % 2 === 0 ? 4 : 0;
+          moveElementsWithBindings(
+            [
+              {
+                originalElement: origFrm,
+                newTopLeftX: origFrm.x + dx,
+                newTopLeftY: origFrm.y,
+              },
+            ],
+            scene37,
+            baseState37,
+            lastOrigMap!,
+            false,
+          );
+          h = hashNum37(h, statsTargetFrame.x);
+          h = hashNum37(h, frameChildren37[12][0].x);
+        }
+        const t2 = performance.now();
+        last37bSnapMs = t1 - t0;
+        last37bMoveMs = t2 - t1;
+        statsFrameHash37b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 37c. actionDeleteSelected.tsx: delete frame keeping children (20x) + editingGroupId delete (25x)
+    // -------------------------------------------------------------------------
+    const delFrameState37c: AppState = {
+      ...baseState37,
+      selectedElementIds: { [frames37[15].id]: true },
+    };
+    const delEditGrpState37c: AppState = {
+      ...baseState37,
+      editingGroupId: gEditInner,
+      selectedElementIds: { [edM1.id]: true },
+    };
+    let deleteFrameGroupHash37c = 0;
+    let last37cFrameDelMs = 0;
+    let last37cEditGrpDelMs = 0;
+    const bench37c = measureBenchmark(
+      "37c. actionDeleteSelected.tsx delete frame !withFrameChildren (10x) + editingGroupId delete (12x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const res = actionDeleteSelected.perform(
+            elsAll37,
+            delFrameState37c,
+            null,
+            app37,
+          );
+          if (res && "appState" in res && res.appState) {
+            const selKeys = Object.keys(
+              res.appState.selectedElementIds ?? {},
+            ).sort();
+            h = hashNum37(h, selKeys.length);
+            for (let k = 0; k < selKeys.length; k++) {
+              h = hashStr37(h, selKeys[k]);
+            }
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 12; i++) {
+          const res = actionDeleteSelected.perform(
+            elsAll37,
+            delEditGrpState37c,
+            null,
+            app37,
+          );
+          if (res && "appState" in res && res.appState) {
+            const selKeys = Object.keys(
+              res.appState.selectedElementIds ?? {},
+            ).sort();
+            h = hashNum37(h, selKeys.length);
+            h = hashStr37(h, res.appState.editingGroupId ?? "null");
+            for (let k = 0; k < selKeys.length; k++) {
+              h = hashStr37(h, selKeys[k]);
+            }
+          }
+        }
+        const t2 = performance.now();
+        last37cFrameDelMs = t1 - t0;
+        last37cEditGrpDelMs = t2 - t1;
+        deleteFrameGroupHash37c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 37d. actionFrame.ts wrapInFrame (15x) + App.selectionTool updateGroupIdsAfterEditingGroup (10x clean) + Shift-click framed child (30x)
+    // -------------------------------------------------------------------------
+    const wrapState37d: AppState = {
+      ...baseState37,
+      selectedElementIds: { [wrapSel1.id]: true, [wrapSel2.id]: true },
+    };
+    // Pre-build 6 isolated 10k Scenes for updateGroupIdsAfterEditingGroup (1 warmup + 5 measured, 10 distinct framed groups per run -> zero warmup poisoning!)
+    const makeEditDragRun37d = () => {
+      const runEls: ExcalidrawElement[] = els37.map((e) => ({ ...e }));
+      const runPairs: Array<{
+        frm: ExcalidrawFrameElement;
+        moved: ExcalidrawRectangleElement;
+        gid: GroupId;
+      }> = [];
+      for (let p = 0; p < 10; p++) {
+        const gid = `g37d-ed-${p}` as GroupId;
+        const frm = newFrameElement({
+          x: 10_000 + p * 300,
+          y: 0,
+          width: 200,
+          height: 200,
+        });
+        const moved = newElement({
+          type: "rectangle",
+          x: 10_000 + p * 300 + 250,
+          y: 250,
+          width: 40,
+          height: 40,
+          frameId: frm.id,
+          groupIds: [gid],
+        }) as ExcalidrawRectangleElement;
+        const stay = newElement({
+          type: "rectangle",
+          x: 10_000 + p * 300 + 20,
+          y: 20,
+          width: 40,
+          height: 40,
+          frameId: frm.id,
+          groupIds: [gid],
+        });
+        runEls.push(frm, moved, stay);
+        runPairs.push({ frm, moved, gid });
+      }
+      const runScene = new Scene(syncInvalidIndices(runEls), {
+        skipValidation: true,
+      });
+      return { runScene, runPairs };
+    };
+    const editDragRuns37d = Array.from({ length: 6 }, makeEditDragRun37d);
+    let editDragRunIdx37d = 0;
+
+    // Shift-click framed child while its grouped frame is selected
+    const groupedFrm37 = frames37[5];
+    const groupedFrmChild37 = frameChildren37[5][0];
+    const shiftClickStateRef: AppState = {
+      ...baseState37,
+      selectedElementIds: {
+        [groupedFrm37.id]: true,
+        [groupedFrmPartner.id]: true,
+      },
+      selectedGroupIds: { ["g37-grouped-frame" as GroupId]: true },
+    };
+    let lastShiftSelectedKeys37: string[] = [];
+    const shiftClickApp37 = {
+      scene: scene37,
+      get state() {
+        return shiftClickStateRef;
+      },
+      setState: (
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) => {
+        const patch =
+          typeof updater === "function" ? updater(shiftClickStateRef) : updater;
+        if (patch?.selectedElementIds) {
+          lastShiftSelectedKeys37 = Object.keys(
+            patch.selectedElementIds,
+          ).sort();
+        }
+      },
+      selection: { select: () => {}, remove: () => {}, clear: () => {} },
+      cursor: { set: () => {} },
+      getElementHitThreshold: () => 5,
+    } as unknown as App;
+    const shiftClickTool37 = new AppSelectionTool(shiftClickApp37);
+    const shiftClickEvent37 = { shiftKey: true } as unknown as PointerEvent;
+    const shiftClickPtrDown37 = {
+      origin: {
+        x: groupedFrmChild37.x,
+        y: groupedFrmChild37.y,
+      },
+      hit: {
+        element: groupedFrmChild37,
+        cycleTarget: null,
+        wasAddedToSelection: false,
+      },
+      drag: { hasOccurred: false },
+      boxSelection: { hasOccurred: false },
+    } as unknown as PointerDownState;
+
+    const origWrapState37d = [wrapSel1, wrapSel2, wrapNbr1, wrapNbr2].map(
+      (el) => ({
+        el: el as Mutable<ExcalidrawElement>,
+        index: el.index,
+        frameId: el.frameId,
+      }),
+    );
+    let frameSelToolHash37d = 0;
+    let last37dWrapMs = 0;
+    let last37dEditDragMs = 0;
+    let last37dShiftMs = 0;
+    const bench37d = measureBenchmark(
+      "37d. actionFrame wrapInFrame (10x) + App.selectionTool updateGroupIdsAfterEditingGroup (10x) + Shift-click framed child (30x) on 10k",
+      1,
+      5,
+      () => {
+        const runData =
+          editDragRuns37d[
+            Math.min(editDragRunIdx37d++, editDragRuns37d.length - 1)
+          ];
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const res = wrapInFrame(
+            elsAll37,
+            wrapState37d,
+            [wrapSel1, wrapSel2],
+            app37,
+          );
+          if (res && res.elements) {
+            h = hashNum37(h, res.elements.length);
+            const newFrmId = Object.keys(
+              res.appState?.selectedElementIds ?? {},
+            )[0];
+            let framedCount = 0;
+            for (let k = 0; k < origWrapState37d.length; k++) {
+              if (origWrapState37d[k].el.frameId === newFrmId) {
+                framedCount++;
+              }
+            }
+            h = hashNum37(h, framedCount);
+          }
+          // Restore mutated frameId/index so every iteration wraps clean unframed elements
+          for (let k = 0; k < origWrapState37d.length; k++) {
+            origWrapState37d[k].el.frameId = origWrapState37d[k].frameId;
+            origWrapState37d[k].el.index = origWrapState37d[k].index;
+          }
+        }
+        const t1 = performance.now();
+        for (let p = 0; p < runData.runPairs.length; p++) {
+          const { moved, gid } = runData.runPairs[p];
+          const dragSt: AppState = {
+            ...baseState37,
+            editingGroupId: gid,
+            selectedElementIds: { [moved.id]: true },
+            selectedElementsAreBeingDragged: true,
+            frameToHighlight: null,
+          };
+          const dragApp = {
+            scene: runData.runScene,
+            state: dragSt,
+            getEffectiveFrameToHighlight: () => null,
+            getTopLayerFrameAtSceneCoords: () => null,
+            setState: () => {},
+          } as unknown as App;
+          new AppSelectionTool(dragApp).handleSelectionDragOnPointerUp(
+            { clientX: 0, clientY: 0 } as unknown as PointerEvent,
+            null,
+          );
+          h = hashNum37(h, moved.groupIds.length);
+          h = hashStr37(h, moved.frameId ?? "null");
+        }
+        const t2 = performance.now();
+        for (let i = 0; i < 30; i++) {
+          shiftClickTool37.handleSelectionOnPointerUp(
+            shiftClickEvent37,
+            shiftClickPtrDown37,
+            elsMap37,
+          );
+          h = hashNum37(h, lastShiftSelectedKeys37.length);
+          for (let k = 0; k < lastShiftSelectedKeys37.length; k++) {
+            h = hashStr37(h, lastShiftSelectedKeys37[k]);
+          }
+        }
+        const t3 = performance.now();
+        last37dWrapMs = t1 - t0;
+        last37dEditDragMs = t2 - t1;
+        last37dShiftMs = t3 - t2;
+        frameSelToolHash37d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 37e. zindex.ts: moveArrowAboveBindable (40x no-op) + moveOne in frame (30x) + moveOne in editingGroupId (30x) on warm 10k Scene
+    // -------------------------------------------------------------------------
+    // Warm elementIndexById once outside timing (realistic interactive session)
+    expect(scene37.getElementIndex(zTargetRect.id)).toBeGreaterThan(9000);
+    const zFrameChildState37e: AppState = {
+      ...baseState37,
+      selectedElementIds: { [frameChildren37[20][2].id]: true },
+    };
+    const zEditGrpState37e: AppState = {
+      ...baseState37,
+      editingGroupId: gEditInner,
+      selectedElementIds: { [edM2.id]: true },
+    };
+    let zindexHotHash37e = 0;
+    let last37eArrowMs = 0;
+    let last37eFrameZMs = 0;
+    let last37eGroupZMs = 0;
+    const bench37e = measureBenchmark(
+      "37e. zindex.ts moveArrowAboveBindable (40x) + moveOne in frame (30x) + moveOne in editingGroup (30x) on warm 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          const out = moveArrowAboveBindable(
+            pointFrom(9060, 30),
+            zAboveArrow,
+            elsAll37,
+            elsMap37,
+            scene37,
+            zTargetRect,
+          );
+          h = hashNum37(h, out.length);
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 30; i++) {
+          const out =
+            i % 2 === 0
+              ? moveOneRight(elsAll37, zFrameChildState37e, scene37)
+              : moveOneLeft(elsAll37, zFrameChildState37e, scene37);
+          h = hashStr37(h, out[120]?.id ?? "");
+          h = hashStr37(h, out[123]?.id ?? "");
+        }
+        const t2 = performance.now();
+        for (let i = 0; i < 30; i++) {
+          const out =
+            i % 2 === 0
+              ? moveOneRight(elsAll37, zEditGrpState37e, scene37)
+              : moveOneLeft(elsAll37, zEditGrpState37e, scene37);
+          h = hashStr37(h, out[out.length - 10]?.id ?? "");
+          h = hashStr37(h, out[out.length - 8]?.id ?? "");
+        }
+        const t3 = performance.now();
+        last37eArrowMs = t1 - t0;
+        last37eFrameZMs = t2 - t1;
+        last37eGroupZMs = t3 - t2;
+        zindexHotHash37e = h;
+      },
+    );
+
+    expect(elsNonDel37.length).toBe(10_000);
+    expect(bench37a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench37b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench37c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench37d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench37e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(groupActionsHash37a).not.toBe(0);
+    expect(statsFrameHash37b).not.toBe(0);
+    expect(deleteFrameGroupHash37c).not.toBe(0);
+    expect(frameSelToolHash37d).not.toBe(0);
+    expect(zindexHotHash37e).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #29 Baseline: 37a(pred=${last37aPredMs.toFixed(
+        2,
+      )}ms, ungroup=${last37aUngroupMs.toFixed(
+        2,
+      )}ms, groupActionsHash=${groupActionsHash37a}), 37b(snap=${last37bSnapMs.toFixed(
+        2,
+      )}ms, move=${last37bMoveMs.toFixed(
+        2,
+      )}ms, statsFrameHash=${statsFrameHash37b}), 37c(frameDel=${last37cFrameDelMs.toFixed(
+        2,
+      )}ms, editGrpDel=${last37cEditGrpDelMs.toFixed(
+        2,
+      )}ms, deleteFrameGroupHash=${deleteFrameGroupHash37c}), 37d(wrap=${last37dWrapMs.toFixed(
+        2,
+      )}ms, editDrag=${last37dEditDragMs.toFixed(
+        2,
+      )}ms, shift=${last37dShiftMs.toFixed(
+        2,
+      )}ms, frameSelToolHash=${frameSelToolHash37d}), 37e(arrow=${last37eArrowMs.toFixed(
+        2,
+      )}ms, frameZ=${last37eFrameZMs.toFixed(
+        2,
+      )}ms, groupZ=${last37eGroupZMs.toFixed(
+        2,
+      )}ms, zindexHotHash=${zindexHotHash37e})`,
     );
   }, 60_000);
 });

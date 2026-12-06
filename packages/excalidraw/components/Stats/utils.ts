@@ -28,6 +28,7 @@ import type { Radians } from "@excalidraw/math";
 import type {
   ElementsMap,
   ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
@@ -87,11 +88,34 @@ export const buildStatsOriginalElementsMap = (
     }
   }
 
-  // Only scan the scene for frame children when a frame is actually targeted.
+  // Only consult frame children when a frame is actually targeted.
   if (seedFrameIds !== null) {
-    for (const el of liveMap.values()) {
-      if (el.frameId && seedFrameIds.has(el.frameId)) {
-        enqueueCopy(el);
+    const childrenByFrameId =
+      scene.getNonDeletedElements().length === liveMap.size &&
+      typeof scene.getNonDeletedChildrenByFrameId === "function"
+        ? scene.getNonDeletedChildrenByFrameId()
+        : null;
+    if (childrenByFrameId !== null) {
+      for (const frameId of seedFrameIds) {
+        const children = childrenByFrameId.get(frameId);
+        if (children) {
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (
+              !child.isDeleted &&
+              child.frameId === frameId &&
+              liveMap.get(child.id) === child
+            ) {
+              enqueueCopy(child);
+            }
+          }
+        }
+      }
+    } else {
+      for (const el of liveMap.values()) {
+        if (el.frameId && seedFrameIds.has(el.frameId)) {
+          enqueueCopy(el);
+        }
       }
     }
   }
@@ -126,6 +150,16 @@ export const buildStatsOriginalElementsMap = (
 export const isStatsElementLocked = (
   element: ExcalidrawElement,
   elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  childrenByFrameId?:
+    | ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      >
+    | (() => ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ): boolean => {
   if (!elementsMap) {
     return element.locked;
@@ -134,6 +168,27 @@ export const isStatsElementLocked = (
     return true;
   }
   if (isFrameLikeElement(element)) {
+    const resolvedChildrenByFrameId =
+      typeof childrenByFrameId === "function"
+        ? childrenByFrameId()
+        : childrenByFrameId;
+    if (resolvedChildrenByFrameId != null) {
+      const children = resolvedChildrenByFrameId.get(element.id);
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (
+            !child.isDeleted &&
+            child.frameId === element.id &&
+            elementsMap.get(child.id) === child &&
+            isElementOrBoundTextLocked(child, elementsMap)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     for (const child of elementsMap.values()) {
       if (
         !child.isDeleted &&
@@ -151,8 +206,18 @@ export const isPropertyEditable = (
   element: ExcalidrawElement,
   property: keyof ExcalidrawElement,
   elementsMap?: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  childrenByFrameId?:
+    | ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      >
+    | (() => ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ) => {
-  if (isStatsElementLocked(element, elementsMap)) {
+  if (isStatsElementLocked(element, elementsMap, childrenByFrameId)) {
     return false;
   }
   if (property === "angle" && isFrameLikeElement(element)) {
@@ -235,6 +300,19 @@ export const moveElementsWithBindings = (
   renderEnvironment?: RenderEnvironment,
 ) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  let cachedChildrenByFrameId:
+    | ReturnType<Scene["getNonDeletedChildrenByFrameId"]>
+    | undefined;
+  const getChildrenByFrameId = () => {
+    if (cachedChildrenByFrameId === undefined) {
+      cachedChildrenByFrameId =
+        scene.getNonDeletedElements().length === elementsMap.size &&
+        typeof scene.getNonDeletedChildrenByFrameId === "function"
+          ? scene.getNonDeletedChildrenByFrameId()
+          : null;
+    }
+    return cachedChildrenByFrameId;
+  };
 
   const validTargets: {
     originalElement: NonDeletedExcalidrawElement;
@@ -257,7 +335,10 @@ export const moveElementsWithBindings = (
   for (const target of targets) {
     const orig = target.originalElement;
     const latestElement = elementsMap.get(orig.id);
-    if (!latestElement || isStatsElementLocked(latestElement, elementsMap)) {
+    if (
+      !latestElement ||
+      isStatsElementLocked(latestElement, elementsMap, getChildrenByFrameId)
+    ) {
       continue;
     }
     const cx = orig.x + orig.width / 2;

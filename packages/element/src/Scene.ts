@@ -795,6 +795,18 @@ export class Scene {
   }
 
   /**
+   * Returns true iff the lazy `nonDeletedElementsByGroupId` map is already
+   * built and valid (so one-shot commit paths can avoid allocating a throwaway
+   * group index right before invalidating or replacing the scene).
+   */
+  hasNonDeletedElementsByGroupIdCache() {
+    return (
+      this.nonDeletedElementsByGroupId !== null &&
+      !this.hasInPlaceIsDeletedMutation
+    );
+  }
+
+  /**
    * Returns true iff every element in `this.elements` has a unique ID.
    * Uses `this.elementsMap` (maintained 1-to-1 with `this.elements`) in O(1)
    * without triggering a lazy `ensureElementIndexById()` map build.
