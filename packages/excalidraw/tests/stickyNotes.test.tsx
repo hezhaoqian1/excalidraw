@@ -914,7 +914,7 @@ describe("sticky notes", () => {
 
       expect(h.state.editingTextElement).toBeNull();
       expect(liveNotes()).toHaveLength(1);
-      expect(API.getUndoStack()).toHaveLength(2);
+      expect(API.getUndoStack()).toHaveLength(1);
       Keyboard.undo();
       expect(liveNotes()).toHaveLength(0);
       expect(API.getUndoStack()).toHaveLength(0);

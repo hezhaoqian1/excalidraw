@@ -1,5 +1,4 @@
 import { pointFrom, type GlobalPoint, type LocalPoint } from "@excalidraw/math";
-import { useMemo } from "react";
 
 import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import {
@@ -457,6 +456,9 @@ const handleDimensionChange: DragInputCallbackType<
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
   const atomicUnits = getAtomicUnits(originalElements, originalAppState);
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
+
   if (nextValue !== undefined) {
     if (!Number.isFinite(nextValue)) {
       return;
@@ -471,7 +473,13 @@ const handleDimensionChange: DragInputCallbackType<
       if (elementsInUnit.length > 1) {
         if (
           elementsInUnit.some(
-            (el) => !isPropertyEditable(el.latest, property, elementsMap),
+            (el) =>
+              !isPropertyEditable(
+                el.latest,
+                property,
+                elementsMap,
+                getChildrenByFrameId,
+              ),
           )
         ) {
           continue;
@@ -511,7 +519,12 @@ const handleDimensionChange: DragInputCallbackType<
         if (
           latestElement &&
           origElement &&
-          isPropertyEditable(latestElement, property, elementsMap)
+          isPropertyEditable(
+            latestElement,
+            property,
+            elementsMap,
+            getChildrenByFrameId,
+          )
         ) {
           let nextWidth =
             property === "width"
@@ -606,7 +619,13 @@ const handleDimensionChange: DragInputCallbackType<
     if (elementsInUnit.length > 1) {
       if (
         elementsInUnit.some(
-          (el) => !isPropertyEditable(el.latest, property, elementsMap),
+          (el) =>
+            !isPropertyEditable(
+              el.latest,
+              property,
+              elementsMap,
+              getChildrenByFrameId,
+            ),
         )
       ) {
         continue;
@@ -659,7 +678,12 @@ const handleDimensionChange: DragInputCallbackType<
       if (
         latestElement &&
         origElement &&
-        isPropertyEditable(latestElement, property, elementsMap)
+        isPropertyEditable(
+          latestElement,
+          property,
+          elementsMap,
+          getChildrenByFrameId,
+        )
       ) {
         const origWidth = Number.isFinite(origElement.width)
           ? origElement.width
@@ -752,7 +776,11 @@ const handleDragFinished: DragFinishedCallbackType = ({
     const latestElement = elementsInUnit[0]?.latest;
     if (latestElement && isFrameLikeElement(latestElement)) {
       hadStandaloneFrame = true;
-      if (isPropertyEditable(latestElement, "width", elementsMap)) {
+      if (
+        isPropertyEditable(latestElement, "width", elementsMap, () =>
+          getSceneChildrenByFrameId(app.scene, elementsMap),
+        )
+      ) {
         const nextElementsInFrame = getElementsInResizingFrame(
           app.scene.getElementsIncludingDeleted(),
           latestElement,
@@ -786,39 +814,32 @@ const MultiDimension = ({
   scene,
   appState,
 }: MultiDimensionProps) => {
-  const sizes = useMemo(
-    () =>
-      atomicUnits
-        .map((atomicUnit) => {
-          const elementsInUnit = getElementsInAtomicUnit(
-            atomicUnit,
-            elementsMap,
-          );
-          if (elementsInUnit.length === 0) {
-            return null;
-          }
+  // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
+  // in place without replacing the Map or `atomicUnits` references.
+  const sizes = atomicUnits
+    .map((atomicUnit) => {
+      const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
+      if (elementsInUnit.length === 0) {
+        return null;
+      }
 
-          if (elementsInUnit.length > 1) {
-            const [x1, y1, x2, y2] = getCommonBounds(
-              elementsInUnit.map((el) => el.latest),
-            );
-            return (
-              Math.round((property === "width" ? x2 - x1 : y2 - y1) * 100) / 100
-            );
-          }
-          const [el] = elementsInUnit;
+      if (elementsInUnit.length > 1) {
+        const [x1, y1, x2, y2] = getCommonBounds(
+          elementsInUnit.map((el) => el.latest),
+        );
+        return (
+          Math.round((property === "width" ? x2 - x1 : y2 - y1) * 100) / 100
+        );
+      }
+      const [el] = elementsInUnit;
 
-          return (
-            Math.round(
-              (property === "width" ? el.latest.width : el.latest.height) * 100,
-            ) / 100
-          );
-        })
-        .filter(
-          (size): size is number => size !== null && Number.isFinite(size),
-        ),
-    [elementsMap, atomicUnits, property],
-  );
+      return (
+        Math.round(
+          (property === "width" ? el.latest.width : el.latest.height) * 100,
+        ) / 100
+      );
+    })
+    .filter((size): size is number => size !== null && Number.isFinite(size));
 
   const value =
     new Set(sizes).size === 1 ? Math.round(sizes[0] * 100) / 100 : "Mixed";

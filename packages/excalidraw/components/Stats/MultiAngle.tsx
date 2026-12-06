@@ -1,6 +1,7 @@
 import { degreesToRadians, radiansToDegrees } from "@excalidraw/math";
 
 import {
+  computeBoundTextPosition,
   getBoundTextElement,
   isArrowElement,
   isElbowArrow,
@@ -53,6 +54,8 @@ const handleDegreeChange: DragInputCallbackType<
   app,
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
   const editablePairs: {
     original: NonDeletedExcalidrawElement;
     latest: NonDeletedExcalidrawElement;
@@ -62,7 +65,9 @@ const handleDegreeChange: DragInputCallbackType<
     if (
       isSelectedViaGroup(originalAppState, original) ||
       isElbowArrow(original) ||
-      !isPropertyEditable(original, property, originalElementsMap)
+      !isPropertyEditable(original, property, originalElementsMap, () =>
+        getSceneChildrenByFrameId(scene, originalElementsMap),
+      )
     ) {
       continue;
     }
@@ -71,7 +76,7 @@ const handleDegreeChange: DragInputCallbackType<
       latest &&
       !isSelectedViaGroup(originalAppState, latest) &&
       !isElbowArrow(latest) &&
-      isPropertyEditable(latest, property, elementsMap)
+      isPropertyEditable(latest, property, elementsMap, getChildrenByFrameId)
     ) {
       editablePairs.push({ original, latest });
     }
@@ -110,9 +115,14 @@ const handleDegreeChange: DragInputCallbackType<
 
     const boundTextElement = getBoundTextElement(latest, elementsMap);
     if (boundTextElement && !isArrowElement(latest)) {
+      const { x, y } = computeBoundTextPosition(
+        latest,
+        boundTextElement,
+        elementsMap,
+      );
       scene.mutateElement(
         boundTextElement,
-        { angle: nextAngle },
+        { angle: nextAngle, x, y },
         { informMutation: false, isDragging: false },
       );
     }
