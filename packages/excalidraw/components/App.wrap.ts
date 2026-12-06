@@ -2,7 +2,6 @@ import {
   CaptureUpdateAction,
   fixBindingsAfterDeletion,
   getBoundTextElement,
-  getFrameChildren,
   getNonDeletedElements,
   hasBoundTextElement,
   isArrowElement,
@@ -43,6 +42,7 @@ import {
 import {
   canWrapElementsInFrame,
   getFrameToUnwrap,
+  hasLockedFrameChild,
   unwrapFrame,
   wrapInFrame,
 } from "../actions/actionFrame";
@@ -213,11 +213,21 @@ export class AppWrap {
       );
     }
 
-    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    const childrenByFrameId =
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    const frameToUnwrap = getFrameToUnwrap(
+      selectedElements,
+      elementsMap,
+      childrenByFrameId,
+    );
     if (frameToUnwrap) {
-      return !getFrameChildren(elementsMap, frameToUnwrap.id).some(
-        (child) =>
-          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+      return !hasLockedFrameChild(
+        frameToUnwrap.id,
+        elementsMap,
+        childrenByFrameId,
       );
     }
 
@@ -344,16 +354,20 @@ export class AppWrap {
       );
     }
 
-    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    const childrenByFrameId =
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    const frameToUnwrap = getFrameToUnwrap(
+      selectedElements,
+      elementsMap,
+      childrenByFrameId,
+    );
     if (frameToUnwrap) {
-      const hasLockedFrameChild = getFrameChildren(
-        elementsMap,
-        frameToUnwrap.id,
-      ).some(
-        (child) =>
-          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
-      );
-      if (hasLockedFrameChild) {
+      if (
+        hasLockedFrameChild(frameToUnwrap.id, elementsMap, childrenByFrameId)
+      ) {
         return false;
       }
       return unwrapFrame(elements, appState, frameToUnwrap, this.app);

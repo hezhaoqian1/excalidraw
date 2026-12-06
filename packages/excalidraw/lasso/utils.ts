@@ -40,6 +40,7 @@ import type {
   ElementsMap,
   ExcalidrawElement,
   GroupId,
+  NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 
 import type { BoxSelectionMode } from "../types";
@@ -76,6 +77,10 @@ export const getLassoSelectedElementIds = (input: {
   lazySegments?: boolean;
   groupMemberCounts?: ReadonlyMap<GroupId, number>;
   onGroupMemberCountsBuilt?: (counts: Map<GroupId, number>) => void;
+  elementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null;
 }): {
   selectedElementIds: string[];
 } => {
@@ -92,6 +97,7 @@ export const getLassoSelectedElementIds = (input: {
     lazySegments = false,
     groupMemberCounts,
     onGroupMemberCountsBuilt,
+    elementsByGroupId = null,
   } = input;
   // simplify the path to reduce the number of points
   let path: GlobalPoint[] = lassoPath;
@@ -139,9 +145,23 @@ export const getLassoSelectedElementIds = (input: {
   };
 
   let frameBoundsCache: Map<string, Bounds> | null = null;
+  const usingEditingGroupBucket =
+    Boolean(editingGroupId) &&
+    elementsByGroupId !== null &&
+    elements.length === elementsMap.size;
+  const candidateElements: readonly ExcalidrawElement[] =
+    usingEditingGroupBucket
+      ? elementsByGroupId!.get(editingGroupId!) ?? []
+      : elements;
 
-  for (let i = 0; i < elements.length; i++) {
-    const element = elements[i];
+  for (let i = 0; i < candidateElements.length; i++) {
+    const element = candidateElements[i];
+    if (
+      usingEditingGroupBucket &&
+      (element.isDeleted || elementsMap.get(element.id) !== element)
+    ) {
+      continue;
+    }
     // bound text is never selected on its own, it's covered by its container;
     // while editing a group, restrict lasso candidates to that group
     if (
@@ -264,6 +284,7 @@ export const getLassoSelectedElementIds = (input: {
           editingGroupId,
           groupMemberCounts,
           onGroupMemberCountsBuilt,
+          elementsByGroupId,
         )
       : [...intersectedElements, ...enclosedElements];
 
@@ -454,6 +475,10 @@ const excludeIncompleteGroups = (
   editingGroupId: GroupId | null = null,
   cachedGroupMemberCounts?: ReadonlyMap<GroupId, number>,
   onGroupMemberCountsBuilt?: (counts: Map<GroupId, number>) => void,
+  elementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ): ExcalidrawElement["id"][] => {
   let selectedCountByGroup: Map<GroupId, number> | null = null;
   for (let i = 0; i < selectedElementIds.length; i++) {
@@ -484,6 +509,50 @@ const excludeIncompleteGroups = (
 
   let totalCountByGroup = cachedGroupMemberCounts;
   if (!totalCountByGroup) {
+    if (elementsByGroupId != null) {
+      const incompleteGroupIds = new Set<GroupId>();
+      for (const [groupId, selectedCount] of selectedCountByGroup) {
+        const bucket = elementsByGroupId.get(groupId);
+        if (!bucket) {
+          continue;
+        }
+        let selectableCount = 0;
+        for (let i = 0; i < bucket.length; i++) {
+          const el = bucket[i];
+          if (
+            el.isDeleted ||
+            el.locked ||
+            isBoundToContainer(el) ||
+            elementsMap.get(el.id) !== el ||
+            (editingGroupId && !isElementInGroup(el, editingGroupId))
+          ) {
+            continue;
+          }
+          if (getEffectiveSelectionGroupId(el, editingGroupId) === groupId) {
+            selectableCount++;
+            if (selectableCount > selectedCount) {
+              incompleteGroupIds.add(groupId);
+              break;
+            }
+          }
+        }
+      }
+      if (incompleteGroupIds.size === 0) {
+        return selectedElementIds;
+      }
+      const filtered: ExcalidrawElement["id"][] = [];
+      for (let i = 0; i < selectedElementIds.length; i++) {
+        const id = selectedElementIds[i];
+        const element = elementsMap.get(id);
+        const groupId = element
+          ? getEffectiveSelectionGroupId(element, editingGroupId)
+          : undefined;
+        if (!groupId || !incompleteGroupIds.has(groupId)) {
+          filtered.push(id);
+        }
+      }
+      return filtered;
+    }
     if (onGroupMemberCountsBuilt) {
       // Build full selectable group counts once so subsequent pointermoves in
       // this lasso gesture resolve group completeness in O(S) without rescanning

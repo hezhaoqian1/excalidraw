@@ -111,6 +111,7 @@ import {
   updateBoundArrow,
   updateBoundElements,
   updateElbowArrowPoints,
+  updateFrameMembershipOfSelectedElements,
   validateFractionalIndices,
   wrapText,
 } from "@excalidraw/element";
@@ -19482,6 +19483,722 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, flip=${last35dFlipMs.toFixed(
         2,
       )}ms, autoResizeFlipHash=${autoResizeFlipHash35d}), 35e(deltaHash=${deltaHash35e})`,
+    );
+  }, 60_000);
+
+  it("36. Phase-3 Shot #28 Baseline (60fps grouped interactiveScene + O(children) frame drag/handles/actions + frame.ts group membership + marquee/lasso group scoping + O(T+F) SearchMenu on 10k)", () => {
+    const hashNum36 = (h: number, n: number) =>
+      Math.imul(h ^ (Math.round(n * 100) | 0), 16777619) >>> 0;
+    const hashStr36 = (h: number, s: string) => {
+      let out = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        out = Math.imul(out ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return out;
+    };
+
+    const baseState36: AppState = {
+      ...getDefaultAppState(),
+      width: 1400,
+      height: 900,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+      activeTool: {
+        type: "selection",
+        customType: null,
+        locked: false,
+        fromSelection: false,
+        lastActiveTool: null,
+      },
+      viewModeEnabled: false,
+      boxSelectionMode: "contain",
+    };
+
+    // Build ONE outer-pre-built 10,000-element Scene outside all timed loops:
+    // 20 frames (160 children) + 600 grouped rects (100 groups x 6) + 280 texts + 8,940 rects = 10,000.
+    const rawElements36: ExcalidrawElement[] = [];
+    const frames36: NonDeleted<ExcalidrawFrameElement>[] = [];
+    const frame0Children36: NonDeleted<ExcalidrawRectangleElement>[] = [];
+    const frame1Children36: NonDeleted<ExcalidrawRectangleElement>[] = [];
+
+    for (let f = 0; f < 20; f++) {
+      const fx = 100 + (f % 5) * 600;
+      const fy = 100 + Math.floor(f / 5) * 450;
+      const frame = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 480,
+        height: 360,
+        name: f === 0 ? "Target Frame Alpha" : `Frame ${f}`,
+      });
+      (frame as Mutable<ExcalidrawFrameElement>).id = `s36-frame-${f}`;
+      frames36.push(frame);
+      rawElements36.push(frame);
+
+      for (let c = 0; c < 8; c++) {
+        const child = newElement({
+          type: "rectangle",
+          x: fx + 20 + (c % 4) * 105,
+          y: fy + 25 + Math.floor(c / 4) * 120,
+          width: 80,
+          height: 70,
+          frameId: frame.id,
+          groupIds:
+            f === 0 && c < 4
+              ? ["s36-grp-frame0"]
+              : f === 0 && c >= 4
+              ? ["s36-grp-frame0-b"]
+              : [],
+        }) as NonDeleted<ExcalidrawRectangleElement>;
+        (
+          child as Mutable<ExcalidrawRectangleElement>
+        ).id = `s36-fchild-${f}-${c}`;
+        if (f === 0) {
+          frame0Children36.push(child);
+        } else if (f === 1) {
+          frame1Children36.push(child);
+        }
+        rawElements36.push(child);
+      }
+    }
+
+    const groupMembers36: NonDeleted<ExcalidrawRectangleElement>[][] = [];
+    for (let g = 0; g < 100; g++) {
+      const members: NonDeleted<ExcalidrawRectangleElement>[] = [];
+      const gx = g < 4 ? 100 + g * 160 : 4000 + (g % 20) * 200;
+      const gy = g < 4 ? 2000 : 2500 + Math.floor(g / 20) * 200;
+      for (let m = 0; m < 6; m++) {
+        const groupIds =
+          g === 10 && m < 3
+            ? ["s36-subgrp-10", "s36-grp-10"]
+            : [`s36-grp-${g}`];
+        const rect = newElement({
+          type: "rectangle",
+          x: gx + (m % 3) * 45,
+          y: gy + Math.floor(m / 3) * 45,
+          width: 35,
+          height: 35,
+          groupIds,
+        }) as NonDeleted<ExcalidrawRectangleElement>;
+        (
+          rect as Mutable<ExcalidrawRectangleElement>
+        ).id = `s36-grect-${g}-${m}`;
+        members.push(rect);
+        rawElements36.push(rect);
+      }
+      groupMembers36.push(members);
+    }
+
+    for (let t = 0; t < 280; t++) {
+      const textContent =
+        t % 14 === 0
+          ? `Header needleAlpha row ${t}\nSecond line needleAlpha`
+          : t % 28 === 5
+          ? `架构图 目标节点 编号 ${t}`
+          : `Plain label element ${t}`;
+      const txt = newTextElement({
+        x: 3500 + (t % 20) * 140,
+        y: 100 + Math.floor(t / 20) * 80,
+        text: textContent,
+      });
+      (txt as Mutable<ExcalidrawTextElement>).id = `s36-text-${t}`;
+      rawElements36.push(txt);
+    }
+
+    const fillerCount = 10_000 - rawElements36.length;
+    for (let i = 0; i < fillerCount; i++) {
+      const rect = newElement({
+        type: "rectangle",
+        x: 9000 + (i % 100) * 120,
+        y: 5000 + Math.floor(i / 100) * 90,
+        width: 80,
+        height: 50,
+      });
+      (rect as Mutable<ExcalidrawRectangleElement>).id = `s36-rect-${i}`;
+      rawElements36.push(rect);
+    }
+
+    const ordered36 = syncInvalidIndices(rawElements36);
+    const scene36 = new Scene(ordered36, { skipValidation: true });
+    const elements36 = scene36.getElementsIncludingDeleted();
+    const nonDel36 = scene36.getNonDeletedElements();
+    const elementsMap36 = scene36.getNonDeletedElementsMap();
+    const elementsMapIncDel36 = scene36.getElementsMapIncludingDeleted();
+
+    expect(elements36.length).toBe(10_000);
+    expect(nonDel36.length).toBe(10_000);
+
+    const desktopEditorInterface36: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: {
+        isMobileDevice: false,
+        platform: "other",
+      },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+
+    // -------------------------------------------------------------------------
+    // 36a. interactiveScene.ts 60fps grouped selection rendering (60 frames on 10k)
+    // -------------------------------------------------------------------------
+    const grp01SelIds: Record<string, true> = {};
+    for (const el of groupMembers36[0]) {
+      grp01SelIds[el.id] = true;
+    }
+    for (const el of groupMembers36[1]) {
+      grp01SelIds[el.id] = true;
+    }
+    const groupedRenderState36a: AppState = {
+      ...baseState36,
+      selectedElementIds: grp01SelIds,
+      selectedGroupIds: { "s36-grp-0": true, "s36-grp-1": true },
+      editingGroupId: null,
+      selectedLinearElement: null,
+    };
+
+    const editSubGrpSelIds: Record<string, true> = {};
+    for (let m = 0; m < 3; m++) {
+      editSubGrpSelIds[groupMembers36[10][m].id] = true;
+    }
+    const editingGroupRenderState36a: AppState = {
+      ...baseState36,
+      selectedElementIds: editSubGrpSelIds,
+      selectedGroupIds: { "s36-subgrp-10": true },
+      editingGroupId: "s36-grp-10",
+      selectedLinearElement: null,
+    };
+
+    const renderMap36a = toBrandedType<RenderableElementsMap>(elementsMap36);
+    const renderApp36a = createSnappingApp(groupedRenderState36a, scene36);
+    const renderCanvas36a = document.createElement("canvas");
+    renderCanvas36a.width = 1400;
+    renderCanvas36a.height = 900;
+    const renderConfig36a: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: new Map(),
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+
+    const bench36a = measureBenchmark(
+      "36a. interactiveScene.ts 60fps grouped selection render (30x multi-group + 30x editingGroup on 10k)",
+      1,
+      5,
+      () => {
+        const curGrouped = scene36.getSelectedElements(groupedRenderState36a);
+        for (let f = 0; f < 30; f++) {
+          renderInteractiveScene({
+            app: renderApp36a,
+            canvas: renderCanvas36a,
+            elementsMap: renderMap36a,
+            visibleElements: curGrouped,
+            selectedElements: curGrouped,
+            allElementsMap: elementsMap36,
+            scale: 1,
+            appState: groupedRenderState36a,
+            renderConfig: renderConfig36a,
+            editorInterface: desktopEditorInterface36,
+            callback: () => {},
+            deltaTime: 16,
+          });
+        }
+        const curEditing = scene36.getSelectedElements(
+          editingGroupRenderState36a,
+        );
+        for (let f = 0; f < 30; f++) {
+          renderInteractiveScene({
+            app: renderApp36a,
+            canvas: renderCanvas36a,
+            elementsMap: renderMap36a,
+            visibleElements: curEditing,
+            selectedElements: curEditing,
+            allElementsMap: elementsMap36,
+            scale: 1,
+            appState: editingGroupRenderState36a,
+            renderConfig: renderConfig36a,
+            editorInterface: desktopEditorInterface36,
+            callback: () => {},
+            deltaTime: 16,
+          });
+        }
+      },
+    );
+
+    let groupedRenderHash36a = 0;
+    {
+      const origStrokeRect = RendererHelpers.strokeRectWithRotation_simple;
+      let count = 0;
+      let h = 2166136261;
+      const spy = vi
+        .spyOn(RendererHelpers, "strokeRectWithRotation_simple")
+        .mockImplementation(
+          (ctx, x, y, w, ht, cx, cy, angle, fill = false, radius = 0) => {
+            if (!fill) {
+              count++;
+              h = hashNum36(h, x);
+              h = hashNum36(h, y);
+              h = hashNum36(h, w);
+              h = hashNum36(h, ht);
+            }
+            origStrokeRect(ctx, x, y, w, ht, cx, cy, angle, fill, radius);
+          },
+        );
+      try {
+        const curGrouped = scene36.getSelectedElements(groupedRenderState36a);
+        renderInteractiveScene({
+          app: renderApp36a,
+          canvas: renderCanvas36a,
+          elementsMap: renderMap36a,
+          visibleElements: curGrouped,
+          selectedElements: curGrouped,
+          allElementsMap: elementsMap36,
+          scale: 1,
+          appState: groupedRenderState36a,
+          renderConfig: renderConfig36a,
+          editorInterface: desktopEditorInterface36,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        const curEditing = scene36.getSelectedElements(
+          editingGroupRenderState36a,
+        );
+        renderInteractiveScene({
+          app: renderApp36a,
+          canvas: renderCanvas36a,
+          elementsMap: renderMap36a,
+          visibleElements: curEditing,
+          selectedElements: curEditing,
+          allElementsMap: elementsMap36,
+          scale: 1,
+          appState: editingGroupRenderState36a,
+          renderConfig: renderConfig36a,
+          editorInterface: desktopEditorInterface36,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        groupedRenderHash36a = hashNum36(h, count);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 36b. O(children) frame drag setup + getTransformHandleAt + actionFrame ops on 10k
+    // -------------------------------------------------------------------------
+    const frame1 = frames36[1];
+    const singleFrame1State: AppState = {
+      ...baseState36,
+      selectedElementIds: { [frame1.id]: true },
+    };
+    const allFrame1ChildIds: Record<string, true> = {};
+    for (const child of frame1Children36) {
+      allFrame1ChildIds[child.id] = true;
+    }
+    const allFrame1ChildrenState: AppState = {
+      ...baseState36,
+      selectedElementIds: allFrame1ChildIds,
+    };
+    const origFrame1Map = new Map<string, NonDeletedExcalidrawElement>();
+    origFrame1Map.set(frame1.id, { ...frame1 });
+    for (const child of frame1Children36) {
+      origFrame1Map.set(child.id, { ...child });
+    }
+    const frameToolApp36 = {
+      scene: scene36,
+      state: singleFrame1State,
+      editorInterface: desktopEditorInterface36,
+      setState: () => {},
+    } as unknown as App;
+    const frameSelTool36 = new AppSelectionTool(frameToolApp36);
+    const frameActionApp36 = {
+      scene: scene36,
+      state: singleFrame1State,
+    } as unknown as AppClassProperties;
+
+    let frameActionsHash36b = 0;
+    let last36bDragMs = 0;
+    let last36bHandleMs = 0;
+    let last36bActionMs = 0;
+    const bench36b = measureBenchmark(
+      "36b. O(children) frame drag setup (15x) + getTransformHandleAt (40x) + actionFrame ops (80x) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 15; i++) {
+          const pds = {
+            originalElements: origFrame1Map,
+          } as unknown as PointerDownState;
+          const dx = (i % 3) + 1;
+          dragSelectedElements(
+            pds,
+            [frame1],
+            { x: dx, y: 2 },
+            scene36,
+            { x: 0, y: 0 },
+            null,
+          );
+          h = hashNum36(h, frame1.x);
+          h = hashNum36(h, frame1Children36[0].x);
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          const handle = frameSelTool36.getTransformHandleAt(
+            [frame1],
+            frame1.x,
+            frame1.y,
+            "mouse",
+          );
+          h = hashStr36(
+            h,
+            handle?.transformHandleType
+              ? String(handle.transformHandleType)
+              : "none",
+          );
+        }
+        const t2 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const res = actionSelectAllElementsInFrame.perform(
+            elements36,
+            singleFrame1State,
+            null,
+            frameActionApp36,
+          );
+          if (res && res.appState?.selectedElementIds) {
+            h = hashNum36(
+              h,
+              Object.keys(res.appState.selectedElementIds).length,
+            );
+          }
+        }
+        for (let i = 0; i < 30; i++) {
+          const lbl =
+            typeof actionWrapSelectionInFrame.label === "function"
+              ? actionWrapSelectionInFrame.label(
+                  elements36,
+                  allFrame1ChildrenState,
+                  frameActionApp36,
+                )
+              : actionWrapSelectionInFrame.label;
+          h = hashStr36(h, lbl);
+          const canRem = actionRemoveAllElementsFromFrame.predicate
+            ? actionRemoveAllElementsFromFrame.predicate(
+                elements36,
+                singleFrame1State,
+                {},
+                frameActionApp36,
+              )
+            : false;
+          h = hashNum36(h, canRem ? 1 : 0);
+        }
+        const t3 = performance.now();
+        last36bDragMs = t1 - t0;
+        last36bHandleMs = t2 - t1;
+        last36bActionMs = t3 - t2;
+        frameActionsHash36b = h;
+      },
+    );
+    // Restore frame1 & children coords outside timed loop.
+    const origF1 = origFrame1Map.get(frame1.id)!;
+    scene36.mutateElement(
+      frame1,
+      { x: origF1.x, y: origF1.y },
+      { informMutation: false, isDragging: false },
+    );
+    for (const child of frame1Children36) {
+      const origC = origFrame1Map.get(child.id)!;
+      scene36.mutateElement(
+        child,
+        { x: origC.x, y: origC.y },
+        { informMutation: false, isDragging: false },
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 36c. frame.ts updateFrameMembershipOfSelectedElements + isElementInFrame (50x on 10k)
+    // -------------------------------------------------------------------------
+    const frame0GroupedIds: Record<string, true> = {};
+    for (let c = 0; c < 4; c++) {
+      frame0GroupedIds[frame0Children36[c].id] = true;
+    }
+    const draggingEditGrpFrameState: AppState = {
+      ...baseState36,
+      selectedElementIds: { [frame0Children36[0].id]: true },
+      selectedGroupIds: {},
+      editingGroupId: "s36-grp-frame0",
+      selectedElementsAreBeingDragged: false,
+      frameToHighlight: null,
+    };
+    const draggingGroupedFrameState: AppState = {
+      ...baseState36,
+      selectedElementIds: frame0GroupedIds,
+      selectedGroupIds: { "s36-grp-frame0": true },
+      editingGroupId: null,
+      selectedElementsAreBeingDragged: true,
+      frameToHighlight: frames36[0],
+    };
+    let frameMembershipHash36c = 0;
+    const bench36c = measureBenchmark(
+      "36c. frame.ts updateFrameMembershipOfSelectedElements + isElementInFrame (50x grouped drag on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 25; i++) {
+          const resMap = updateFrameMembershipOfSelectedElements(
+            elementsMapIncDel36,
+            draggingEditGrpFrameState,
+            frameActionApp36,
+          );
+          h = hashNum36(h, resMap.size);
+          h = hashStr36(h, frame0Children36[0].frameId ?? "none");
+          const resArr = updateFrameMembershipOfSelectedElements(
+            elements36,
+            draggingGroupedFrameState,
+            frameActionApp36,
+          );
+          h = hashNum36(h, resArr.length);
+          h = hashStr36(h, frame0Children36[3].frameId ?? "none");
+        }
+        frameMembershipHash36c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 36d. Marquee box-selection (contain/overlap/editingGroup) + LassoTrail contain on 10k
+    // -------------------------------------------------------------------------
+    // Marquee contain box covers groups 0 & 1 completely (x=100..385, y=2000..2080)
+    // and only the first 2 cols of group 2 (x=420..500), excluding incomplete group 2.
+    const containBoxEl36 = newElement({
+      type: "selection",
+      x: 90,
+      y: 1990,
+      width: 410,
+      height: 110,
+    });
+    // Marquee overlap box grazes 1 element of group 0 and 1 element of group 1.
+    const overlapBoxEl36 = newElement({
+      type: "selection",
+      x: 110,
+      y: 2010,
+      width: 170,
+      height: 15,
+    });
+    // Marquee editingGroup box covers 2 elements of group 10 (at x=6000, y=2500).
+    const editGrpBoxEl36 = newElement({
+      type: "selection",
+      x: 5990,
+      y: 2490,
+      width: 90,
+      height: 95,
+    });
+    let boxState36: AppState = { ...baseState36 };
+    let lastBoxIds36: string[] = [];
+    const boxApp36 = {
+      scene: scene36,
+      get state() {
+        return boxState36;
+      },
+      setState(
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) {
+        const patch =
+          typeof updater === "function" ? updater(boxState36) : updater;
+        if (patch?.selectedElementIds) {
+          lastBoxIds36 = Object.keys(patch.selectedElementIds)
+            .filter((id) => patch.selectedElementIds![id])
+            .sort();
+        }
+      },
+    } as unknown as App;
+    const boxTool36 = new AppSelectionTool(boxApp36);
+    const plainPtrEv36 = { shiftKey: false } as unknown as PointerEvent;
+    const shiftPtrEv36 = { shiftKey: true } as unknown as PointerEvent;
+    const boxPds36 = {
+      boxSelection: { hasOccurred: false },
+      withCmdOrCtrl: false,
+      hit: { element: null },
+    } as unknown as PointerDownState;
+
+    const visibleLasso36 = nonDel36.slice(0, 800);
+    let lassoState36: AppState = {
+      ...baseState36,
+      boxSelectionMode: "contain",
+    };
+    const lassoApp36 = {
+      scene: scene36,
+      get state() {
+        return lassoState36;
+      },
+      setState(
+        updater:
+          | Partial<AppState>
+          | ((prev: AppState) => Partial<AppState> | null),
+      ) {
+        const patch =
+          typeof updater === "function" ? updater(lassoState36) : updater;
+        if (patch) {
+          lassoState36 = { ...lassoState36, ...patch };
+        }
+      },
+      visibleElements: visibleLasso36,
+      interactiveCanvas: null,
+    } as unknown as App;
+
+    let marqueeLassoHash36d = 0;
+    let last36dMarqueeMs = 0;
+    let last36dLassoMs = 0;
+    const bench36d = measureBenchmark(
+      "36d. Marquee (15x contain + 15x overlap + 30x editingGroup) + LassoTrail (10x contain) on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        boxState36 = {
+          ...baseState36,
+          boxSelectionMode: "contain",
+          selectionElement: containBoxEl36,
+        };
+        for (let i = 0; i < 15; i++) {
+          boxTool36.handleBoxSelectionOnPointerMove(plainPtrEv36, boxPds36);
+          h = hashNum36(h, lastBoxIds36.length);
+          if (i === 0) {
+            for (const id of lastBoxIds36) {
+              h = hashStr36(h, id);
+            }
+          }
+        }
+        boxState36 = {
+          ...baseState36,
+          boxSelectionMode: "overlap",
+          selectionElement: overlapBoxEl36,
+        };
+        for (let i = 0; i < 15; i++) {
+          boxTool36.handleBoxSelectionOnPointerMove(plainPtrEv36, boxPds36);
+          h = hashNum36(h, lastBoxIds36.length);
+          if (i === 0) {
+            for (const id of lastBoxIds36) {
+              h = hashStr36(h, id);
+            }
+          }
+        }
+        boxState36 = {
+          ...baseState36,
+          boxSelectionMode: "contain",
+          editingGroupId: "s36-grp-10",
+          selectionElement: editGrpBoxEl36,
+        };
+        for (let i = 0; i < 30; i++) {
+          boxTool36.handleBoxSelectionOnPointerMove(shiftPtrEv36, boxPds36);
+          h = hashNum36(h, lastBoxIds36.length);
+          if (i === 0) {
+            for (const id of lastBoxIds36) {
+              h = hashStr36(h, id);
+            }
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const trail = new LassoTrail(lassoApp36);
+          try {
+            lassoState36 = { ...baseState36, boxSelectionMode: "contain" };
+            trail.startPath(90, 1990);
+            trail.addPointToPath(500, 1990);
+            trail.addPointToPath(500, 2100);
+            trail.addPointToPath(90, 2100);
+            const curSelIds = lassoState36.selectedElementIds;
+            const ids = Object.keys(curSelIds)
+              .filter((id) => curSelIds[id])
+              .sort();
+            h = hashNum36(h, ids.length);
+            if (i === 0) {
+              for (const id of ids) {
+                h = hashStr36(h, id);
+              }
+            }
+          } finally {
+            trail.endPath();
+          }
+        }
+        const t2 = performance.now();
+        last36dMarqueeMs = t1 - t0;
+        last36dLassoMs = t2 - t1;
+        marqueeLassoHash36d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 36e. SearchMenu.tsx executeSearch O(T+F) on 10k shape-heavy scene (50 queries)
+    // -------------------------------------------------------------------------
+    const searchApp36 = {
+      scene: scene36,
+      state: baseState36,
+      visibleElements: nonDel36,
+    } as unknown as AppClassProperties;
+    let searchHash36e = 0;
+    const bench36e = measureBenchmark(
+      "36e. SearchMenu.tsx executeSearch O(T+F) (20x ASCII hit + 20x miss + 10x CJK on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const onSearch = (
+          items: readonly { element: { id: string } }[],
+          focusIdx: number | null,
+        ) => {
+          h = hashNum36(h, items.length);
+          h = hashNum36(h, focusIdx ?? -1);
+          for (let k = 0; k < Math.min(items.length, 5); k++) {
+            h = hashStr36(h, items[k].element.id);
+          }
+        };
+        for (let i = 0; i < 20; i++) {
+          executeSearch("needleAlpha" as SearchQuery, searchApp36, onSearch);
+          executeSearch("zzzzNoMatch36" as SearchQuery, searchApp36, onSearch);
+        }
+        for (let i = 0; i < 10; i++) {
+          executeSearch("目标节点" as SearchQuery, searchApp36, onSearch);
+        }
+        searchHash36e = h;
+      },
+    );
+
+    expect(bench36a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench36b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench36c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench36d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench36e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(groupedRenderHash36a).not.toBe(0);
+    expect(frameActionsHash36b).not.toBe(0);
+    expect(frameMembershipHash36c).not.toBe(0);
+    expect(marqueeLassoHash36d).not.toBe(0);
+    expect(searchHash36e).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #28 Baseline: 36a(groupedRenderHash=${groupedRenderHash36a}), 36b(drag=${last36bDragMs.toFixed(
+        2,
+      )}ms, handle=${last36bHandleMs.toFixed(
+        2,
+      )}ms, action=${last36bActionMs.toFixed(
+        2,
+      )}ms, frameActionsHash=${frameActionsHash36b}), 36c(frameMembershipHash=${frameMembershipHash36c}), 36d(marquee=${last36dMarqueeMs.toFixed(
+        2,
+      )}ms, lasso=${last36dLassoMs.toFixed(
+        2,
+      )}ms, marqueeLassoHash=${marqueeLassoHash36d}), 36e(searchHash=${searchHash36e})`,
     );
   }, 60_000);
 });

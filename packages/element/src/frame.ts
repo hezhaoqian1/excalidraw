@@ -54,6 +54,7 @@ import type {
   ExcalidrawArrowElement,
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "./types";
@@ -224,6 +225,10 @@ export const getElementsCompletelyInFrame = (
   elements: readonly ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
+  elementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ) =>
   omitGroupsContainingFrameLikes(
     // by their outlines (as the frame's other bounds checks), so that a frame
@@ -235,6 +240,7 @@ export const getElementsCompletelyInFrame = (
       type: "contain",
       shouldIgnoreElementFromSelection,
       includeStroke: false,
+      elementsByGroupId,
     }),
   ).filter(
     (element) =>
@@ -475,12 +481,54 @@ export const getElementsInResizingFrame = (
   frame: ExcalidrawFrameLikeElement,
   appState: AppState,
   elementsMap: ElementsMap,
+  /**
+   * Optional non-deleted Scene indexes (`scene.getNonDeletedChildrenByFrameId()` /
+   * `scene.getNonDeletedElementsByGroupId()`); must only be supplied when
+   * `allElements` is `scene.getNonDeletedElements()` and `elementsMap` is
+   * `scene.getNonDeletedElementsMap()`.
+   */
+  opts?: {
+    childrenByFrameId?: ReadonlyMap<
+      ExcalidrawFrameLikeElement["id"],
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
+    elementsByGroupId?: ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
+  },
 ): ExcalidrawElement[] => {
-  const prevElementsInFrame = getFrameChildren(allElements, frame.id);
+  const canUseSceneIndexes = allElements.length === elementsMap.size;
+  let prevElementsInFrame: ExcalidrawElement[];
+  if (canUseSceneIndexes && opts?.childrenByFrameId != null) {
+    const indexed = opts.childrenByFrameId.get(frame.id);
+    if (indexed && indexed.length > 0) {
+      prevElementsInFrame = [];
+      for (let i = 0; i < indexed.length; i++) {
+        const child = indexed[i];
+        if (
+          !child.isDeleted &&
+          child.frameId === frame.id &&
+          elementsMap.get(child.id) === child
+        ) {
+          prevElementsInFrame.push(child);
+        }
+      }
+    } else {
+      prevElementsInFrame = [];
+    }
+  } else {
+    prevElementsInFrame = getFrameChildren(allElements, frame.id);
+  }
   const nextElementsInFrame = new Set<ExcalidrawElement>(prevElementsInFrame);
 
   const elementsCompletelyInFrame = new Set<ExcalidrawElement>(
-    getElementsCompletelyInFrame(allElements, frame, elementsMap),
+    getElementsCompletelyInFrame(
+      allElements,
+      frame,
+      elementsMap,
+      canUseSceneIndexes ? opts?.elementsByGroupId : null,
+    ),
   );
   for (let i = 0; i < prevElementsInFrame.length; i++) {
     const element = prevElementsInFrame[i];
@@ -570,31 +618,62 @@ export const getElementsInResizingFrame = (
     }
 
     if (selectedGroupIdSet !== null) {
-      const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
-      for (let i = 0; i < allElements.length; i++) {
-        const element = allElements[i];
-        const elGroupIds = element.groupIds;
-        for (let g = 0; g < elGroupIds.length; g++) {
-          const gid = elGroupIds[g];
-          if (selectedGroupIdSet.has(gid)) {
-            let bucket = elementsByGroupId.get(gid);
-            if (!bucket) {
-              bucket = [];
-              elementsByGroupId.set(gid, bucket);
+      if (canUseSceneIndexes && opts?.elementsByGroupId != null) {
+        const indexedByGroup = opts.elementsByGroupId;
+        for (let i = 0; i < selectedGroupIdList.length; i++) {
+          const gid = selectedGroupIdList[i];
+          const indexed = indexedByGroup.get(gid);
+          if (!indexed || indexed.length === 0) {
+            continue;
+          }
+          let elementsInGroup: readonly ExcalidrawElement[] = indexed;
+          for (let j = 0; j < indexed.length; j++) {
+            const el = indexed[j];
+            if (el.isDeleted || elementsMap.get(el.id) !== el) {
+              const filtered: ExcalidrawElement[] = [];
+              for (let k = 0; k < indexed.length; k++) {
+                const cand = indexed[k];
+                if (!cand.isDeleted && elementsMap.get(cand.id) === cand) {
+                  filtered.push(cand);
+                }
+              }
+              elementsInGroup = filtered;
+              break;
             }
-            if (bucket[bucket.length - 1] !== element) {
-              bucket.push(element);
+          }
+          if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
+            for (let j = 0; j < elementsInGroup.length; j++) {
+              nextElementsInFrame.add(elementsInGroup[j]);
             }
           }
         }
-      }
+      } else {
+        const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
+        for (let i = 0; i < allElements.length; i++) {
+          const element = allElements[i];
+          const elGroupIds = element.groupIds;
+          for (let g = 0; g < elGroupIds.length; g++) {
+            const gid = elGroupIds[g];
+            if (selectedGroupIdSet.has(gid)) {
+              let bucket = elementsByGroupId.get(gid);
+              if (!bucket) {
+                bucket = [];
+                elementsByGroupId.set(gid, bucket);
+              }
+              if (bucket[bucket.length - 1] !== element) {
+                bucket.push(element);
+              }
+            }
+          }
+        }
 
-      for (let i = 0; i < selectedGroupIdList.length; i++) {
-        const elementsInGroup =
-          elementsByGroupId.get(selectedGroupIdList[i]) ?? [];
-        if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
-          for (let j = 0; j < elementsInGroup.length; j++) {
-            nextElementsInFrame.add(elementsInGroup[j]);
+        for (let i = 0; i < selectedGroupIdList.length; i++) {
+          const elementsInGroup =
+            elementsByGroupId.get(selectedGroupIdList[i]) ?? [];
+          if (elementsAreInFrameBounds(elementsInGroup, frame, elementsMap)) {
+            for (let j = 0; j < elementsInGroup.length; j++) {
+              nextElementsInFrame.add(elementsInGroup[j]);
+            }
           }
         }
       }
@@ -614,14 +693,35 @@ export const getElementsInNewFrame = (
   elements: ExcalidrawElementsIncludingDeleted,
   frame: ExcalidrawFrameLikeElement,
   elementsMap: ElementsMap,
+  /**
+   * Optional non-deleted Scene indexes; `elementsByGroupId` must only be
+   * supplied when `elements` is `scene.getNonDeletedElements()` and
+   * `elementsMap` is `scene.getNonDeletedElementsMap()`.
+   */
+  opts?: {
+    framesLikes?: readonly NonDeleted<ExcalidrawFrameLikeElement>[];
+    elementsByGroupId?: ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
+  },
 ) => {
+  const canUseGroupIndex =
+    opts?.elementsByGroupId != null && elements.length === elementsMap.size;
   return omitPartialGroups(
     omitGroupsContainingFrameLikes(
       elements,
-      getElementsCompletelyInFrame(elements, frame, elementsMap),
+      getElementsCompletelyInFrame(
+        elements,
+        frame,
+        elementsMap,
+        canUseGroupIndex ? opts?.elementsByGroupId : null,
+      ),
+      opts?.framesLikes,
     ),
     frame,
     elementsMap,
+    canUseGroupIndex ? opts?.elementsByGroupId : null,
   );
 };
 
@@ -629,6 +729,10 @@ export const omitPartialGroups = (
   elements: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
   allElementsMap: ElementsMap,
+  precomputedElementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ) => {
   const candidateGroupIds = new Set<string>();
   for (let i = 0; i < elements.length; i++) {
@@ -642,22 +746,28 @@ export const omitPartialGroups = (
     return elements.slice();
   }
 
-  const elementsByGroupId = new Map<string, ExcalidrawElement[]>();
-  for (const el of allElementsMap.values()) {
-    const elGroupIds = el.groupIds;
-    for (let g = 0; g < elGroupIds.length; g++) {
-      const gid = elGroupIds[g];
-      if (candidateGroupIds.has(gid)) {
-        let bucket = elementsByGroupId.get(gid);
-        if (!bucket) {
-          bucket = [];
-          elementsByGroupId.set(gid, bucket);
-        }
-        if (bucket[bucket.length - 1] !== el) {
-          bucket.push(el);
+  let elementsByGroupId: ReadonlyMap<string, readonly ExcalidrawElement[]>;
+  if (precomputedElementsByGroupId != null) {
+    elementsByGroupId = precomputedElementsByGroupId;
+  } else {
+    const built = new Map<string, ExcalidrawElement[]>();
+    for (const el of allElementsMap.values()) {
+      const elGroupIds = el.groupIds;
+      for (let g = 0; g < elGroupIds.length; g++) {
+        const gid = elGroupIds[g];
+        if (candidateGroupIds.has(gid)) {
+          let bucket = built.get(gid);
+          if (!bucket) {
+            bucket = [];
+            built.set(gid, bucket);
+          }
+          if (bucket[bucket.length - 1] !== el) {
+            bucket.push(el);
+          }
         }
       }
     }
+    elementsByGroupId = built;
   }
 
   const elementsToReturn: ExcalidrawElement[] = [];
@@ -686,14 +796,46 @@ export const omitPartialGroups = (
       } else if (!allGroupsVerifiedInFrame) {
         let allElementsInGroup: readonly ExcalidrawElement[];
         if (elGroupIds.length === 1) {
-          allElementsInGroup = elementsByGroupId.get(elGroupIds[0]) ?? [];
+          const rawBucket = elementsByGroupId.get(elGroupIds[0]);
+          if (!rawBucket || rawBucket.length === 0) {
+            allElementsInGroup = [];
+          } else if (precomputedElementsByGroupId == null) {
+            allElementsInGroup = rawBucket;
+          } else {
+            let allValid = true;
+            for (let j = 0; j < rawBucket.length; j++) {
+              const cand = rawBucket[j];
+              if (cand.isDeleted || allElementsMap.get(cand.id) !== cand) {
+                allValid = false;
+                break;
+              }
+            }
+            if (allValid) {
+              allElementsInGroup = rawBucket;
+            } else {
+              const filtered: ExcalidrawElement[] = [];
+              for (let j = 0; j < rawBucket.length; j++) {
+                const cand = rawBucket[j];
+                if (!cand.isDeleted && allElementsMap.get(cand.id) === cand) {
+                  filtered.push(cand);
+                }
+              }
+              allElementsInGroup = filtered;
+            }
+          }
         } else {
           const uniqueMembers = new Set<ExcalidrawElement>();
           for (let g = 0; g < elGroupIds.length; g++) {
             const bucket = elementsByGroupId.get(elGroupIds[g]);
             if (bucket) {
               for (let j = 0; j < bucket.length; j++) {
-                uniqueMembers.add(bucket[j]);
+                const cand = bucket[j];
+                if (
+                  precomputedElementsByGroupId == null ||
+                  (!cand.isDeleted && allElementsMap.get(cand.id) === cand)
+                ) {
+                  uniqueMembers.add(cand);
+                }
               }
             }
           }
@@ -1327,8 +1469,20 @@ export const updateFrameMembershipOfSelectedElements = <
   app: AppClassProperties,
   precomputedSelected?: readonly NonDeletedExcalidrawElement[],
 ) => {
+  const sceneAllElements = app.scene.getElementsIncludingDeleted();
+  const sceneNonDeleted = app.scene.getNonDeletedElements();
+  const sceneNonDeletedMap = app.scene.getNonDeletedElementsMap();
+  const sceneAllMap = app.scene.getElementsMapIncludingDeleted();
+  const allElementsRef: ElementsMapOrArray = allElements;
+  const isSceneElementsArray = allElementsRef === sceneAllElements;
+  const isSceneElementsMap =
+    allElementsRef === sceneAllMap &&
+    (typeof app.scene.hasUniqueElementIds !== "function" ||
+      app.scene.hasUniqueElementIds());
+  const isSceneNonDeleted =
+    allElementsRef === sceneNonDeleted || allElementsRef === sceneNonDeletedMap;
   const isSceneElements =
-    allElements === app.scene.getElementsIncludingDeleted();
+    isSceneElementsArray || isSceneElementsMap || isSceneNonDeleted;
   const selectedElements =
     precomputedSelected ??
     (isSceneElements
@@ -1340,6 +1494,28 @@ export const updateFrameMembershipOfSelectedElements = <
           // supplying elements explicitly in case we're passed non-state elements
           elements: allElements,
         }));
+
+  const hasNoDeletedInScene =
+    sceneAllElements.length === sceneNonDeleted.length &&
+    (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted());
+  const canUseSceneGroupIndex =
+    (isSceneNonDeleted ||
+      ((isSceneElementsArray || isSceneElementsMap) && hasNoDeletedInScene)) &&
+    sceneNonDeleted.length === sceneNonDeletedMap.size &&
+    typeof app.scene.getNonDeletedElementsByGroupId === "function";
+  let liveElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+    | null
+    | undefined;
+  const getLiveElementsByGroupId = () => {
+    if (liveElementsByGroupId === undefined) {
+      liveElementsByGroupId = canUseSceneGroupIndex
+        ? app.scene.getNonDeletedElementsByGroupId()
+        : null;
+    }
+    return liveElementsByGroupId;
+  };
 
   let elementsToFilter: Iterable<ExcalidrawElement> = selectedElements;
 
@@ -1359,11 +1535,26 @@ export const updateFrameMembershipOfSelectedElements = <
       }
     }
     if (targetGroupIds !== null) {
-      for (const el of allElements.values()) {
-        for (let g = 0; g < el.groupIds.length; g++) {
-          if (targetGroupIds.has(el.groupIds[g])) {
-            filterSet.add(el);
-            break;
+      const indexedByGroup = getLiveElementsByGroupId();
+      if (indexedByGroup !== null) {
+        for (const gid of targetGroupIds) {
+          const bucket = indexedByGroup.get(gid);
+          if (bucket) {
+            for (let i = 0; i < bucket.length; i++) {
+              const el = bucket[i];
+              if (!el.isDeleted && sceneNonDeletedMap.get(el.id) === el) {
+                filterSet.add(el);
+              }
+            }
+          }
+        }
+      } else {
+        for (const el of allElements.values()) {
+          for (let g = 0; g < el.groupIds.length; g++) {
+            if (targetGroupIds.has(el.groupIds[g])) {
+              filterSet.add(el);
+              break;
+            }
           }
         }
       }
@@ -1373,6 +1564,7 @@ export const updateFrameMembershipOfSelectedElements = <
 
   let elementsMap: ElementsMap | null = null;
   let elementsToRemove: Set<ExcalidrawElement> | null = null;
+  let checkedGroupsByFrame: Map<string, Map<string, boolean>> | null = null;
 
   for (const element of elementsToFilter) {
     if (element.frameId && !isFrameLikeElement(element)) {
@@ -1380,11 +1572,43 @@ export const updateFrameMembershipOfSelectedElements = <
         elementsMap =
           allElements instanceof Map
             ? allElements
-            : isSceneElements
-            ? app.scene.getElementsMapIncludingDeleted()
+            : isSceneNonDeleted
+            ? sceneNonDeletedMap
+            : isSceneElementsArray
+            ? sceneAllMap
             : arrayToMap(allElements);
       }
-      if (!isElementInFrame(element, elementsMap, appState)) {
+      const targetFrame = getTargetFrame(element, elementsMap, appState);
+      if (!targetFrame) {
+        if (elementsToRemove === null) {
+          elementsToRemove = new Set();
+        }
+        elementsToRemove.add(element);
+        continue;
+      }
+      let checkedGroups: Map<string, boolean> | undefined;
+      if (element.groupIds.length > 0) {
+        if (checkedGroupsByFrame === null) {
+          checkedGroupsByFrame = new Map();
+        }
+        checkedGroups = checkedGroupsByFrame.get(targetFrame.id);
+        if (!checkedGroups) {
+          checkedGroups = new Map();
+          checkedGroupsByFrame.set(targetFrame.id, checkedGroups);
+        }
+      }
+      const canUseIndexForMap =
+        elementsMap === sceneNonDeletedMap ||
+        (elementsMap === sceneAllMap && hasNoDeletedInScene);
+      if (
+        !isElementInFrame(element, elementsMap, appState, {
+          targetFrame,
+          checkedGroups,
+          elementsByGroupId: canUseIndexForMap
+            ? getLiveElementsByGroupId()
+            : null,
+        })
+      ) {
         if (elementsToRemove === null) {
           elementsToRemove = new Set();
         }
@@ -1394,7 +1618,11 @@ export const updateFrameMembershipOfSelectedElements = <
   }
 
   if (elementsToRemove !== null && elementsMap !== null) {
-    removeElementsFromFrame(elementsToRemove, elementsMap);
+    removeElementsFromFrame(
+      elementsToRemove,
+      elementsMap,
+      isSceneElements ? app.scene : undefined,
+    );
   }
   return allElements;
 };
@@ -1530,6 +1758,10 @@ export const isElementInFrame = (
   opts?: {
     targetFrame?: ExcalidrawFrameLikeElement;
     checkedGroups?: Map<string, boolean>;
+    elementsByGroupId?: ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null;
   },
 ) => {
   const frame =
@@ -1580,42 +1812,105 @@ export const isElementInFrame = (
     return true;
   }
 
-  // Collect all elements across `_element.groupIds` in a single O(N) pass
-  // (instead of G separate O(N) `getElementsInGroup` scans + a separate
-  // `getSelectedElements` scan). None of `_element.groupIds` were in
-  // `opts.checkedGroups` (otherwise the loop above returned early).
-  const targetGroupIds = new Set<string>(_element.groupIds);
   const allElementsInGroup: ExcalidrawElement[] = [];
   const selectedIds = appState.selectedElementIds;
 
-  for (const candidate of allElementsMap.values()) {
-    const candidateGroups = candidate.groupIds;
-    if (candidateGroups.length === 0) {
-      continue;
-    }
-    let inTargetGroup = false;
-    for (let g = 0; g < candidateGroups.length; g++) {
-      if (targetGroupIds.has(candidateGroups[g])) {
-        inTargetGroup = true;
-        break;
+  if (opts?.elementsByGroupId != null) {
+    const indexedByGroup = opts.elementsByGroupId;
+    const gids = _element.groupIds;
+    if (gids.length === 1) {
+      const bucket = indexedByGroup.get(gids[0]);
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const candidate = bucket[i];
+          if (
+            candidate.isDeleted ||
+            allElementsMap.get(candidate.id) !== candidate
+          ) {
+            continue;
+          }
+          if (
+            isEditingGroupDrag &&
+            Object.prototype.hasOwnProperty.call(selectedIds, candidate.id) &&
+            selectedIds[candidate.id]
+          ) {
+            continue;
+          }
+          if (isFrameLikeElement(candidate)) {
+            setGroupsInFrame(false);
+            return false;
+          }
+          allElementsInGroup.push(candidate);
+        }
+      }
+    } else {
+      const seen = new Set<ExcalidrawElement>();
+      for (let g = 0; g < gids.length; g++) {
+        const bucket = indexedByGroup.get(gids[g]);
+        if (!bucket) {
+          continue;
+        }
+        for (let i = 0; i < bucket.length; i++) {
+          const candidate = bucket[i];
+          if (
+            seen.has(candidate) ||
+            candidate.isDeleted ||
+            allElementsMap.get(candidate.id) !== candidate
+          ) {
+            continue;
+          }
+          seen.add(candidate);
+          if (
+            isEditingGroupDrag &&
+            Object.prototype.hasOwnProperty.call(selectedIds, candidate.id) &&
+            selectedIds[candidate.id]
+          ) {
+            continue;
+          }
+          if (isFrameLikeElement(candidate)) {
+            setGroupsInFrame(false);
+            return false;
+          }
+          allElementsInGroup.push(candidate);
+        }
       }
     }
-    if (!inTargetGroup) {
-      continue;
+  } else {
+    // Collect all elements across `_element.groupIds` in a single O(N) pass
+    // (instead of G separate O(N) `getElementsInGroup` scans + a separate
+    // `getSelectedElements` scan). None of `_element.groupIds` were in
+    // `opts.checkedGroups` (otherwise the loop above returned early).
+    const targetGroupIds = new Set<string>(_element.groupIds);
+
+    for (const candidate of allElementsMap.values()) {
+      const candidateGroups = candidate.groupIds;
+      if (candidateGroups.length === 0) {
+        continue;
+      }
+      let inTargetGroup = false;
+      for (let g = 0; g < candidateGroups.length; g++) {
+        if (targetGroupIds.has(candidateGroups[g])) {
+          inTargetGroup = true;
+          break;
+        }
+      }
+      if (!inTargetGroup) {
+        continue;
+      }
+      if (
+        isEditingGroupDrag &&
+        !candidate.isDeleted &&
+        Object.prototype.hasOwnProperty.call(selectedIds, candidate.id) &&
+        selectedIds[candidate.id]
+      ) {
+        continue;
+      }
+      if (isFrameLikeElement(candidate)) {
+        setGroupsInFrame(false);
+        return false;
+      }
+      allElementsInGroup.push(candidate);
     }
-    if (
-      isEditingGroupDrag &&
-      !candidate.isDeleted &&
-      Object.prototype.hasOwnProperty.call(selectedIds, candidate.id) &&
-      selectedIds[candidate.id]
-    ) {
-      continue;
-    }
-    if (isFrameLikeElement(candidate)) {
-      setGroupsInFrame(false);
-      return false;
-    }
-    allElementsInGroup.push(candidate);
   }
 
   for (let i = 0; i < allElementsInGroup.length; i++) {

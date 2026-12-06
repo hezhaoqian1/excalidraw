@@ -1004,7 +1004,6 @@ export const executeSearch = (
     return;
   }
 
-  const elements = app.scene.getNonDeletedElements();
   const queryLen = searchQuery.length;
   const regex = new RegExp(escapeSpecialCharacters(searchQuery), "gi");
   let lowerAsciiCodes: Uint8Array | null = null;
@@ -1022,38 +1021,84 @@ export const executeSearch = (
   const matchedTexts: ExcalidrawTextElement[] = [];
   const matchedFrames: ExcalidrawFrameLikeElement[] = [];
 
-  // Filter matching texts & frames in a single pass before sorting only the
-  // matched subsets (preserving exact y-order stability).
-  if (lowerAsciiCodes !== null) {
-    for (let i = 0; i < elements.length; i++) {
-      const el = elements[i];
-      if (isTextElement(el)) {
+  const hasIndexedTextsAndFrames =
+    typeof app.scene.getNonDeletedTextElements === "function" &&
+    typeof app.scene.getNonDeletedFramesLikes === "function";
+
+  // Filter matching texts & frames before sorting only the matched subsets
+  // (preserving exact scene z-order for y-order tie-breaking). When the live
+  // Scene type indexes are available, scan only O(T + F) texts & frames.
+  if (hasIndexedTextsAndFrames) {
+    const textElements = app.scene.getNonDeletedTextElements();
+    const frameElements = app.scene.getNonDeletedFramesLikes();
+    if (lowerAsciiCodes !== null) {
+      for (let i = 0; i < textElements.length; i++) {
+        const el = textElements[i];
         if (containsAsciiCaseInsensitive(el.originalText, lowerAsciiCodes)) {
           matchedTexts.push(el);
         }
-      } else if (isFrameLikeElement(el)) {
+      }
+      for (let i = 0; i < frameElements.length; i++) {
+        const el = frameElements[i];
         const name = el.name ?? getDefaultFrameName(el);
         if (containsAsciiCaseInsensitive(name, lowerAsciiCodes)) {
           matchedFrames.push(el);
         }
       }
-    }
-  } else {
-    for (let i = 0; i < elements.length; i++) {
-      const el = elements[i];
-      if (isTextElement(el)) {
+    } else {
+      for (let i = 0; i < textElements.length; i++) {
+        const el = textElements[i];
         if (el.originalText.length >= queryLen) {
           regex.lastIndex = 0;
           if (regex.test(el.originalText)) {
             matchedTexts.push(el);
           }
         }
-      } else if (isFrameLikeElement(el)) {
+      }
+      for (let i = 0; i < frameElements.length; i++) {
+        const el = frameElements[i];
         const name = el.name ?? getDefaultFrameName(el);
         if (name.length >= queryLen) {
           regex.lastIndex = 0;
           if (regex.test(name)) {
             matchedFrames.push(el);
+          }
+        }
+      }
+    }
+  } else {
+    const elements = app.scene.getNonDeletedElements();
+    if (lowerAsciiCodes !== null) {
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
+        if (isTextElement(el)) {
+          if (containsAsciiCaseInsensitive(el.originalText, lowerAsciiCodes)) {
+            matchedTexts.push(el);
+          }
+        } else if (isFrameLikeElement(el)) {
+          const name = el.name ?? getDefaultFrameName(el);
+          if (containsAsciiCaseInsensitive(name, lowerAsciiCodes)) {
+            matchedFrames.push(el);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
+        if (isTextElement(el)) {
+          if (el.originalText.length >= queryLen) {
+            regex.lastIndex = 0;
+            if (regex.test(el.originalText)) {
+              matchedTexts.push(el);
+            }
+          }
+        } else if (isFrameLikeElement(el)) {
+          const name = el.name ?? getDefaultFrameName(el);
+          if (name.length >= queryLen) {
+            regex.lastIndex = 0;
+            if (regex.test(name)) {
+              matchedFrames.push(el);
+            }
           }
         }
       }

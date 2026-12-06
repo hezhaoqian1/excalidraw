@@ -32,6 +32,7 @@ import type {
   ExcalidrawFrameLikeElement,
   ExcalidrawIframeLikeElement,
   ExcalidrawStickyNoteElement,
+  ExcalidrawTextElement,
   ElementsMap,
   ElementsMapOrArray,
   GroupId,
@@ -114,6 +115,9 @@ export class Scene {
   private nonDeletedStickyNotes: readonly Ordered<
     NonDeleted<ExcalidrawStickyNoteElement>
   >[] = [];
+  private nonDeletedTextElements: readonly Ordered<
+    NonDeleted<ExcalidrawTextElement>
+  >[] = [];
   private frames: readonly ExcalidrawFrameLikeElement[] = [];
   private elementsMap = toBrandedType<SceneElementsMap>(new Map());
   private elementIndexById: Map<string, number> | null = null;
@@ -178,6 +182,10 @@ export class Scene {
     return this.nonDeletedStickyNotes;
   }
 
+  getNonDeletedTextElements() {
+    return this.nonDeletedTextElements;
+  }
+
   /**
    * Lightweight Scene factory for internal delta redraws over a small closure
    * of elements: skips fractional-index validation/sync and update callbacks
@@ -192,6 +200,9 @@ export class Scene {
     const nextNonDeletedStickyNotes: Ordered<
       NonDeleted<ExcalidrawStickyNoteElement>
     >[] = [];
+    const nextNonDeletedTextElements: Ordered<
+      NonDeleted<ExcalidrawTextElement>
+    >[] = [];
 
     for (let i = 0, len = elements.length; i < len; i++) {
       const element = elements[i];
@@ -204,6 +215,10 @@ export class Scene {
           nextNonDeletedStickyNotes.push(
             nonDeleted as Ordered<NonDeleted<ExcalidrawStickyNoteElement>>,
           );
+        } else if (element.type === "text") {
+          nextNonDeletedTextElements.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawTextElement>>,
+          );
         }
       }
     }
@@ -212,6 +227,7 @@ export class Scene {
     scene.nonDeletedElements = nextNonDeletedElements;
     scene.nonDeletedElementsMap = nextNonDeletedElementsMap;
     scene.nonDeletedStickyNotes = nextNonDeletedStickyNotes;
+    scene.nonDeletedTextElements = nextNonDeletedTextElements;
     return scene;
   }
 
@@ -557,6 +573,9 @@ export class Scene {
     const nextNonDeletedStickyNotes: Ordered<
       NonDeleted<ExcalidrawStickyNoteElement>
     >[] = [];
+    const nextNonDeletedTextElements: Ordered<
+      NonDeleted<ExcalidrawTextElement>
+    >[] = [];
 
     for (let i = 0, len = syncedElements.length; i < len; i++) {
       const element = syncedElements[i];
@@ -580,6 +599,10 @@ export class Scene {
           nextNonDeletedStickyNotes.push(
             nonDeleted as Ordered<NonDeleted<ExcalidrawStickyNoteElement>>,
           );
+        } else if (type === "text") {
+          nextNonDeletedTextElements.push(
+            nonDeleted as Ordered<NonDeleted<ExcalidrawTextElement>>,
+          );
         }
       } else if (type === "frame" || type === "magicframe") {
         nextFrameLikes.push(element as ExcalidrawFrameLikeElement);
@@ -598,6 +621,7 @@ export class Scene {
     this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
     this.nonDeletedStickyNotes = nextNonDeletedStickyNotes;
+    this.nonDeletedTextElements = nextNonDeletedTextElements;
 
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
@@ -642,6 +666,7 @@ export class Scene {
     this.nonDeletedFramesLikes = [];
     this.nonDeletedIframeLikes = [];
     this.nonDeletedStickyNotes = [];
+    this.nonDeletedTextElements = [];
     this.frames = [];
     this.elementsMap.clear();
     this.elementIndexById = null;
@@ -751,10 +776,11 @@ export class Scene {
 
   /**
    * Returns true iff every element in `this.elements` has a unique ID.
+   * Uses `this.elementsMap` (maintained 1-to-1 with `this.elements`) in O(1)
+   * without triggering a lazy `ensureElementIndexById()` map build.
    */
   hasUniqueElementIds() {
-    this.ensureElementIndexById();
-    return !this.hasDuplicateElementIds;
+    return this.elements.length === this.elementsMap.size;
   }
 
   /**
@@ -884,6 +910,13 @@ export class Scene {
     }
 
     // then, check if the id is a group
+    if (this.nonDeletedElements.length === elementsMap.size) {
+      const byGroup = this.getNonDeletedElementsByGroupId();
+      if (byGroup !== null) {
+        const members = byGroup.get(id);
+        return members ? members.slice() : [];
+      }
+    }
     return getElementsInGroup(elementsMap, id);
   };
 

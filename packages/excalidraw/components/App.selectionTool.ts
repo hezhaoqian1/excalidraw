@@ -63,6 +63,7 @@ import {
 import type { TransformHandleType } from "@excalidraw/element";
 import type {
   ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   ExcalidrawImageElement,
   NonDeleted,
   NonDeletedExcalidrawElement,
@@ -92,6 +93,10 @@ import type App from "./App";
 export const hasLockedElementOrFrameDescendant = (
   elements: readonly ExcalidrawElement[],
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  childrenByFrameId?: ReadonlyMap<
+    ExcalidrawFrameLikeElement["id"],
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ): boolean => {
   let frameIds: Set<ExcalidrawElement["id"]> | null = null;
   for (const element of elements) {
@@ -106,6 +111,25 @@ export const hasLockedElementOrFrameDescendant = (
     }
   }
   if (!frameIds) {
+    return false;
+  }
+  if (childrenByFrameId != null) {
+    for (const frameId of frameIds) {
+      const children = childrenByFrameId.get(frameId);
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (
+            !child.isDeleted &&
+            child.frameId === frameId &&
+            elementsMap.get(child.id) === child &&
+            isElementOrBoundTextLocked(child, elementsMap)
+          ) {
+            return true;
+          }
+        }
+      }
+    }
     return false;
   }
   for (const child of elementsMap.values()) {
@@ -647,7 +671,18 @@ export class AppSelectionTool {
 
     const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const selectedElements = this.app.scene.getSelectedElements(this.app.state);
-    if (hasLockedElementOrFrameDescendant(selectedElements, elementsMap)) {
+    const childrenByFrameId =
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    if (
+      hasLockedElementOrFrameDescendant(
+        selectedElements,
+        elementsMap,
+        childrenByFrameId,
+      )
+    ) {
       return false;
     }
     const selectedFrames = selectedElements.filter(isFrameLikeElement);
@@ -787,12 +822,31 @@ export class AppSelectionTool {
           }
         } else {
           const elementsToHighlightSet = new Set<NonDeletedExcalidrawElement>();
+          const nonDeletedForResize = this.app.scene.getNonDeletedElements();
+          const nonDeletedMapForResize =
+            this.app.scene.getNonDeletedElementsMap();
+          const resizeFrameOpts =
+            nonDeletedForResize.length === nonDeletedMapForResize.size
+              ? {
+                  childrenByFrameId:
+                    typeof this.app.scene.getNonDeletedChildrenByFrameId ===
+                    "function"
+                      ? this.app.scene.getNonDeletedChildrenByFrameId()
+                      : null,
+                  elementsByGroupId:
+                    typeof this.app.scene.getNonDeletedElementsByGroupId ===
+                    "function"
+                      ? this.app.scene.getNonDeletedElementsByGroupId()
+                      : null,
+                }
+              : undefined;
           selectedFrames.forEach((frame) => {
             getElementsInResizingFrame(
-              this.app.scene.getNonDeletedElements(),
+              nonDeletedForResize,
               frame,
               this.app.state,
-              this.app.scene.getNonDeletedElementsMap(),
+              nonDeletedMapForResize,
+              resizeFrameOpts,
             ).forEach((element) => {
               if (isNonDeletedElement(element)) {
                 elementsToHighlightSet.add(element);
@@ -1192,6 +1246,7 @@ export class AppSelectionTool {
               false,
               this.app.state.boxSelectionMode,
               activeEditingGroupId,
+              this.app.scene,
             )
           : [];
 
@@ -1227,6 +1282,7 @@ export class AppSelectionTool {
                 },
                 false,
                 nonDeletedElementsMap,
+                this.app.scene,
               );
             } else {
               const liveHitElement = nonDeletedElementsMap.get(
@@ -1239,6 +1295,7 @@ export class AppSelectionTool {
                     prevState,
                     true,
                     nonDeletedElementsMap,
+                    this.app.scene,
                   )
                 : getSelectionStateForElements(
                     [],
@@ -1250,6 +1307,7 @@ export class AppSelectionTool {
                     },
                     false,
                     nonDeletedElementsMap,
+                    this.app.scene,
                   );
             }
           } else {
@@ -1299,6 +1357,7 @@ export class AppSelectionTool {
               baseState,
               false,
               nonDeletedElementsMap,
+              this.app.scene,
             );
           }
 
@@ -1480,9 +1539,27 @@ export class AppSelectionTool {
       });
     };
 
+    const hasNoDeletedForDragEnd =
+      this.app.scene.getElementsIncludingDeleted().length ===
+        this.app.scene.getNonDeletedElements().length &&
+      (typeof this.app.scene.hasInPlaceIsDeleted !== "function" ||
+        !this.app.scene.hasInPlaceIsDeleted());
+    const dragEndElementsByGroupId =
+      hasNoDeletedForDragEnd &&
+      this.app.scene.getNonDeletedElements().length ===
+        this.app.scene.getNonDeletedElementsMap().size &&
+      typeof this.app.scene.getNonDeletedElementsByGroupId === "function"
+        ? this.app.scene.getNonDeletedElementsByGroupId()
+        : null;
+
     if (topLayerFrame && !appState.selectedElementIds[topLayerFrame.id]) {
+      const checkedGroupsAdd = new Map<string, boolean>();
       const elementsToAdd = selectedElements.filter((element) =>
-        isElementInFrame(element, nextElements, appState),
+        isElementInFrame(element, nextElements, appState, {
+          targetFrame: topLayerFrame,
+          checkedGroups: checkedGroupsAdd,
+          elementsByGroupId: dragEndElementsByGroupId,
+        }),
       );
 
       if (appState.editingGroupId) {
@@ -1500,11 +1577,21 @@ export class AppSelectionTool {
       );
     } else if (!topLayerFrame) {
       if (appState.editingGroupId) {
-        const elementsToRemove = selectedElements.filter(
-          (element) =>
-            element.frameId &&
-            !isElementInFrame(element, nextElements, appState),
-        );
+        const checkedGroupsByFrame = new Map<string, Map<string, boolean>>();
+        const elementsToRemove = selectedElements.filter((element) => {
+          if (!element.frameId) {
+            return false;
+          }
+          let checkedGroups = checkedGroupsByFrame.get(element.frameId);
+          if (!checkedGroups) {
+            checkedGroups = new Map();
+            checkedGroupsByFrame.set(element.frameId, checkedGroups);
+          }
+          return !isElementInFrame(element, nextElements, appState, {
+            checkedGroups,
+            elementsByGroupId: dragEndElementsByGroupId,
+          });
+        });
 
         updateGroupIdsAfterEditingGroup(elementsToRemove);
       }
@@ -1514,6 +1601,7 @@ export class AppSelectionTool {
       nextElements,
       appState,
       this.app,
+      selectedElements,
     );
     // the dragged arrows, and those bound to the dragged elements
     removeArrowsWithoutEndInFrame(selectedElements, nextElements);
@@ -1542,10 +1630,19 @@ export class AppSelectionTool {
   } | null {
     const { state, editorInterface } = this.app;
     const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const childrenByFrameId =
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
     if (
       state.viewModeEnabled ||
       state.openDialog?.name === "elementLinkSelector" ||
-      hasLockedElementOrFrameDescendant(selectedElements, elementsMap)
+      hasLockedElementOrFrameDescendant(
+        selectedElements,
+        elementsMap,
+        childrenByFrameId,
+      )
     ) {
       return null;
     }
@@ -1743,6 +1840,7 @@ export class AppSelectionTool {
               prevState,
               false,
               nonDeletedElementsMap,
+              this.app.scene,
             );
             const selectedIds = Object.keys(selectionState.selectedElementIds);
             const singleSelectedElement =
