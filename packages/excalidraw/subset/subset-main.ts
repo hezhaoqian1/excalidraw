@@ -114,6 +114,8 @@ type SubsetWorkerData = {
 type SubsetWorkerResult<T extends SubsetWorkerData["command"]> =
   T extends typeof Commands.Subset ? ArrayBuffer : never;
 
+const SUBSET_WORKER_TTL = 10_000;
+
 let workerPool: Promise<
   WorkerPool<SubsetWorkerData, SubsetWorkerResult<SubsetWorkerData["command"]>>
 > | null = null;
@@ -132,7 +134,7 @@ const getOrCreateWorkerPool = () => {
       const pool = WorkerPool.create<
         SubsetWorkerData,
         SubsetWorkerResult<SubsetWorkerData["command"]>
-      >(WorkerUrl);
+      >(WorkerUrl, { ttl: SUBSET_WORKER_TTL });
 
       return pool;
     }).catch((error) => {

@@ -13,18 +13,29 @@ import binary from "./woff2-wasm";
 /**
  * Lazy loads wasm and respective bindings for woff2 compression and decompression.
  */
-type Vector = any;
+interface Woff2Vector {
+  size: () => number;
+  get: (index: number) => number;
+  delete?: () => void;
+}
 
 let loadedWasm: ReturnType<typeof load> | null = null;
 
-// re-map from internal vector into byte array
-function convertFromVecToUint8Array(vector: Vector): Uint8Array<ArrayBuffer> {
-  const arr = [];
-  for (let i = 0, l = vector.size(); i < l; i++) {
-    arr.push(vector.get(i));
-  }
+// re-map from internal vector into byte array and free C++ vector memory
+function convertFromVecToUint8Array(
+  vector: Woff2Vector,
+): Uint8Array<ArrayBuffer> {
+  try {
+    const len = vector.size();
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = vector.get(i);
+    }
 
-  return new Uint8Array(arr);
+    return out;
+  } finally {
+    vector?.delete?.();
+  }
 }
 
 // TODO: consider adding support for fetching the wasm from an URL (external CDN, data URL, etc.)
@@ -38,8 +49,8 @@ const load = (): Promise<{
       // note that the `bindings.then` is not not promise/A+ compliant, hence the need for another explicit try/catch
       bindings({ wasmBinary: binary }).then(
         (module: {
-          woff2Enc: (buffer: ArrayBuffer, byteLength: number) => Vector;
-          woff2Dec: (buffer: ArrayBuffer, byteLength: number) => Vector;
+          woff2Enc: (buffer: ArrayBuffer, byteLength: number) => Woff2Vector;
+          woff2Dec: (buffer: ArrayBuffer, byteLength: number) => Woff2Vector;
         }) => {
           try {
             // re-exporting only compress and decompress functions (also avoids infinite loop inside emscripten bindings)
@@ -69,7 +80,13 @@ const load = (): Promise<{
 // lazy loaded default export
 export default (): ReturnType<typeof load> => {
   if (!loadedWasm) {
-    loadedWasm = load();
+    const pending = load().catch((error) => {
+      if (loadedWasm === pending) {
+        loadedWasm = null;
+      }
+      throw error;
+    });
+    loadedWasm = pending;
   }
 
   return loadedWasm;

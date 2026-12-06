@@ -2,6 +2,7 @@ import { vi } from "vitest";
 
 import { WorkerPool } from "../workers";
 
+import harfbuzzBindings from "./harfbuzz/harfbuzz-bindings";
 import { toBase64 } from "./subset-shared.chunk";
 
 type WorkerMessageHandler = ((event: MessageEvent) => void) | null;
@@ -280,5 +281,289 @@ describe("subset & WorkerPool hardening (#129)", () => {
       vi.doUnmock("./subset-shared.chunk");
       vi.resetModules();
     }
+  });
+
+  describe("Font embedding pipeline optimization", () => {
+    it("subset-main creates WorkerPool with ttl >= 10_000 so cold 1,500ms WASM boot resolves without timing out or disabling workers", async () => {
+      vi.useFakeTimers();
+      vi.resetModules();
+
+      const created: MockWorker[] = [];
+      const responsePayload = new Uint8Array([1, 2, 3, 4]).buffer;
+
+      class SlowColdBootWorker extends MockWorker {
+        constructor(url: URL | string) {
+          super(url);
+          created.push(this);
+          this.postMessage.mockImplementation(() => {
+            setTimeout(() => {
+              this.onmessage?.(
+                new MessageEvent("message", {
+                  data: responsePayload.slice(0),
+                }),
+              );
+            }, 1_500);
+          });
+        }
+      }
+
+      vi.stubGlobal("Worker", SlowColdBootWorker);
+      const mockSubsetToBase64 = vi.fn(
+        async () => "data:font/woff2;base64,MAIN_THREAD_FALLBACK",
+      );
+      const mockToBase64 = vi.fn(
+        async () => "data:font/woff2;base64,WORKER_OK",
+      );
+
+      vi.doMock("./subset-worker.chunk", () => ({
+        WorkerUrl: new URL("https://example.com/subset.worker.js"),
+      }));
+      vi.doMock("./subset-shared.chunk", () => ({
+        Commands: { Subset: "SUBSET" } as const,
+        subsetToBase64: mockSubsetToBase64,
+        toBase64: mockToBase64,
+      }));
+
+      const { WorkerPool: FreshWorkerPool } = await import("../workers");
+      const createSpy = vi.spyOn(FreshWorkerPool, "create");
+      try {
+        const { subsetWoff2GlyphsByCodepoints } = await import("./subset-main");
+
+        // Call 1: takes 1,500ms (exceeds old 1,000ms default TTL)
+        const pending1 = subsetWoff2GlyphsByCodepoints(new ArrayBuffer(8), [
+          65,
+        ]);
+        await vi.advanceTimersByTimeAsync(1_500);
+        const result1 = await pending1;
+
+        expect(result1).toBe("data:font/woff2;base64,WORKER_OK");
+        expect(mockSubsetToBase64).not.toHaveBeenCalled();
+        expect(created).toHaveLength(1);
+        expect(created[0].terminate).not.toHaveBeenCalled();
+
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        const passedOptions = createSpy.mock.calls[0][1];
+        expect(passedOptions?.ttl).toBeGreaterThanOrEqual(10_000);
+
+        // Call 2: worker stays warm (still within 10s TTL) and is reused without spawning a 2nd worker
+        const pending2 = subsetWoff2GlyphsByCodepoints(new ArrayBuffer(8), [
+          66,
+        ]);
+        await vi.advanceTimersByTimeAsync(1_500);
+        const result2 = await pending2;
+
+        expect(result2).toBe("data:font/woff2;base64,WORKER_OK");
+        expect(created).toHaveLength(1);
+        expect(mockSubsetToBase64).not.toHaveBeenCalled();
+
+        // After 10s of inactivity, idle worker is cleanly released
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(created[0].terminate).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.doUnmock("./subset-worker.chunk");
+        vi.doUnmock("./subset-shared.chunk");
+        vi.resetModules();
+        vi.useRealTimers();
+      }
+    });
+
+    it("woff2-loader writes vector bytes directly to Uint8Array and always calls vector.delete() on success and throw", async () => {
+      vi.resetModules();
+
+      const decBytes = [0x77, 0x4f, 0x46, 0x32, 0x00, 0xff];
+      const decDelete = vi.fn();
+      const encDelete = vi.fn();
+
+      vi.doMock("./woff2/woff2-wasm", () => ({
+        default: new Uint8Array([0, 97, 115, 109]),
+      }));
+      vi.doMock("./woff2/woff2-bindings", () => ({
+        default: () =>
+          Promise.resolve({
+            woff2Dec: () => ({
+              size: () => decBytes.length,
+              get: (i: number) => decBytes[i],
+              delete: decDelete,
+            }),
+            woff2Enc: () => ({
+              size: () => 4,
+              get: (i: number) => {
+                if (i === 1) {
+                  throw new Error("emscripten vector read error");
+                }
+                return 0x42;
+              },
+              delete: encDelete,
+            }),
+          }),
+      }));
+
+      try {
+        const { default: loadWoff2 } = await import("./woff2/woff2-loader");
+        const woff2 = await loadWoff2();
+
+        const decoded = woff2.decompress(new ArrayBuffer(4));
+        expect(decoded).toBeInstanceOf(Uint8Array);
+        expect(Array.from(decoded)).toEqual(decBytes);
+        expect(decDelete).toHaveBeenCalledTimes(1);
+
+        expect(() => woff2.compress(new ArrayBuffer(4))).toThrow(
+          "emscripten vector read error",
+        );
+        expect(encDelete).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.doUnmock("./woff2/woff2-wasm");
+        vi.doUnmock("./woff2/woff2-bindings");
+        vi.resetModules();
+      }
+    });
+
+    it("harfbuzz-bindings refreshes heapu8 view when WASM linear memory grows during malloc and hb_subset_or_fail", () => {
+      const initialBuffer = new ArrayBuffer(32);
+      const staleHeapU8 = new Uint8Array(initialBuffer);
+
+      let postMallocBuffer: ArrayBuffer | null = null;
+      const expectedFontInput = new Uint8Array([0x11, 0x22, 0x33, 0x44]);
+      const expectedSubsetOutput = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+
+      const mockWasm = {
+        memory: { buffer: initialBuffer },
+        hb_subset_input_create_or_fail: () => 1,
+        malloc: () => {
+          // Simulate WASM memory.grow() detaching/replacing the buffer during malloc
+          postMallocBuffer = new ArrayBuffer(128);
+          mockWasm.memory.buffer = postMallocBuffer;
+          return 16;
+        },
+        hb_blob_create: () => 2,
+        hb_face_create: () => 3,
+        hb_blob_destroy: vi.fn(),
+        hb_subset_input_set: () => 4,
+        hb_set_clear: vi.fn(),
+        hb_set_invert: vi.fn(),
+        hb_subset_input_unicode_set: () => 5,
+        hb_set_add: vi.fn(),
+        hb_subset_or_fail: () => {
+          // Verify input font bytes were written to the post-malloc grown buffer
+          const postMallocView = new Uint8Array(postMallocBuffer!);
+          expect(Array.from(postMallocView.subarray(16, 20))).toEqual(
+            Array.from(expectedFontInput),
+          );
+
+          // Simulate a second WASM memory.grow() during subsetting
+          const postSubsetBuffer = new ArrayBuffer(256);
+          new Uint8Array(postSubsetBuffer).set(expectedSubsetOutput, 64);
+          mockWasm.memory.buffer = postSubsetBuffer;
+          return 6;
+        },
+        hb_subset_input_destroy: vi.fn(),
+        hb_face_reference_blob: () => 7,
+        hb_blob_get_data: () => 64,
+        hb_blob_get_length: () => expectedSubsetOutput.length,
+        hb_face_destroy: vi.fn(),
+        free: vi.fn(),
+      };
+
+      const subsetBytes = harfbuzzBindings.subset(
+        mockWasm,
+        staleHeapU8,
+        expectedFontInput.buffer,
+        new Set([65]),
+      );
+
+      expect(Array.from(subsetBytes)).toEqual(Array.from(expectedSubsetOutput));
+      // Normal path must free every handle exactly once with zero double-frees
+      expect(mockWasm.hb_blob_destroy.mock.calls).toEqual([[2], [7]]);
+      expect(mockWasm.hb_face_destroy.mock.calls).toEqual([[6], [3]]);
+      expect(mockWasm.hb_subset_input_destroy.mock.calls).toEqual([[1]]);
+      expect(mockWasm.free.mock.calls).toEqual([[16]]);
+    });
+
+    it("harfbuzz-bindings guards malloc === 0 OOM and frees all allocated handles on throws without double-free", () => {
+      const createBaseMockWasm = (buffer = new ArrayBuffer(128)) => ({
+        memory: { buffer },
+        hb_subset_input_create_or_fail: vi.fn(() => 11),
+        malloc: vi.fn(() => 16),
+        hb_blob_create: vi.fn(() => 22),
+        hb_face_create: vi.fn(() => 33),
+        hb_blob_destroy: vi.fn(),
+        hb_subset_input_set: vi.fn(() => 44),
+        hb_set_clear: vi.fn(),
+        hb_set_invert: vi.fn(),
+        hb_subset_input_unicode_set: vi.fn(() => 55),
+        hb_set_add: vi.fn(),
+        hb_subset_or_fail: vi.fn(() => 66),
+        hb_subset_input_destroy: vi.fn(),
+        hb_face_reference_blob: vi.fn(() => 77),
+        hb_blob_get_data: vi.fn(() => 64),
+        hb_blob_get_length: vi.fn(() => 4),
+        hb_face_destroy: vi.fn(),
+        free: vi.fn(),
+      });
+
+      const nonEmptyFont = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+
+      // Case 1: malloc returns 0 on non-empty font -> throws without writing heapu8[0], destroys input, never calls free(0)
+      const oomBuffer = new ArrayBuffer(32);
+      const oomHeap = new Uint8Array(oomBuffer);
+      const oomWasm = createBaseMockWasm(oomBuffer);
+      oomWasm.malloc.mockReturnValue(0);
+
+      expect(() =>
+        harfbuzzBindings.subset(
+          oomWasm,
+          oomHeap,
+          nonEmptyFont.buffer,
+          new Set([65]),
+        ),
+      ).toThrow(/malloc/i);
+      expect(Array.from(oomHeap.subarray(0, 4))).toEqual([0, 0, 0, 0]);
+      expect(oomWasm.hb_subset_input_destroy.mock.calls).toEqual([[11]]);
+      expect(oomWasm.free).not.toHaveBeenCalled();
+      expect(oomWasm.hb_blob_destroy).not.toHaveBeenCalled();
+      expect(oomWasm.hb_face_destroy).not.toHaveBeenCalled();
+
+      // Case 2: throw inside hb_subset_or_fail -> frees input, face, and fontBuffer (blob already destroyed once)
+      const subsetThrowWasm = createBaseMockWasm();
+      subsetThrowWasm.hb_subset_or_fail.mockImplementation(() => {
+        throw new Error("wasm trap in hb_subset_or_fail");
+      });
+
+      expect(() =>
+        harfbuzzBindings.subset(
+          subsetThrowWasm,
+          new Uint8Array(subsetThrowWasm.memory.buffer),
+          nonEmptyFont.buffer,
+          new Set([65]),
+        ),
+      ).toThrow("wasm trap in hb_subset_or_fail");
+      expect(subsetThrowWasm.hb_blob_destroy.mock.calls).toEqual([[22]]);
+      expect(subsetThrowWasm.hb_subset_input_destroy.mock.calls).toEqual([
+        [11],
+      ]);
+      expect(subsetThrowWasm.hb_face_destroy.mock.calls).toEqual([[33]]);
+      expect(subsetThrowWasm.free.mock.calls).toEqual([[16]]);
+
+      // Case 3: throw inside hb_face_reference_blob -> frees subset, face, and fontBuffer with zero double-frees
+      const refBlobThrowWasm = createBaseMockWasm();
+      refBlobThrowWasm.hb_face_reference_blob.mockImplementation(() => {
+        throw new Error("wasm trap in hb_face_reference_blob");
+      });
+
+      expect(() =>
+        harfbuzzBindings.subset(
+          refBlobThrowWasm,
+          new Uint8Array(refBlobThrowWasm.memory.buffer),
+          nonEmptyFont.buffer,
+          new Set([65]),
+        ),
+      ).toThrow("wasm trap in hb_face_reference_blob");
+      expect(refBlobThrowWasm.hb_blob_destroy.mock.calls).toEqual([[22]]);
+      expect(refBlobThrowWasm.hb_subset_input_destroy.mock.calls).toEqual([
+        [11],
+      ]);
+      expect(refBlobThrowWasm.hb_face_destroy.mock.calls).toEqual([[66], [33]]);
+      expect(refBlobThrowWasm.free.mock.calls).toEqual([[16]]);
+    });
   });
 });

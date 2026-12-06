@@ -62,6 +62,19 @@ const SHAPE_INVALIDATING_KEYS = new Set<string>([
   "name",
 ]);
 
+type PreMutationHook = (element: ExcalidrawElement) => void;
+
+const preMutationHooks = new Set<PreMutationHook>();
+
+export const registerPreMutationHook = (
+  hook: PreMutationHook,
+): (() => void) => {
+  preMutationHooks.add(hook);
+  return () => {
+    preMutationHooks.delete(hook);
+  };
+};
+
 /**
  * This function tracks updates of text elements for the purposes for collaboration.
  * The version is used to compare updates when more than one user is working in
@@ -158,6 +171,12 @@ export const mutateElement = <TElement extends Mutable<ExcalidrawElement>>(
           if (!didChangePoints) {
             continue;
           }
+        }
+      }
+
+      if (!didChange && preMutationHooks.size > 0) {
+        for (const hook of preMutationHooks) {
+          hook(element);
         }
       }
 
