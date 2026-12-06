@@ -52,6 +52,7 @@ import {
   isLinearElement,
   isNonDeletedElement,
   isOpaqueForBinding,
+  isStickyNoteBoundText,
   isStickyNoteElement,
   isTextBindableContainer,
   isTextElement,
@@ -60,6 +61,7 @@ import {
   newElementWith,
   newTextElement,
   refreshTextDimensions,
+  resetOriginalContainerCache,
   transformElements,
   updateBoundElements,
 } from "@excalidraw/element";
@@ -68,6 +70,7 @@ import type { ArrowEndpoint } from "@excalidraw/element";
 import type {
   ExcalidrawElbowArrowElement,
   ExcalidrawElement,
+  ExcalidrawLinearElement,
   ExcalidrawTextContainer,
   ExcalidrawTextElement,
   FixedSegment,
@@ -114,6 +117,7 @@ type PreEditContainerSnapshot = {
   y: number;
   width: number;
   height: number;
+  angle: Radians;
 };
 
 type PreEditArrowSnapshot = {
@@ -122,6 +126,7 @@ type PreEditArrowSnapshot = {
   y: number;
   width: number;
   height: number;
+  angle: Radians;
   points: LocalPoint[];
   elbow?: {
     fixedSegments: FixedSegment[] | null;
@@ -132,8 +137,100 @@ type PreEditArrowSnapshot = {
 
 type PendingNewTextPreEdit = {
   textId: ExcalidrawTextElement["id"];
-  containerSnapshot?: PreEditContainerSnapshot;
-  arrowSnapshot?: PreEditArrowSnapshot;
+  containerSnapshot?: PreEditContainerSnapshot | null;
+  arrowSnapshot?: PreEditArrowSnapshot | null;
+};
+
+const hasContainerGeometryChanged = (
+  a: Pick<ExcalidrawElement, "x" | "y" | "width" | "height" | "angle">,
+  b: Pick<ExcalidrawElement, "x" | "y" | "width" | "height" | "angle">,
+): boolean =>
+  a.x !== b.x ||
+  a.y !== b.y ||
+  a.width !== b.width ||
+  a.height !== b.height ||
+  a.angle !== b.angle;
+
+const areFixedSegmentsEqual = (
+  a: readonly FixedSegment[] | null | undefined,
+  b: readonly FixedSegment[] | null | undefined,
+): boolean => {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return (a?.length ?? 0) === 0 && (b?.length ?? 0) === 0;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const segA = a[i];
+    const segB = b[i];
+    if (
+      segA.index !== segB.index ||
+      segA.start[0] !== segB.start[0] ||
+      segA.start[1] !== segB.start[1] ||
+      segA.end[0] !== segB.end[0] ||
+      segA.end[1] !== segB.end[1]
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const getArrowElbowState = (
+  arrow: ExcalidrawLinearElement | PreEditArrowSnapshot,
+):
+  | {
+      fixedSegments: readonly FixedSegment[] | null;
+      startIsSpecial: ExcalidrawElbowArrowElement["startIsSpecial"];
+      endIsSpecial: ExcalidrawElbowArrowElement["endIsSpecial"];
+    }
+  | undefined => {
+  if ("type" in arrow) {
+    return isElbowArrow(arrow)
+      ? {
+          fixedSegments: arrow.fixedSegments ?? null,
+          startIsSpecial: arrow.startIsSpecial,
+          endIsSpecial: arrow.endIsSpecial,
+        }
+      : undefined;
+  }
+  return arrow.elbow;
+};
+
+const hasArrowGeometryChanged = (
+  a: ExcalidrawLinearElement,
+  b: ExcalidrawLinearElement | PreEditArrowSnapshot,
+): boolean => {
+  if (
+    a.x !== b.x ||
+    a.y !== b.y ||
+    a.width !== b.width ||
+    a.height !== b.height ||
+    a.angle !== b.angle ||
+    a.points.length !== b.points.length ||
+    a.points.some(
+      (pt, idx) => pt[0] !== b.points[idx][0] || pt[1] !== b.points[idx][1],
+    )
+  ) {
+    return true;
+  }
+  const elbowA = getArrowElbowState(a);
+  const elbowB = getArrowElbowState(b);
+  if (!elbowA && !elbowB) {
+    return false;
+  }
+  if (!elbowA || !elbowB) {
+    return true;
+  }
+  return (
+    elbowA.startIsSpecial !== elbowB.startIsSpecial ||
+    elbowA.endIsSpecial !== elbowB.endIsSpecial ||
+    !areFixedSegmentsEqual(elbowA.fixedSegments, elbowB.fixedSegments)
+  );
 };
 
 /**
@@ -164,6 +261,121 @@ export class AppText {
     this.textWysiwygSubmitHandler?.();
     this.textWysiwygSubmitHandler = null;
     this.pendingNewTextPreEdit = null;
+  };
+
+  /**
+   * Synchronizes active-editor caches before `scene.replaceAllElements` fires
+   * `textWysiwyg`'s `onUpdate` listener:
+   * - Clears stale `originalContainerCache` if an external `updateScene`
+   *   changed/deleted an actively edited container's width or height, so
+   *   `textWysiwyg` cannot autoshrink it back to its pre-update cached height.
+   * - Invalidates `pendingNewTextPreEdit` snapshots only when `incomingElements`
+   *   actually changes/deletes the target relative to its current live state in
+   *   `this.app.scene`, preserving restoration across unrelated `updateScene`s.
+   */
+  public prepareExternalSceneUpdate = (
+    incomingElements: readonly ExcalidrawElement[],
+  ) => {
+    const cacheContainerId =
+      this.app.state.editingTextElement?.containerId ??
+      this.pendingNewTextPreEdit?.containerSnapshot?.id ??
+      null;
+    const preEditContainerId =
+      this.pendingNewTextPreEdit?.containerSnapshot?.id ?? null;
+    const preEditArrowId =
+      this.pendingNewTextPreEdit?.arrowSnapshot?.id ?? null;
+
+    if (!cacheContainerId && !preEditContainerId && !preEditArrowId) {
+      return;
+    }
+
+    let nextCacheContainer: ExcalidrawElement | undefined;
+    let nextPreEditContainer: ExcalidrawElement | undefined;
+    let nextPreEditArrow: ExcalidrawElement | undefined;
+
+    for (let i = incomingElements.length - 1; i >= 0; i--) {
+      const el = incomingElements[i];
+      if (
+        cacheContainerId &&
+        nextCacheContainer === undefined &&
+        el.id === cacheContainerId
+      ) {
+        nextCacheContainer = el;
+      }
+      if (
+        preEditContainerId &&
+        nextPreEditContainer === undefined &&
+        el.id === preEditContainerId
+      ) {
+        nextPreEditContainer = el;
+      }
+      if (
+        preEditArrowId &&
+        nextPreEditArrow === undefined &&
+        el.id === preEditArrowId
+      ) {
+        nextPreEditArrow = el;
+      }
+      if (
+        (!cacheContainerId || nextCacheContainer !== undefined) &&
+        (!preEditContainerId || nextPreEditContainer !== undefined) &&
+        (!preEditArrowId || nextPreEditArrow !== undefined)
+      ) {
+        break;
+      }
+    }
+
+    if (cacheContainerId) {
+      const prevContainer =
+        this.app.scene.getNonDeletedElement(cacheContainerId);
+      if (
+        !nextCacheContainer ||
+        nextCacheContainer.isDeleted ||
+        !prevContainer ||
+        nextCacheContainer.height !== prevContainer.height ||
+        nextCacheContainer.width !== prevContainer.width
+      ) {
+        resetOriginalContainerCache(cacheContainerId);
+      }
+    }
+
+    if (!this.pendingNewTextPreEdit) {
+      return;
+    }
+
+    if (preEditContainerId) {
+      const prevContainer =
+        this.app.scene.getNonDeletedElement(preEditContainerId);
+      if (
+        !nextPreEditContainer ||
+        nextPreEditContainer.isDeleted ||
+        !prevContainer ||
+        hasContainerGeometryChanged(nextPreEditContainer, prevContainer)
+      ) {
+        this.pendingNewTextPreEdit.containerSnapshot = null;
+      }
+    }
+
+    if (preEditArrowId) {
+      const prevArrow = this.app.scene.getNonDeletedElement(preEditArrowId);
+      if (
+        !nextPreEditArrow ||
+        nextPreEditArrow.isDeleted ||
+        !isLinearElement(nextPreEditArrow) ||
+        !prevArrow ||
+        !isLinearElement(prevArrow) ||
+        hasArrowGeometryChanged(nextPreEditArrow, prevArrow)
+      ) {
+        this.pendingNewTextPreEdit.arrowSnapshot = null;
+      }
+    }
+
+    if (
+      !this.pendingNewTextPreEdit.containerSnapshot &&
+      !this.pendingNewTextPreEdit.arrowSnapshot
+    ) {
+      this.pendingNewTextPreEdit = null;
+    }
   };
   private getTextCreationGridPoint = (x: number, y: number) => {
     const effectiveGridSize = this.app.getEffectiveGridSize();
@@ -478,27 +690,44 @@ export class AppText {
         const snapshotElement = this.app.store.snapshot.elements.get(
           element.id,
         );
+        const hasCommittedSnapshot =
+          !!snapshotElement && !snapshotElement.isDeleted;
+        const isStickyNoteEmptyPlaceholder =
+          hasCommittedSnapshot &&
+          isTextElement(snapshotElement) &&
+          snapshotElement.originalText.trim().length === 0 &&
+          isStickyNoteBoundText(
+            snapshotElement,
+            this.app.scene.getNonDeletedElementsMap(),
+          );
         const wasCommitted =
           isExistingElement ||
-          (!!snapshotElement && !snapshotElement.isDeleted);
+          (hasCommittedSnapshot && !isStickyNoteEmptyPlaceholder);
 
         if (!isDeleted || wasCommitted) {
           this.app.store.scheduleCapture();
-        } else {
+        } else if (!hasCommittedSnapshot) {
           // Brand-new text was canceled empty without ever being committed:
           // restore any temporary container/arrow geometry mutations made
-          // while opening or typing whitespace/transient text, then sync
-          // `store.snapshot` with NEVER so subsequent appState-only actions
-          // never wipe `redoStack`.
+          // while opening or typing whitespace/transient text (unless the
+          // target was externally updated in `store.snapshot` or `updateScene`),
+          // then sync `store.snapshot` with NEVER so subsequent appState-only
+          // actions never wipe `redoStack`.
           if (preEdit?.containerSnapshot) {
             const snap = preEdit.containerSnapshot;
-            const liveContainer = this.app.scene.getNonDeletedElement(snap.id);
+            const snapshotTarget = this.app.store.snapshot.elements.get(
+              snap.id,
+            );
+            const isSnapshotTargetStale =
+              !!snapshotTarget &&
+              (snapshotTarget.isDeleted ||
+                hasContainerGeometryChanged(snapshotTarget, snap));
+            const liveContainer = isSnapshotTargetStale
+              ? null
+              : this.app.scene.getNonDeletedElement(snap.id);
             if (
               liveContainer &&
-              (liveContainer.x !== snap.x ||
-                liveContainer.y !== snap.y ||
-                liveContainer.width !== snap.width ||
-                liveContainer.height !== snap.height)
+              hasContainerGeometryChanged(liveContainer, snap)
             ) {
               this.app.scene.mutateElement(liveContainer, {
                 x: snap.x,
@@ -514,61 +743,57 @@ export class AppText {
 
           if (preEdit?.arrowSnapshot) {
             const snap = preEdit.arrowSnapshot;
-            const liveArrow = this.app.scene.getNonDeletedElement(snap.id);
-            if (liveArrow && isLinearElement(liveArrow)) {
-              const pointsChanged =
-                liveArrow.points.length !== snap.points.length ||
-                liveArrow.points.some(
-                  (pt, idx) =>
-                    pt[0] !== snap.points[idx][0] ||
-                    pt[1] !== snap.points[idx][1],
+            const snapshotTarget = this.app.store.snapshot.elements.get(
+              snap.id,
+            );
+            const isSnapshotTargetStale =
+              !!snapshotTarget &&
+              (snapshotTarget.isDeleted ||
+                !isLinearElement(snapshotTarget) ||
+                hasArrowGeometryChanged(snapshotTarget, snap));
+            const liveArrow = isSnapshotTargetStale
+              ? null
+              : this.app.scene.getNonDeletedElement(snap.id);
+            if (
+              liveArrow &&
+              isLinearElement(liveArrow) &&
+              hasArrowGeometryChanged(liveArrow, snap)
+            ) {
+              this.app.scene.mutateElement(liveArrow, {
+                x: snap.x,
+                y: snap.y,
+                width: snap.width,
+                height: snap.height,
+                points: snap.points.map((p) =>
+                  pointFrom<LocalPoint>(p[0], p[1]),
+                ),
+                ...(isElbowArrow(liveArrow) && snap.elbow
+                  ? {
+                      fixedSegments: snap.elbow.fixedSegments
+                        ? snap.elbow.fixedSegments.map((seg) => ({
+                            ...seg,
+                            start: pointFrom<LocalPoint>(
+                              seg.start[0],
+                              seg.start[1],
+                            ),
+                            end: pointFrom<LocalPoint>(seg.end[0], seg.end[1]),
+                          }))
+                        : null,
+                      startIsSpecial: snap.elbow.startIsSpecial,
+                      endIsSpecial: snap.elbow.endIsSpecial,
+                    }
+                  : {}),
+              });
+              if (liveArrow.boundElements?.some((b) => b.type === "text")) {
+                handleBindTextResize(
+                  liveArrow,
+                  this.app.scene,
+                  false,
+                  false,
+                  false,
+                  false,
+                  this.app.renderEnvironment,
                 );
-              if (
-                liveArrow.x !== snap.x ||
-                liveArrow.y !== snap.y ||
-                liveArrow.width !== snap.width ||
-                liveArrow.height !== snap.height ||
-                pointsChanged
-              ) {
-                this.app.scene.mutateElement(liveArrow, {
-                  x: snap.x,
-                  y: snap.y,
-                  width: snap.width,
-                  height: snap.height,
-                  points: snap.points.map((p) =>
-                    pointFrom<LocalPoint>(p[0], p[1]),
-                  ),
-                  ...(isElbowArrow(liveArrow) && snap.elbow
-                    ? {
-                        fixedSegments: snap.elbow.fixedSegments
-                          ? snap.elbow.fixedSegments.map((seg) => ({
-                              ...seg,
-                              start: pointFrom<LocalPoint>(
-                                seg.start[0],
-                                seg.start[1],
-                              ),
-                              end: pointFrom<LocalPoint>(
-                                seg.end[0],
-                                seg.end[1],
-                              ),
-                            }))
-                          : null,
-                        startIsSpecial: snap.elbow.startIsSpecial,
-                        endIsSpecial: snap.elbow.endIsSpecial,
-                      }
-                    : {}),
-                });
-                if (liveArrow.boundElements?.some((b) => b.type === "text")) {
-                  handleBindTextResize(
-                    liveArrow,
-                    this.app.scene,
-                    false,
-                    false,
-                    false,
-                    false,
-                    this.app.renderEnvironment,
-                  );
-                }
               }
             }
           }
@@ -1278,6 +1503,7 @@ export class AppText {
             y: container.y,
             width: container.width,
             height: container.height,
+            angle: container.angle,
           }
         : undefined;
 
@@ -1450,6 +1676,7 @@ export class AppText {
         y: targetArrow.y,
         width: targetArrow.width,
         height: targetArrow.height,
+        angle: targetArrow.angle,
         points: targetArrow.points.map((p) =>
           pointFrom<LocalPoint>(p[0], p[1]),
         ),

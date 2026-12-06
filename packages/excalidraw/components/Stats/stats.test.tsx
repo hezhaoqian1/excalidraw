@@ -16,6 +16,7 @@ import {
   LinearElementEditor,
   bindBindingElement,
   bindBindingElementToFixedPoint,
+  computeBoundTextPosition,
   distanceToElement,
   getBindingGap,
   getGlobalFixedPointForBindableElement,
@@ -24,6 +25,7 @@ import {
   isLinearElement,
   isTextElement,
   newElementWith,
+  redrawTextBoundingBox,
   updateBoundArrow,
 } from "@excalidraw/element";
 
@@ -37,6 +39,7 @@ import type {
   ExcalidrawImageElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
+  ExcalidrawTextElementWithContainer,
   FileId,
   ImageCrop,
   NonDeleted,
@@ -3673,6 +3676,589 @@ describe("bound arrows during Stats Inspector edits", () => {
     expect(
       distanceToElement(targetAfter, mapAfterG2, noteArrowEnd),
     ).toBeCloseTo(getBindingGap(targetAfter), 1);
+  });
+
+  it("preserves grouped arrow bound-text position and dimensions when scale === 1 while a co-selected external target resizes in MultiDimension (#133c)", () => {
+    const runOrder = (extFirst: boolean) => {
+      API.setSelectedElements([]);
+      const grp = "md133c-grp-a";
+      const extRect = API.createElement({
+        type: "rectangle",
+        id: "md133c-a-ext",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        strokeWidth: 2,
+        roundness: null,
+      });
+      const rect1 = API.createElement({
+        type: "rectangle",
+        id: "md133c-a-r1",
+        x: 350,
+        y: 0,
+        width: 100,
+        height: 80,
+        strokeWidth: 2,
+        roundness: null,
+        groupIds: [grp],
+      });
+      const arrow1 = API.createElement({
+        type: "arrow",
+        id: "md133c-a-arrow",
+        x: 106,
+        y: 40,
+        width: 238,
+        height: 0,
+        roundness: null,
+        groupIds: [grp],
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(238, 0)],
+        boundElements: [{ id: "md133c-a-lbl", type: "text" }],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const lbl1 = API.createElement({
+        type: "text",
+        id: "md133c-a-lbl",
+        x: 195,
+        y: 28,
+        width: 60,
+        height: 24,
+        fontSize: 16,
+        text: "Connector Label Text",
+        containerId: arrow1.id,
+        groupIds: [grp],
+      });
+
+      const baseElements = extFirst
+        ? [extRect, rect1, arrow1, lbl1]
+        : [rect1, arrow1, lbl1, extRect];
+      API.setElements(baseElements);
+
+      act(() => {
+        const liveExt = h.scene.getNonDeletedElement(
+          extRect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveR1 = h.scene.getNonDeletedElement(
+          rect1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveArrow = h.scene.getNonDeletedElement(
+          arrow1.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        const liveLbl = h.scene.getNonDeletedElement(
+          lbl1.id,
+        ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+        bindBindingElementToFixedPoint(
+          liveArrow,
+          liveExt,
+          "start",
+          [0.5, 0.5],
+          h.scene,
+        );
+        bindBindingElementToFixedPoint(
+          liveArrow,
+          liveR1,
+          "end",
+          [0.5, 0.5],
+          h.scene,
+        );
+        updateBoundArrow(
+          liveArrow,
+          h.scene,
+          h.scene.getNonDeletedElementsMap(),
+        );
+        const mapInit = h.scene.getNonDeletedElementsMap();
+        h.scene.mutateElement(
+          liveLbl,
+          LinearElementEditor.getBoundTextElementPosition(
+            liveArrow,
+            liveLbl,
+            mapInit,
+          ),
+        );
+      });
+
+      const liveExtBefore = h.scene.getNonDeletedElement(extRect.id)!;
+      const liveR1Before = h.scene.getNonDeletedElement(rect1.id)!;
+      const liveArrowBefore = h.scene.getNonDeletedElement(
+        arrow1.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const liveLblBefore = h.scene.getNonDeletedElement(
+        lbl1.id,
+      ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+      const [gx1, , gx2] = getCommonBounds([
+        liveR1Before,
+        liveArrowBefore,
+        liveLblBefore,
+      ]);
+      const groupWidth = Math.round((gx2 - gx1) * 100) / 100;
+      const lblXBefore = liveLblBefore.x;
+
+      API.setSelectedElements(
+        extFirst
+          ? [liveExtBefore, liveR1Before, liveArrowBefore, liveLblBefore]
+          : [liveR1Before, liveArrowBefore, liveLblBefore, liveExtBefore],
+      );
+      API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+      const widthInput = UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement;
+      expect(widthInput).toBeDefined();
+      expect(widthInput.value).toBe("Mixed");
+      // Resize W to exact groupWidth -> extRect widens (100 -> ~344), moving arrow1's midpoint right,
+      // while group has scale === 1
+      UI.updateInput(widthInput, String(groupWidth));
+
+      const mapAfter = h.scene.getNonDeletedElementsMap();
+      const extAfter = mapAfter.get(extRect.id)!;
+      const arrowAfter = mapAfter.get(
+        arrow1.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const lblAfter = mapAfter.get(
+        lbl1.id,
+      ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+      expect(extAfter.width).toBeCloseTo(groupWidth, 0);
+      expect(arrowAfter.startBinding?.elementId).toBe(extRect.id);
+      expect(arrowAfter.endBinding?.elementId).toBe(rect1.id);
+
+      const expectedLblPos = LinearElementEditor.getBoundTextElementPosition(
+        arrowAfter,
+        lblAfter,
+        mapAfter,
+      );
+      // Arrow midpoint shifted significantly right; lbl1 must match derived position (not stay at stale pre-resize x)
+      expect(expectedLblPos.x - lblXBefore).toBeGreaterThan(40);
+      expect(lblAfter.x).toBeCloseTo(expectedLblPos.x, 1);
+      expect(lblAfter.y).toBeCloseTo(expectedLblPos.y, 1);
+
+      return {
+        arrowX: arrowAfter.x,
+        lblX: lblAfter.x,
+        lblY: lblAfter.y,
+        lblWidth: lblAfter.width,
+        lblHeight: lblAfter.height,
+      };
+    };
+
+    const extFirstRes = runOrder(true);
+    const groupFirstRes = runOrder(false);
+    expect(groupFirstRes.arrowX).toBeCloseTo(extFirstRes.arrowX, 3);
+    expect(groupFirstRes.lblX).toBeCloseTo(extFirstRes.lblX, 3);
+    expect(groupFirstRes.lblY).toBeCloseTo(extFirstRes.lblY, 3);
+    expect(groupFirstRes.lblWidth).toBeCloseTo(extFirstRes.lblWidth, 3);
+    expect(groupFirstRes.lblHeight).toBeCloseTo(extFirstRes.lblHeight, 3);
+  });
+
+  it("scales and repositions grouped unbound arrow labels, bound arrow labels, and rectangle bound text via MultiDimension with scrub-back and atomic Undo (#133c)", () => {
+    const grp = "md133c-grp-b";
+    const rect1 = API.createElement({
+      type: "rectangle",
+      id: "md133c-b-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp],
+      boundElements: [{ id: "md133c-b-r1-lbl", type: "text" }],
+    });
+    const rect1Lbl = API.createElement({
+      type: "text",
+      id: "md133c-b-r1-lbl",
+      x: 10,
+      y: 10,
+      width: 80,
+      height: 60,
+      fontSize: 16,
+      text: "One\nTwo\nThree\nFour",
+      containerId: rect1.id,
+      groupIds: [grp],
+    });
+    const rect2 = API.createElement({
+      type: "rectangle",
+      id: "md133c-b-r2",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp],
+    });
+    const boundArrow = API.createElement({
+      type: "arrow",
+      id: "md133c-b-bound-arrow",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      roundness: null,
+      groupIds: [grp],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+      boundElements: [{ id: "md133c-b-bound-lbl", type: "text" }],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const boundArrowLbl = API.createElement({
+      type: "text",
+      id: "md133c-b-bound-lbl",
+      x: 180,
+      y: 30,
+      width: 40,
+      height: 20,
+      fontSize: 14,
+      text: "Bound",
+      containerId: boundArrow.id,
+      groupIds: [grp],
+    });
+    const unboundArrow = API.createElement({
+      type: "arrow",
+      id: "md133c-b-unbound-arrow",
+      x: 40,
+      y: 200,
+      width: 240,
+      height: 0,
+      roundness: null,
+      groupIds: [grp],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(240, 0)],
+      boundElements: [{ id: "md133c-b-unbound-lbl", type: "text" }],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const unboundArrowLbl = API.createElement({
+      type: "text",
+      id: "md133c-b-unbound-lbl",
+      x: 130,
+      y: 190,
+      width: 60,
+      height: 20,
+      fontSize: 12,
+      text: "Unbound",
+      containerId: unboundArrow.id,
+      groupIds: [grp],
+    });
+
+    // Place every bound text element AFTER its container/arrow in z-order (real scene order)
+    API.setElements([
+      rect1,
+      rect1Lbl,
+      rect2,
+      boundArrow,
+      boundArrowLbl,
+      unboundArrow,
+      unboundArrowLbl,
+    ]);
+    act(() => {
+      const liveR1 = h.scene.getNonDeletedElement(
+        rect1.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveR2 = h.scene.getNonDeletedElement(
+        rect2.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveBound = h.scene.getNonDeletedElement(
+        boundArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const liveUnbound = h.scene.getNonDeletedElement(
+        unboundArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElementToFixedPoint(
+        liveBound,
+        liveR1,
+        "start",
+        [0.5, 0.5],
+        h.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveBound,
+        liveR2,
+        "end",
+        [0.5, 0.5],
+        h.scene,
+      );
+      updateBoundArrow(liveBound, h.scene, h.scene.getNonDeletedElementsMap());
+      redrawTextBoundingBox(
+        h.scene.getNonDeletedElement(
+          rect1Lbl.id,
+        ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+        liveR1,
+        h.scene,
+      );
+      redrawTextBoundingBox(
+        h.scene.getNonDeletedElement(
+          boundArrowLbl.id,
+        ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+        liveBound,
+        h.scene,
+      );
+      redrawTextBoundingBox(
+        h.scene.getNonDeletedElement(
+          unboundArrowLbl.id,
+        ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+        liveUnbound,
+        h.scene,
+      );
+      const mapInit = h.scene.getNonDeletedElementsMap();
+      h.scene.mutateElement(
+        h.scene.getNonDeletedElement(rect1Lbl.id)!,
+        computeBoundTextPosition(
+          liveR1,
+          h.scene.getNonDeletedElement(
+            rect1Lbl.id,
+          ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+          mapInit,
+        ),
+      );
+      h.scene.mutateElement(
+        h.scene.getNonDeletedElement(boundArrowLbl.id)!,
+        LinearElementEditor.getBoundTextElementPosition(
+          liveBound,
+          h.scene.getNonDeletedElement(
+            boundArrowLbl.id,
+          ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+          mapInit,
+        ),
+      );
+      h.scene.mutateElement(
+        h.scene.getNonDeletedElement(unboundArrowLbl.id)!,
+        LinearElementEditor.getBoundTextElementPosition(
+          liveUnbound,
+          h.scene.getNonDeletedElement(
+            unboundArrowLbl.id,
+          ) as NonDeleted<ExcalidrawTextElementWithContainer>,
+          mapInit,
+        ),
+      );
+    });
+
+    // Commit bound baseline to store snapshot so Undo restores cleanly
+    const boundSnapshot = h.scene
+      .getNonDeletedElements()
+      .map((el) => ({ ...el }));
+    API.setElements([]);
+    API.updateScene({
+      elements: boundSnapshot,
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+
+    const mapBefore = h.scene.getNonDeletedElementsMap();
+    const origRectLbl = mapBefore.get(
+      rect1Lbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const origBoundLbl = mapBefore.get(
+      boundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const origUnboundLbl = mapBefore.get(
+      unboundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+    const snapshotOrig = {
+      rectLbl: {
+        x: origRectLbl.x,
+        y: origRectLbl.y,
+        fontSize: origRectLbl.fontSize,
+      },
+      boundLbl: {
+        x: origBoundLbl.x,
+        y: origBoundLbl.y,
+        fontSize: origBoundLbl.fontSize,
+      },
+      unboundLbl: {
+        x: origUnboundLbl.x,
+        y: origUnboundLbl.y,
+        fontSize: origUnboundLbl.fontSize,
+      },
+    };
+
+    const groupMembers = [
+      mapBefore.get(rect1.id)!,
+      origRectLbl,
+      mapBefore.get(rect2.id)!,
+      mapBefore.get(boundArrow.id)!,
+      origBoundLbl,
+      mapBefore.get(unboundArrow.id)!,
+      origUnboundLbl,
+    ];
+    const [gx1, , gx2] = getCommonBounds(groupMembers);
+    const scale = 2;
+    const targetWidth = Math.round((gx2 - gx1) * scale);
+
+    API.setSelectedElements(groupMembers);
+    API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+    const widthInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInput).toBeDefined();
+    UI.updateInput(widthInput, String(targetWidth));
+
+    const mapAfter = h.scene.getNonDeletedElementsMap();
+    const r1After = mapAfter.get(rect1.id)!;
+    const rectLblAfter = mapAfter.get(
+      rect1Lbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const boundArrowAfter = mapAfter.get(
+      boundArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const boundLblAfter = mapAfter.get(
+      boundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const unboundArrowAfter = mapAfter.get(
+      unboundArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const unboundLblAfter = mapAfter.get(
+      unboundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+    // All 3 labels scaled fontSize 2x
+    expect(rectLblAfter.fontSize).toBeCloseTo(
+      snapshotOrig.rectLbl.fontSize * scale,
+      1,
+    );
+    expect(boundLblAfter.fontSize).toBeCloseTo(
+      snapshotOrig.boundLbl.fontSize * scale,
+      1,
+    );
+    expect(unboundLblAfter.fontSize).toBeCloseTo(
+      snapshotOrig.unboundLbl.fontSize * scale,
+      1,
+    );
+
+    // Rectangle bound text matches computeBoundTextPosition (not overwritten by Pass 1a raw scale)
+    const expectedRectLblPos = computeBoundTextPosition(
+      r1After,
+      rectLblAfter,
+      mapAfter,
+    );
+    expect(rectLblAfter.x).toBeCloseTo(expectedRectLblPos.x, 1);
+    expect(rectLblAfter.y).toBeCloseTo(expectedRectLblPos.y, 1);
+
+    // Bound arrow label matches LinearElementEditor.getBoundTextElementPosition on post-snap arrow
+    const expectedBoundLblPos = LinearElementEditor.getBoundTextElementPosition(
+      boundArrowAfter,
+      boundLblAfter,
+      mapAfter,
+    );
+    expect(boundLblAfter.x).toBeCloseTo(expectedBoundLblPos.x, 1);
+    expect(boundLblAfter.y).toBeCloseTo(expectedBoundLblPos.y, 1);
+
+    // Unbound arrow label matches LinearElementEditor.getBoundTextElementPosition on scaled arrow
+    const expectedUnboundLblPos =
+      LinearElementEditor.getBoundTextElementPosition(
+        unboundArrowAfter,
+        unboundLblAfter,
+        mapAfter,
+      );
+    expect(unboundLblAfter.x).toBeCloseTo(expectedUnboundLblPos.x, 1);
+    expect(unboundLblAfter.y).toBeCloseTo(expectedUnboundLblPos.y, 1);
+
+    // Single atomic Undo restores all 3 labels' fontSize and positions cleanly
+    Keyboard.undo();
+    const mapUndo = h.scene.getNonDeletedElementsMap();
+    const rectLblUndo = mapUndo.get(
+      rect1Lbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const boundLblUndo = mapUndo.get(
+      boundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const unboundLblUndo = mapUndo.get(
+      unboundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+    expect(rectLblUndo.fontSize).toBeCloseTo(snapshotOrig.rectLbl.fontSize, 1);
+    expect(rectLblUndo.x).toBeCloseTo(snapshotOrig.rectLbl.x, 1);
+    expect(rectLblUndo.y).toBeCloseTo(snapshotOrig.rectLbl.y, 1);
+    expect(boundLblUndo.fontSize).toBeCloseTo(
+      snapshotOrig.boundLbl.fontSize,
+      1,
+    );
+    expect(boundLblUndo.x).toBeCloseTo(snapshotOrig.boundLbl.x, 1);
+    expect(boundLblUndo.y).toBeCloseTo(snapshotOrig.boundLbl.y, 1);
+    expect(unboundLblUndo.fontSize).toBeCloseTo(
+      snapshotOrig.unboundLbl.fontSize,
+      1,
+    );
+    expect(unboundLblUndo.x).toBeCloseTo(snapshotOrig.unboundLbl.x, 1);
+    expect(unboundLblUndo.y).toBeCloseTo(snapshotOrig.unboundLbl.y, 1);
+
+    // Drag-scrub W out (+120) and back to 0 -> all 3 labels scale out then return cleanly
+    API.setSelectedElements([
+      mapUndo.get(rect1.id)!,
+      rectLblUndo,
+      mapUndo.get(rect2.id)!,
+      mapUndo.get(boundArrow.id)!,
+      boundLblUndo,
+      mapUndo.get(unboundArrow.id)!,
+      unboundLblUndo,
+    ]);
+    API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+    const wLabel = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input-label",
+    ) as HTMLElement;
+    expect(wLabel).not.toBeNull();
+    let midScrubUnboundFontSize = 0;
+    act(() => {
+      fireEvent.pointerDown(wLabel, { clientX: 0, clientY: 0, button: 0 });
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { clientX: 120, clientY: 0 });
+      const midLbl = h.scene.getNonDeletedElement(
+        unboundArrowLbl.id,
+      ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+      midScrubUnboundFontSize = midLbl.fontSize;
+      fireEvent.pointerMove(window, { clientX: 0, clientY: 0 });
+      fireEvent.pointerUp(window);
+    });
+    expect(midScrubUnboundFontSize).toBeGreaterThan(
+      snapshotOrig.unboundLbl.fontSize + 2,
+    );
+
+    const mapScrub = h.scene.getNonDeletedElementsMap();
+    const r1Scrub = mapScrub.get(rect1.id)!;
+    const rectLblScrub = mapScrub.get(
+      rect1Lbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const boundArrowScrub = mapScrub.get(
+      boundArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const boundLblScrub = mapScrub.get(
+      boundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+    const unboundArrowScrub = mapScrub.get(
+      unboundArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const unboundLblScrub = mapScrub.get(
+      unboundArrowLbl.id,
+    ) as NonDeleted<ExcalidrawTextElementWithContainer>;
+
+    expect(rectLblScrub.fontSize).toBeCloseTo(snapshotOrig.rectLbl.fontSize, 1);
+    expect(boundLblScrub.fontSize).toBeCloseTo(
+      snapshotOrig.boundLbl.fontSize,
+      1,
+    );
+    expect(unboundLblScrub.fontSize).toBeCloseTo(
+      snapshotOrig.unboundLbl.fontSize,
+      1,
+    );
+    const expRectScrub = computeBoundTextPosition(
+      r1Scrub,
+      rectLblScrub,
+      mapScrub,
+    );
+    expect(rectLblScrub.x).toBeCloseTo(expRectScrub.x, 1);
+    expect(rectLblScrub.y).toBeCloseTo(expRectScrub.y, 1);
+    const expBoundScrub = LinearElementEditor.getBoundTextElementPosition(
+      boundArrowScrub,
+      boundLblScrub,
+      mapScrub,
+    );
+    expect(boundLblScrub.x).toBeCloseTo(expBoundScrub.x, 1);
+    expect(boundLblScrub.y).toBeCloseTo(expBoundScrub.y, 1);
+    const expUnboundScrub = LinearElementEditor.getBoundTextElementPosition(
+      unboundArrowScrub,
+      unboundLblScrub,
+      mapScrub,
+    );
+    expect(unboundLblScrub.x).toBeCloseTo(expUnboundScrub.x, 1);
+    expect(unboundLblScrub.y).toBeCloseTo(expUnboundScrub.y, 1);
   });
 });
 
