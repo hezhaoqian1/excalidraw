@@ -24664,10 +24664,11 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
 
       renderSceneToSvg(els, map, rough.svg(svgRoot), svgRoot, files, config);
 
-      // 1. Linked image symbol prepended inside <a>, NOT <defs>, and reused by secondImgSameFile
+      // 1. Linked image symbol placed in <defs> (fixed in #136, not inside <a>) and reused by secondImgSameFile
       const anchors = svgRoot.querySelectorAll("a");
       expect(anchors.length).toBeGreaterThanOrEqual(1);
-      expect(anchors[0].querySelector(`#image-${fileId1}`)).not.toBeNull();
+      expect(anchors[0].querySelector(`#image-${fileId1}`)).toBeNull();
+      expect(defs.querySelector(`#image-${fileId1}`)).not.toBeNull();
       expect(svgRoot.querySelectorAll(`#image-${fileId1}`).length).toBe(1);
 
       // 2. Pre-existing symbol in <defs> was NOT duplicated
