@@ -134,12 +134,15 @@ import {
   normalizeBoundElementsOrder,
   normalizeElementOrder,
   normalizeFixedPoint,
+  normalizeStickyNoteBackgroundColor,
+  normalizeStickyNoteStrokeColor,
   normalizeText,
   omitGroupsContainingFrameLikes,
   omitPartialGroups,
   orderByFractionalIndex,
   parseTokens,
   redrawTextBoundingBox,
+  relayoutStickyNotes,
   removeAllElementsFromFrame,
   removeArrowsWithoutEndInFrame,
   renderElement,
@@ -46324,6 +46327,331 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(
         resChildOnly.find((e) => e.id === outsideBoundText.id)?.frameId,
       ).toBeNull();
+    });
+  });
+
+  describe("53. Phase-3 Shot #34: stickyNote.ts Color/Relayout Fast Paths (41d) & zindex.ts Cold-Scene moveArrowAboveBindable Guard", () => {
+    it("53a. verifies zindex.ts cold-Scene moveArrowAboveBindable avoids throwaway childrenByFrameId Map & matches oracle, plus stickyNote.ts normalize*Color, relayoutStickyNotes & syncStickyNoteInk parity", () => {
+      // 1. zindex.ts: cold Scene (elementIndexById warm, childrenByFrameId cold)
+      //    where arrowIdx >= targetIdx && arrowIdx < frameEndIdx (wedged between
+      //    target child and trailing frame element): MUST NOT build throwaway
+      //    nonDeletedChildrenByFrameId Map while still moving arrow above frame!
+      const zFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 300,
+      });
+      const zTarget = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 80,
+        height: 60,
+        frameId: zFrame.id,
+      });
+      const zArrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 50,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      });
+      const zTrailingChild = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 150,
+        width: 40,
+        height: 40,
+        frameId: zFrame.id,
+      });
+      const zPad = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 40,
+        height: 40,
+      });
+      // Order: [zTarget(0), zArrow(1), zFrame(2), zTrailingChild(3), zPad(4)]
+      // arrowIdx (1) >= targetIdx (0), AND arrowIdx (1) < frameEndIdx (3)
+      const zBase = syncInvalidIndices([
+        zTarget,
+        zArrow,
+        zFrame,
+        zTrailingChild,
+        zPad,
+      ]);
+      const zColdSc = new Scene(
+        zBase.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      // Warm ONLY elementIndexById, leaving nonDeletedChildrenByFrameId COLD
+      zColdSc.getElementIndex(zTarget.id);
+      expect(zColdSc.hasElementIndexCache()).toBe(true);
+      expect(zColdSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+
+      const zPt = pointFrom<GlobalPoint>(50, 50);
+      const coldFrameIdxSpy = vi.spyOn(
+        zColdSc,
+        "getNonDeletedChildrenByFrameId",
+      );
+      let zMovedCold: readonly OrderedExcalidrawElement[];
+      try {
+        zMovedCold = moveArrowAboveBindable(
+          zPt,
+          zColdSc.getElement(zArrow.id) as ExcalidrawArrowElement,
+          zColdSc.getElementsIncludingDeleted(),
+          zColdSc.getNonDeletedElementsMap(),
+          zColdSc,
+          zColdSc.getElement(zTarget.id)!,
+        );
+        // Key regression guard: MUST NOT allocate throwaway childrenByFrameId Map
+        expect(coldFrameIdxSpy).not.toHaveBeenCalled();
+        expect(zColdSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      } finally {
+        coldFrameIdxSpy.mockRestore();
+      }
+
+      // Exact reorder parity against warm-cache Scene & arrow ends after zTrailingChild
+      const zWarmSc = new Scene(
+        zBase.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      zWarmSc.getElementIndex(zTarget.id);
+      zWarmSc.getNonDeletedChildrenByFrameId();
+      expect(zWarmSc.hasNonDeletedChildrenByFrameIdCache()).toBe(true);
+      const zMovedWarm = moveArrowAboveBindable(
+        zPt,
+        zWarmSc.getElement(zArrow.id) as ExcalidrawArrowElement,
+        zWarmSc.getElementsIncludingDeleted(),
+        zWarmSc.getNonDeletedElementsMap(),
+        zWarmSc,
+        zWarmSc.getElement(zTarget.id)!,
+      );
+      expect(zMovedCold.map((e) => e.id)).toEqual(zMovedWarm.map((e) => e.id));
+      expect(zMovedCold.findIndex((e) => e.id === zArrow.id)).toBeGreaterThan(
+        zMovedCold.findIndex((e) => e.id === zTrailingChild.id),
+      );
+
+      // No-op case: arrow already above entire frame still stays cold & returns exact ref
+      const zNoopBase = syncInvalidIndices([
+        zTarget,
+        zFrame,
+        zTrailingChild,
+        zArrow,
+      ]);
+      const zNoopSc = new Scene(
+        zNoopBase.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      zNoopSc.getElementIndex(zTarget.id);
+      const zNoopEls = zNoopSc.getElementsIncludingDeleted();
+      const zNoopOut = moveArrowAboveBindable(
+        zPt,
+        zNoopSc.getElement(zArrow.id) as ExcalidrawArrowElement,
+        zNoopEls,
+        zNoopSc.getNonDeletedElementsMap(),
+        zNoopSc,
+        zNoopSc.getElement(zTarget.id)!,
+      );
+      expect(zNoopOut).toBe(zNoopEls);
+      expect(zNoopSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+
+      // Orphan scanFrameId (frame deleted/missing, frameSelfIdx === -1): reverse scan
+      // still finds trailing sibling matching frameId!
+      const zOrphanTgt = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 50,
+        frameId: "orphan-frame-53",
+      });
+      const zOrphanSib = newElement({
+        type: "rectangle",
+        x: 90,
+        y: 20,
+        width: 50,
+        height: 50,
+        frameId: "orphan-frame-53",
+      });
+      const zOrphanBase = syncInvalidIndices([zOrphanTgt, zArrow, zOrphanSib]);
+      const zOrphanSc = new Scene(
+        zOrphanBase.map((e) => ({ ...e })),
+        { skipValidation: true },
+      );
+      zOrphanSc.getElementIndex(zOrphanTgt.id);
+      const zOrphanOut = moveArrowAboveBindable(
+        zPt,
+        zOrphanSc.getElement(zArrow.id) as ExcalidrawArrowElement,
+        zOrphanSc.getElementsIncludingDeleted(),
+        zOrphanSc.getNonDeletedElementsMap(),
+        zOrphanSc,
+        zOrphanSc.getElement(zOrphanTgt.id)!,
+      );
+      expect(zOrphanSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      expect(zOrphanOut.findIndex((e) => e.id === zArrow.id)).toBeGreaterThan(
+        zOrphanOut.findIndex((e) => e.id === zOrphanSib.id),
+      );
+
+      // 2. stickyNote.ts: normalizeStickyNote*Color parity with isTransparent
+      const defaultStroke = normalizeStickyNoteStrokeColor(null);
+      const defaultBg = normalizeStickyNoteBackgroundColor(null);
+      expect(normalizeStickyNoteStrokeColor(undefined)).toBe(defaultStroke);
+      expect(normalizeStickyNoteBackgroundColor(undefined)).toBe(defaultBg);
+      for (const sample of [
+        "transparent",
+        "",
+        " ",
+        "TRANSPARENT",
+        "#fff",
+        "#ABC",
+        "#1e1e1e",
+        "#ffec99",
+        "#0000",
+        "#ffff",
+        "#00000000",
+        "#ffffffff",
+        "#12345g",
+        "#12g",
+        "rgba(0,0,0,0)",
+        "rgba(255,0,0,0.5)",
+        "hsla(0,0%,0%,0)",
+        "red",
+        "invalid-color",
+      ]) {
+        const expectedT = !sample || isTransparent(sample);
+        expect(normalizeStickyNoteStrokeColor(sample)).toBe(
+          expectedT ? defaultStroke : sample,
+        );
+        expect(normalizeStickyNoteBackgroundColor(sample)).toBe(
+          expectedT ? defaultBg : sample,
+        );
+      }
+
+      // 3. stickyNote.ts: relayoutStickyNotes 0-sticky, empty, & deleted-only fast identity exits
+      const plainRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 40,
+      });
+      expect(relayoutStickyNotes([], new Set([plainRect.id]))).toEqual([]);
+      const zeroSticky = [plainRect];
+      expect(relayoutStickyNotes(zeroSticky, new Set([plainRect.id]))).toBe(
+        zeroSticky,
+      );
+      const delNote = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+      });
+      (delNote as Mutable<ExcalidrawElement>).isDeleted = true;
+      const delArr = [delNote, plainRect];
+      expect(relayoutStickyNotes(delArr, new Set([delNote.id]))).toBe(delArr);
+
+      // Duplicate ID where live sticky note is shadowed by later non-sticky (last-wins parity)
+      const shadowedNote = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 200,
+      });
+      const shadowingRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 50,
+      });
+      (shadowingRect as Mutable<ExcalidrawElement>).id = shadowedNote.id;
+      const shadowArr = [shadowedNote, shadowingRect];
+      expect(relayoutStickyNotes(shadowArr, new Set([shadowedNote.id]))).toBe(
+        shadowArr,
+      );
+
+      // hasStickyNoteLayoutInputChanged: color-only skips; geometry/text fields trigger relayout
+      const note = newStickyNoteElement({
+        type: "stickynote",
+        x: 10,
+        y: 10,
+        width: 200,
+        height: 200,
+        strokeColor: "#e03131",
+        backgroundColor: "#ffec99",
+      });
+      const lbl = newTextElement({
+        x: 30,
+        y: 30,
+        text: "Hello sticky note layout test",
+        containerId: note.id,
+        strokeColor: "rgba(0,0,0,0)",
+      });
+      (note as Mutable<ExcalidrawElement>).boundElements = [
+        { id: lbl.id, type: "text" },
+      ];
+      const pair = [note, lbl];
+      const prevColorOnly = arrayToMap([
+        { ...note, backgroundColor: "#a5d8ff", strokeColor: "#1e1e1e" },
+        { ...lbl, strokeColor: "#1e1e1e" },
+      ]);
+      expect(
+        relayoutStickyNotes(pair, new Set([note.id]), {
+          prevElementsMap: prevColorOnly,
+          elementsMap: arrayToMap(pair),
+        }),
+      ).toBe(pair);
+
+      // Container layout inputs (x, y, width, baseHeight, angle) all trigger relayout
+      for (const patch of [
+        { x: 0 },
+        { y: 0 },
+        { width: 120 },
+        { baseHeight: 120 },
+        { angle: 0.25 as Radians },
+      ]) {
+        const prev = arrayToMap([{ ...note, ...patch }, { ...lbl }]);
+        expect(
+          relayoutStickyNotes(pair, new Set([note.id]), {
+            prevElementsMap: prev,
+          }),
+        ).not.toBe(pair);
+      }
+      // Text layout inputs (originalText, baseFontSize, fontFamily, lineHeight, textAlign, verticalAlign)
+      for (const patch of [
+        { originalText: "Different" },
+        { baseFontSize: 12 },
+        { fontFamily: 2 as FontFamilyValues },
+        { lineHeight: 1.5 as ExcalidrawTextElement["lineHeight"] },
+        { textAlign: "right" as const },
+        { verticalAlign: "bottom" as const },
+      ]) {
+        const prev = arrayToMap([{ ...note }, { ...lbl, ...patch }]);
+        expect(
+          relayoutStickyNotes(pair, new Set([note.id]), {
+            prevElementsMap: prev,
+          }),
+        ).not.toBe(pair);
+      }
+
+      // 4. syncStickyNoteInk: transparent rgba label adopts container strokeColor;
+      //    opaque hex label stays consistent with containerChanged && !labelChanged
+      const syncedRgba = syncStickyNoteInk(pair, prevColorOnly);
+      expect(syncedRgba[1].strokeColor).toBe("#e03131");
+      const opaqueLbl = { ...lbl, strokeColor: "#1e1e1e" };
+      const syncedOpaque = syncStickyNoteInk([note, opaqueLbl], prevColorOnly);
+      expect(syncedOpaque[1].strokeColor).toBe("#e03131");
+      const transparentContainer = { ...note, strokeColor: "transparent" };
+      const syncedTransC = syncStickyNoteInk(
+        [transparentContainer, opaqueLbl],
+        prevColorOnly,
+      );
+      expect(syncedTransC[1].strokeColor).toBe(defaultStroke);
     });
   });
 });

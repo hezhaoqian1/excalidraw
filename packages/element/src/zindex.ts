@@ -728,13 +728,12 @@ export const moveArrowAboveBindable = (
         baseElements.length === scene.getNonDeletedElements().length &&
         (typeof scene.hasInPlaceIsDeleted !== "function" ||
           !scene.hasInPlaceIsDeleted());
-      const canBuildOrUseFrameIndex =
-        (typeof scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
-          scene.hasNonDeletedChildrenByFrameIdCache()) ||
-        arrowIdx >= targetIdx;
+      const canUseWarmFrameIndex =
+        typeof scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+        scene.hasNonDeletedChildrenByFrameIdCache();
       const childrenByFrameId =
         hasNoDeleted &&
-        canBuildOrUseFrameIndex &&
+        canUseWarmFrameIndex &&
         typeof scene.getNonDeletedChildrenByFrameId === "function"
           ? scene.getNonDeletedChildrenByFrameId()
           : null;
@@ -752,9 +751,10 @@ export const moveArrowAboveBindable = (
           }
         }
       } else {
-        for (let i = 0, len = baseElements.length; i < len; i++) {
+        for (let i = baseElements.length - 1; i > frameEndIdx; i--) {
           if (isOfTargetFrame(baseElements[i], scanFrameId)) {
             frameEndIdx = i;
+            break;
           }
         }
       }
