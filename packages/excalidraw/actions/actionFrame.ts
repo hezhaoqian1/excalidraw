@@ -462,7 +462,7 @@ export const unwrapFrame = (
   } else {
     for (let i = 0; i < preNonDeletedElements.length; i++) {
       const el = preNonDeletedElements[i];
-      if (el.frameId === frame.id) {
+      if (!el.isDeleted && el.frameId === frame.id) {
         children.push(el);
       }
     }

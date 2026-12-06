@@ -114,24 +114,53 @@ const lockedBoundContainerIdsCache = new WeakMap<
   { sceneNonce: number; ids: Set<ExcalidrawElement["id"]> }
 >();
 
+const getLockedBoundContainerIdsFromTexts = (
+  textElements: readonly NonDeletedExcalidrawElement[],
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): Set<ExcalidrawElement["id"]> => {
+  const lockedBoundContainerIds = new Set<ExcalidrawElement["id"]>();
+  for (let i = 0; i < textElements.length; i++) {
+    const el = textElements[i];
+    if (
+      !el.isDeleted &&
+      elementsMap.get(el.id) === el &&
+      isBoundToContainer(el) &&
+      (el.locked || isInLockedFrame(el, elementsMap))
+    ) {
+      lockedBoundContainerIds.add(el.containerId);
+    }
+  }
+  return lockedBoundContainerIds;
+};
+
 /**
  * Scene-scoped cached version of `getLockedBoundContainerIds` keyed by
  * `(nonDeletedElementsMap, sceneNonce)` so repeated Styles Panel / Command
- * Palette / action renders stay O(1) on 10k-element canvases.
+ * Palette / action renders stay O(1) on 10k-element canvases, and cold misses
+ * scan only `scene.getNonDeletedTextElements()` (`O(T)` instead of `O(N)`).
  */
 export const getLockedBoundContainerIdsForScene = (
   scene: Scene,
 ): ReadonlySet<ExcalidrawElement["id"]> => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const computeLockedBoundContainerIds = () =>
+    typeof scene.getNonDeletedTextElements === "function" &&
+    scene.getNonDeletedElements().length === elementsMap.size
+      ? getLockedBoundContainerIdsFromTexts(
+          scene.getNonDeletedTextElements(),
+          elementsMap,
+        )
+      : getLockedBoundContainerIds(elementsMap);
+
   const sceneNonce = scene.getSceneNonce();
   if (sceneNonce === undefined) {
-    return getLockedBoundContainerIds(elementsMap);
+    return computeLockedBoundContainerIds();
   }
   const cached = lockedBoundContainerIdsCache.get(elementsMap);
   if (cached && cached.sceneNonce === sceneNonce) {
     return cached.ids;
   }
-  const ids = getLockedBoundContainerIds(elementsMap);
+  const ids = computeLockedBoundContainerIds();
   lockedBoundContainerIdsCache.set(elementsMap, { sceneNonce, ids });
   return ids;
 };

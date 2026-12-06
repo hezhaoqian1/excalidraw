@@ -208,7 +208,10 @@ import {
   actionZoomToFitSelection,
   actionZoomToFitSelectionInViewport,
 } from "../../actions/actionCanvas";
-import { actionDeleteSelected } from "../../actions/actionDeleteSelected";
+import {
+  actionDeleteSelected,
+  getLockedBoundContainerIdsForScene,
+} from "../../actions/actionDeleteSelected";
 import { actionDeselect } from "../../actions/actionDeselect";
 import { actionDuplicateSelection } from "../../actions/actionDuplicateSelection";
 import {
@@ -20969,6 +20972,336 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, groupZ=${last37eGroupZMs.toFixed(
         2,
       )}ms, zindexHotHash=${zindexHotHash37e})`,
+    );
+  }, 60_000);
+
+  it("38. Phase-3 Shot #30 Baseline (O(T) getLockedBoundContainerIdsForScene + actionZindex PanelComponent/cold-frame perform + warm moveAllLeft/Right on 10k)", () => {
+    const hashNum38 = (h: number, v: number) =>
+      Math.imul(h ^ (Math.round(v * 100) | 0), 16777619) >>> 0;
+    const hashStr38 = (h: number, s: string) => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState38 = createFullAppState();
+    const els38: ExcalidrawElement[] = [];
+
+    // 1. 40 frames x 10 children (frame 5 is locked; frame 10 has 20 children for 38b/38c)
+    const frames38: ExcalidrawFrameElement[] = [];
+    const frameChildren38: ExcalidrawElement[][] = [];
+    for (let f = 0; f < 40; f++) {
+      const fx = (f % 10) * 320;
+      const fy = Math.floor(f / 10) * 260;
+      const frm = newFrameElement({
+        x: fx,
+        y: fy,
+        width: 280,
+        height: 220,
+        locked: f === 5,
+      });
+      frames38.push(frm);
+      els38.push(frm);
+      const childCount = f === 10 ? 20 : 8;
+      const kids: ExcalidrawElement[] = [];
+      for (let c = 0; c < childCount; c++) {
+        const kid = newElement({
+          type: "rectangle",
+          x: fx + 10 + (c % 5) * 45,
+          y: fy + 20 + Math.floor(c / 5) * 45,
+          width: 36,
+          height: 36,
+          frameId: frm.id,
+        });
+        kids.push(kid);
+        els38.push(kid);
+      }
+      frameChildren38.push(kids);
+    }
+
+    // 2. 150-element selected group for 38b PanelComponent renders
+    const gBig38 = "g38-big-sel" as GroupId;
+    const bigGroupEls38: ExcalidrawElement[] = [];
+    for (let i = 0; i < 150; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: 3500 + (i % 15) * 50,
+        y: Math.floor(i / 15) * 50,
+        width: 40,
+        height: 36,
+        groupIds: [gBig38],
+      });
+      bigGroupEls38.push(r);
+      els38.push(r);
+    }
+
+    // 3. 160 text elements (20 locked bound texts, 10 bound texts inside locked frame 5, 130 normal texts)
+    for (let t = 0; t < 160; t++) {
+      if (t < 30) {
+        const box = newElement({
+          type: "rectangle",
+          x: 5000 + (t % 10) * 90,
+          y: Math.floor(t / 10) * 80,
+          width: 70,
+          height: 50,
+        }) as Mutable<ExcalidrawRectangleElement>;
+        const txt = newTextElement({
+          x: 5010 + (t % 10) * 90,
+          y: Math.floor(t / 10) * 80 + 10,
+          text: `lbl-${t}`,
+          containerId: box.id,
+          locked: t < 20,
+          frameId: t >= 20 ? frames38[5].id : null,
+        });
+        box.boundElements = [{ id: txt.id, type: "text" }];
+        els38.push(box, txt);
+      } else {
+        els38.push(
+          newTextElement({
+            x: 5000 + (t % 20) * 80,
+            y: 400 + Math.floor(t / 20) * 50,
+            text: `free-${t}`,
+          }),
+        );
+      }
+    }
+
+    // 4. Editing group near tail for 38c moveAllLeft/moveAllRight
+    const gEdit38 = "g38-edit-tail" as GroupId;
+    const editGroupEls38: ExcalidrawElement[] = [];
+    for (let i = 0; i < 8; i++) {
+      editGroupEls38.push(
+        newElement({
+          type: "rectangle",
+          x: 7000 + i * 50,
+          y: 100,
+          width: 40,
+          height: 40,
+          groupIds: [gEdit38],
+        }),
+      );
+    }
+
+    // Pad to 10,000 elements
+    while (els38.length + editGroupEls38.length < 10_000) {
+      const idx = els38.length;
+      els38.push(
+        newElement({
+          type: "rectangle",
+          x: (idx % 100) * 70,
+          y: 2000 + Math.floor(idx / 100) * 55,
+          width: 40,
+          height: 30,
+        }),
+      );
+    }
+    els38.push(...editGroupEls38);
+
+    const syncedEls38 = syncInvalidIndices(els38);
+    const scene38 = new Scene(syncedEls38, { skipValidation: true });
+    const elsAll38 = scene38.getElementsIncludingDeleted();
+    const app38 = {
+      scene: scene38,
+      state: baseState38,
+    } as unknown as AppClassProperties;
+
+    // -------------------------------------------------------------------------
+    // 38a. O(T) getLockedBoundContainerIdsForScene (60x cold/nonce-bumped 10k)
+    // -------------------------------------------------------------------------
+    let lockedIdsHash38a = 0;
+    const bench38a = measureBenchmark(
+      "38a. getLockedBoundContainerIdsForScene (60x nonce-bumped 10k shape-heavy Scene)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 60; i++) {
+          scene38.triggerUpdate();
+          const ids = getLockedBoundContainerIdsForScene(scene38);
+          h = hashNum38(h, ids.size);
+        }
+        lockedIdsHash38a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 38b. actionZindex 4x PanelComponent (40x frame + 40x 150-el group) + 10x cold-frame perform
+    // -------------------------------------------------------------------------
+    const zFrameSelState38b: AppState = {
+      ...baseState38,
+      selectedElementIds: { [frames38[10].id]: true },
+    };
+    const bigGroupSelIds38b: Record<string, true> = {};
+    for (let i = 0; i < bigGroupEls38.length; i++) {
+      bigGroupSelIds38b[bigGroupEls38[i].id] = true;
+    }
+    const zBigGrpSelState38b: AppState = {
+      ...baseState38,
+      selectedElementIds: bigGroupSelIds38b,
+      selectedGroupIds: { [gBig38]: true },
+    };
+    // Pre-build 60 cold 10k Scenes (6 runs x 10 cold frame performs -> zero warmup poisoning)
+    const coldZScenes38b = Array.from(
+      { length: 60 },
+      () =>
+        new Scene(
+          syncedEls38.map((e) => ({ ...e })),
+          { skipValidation: true },
+        ),
+    );
+    let coldZCursor38b = 0;
+    const zPanelActions = [
+      actionSendBackward,
+      actionBringForward,
+      actionSendToBack,
+      actionBringToFront,
+    ];
+    const noopUpdate = () => {};
+    const noopRender = () => null;
+    const noopAppProps = {} as Parameters<
+      NonNullable<typeof actionSendBackward.PanelComponent>
+    >[0]["appProps"];
+    let zPanelHash38b = 0;
+    let last38bPanelMs = 0;
+    let last38bColdPerformMs = 0;
+    const bench38b = measureBenchmark(
+      "38b. actionZindex 4x PanelComponent (40x frame + 40x 150-el group) + 10x cold-frame perform on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          for (let a = 0; a < zPanelActions.length; a++) {
+            const btnFrm = zPanelActions[a].PanelComponent!({
+              elements: elsAll38,
+              appState: zFrameSelState38b,
+              updateData: noopUpdate,
+              app: app38,
+              renderAction: noopRender,
+              appProps: noopAppProps,
+            }) as React.ReactElement<{ disabled?: boolean }>;
+            const btnGrp = zPanelActions[a].PanelComponent!({
+              elements: elsAll38,
+              appState: zBigGrpSelState38b,
+              updateData: noopUpdate,
+              app: app38,
+              renderAction: noopRender,
+              appProps: noopAppProps,
+            }) as React.ReactElement<{ disabled?: boolean }>;
+            h = hashNum38(
+              h,
+              (btnFrm.props.disabled ? 1 : 0) | (btnGrp.props.disabled ? 2 : 0),
+            );
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const coldSc =
+            coldZScenes38b[coldZCursor38b++ % coldZScenes38b.length];
+          const coldEls = coldSc.getElementsIncludingDeleted();
+          const coldApp = {
+            scene: coldSc,
+            state: zFrameSelState38b,
+          } as unknown as AppClassProperties;
+          const res = actionSendBackward.perform(
+            coldEls,
+            zFrameSelState38b,
+            null,
+            coldApp,
+          );
+          if (res && "elements" in res && res.elements) {
+            h = hashNum38(h, res.elements.length);
+            h = hashStr38(h, res.elements[0].id);
+          }
+        }
+        const t2 = performance.now();
+        last38bPanelMs = t1 - t0;
+        last38bColdPerformMs = t2 - t1;
+        zPanelHash38b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 38c. zindex.ts warm moveAllLeft/moveAllRight: 30x frame child + 30x editingGroup on 10k
+    // -------------------------------------------------------------------------
+    // Warm all 3 Scene caches outside timing (realistic interactive session)
+    expect(scene38.getElementIndex(frames38[10].id)).toBeGreaterThan(-1);
+    expect(scene38.getNonDeletedChildrenByFrameId()).not.toBeNull();
+    expect(scene38.getNonDeletedElementsByGroupId()).not.toBeNull();
+
+    const frameMidChild38 =
+      frameChildren38[10][10] as Mutable<ExcalidrawElement>;
+    const frameMidOrigIndex = frameMidChild38.index;
+    const zMoveAllFrmState38c: AppState = {
+      ...baseState38,
+      selectedElementIds: { [frameMidChild38.id]: true },
+    };
+    const editMidEl38 = editGroupEls38[4] as Mutable<ExcalidrawElement>;
+    const editMidOrigIndex = editMidEl38.index;
+    const zMoveAllGrpState38c: AppState = {
+      ...baseState38,
+      editingGroupId: gEdit38,
+      selectedElementIds: { [editMidEl38.id]: true },
+    };
+
+    let moveAllHash38c = 0;
+    let last38cFrameMs = 0;
+    let last38cGroupMs = 0;
+    const bench38c = measureBenchmark(
+      "38c. zindex.ts warm moveAllLeft/Right: 30x frame child + 30x editingGroup on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 30; i++) {
+          const out =
+            i % 2 === 0
+              ? moveAllLeft(elsAll38, zMoveAllFrmState38c, scene38)
+              : moveAllRight(elsAll38, zMoveAllFrmState38c, scene38);
+          h = hashStr38(h, out[90]?.id ?? "");
+          h = hashStr38(h, out[110]?.id ?? "");
+          // Restore mutated fractional index so every iteration starts with valid indices
+          frameMidChild38.index = frameMidOrigIndex;
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 30; i++) {
+          const out =
+            i % 2 === 0
+              ? moveAllLeft(elsAll38, zMoveAllGrpState38c, scene38)
+              : moveAllRight(elsAll38, zMoveAllGrpState38c, scene38);
+          h = hashStr38(h, out[out.length - 8]?.id ?? "");
+          h = hashStr38(h, out[out.length - 1]?.id ?? "");
+          editMidEl38.index = editMidOrigIndex;
+        }
+        const t2 = performance.now();
+        last38cFrameMs = t1 - t0;
+        last38cGroupMs = t2 - t1;
+        moveAllHash38c = h;
+      },
+    );
+
+    expect(scene38.getNonDeletedElements()).toHaveLength(10_000);
+    expect(bench38a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench38b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench38c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(lockedIdsHash38a).not.toBe(0);
+    expect(zPanelHash38b).not.toBe(0);
+    expect(moveAllHash38c).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #30 Baseline: 38a(lockedIdsHash=${lockedIdsHash38a}), 38b(panel=${last38bPanelMs.toFixed(
+        2,
+      )}ms, coldPerform=${last38bColdPerformMs.toFixed(
+        2,
+      )}ms, zPanelHash=${zPanelHash38b}), 38c(frameAll=${last38cFrameMs.toFixed(
+        2,
+      )}ms, groupAll=${last38cGroupMs.toFixed(
+        2,
+      )}ms, moveAllHash=${moveAllHash38c})`,
     );
   }, 60_000);
 });
