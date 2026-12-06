@@ -15,6 +15,14 @@ export class ExcalidrawFontFace {
   public readonly urls: URL[] | DataURL[];
   public readonly fontFace: FontFace;
 
+  private static readonly MAX_SUBSET_CACHE_ENTRIES = 32;
+  private static readonly MAX_FETCHED_FONT_CACHE_ENTRIES = 8;
+
+  private cachedUnicodeRangeRaw: string | undefined;
+  private cachedUnicodeRangeRegex: RegExp | null = null;
+  private readonly subsetContentCache = new Map<string, Promise<string>>();
+  private readonly fetchedFontCache = new Map<string, Promise<ArrayBuffer>>();
+
   private static readonly ASSETS_FALLBACK_URL = `https://esm.sh/${
     import.meta.env.PKG_NAME
       ? `${import.meta.env.PKG_NAME}@${import.meta.env.PKG_VERSION}` // is provided during package build
@@ -66,21 +74,68 @@ export class ExcalidrawFontFace {
    *
    * @returns base64 with subsetted glyphs based on the passed codepoint, last defined url otherwise
    */
-  public async getContent(codePoints: Array<number>): Promise<string> {
+  public getContent(codePoints: Array<number>): Promise<string> {
+    const canonicalCodePoints = Array.from(new Set(codePoints)).sort(
+      (a, b) => a - b,
+    );
+    const cacheKey = canonicalCodePoints.join(",");
+    const cached = this.subsetContentCache.get(cacheKey);
+    if (cached) {
+      this.subsetContentCache.delete(cacheKey);
+      this.subsetContentCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const pending = this.loadSubsetContent(canonicalCodePoints).then(
+      ({ content, cacheable }) => {
+        if (
+          (!cacheable || !content.startsWith("data:")) &&
+          this.subsetContentCache.get(cacheKey) === pending
+        ) {
+          this.subsetContentCache.delete(cacheKey);
+        }
+        return content;
+      },
+      (error) => {
+        if (this.subsetContentCache.get(cacheKey) === pending) {
+          this.subsetContentCache.delete(cacheKey);
+        }
+        throw error;
+      },
+    );
+
+    while (
+      this.subsetContentCache.size >=
+      ExcalidrawFontFace.MAX_SUBSET_CACHE_ENTRIES
+    ) {
+      const oldestKey = this.subsetContentCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.subsetContentCache.delete(oldestKey);
+    }
+    this.subsetContentCache.set(cacheKey, pending);
+
+    return pending;
+  }
+
+  private async loadSubsetContent(
+    canonicalCodePoints: Array<number>,
+  ): Promise<{ content: string; cacheable: boolean }> {
     let i = 0;
-    const errorMessages = [];
+    const errorMessages: string[] = [];
 
     while (i < this.urls.length) {
       const url = this.urls[i];
 
       try {
-        const arrayBuffer = await this.fetchFont(url);
+        const arrayBuffer = await this.getFetchedFont(url);
         const base64 = await subsetWoff2GlyphsByCodepoints(
           arrayBuffer,
-          codePoints,
+          canonicalCodePoints,
         );
 
-        return base64;
+        return { content: base64, cacheable: true };
       } catch (e) {
         errorMessages.push(`"${url.toString()}" returned error "${e}"`);
       }
@@ -95,7 +150,43 @@ export class ExcalidrawFontFace {
 
     // in case of issues, at least return the last url as a content
     // defaults to unpkg for bundled fonts (so that we don't have to host them forever) and http url for others
-    return this.urls.length ? this.urls[this.urls.length - 1].toString() : "";
+    return {
+      content: this.urls.length
+        ? this.urls[this.urls.length - 1].toString()
+        : "",
+      cacheable: false,
+    };
+  }
+
+  private getFetchedFont(url: URL | DataURL): Promise<ArrayBuffer> {
+    const cacheKey = url instanceof URL ? url.toString() : url;
+    const cached = this.fetchedFontCache.get(cacheKey);
+    if (cached) {
+      this.fetchedFontCache.delete(cacheKey);
+      this.fetchedFontCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const pending = promiseTry(() => this.fetchFont(url)).catch((error) => {
+      if (this.fetchedFontCache.get(cacheKey) === pending) {
+        this.fetchedFontCache.delete(cacheKey);
+      }
+      throw error;
+    });
+
+    while (
+      this.fetchedFontCache.size >=
+      ExcalidrawFontFace.MAX_FETCHED_FONT_CACHE_ENTRIES
+    ) {
+      const oldestKey = this.fetchedFontCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.fetchedFontCache.delete(oldestKey);
+    }
+    this.fetchedFontCache.set(cacheKey, pending);
+
+    return pending;
   }
 
   public fetchFont(url: URL | DataURL): Promise<ArrayBuffer> {
@@ -123,7 +214,22 @@ export class ExcalidrawFontFace {
   }
 
   private getUnicodeRangeRegex(): RegExp {
-    const raw = this.fontFace.unicodeRange?.trim();
+    const rawValue = this.fontFace.unicodeRange;
+    if (
+      this.cachedUnicodeRangeRegex &&
+      this.cachedUnicodeRangeRaw === rawValue
+    ) {
+      return this.cachedUnicodeRangeRegex;
+    }
+
+    const regex = ExcalidrawFontFace.compileUnicodeRangeRegex(rawValue);
+    this.cachedUnicodeRangeRaw = rawValue;
+    this.cachedUnicodeRangeRegex = regex;
+    return regex;
+  }
+
+  private static compileUnicodeRangeRegex(unicodeRange?: string): RegExp {
+    const raw = unicodeRange?.trim();
     if (!raw || raw.toLowerCase() === "all") {
       return /[\s\S]/u;
     }

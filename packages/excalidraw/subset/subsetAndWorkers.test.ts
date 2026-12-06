@@ -284,6 +284,89 @@ describe("subset & WorkerPool hardening (#129)", () => {
   });
 
   describe("Font embedding pipeline optimization", () => {
+    it("subset-main creates WorkerPool with ttl >= 10_000 so cold 1,500ms WASM boot resolves without timing out or disabling workers", async () => {
+      vi.useFakeTimers();
+      vi.resetModules();
+
+      const created: MockWorker[] = [];
+      const responsePayload = new Uint8Array([1, 2, 3, 4]).buffer;
+
+      class SlowColdBootWorker extends MockWorker {
+        constructor(url: URL | string) {
+          super(url);
+          created.push(this);
+          this.postMessage.mockImplementation(() => {
+            setTimeout(() => {
+              this.onmessage?.(
+                new MessageEvent("message", {
+                  data: responsePayload.slice(0),
+                }),
+              );
+            }, 1_500);
+          });
+        }
+      }
+
+      vi.stubGlobal("Worker", SlowColdBootWorker);
+      const mockSubsetToBase64 = vi.fn(
+        async () => "data:font/woff2;base64,MAIN_THREAD_FALLBACK",
+      );
+      const mockToBase64 = vi.fn(
+        async () => "data:font/woff2;base64,WORKER_OK",
+      );
+
+      vi.doMock("./subset-worker.chunk", () => ({
+        WorkerUrl: new URL("https://example.com/subset.worker.js"),
+      }));
+      vi.doMock("./subset-shared.chunk", () => ({
+        Commands: { Subset: "SUBSET" } as const,
+        subsetToBase64: mockSubsetToBase64,
+        toBase64: mockToBase64,
+      }));
+
+      const { WorkerPool: FreshWorkerPool } = await import("../workers");
+      const createSpy = vi.spyOn(FreshWorkerPool, "create");
+      try {
+        const { subsetWoff2GlyphsByCodepoints } = await import("./subset-main");
+
+        // Call 1: takes 1,500ms (exceeds old 1,000ms default TTL)
+        const pending1 = subsetWoff2GlyphsByCodepoints(new ArrayBuffer(8), [
+          65,
+        ]);
+        await vi.advanceTimersByTimeAsync(1_500);
+        const result1 = await pending1;
+
+        expect(result1).toBe("data:font/woff2;base64,WORKER_OK");
+        expect(mockSubsetToBase64).not.toHaveBeenCalled();
+        expect(created).toHaveLength(1);
+        expect(created[0].terminate).not.toHaveBeenCalled();
+
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        const passedOptions = createSpy.mock.calls[0][1];
+        expect(passedOptions?.ttl).toBeGreaterThanOrEqual(10_000);
+
+        // Call 2: worker stays warm (still within 10s TTL) and is reused without spawning a 2nd worker
+        const pending2 = subsetWoff2GlyphsByCodepoints(new ArrayBuffer(8), [
+          66,
+        ]);
+        await vi.advanceTimersByTimeAsync(1_500);
+        const result2 = await pending2;
+
+        expect(result2).toBe("data:font/woff2;base64,WORKER_OK");
+        expect(created).toHaveLength(1);
+        expect(mockSubsetToBase64).not.toHaveBeenCalled();
+
+        // After 10s of inactivity, idle worker is cleanly released
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(created[0].terminate).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.doUnmock("./subset-worker.chunk");
+        vi.doUnmock("./subset-shared.chunk");
+        vi.resetModules();
+        vi.useRealTimers();
+      }
+    });
+
     it("woff2-loader writes vector bytes directly to Uint8Array and always calls vector.delete() on success and throw", async () => {
       vi.resetModules();
 

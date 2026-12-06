@@ -10,6 +10,8 @@ import { newTextElement } from "@excalidraw/element";
 
 import type { FontFamilyValues } from "@excalidraw/element/types";
 
+import * as subsetMainModule from "../subset/subset-main";
+
 import { ExcalidrawFontFace } from "./ExcalidrawFontFace";
 import { Fonts } from "./Fonts";
 
@@ -282,6 +284,185 @@ describe("Wave 14 #124: ExcalidrawFontFace & Fonts hardening", () => {
         fallbacksSpy.mockRestore();
         toCssSpy.mockRestore();
       }
+    });
+  });
+
+  describe("ExcalidrawFontFace caching, canonicalization, and failure eviction", () => {
+    const createWoff2Buffer = (seed = 1): ArrayBuffer => {
+      const buf = new ArrayBuffer(16);
+      const view = new Uint8Array(buf);
+      for (let i = 0; i < view.length; i++) {
+        view[i] = (seed + i) % 256;
+      }
+      return buf;
+    };
+
+    it("caches compiled unicodeRangeRegex per instance and invalidates when fontFace.unicodeRange mutates", async () => {
+      const ff = new ExcalidrawFontFace(
+        "CacheRangeFont",
+        "https://cdn.example.com/range.woff2",
+      );
+      (ff.fontFace as { unicodeRange: string }).unicodeRange = "U+0041-005A";
+      vi.spyOn(ff, "getContent").mockResolvedValue(
+        "data:font/woff2;base64,RANGE",
+      );
+
+      const internals = ff as unknown as {
+        getUnicodeRangeRegex: () => RegExp;
+      };
+
+      const regex1 = internals.getUnicodeRangeRegex();
+      const regex2 = internals.getUnicodeRangeRegex();
+      expect(regex1).toBe(regex2);
+      expect(await ff.toCSS("A")).toContain("@font-face");
+      expect(ff.toCSS("А")).toBeUndefined();
+
+      // Mutating unicodeRange must invalidate the cached regex cleanly
+      (ff.fontFace as { unicodeRange: string }).unicodeRange = "U+0400-04FF";
+      const regex3 = internals.getUnicodeRangeRegex();
+      expect(regex3).not.toBe(regex1);
+      expect(ff.toCSS("A")).toBeUndefined();
+      expect(await ff.toCSS("А")).toContain("@font-face");
+    });
+
+    it("canonicalizes and deduplicates codepoints in getContent and hits subset cache across equivalent & concurrent calls", async () => {
+      const ff = new ExcalidrawFontFace(
+        "CanonFont",
+        "https://cdn.example.com/canon.woff2",
+      );
+      const fontBuffer = createWoff2Buffer(7);
+      const fetchSpy = vi.spyOn(ff, "fetchFont").mockResolvedValue(fontBuffer);
+      const subsetSpy = vi
+        .spyOn(subsetMainModule, "subsetWoff2GlyphsByCodepoints")
+        .mockImplementation(
+          async (_buf, cps) => `data:font/woff2;base64,CP_${cps.join("_")}`,
+        );
+
+      // Concurrent equivalent calls ([65, 66] and [66, 65, 65]) share one fetch and one subset
+      const callerInput = [66, 65, 65];
+      const [res1, res2] = await Promise.all([
+        ff.getContent([65, 66]),
+        ff.getContent(callerInput),
+      ]);
+      // Subsequent repeat call with reordered duplicates also hits cache
+      const res3 = await ff.getContent([66, 65, 66, 65]);
+
+      expect(callerInput).toEqual([66, 65, 65]);
+      expect(res1).toBe("data:font/woff2;base64,CP_65_66");
+      expect(res2).toBe(res1);
+      expect(res3).toBe(res1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(subsetSpy).toHaveBeenCalledTimes(1);
+      expect(subsetSpy).toHaveBeenCalledWith(fontBuffer, [65, 66]);
+    });
+
+    it("reuses cached fetched WOFF2 ArrayBuffer across distinct codepoint sets without damaging buffer", async () => {
+      const ff = new ExcalidrawFontFace(
+        "ReuseBufFont",
+        "https://cdn.example.com/reuse.woff2",
+      );
+      const fontBuffer = createWoff2Buffer(11);
+      const fetchSpy = vi.spyOn(ff, "fetchFont").mockResolvedValue(fontBuffer);
+      const observedLengths: number[] = [];
+      const subsetSpy = vi
+        .spyOn(subsetMainModule, "subsetWoff2GlyphsByCodepoints")
+        .mockImplementation(async (buf, cps) => {
+          observedLengths.push(buf.byteLength);
+          return `data:font/woff2;base64,CP_${cps.join("_")}`;
+        });
+
+      const resA = await ff.getContent([65]);
+      const resB = await ff.getContent([66]);
+
+      expect(resA).toBe("data:font/woff2;base64,CP_65");
+      expect(resB).toBe("data:font/woff2;base64,CP_66");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(subsetSpy).toHaveBeenCalledTimes(2);
+      expect(observedLengths).toEqual([16, 16]);
+      expect(fontBuffer.byteLength).toBe(16);
+    });
+
+    it("never caches failed fetches or fallback URLs and recovers cleanly when fetch later succeeds", async () => {
+      const consoleErrSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      // Case A: HTTP URL font face fails transiently -> fallback URL returned -> recovers on retry
+      const httpFace = new ExcalidrawFontFace(
+        "RecoverHttpFont",
+        "https://cdn.example.com/recover.woff2",
+      );
+      const fontBuffer = createWoff2Buffer(21);
+      const httpFetchSpy = vi
+        .spyOn(httpFace, "fetchFont")
+        .mockRejectedValueOnce(new Error("transient network error"))
+        .mockResolvedValueOnce(fontBuffer);
+      const subsetSpy = vi
+        .spyOn(subsetMainModule, "subsetWoff2GlyphsByCodepoints")
+        .mockResolvedValue("data:font/woff2;base64,RECOVERED");
+
+      const firstHttp = await httpFace.getContent([65]);
+      expect(firstHttp).toBe("https://cdn.example.com/recover.woff2");
+
+      const secondHttp = await httpFace.getContent([65]);
+      expect(secondHttp).toBe("data:font/woff2;base64,RECOVERED");
+      expect(httpFetchSpy).toHaveBeenCalledTimes(2);
+      expect(subsetSpy).toHaveBeenCalledTimes(1);
+
+      // Case B: data: URI font face whose subsetting throws -> fallback data URI must NOT be cached
+      const dataFace = new ExcalidrawFontFace(
+        "RecoverDataFont",
+        "data:font/woff2;base64,RAW_FALLBACK",
+      );
+      vi.spyOn(dataFace, "fetchFont").mockResolvedValue(fontBuffer);
+      subsetSpy
+        .mockRejectedValueOnce(new Error("transient subset failure"))
+        .mockResolvedValueOnce("data:font/woff2;base64,SUBSETTED_OK");
+
+      const firstData = await dataFace.getContent([65]);
+      expect(firstData).toBe("data:font/woff2;base64,RAW_FALLBACK");
+
+      const secondData = await dataFace.getContent([65]);
+      expect(secondData).toBe("data:font/woff2;base64,SUBSETTED_OK");
+
+      consoleErrSpy.mockRestore();
+    });
+
+    it("evicts least-recently-used subset entries once cache exceeds 32 entries", async () => {
+      const ff = new ExcalidrawFontFace(
+        "LruFont",
+        "https://cdn.example.com/lru.woff2",
+      );
+      const fontBuffer = createWoff2Buffer(33);
+      const fetchSpy = vi.spyOn(ff, "fetchFont").mockResolvedValue(fontBuffer);
+      const subsetSpy = vi
+        .spyOn(subsetMainModule, "subsetWoff2GlyphsByCodepoints")
+        .mockImplementation(
+          async (_buf, cps) => `data:font/woff2;base64,LRU_${cps.join("_")}`,
+        );
+
+      // Fill all 32 slots: [1] .. [32]
+      for (let cp = 1; cp <= 32; cp++) {
+        await ff.getContent([cp]);
+      }
+      expect(subsetSpy).toHaveBeenCalledTimes(32);
+
+      // Touch [1] to refresh recency -> [2] becomes LRU
+      await ff.getContent([1]);
+      expect(subsetSpy).toHaveBeenCalledTimes(32);
+
+      // Insert 33rd distinct codepoint -> must evict [2], NOT [1]
+      await ff.getContent([33]);
+      expect(subsetSpy).toHaveBeenCalledTimes(33);
+
+      // [1] must still be cached (hit)
+      await ff.getContent([1]);
+      expect(subsetSpy).toHaveBeenCalledTimes(33);
+
+      // [2] was evicted (miss -> re-subsets), while font buffer stays cached (1 fetch total)
+      await ff.getContent([2]);
+      expect(subsetSpy).toHaveBeenCalledTimes(34);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
   });
 });
