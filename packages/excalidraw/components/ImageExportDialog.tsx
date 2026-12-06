@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   DEFAULT_EXPORT_PADDING,
@@ -40,6 +40,20 @@ import type { ActionManager } from "../actions/manager";
 
 import type { AppClassProperties, BinaryFiles, UIAppState } from "../types";
 
+const releaseCanvasBackingStore = (canvas: HTMLCanvasElement) => {
+  canvas.width = 0;
+  canvas.height = 0;
+};
+
+const releaseCanvasRef = (
+  canvasRef: React.MutableRefObject<HTMLCanvasElement | null>,
+) => {
+  if (canvasRef.current) {
+    releaseCanvasBackingStore(canvasRef.current);
+    canvasRef.current = null;
+  }
+};
+
 export const ErrorCanvasPreview = () => {
   return (
     <div>
@@ -71,9 +85,9 @@ const ImageExportModal = ({
   name,
   exportWithDarkMode,
 }: ImageExportModalProps) => {
-  const hasSelection = isSomeElementSelected(
-    elementsSnapshot,
-    appStateSnapshot,
+  const hasSelection = useMemo(
+    () => isSomeElementSelected(elementsSnapshot, appStateSnapshot),
+    [elementsSnapshot, appStateSnapshot],
   );
 
   const [projectName, setProjectName] = useState(name);
@@ -87,6 +101,7 @@ const ImageExportModal = ({
   const [exportScale, setExportScale] = useState(appStateSnapshot.exportScale);
 
   const previewRef = useRef<HTMLDivElement>(null);
+  const activePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewRenderRequestIdRef = useRef(0);
   const [renderError, setRenderError] = useState<Error | null>(null);
 
@@ -105,11 +120,22 @@ const ImageExportModal = ({
     resetCopyStatus,
   ]);
 
-  const { exportedElements, exportingFrame } = prepareElementsForExport(
-    elementsSnapshot,
-    appStateSnapshot,
-    exportSelectionOnly,
+  const { exportedElements, exportingFrame } = useMemo(
+    () =>
+      prepareElementsForExport(
+        elementsSnapshot,
+        appStateSnapshot,
+        exportSelectionOnly,
+        { skipClone: true },
+      ),
+    [elementsSnapshot, appStateSnapshot, exportSelectionOnly],
   );
+
+  useEffect(() => {
+    return () => {
+      releaseCanvasRef(activePreviewCanvasRef);
+    };
+  }, []);
 
   useEffect(() => {
     const previewNode = previewRef.current;
@@ -149,6 +175,7 @@ const ImageExportModal = ({
     })
       .then(async (canvas) => {
         if (isStaleRequest()) {
+          releaseCanvasBackingStore(canvas);
           return;
         }
 
@@ -157,6 +184,7 @@ const ImageExportModal = ({
         try {
           await canvasToBlob(canvas);
         } catch (error: any) {
+          releaseCanvasBackingStore(canvas);
           if (error.name === "CANVAS_POSSIBLY_TOO_BIG") {
             throw new Error(t("canvasError.canvasTooBig"));
           }
@@ -164,10 +192,13 @@ const ImageExportModal = ({
         }
 
         if (isStaleRequest()) {
+          releaseCanvasBackingStore(canvas);
           return;
         }
 
         setRenderError(null);
+        releaseCanvasRef(activePreviewCanvasRef);
+        activePreviewCanvasRef.current = canvas;
         previewNode.replaceChildren(canvas);
       })
       .catch((error) => {
@@ -176,6 +207,7 @@ const ImageExportModal = ({
         }
 
         console.error(error);
+        releaseCanvasRef(activePreviewCanvasRef);
         setRenderError(error);
       });
 
@@ -187,11 +219,8 @@ const ImageExportModal = ({
     files,
     exportedElements,
     exportingFrame,
-    projectName,
     exportWithBackground,
     exportWithDarkMode,
-    exportScale,
-    embedScene,
   ]);
 
   return (

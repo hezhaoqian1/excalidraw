@@ -55,6 +55,13 @@ export const prepareElementsForExport = (
   allElements: readonly ExcalidrawElement[],
   { selectedElementIds }: Pick<AppState, "selectedElementIds">,
   exportSelectionOnly: boolean,
+  options?: {
+    /**
+     * Skip `cloneJSON` when the caller already supplies an isolated snapshot
+     * (e.g. `ImageExportDialog`'s mount-time `cloneJSON(elements)`).
+     */
+    skipClone?: boolean;
+  },
 ) => {
   const elements = getNonDeletedElements(allElements);
   const elementsMap = arrayToMap(elements);
@@ -97,7 +104,9 @@ export const prepareElementsForExport = (
 
   return {
     exportingFrame,
-    exportedElements: cloneJSON(exportedElements) as ExportedElements,
+    exportedElements: (options?.skipClone
+      ? exportedElements
+      : cloneJSON(exportedElements)) as ExportedElements,
   };
 };
 
