@@ -156,7 +156,12 @@ const flipSelectedElements = (
   // copy instead of building a Map and remapping all 10k elements.
   const isLiveSceneElements =
     elements === app.scene.getElementsIncludingDeleted();
-  if (isLiveSceneElements) {
+  const hasUniqueSceneIds =
+    isLiveSceneElements &&
+    (typeof app.scene.hasUniqueElementIds === "function"
+      ? app.scene.hasUniqueElementIds()
+      : elements.length === app.scene.getElementsMapIncludingDeleted().size);
+  if (hasUniqueSceneIds) {
     let allSameRef = true;
     for (let i = 0; i < updatedElements.length; i++) {
       const el = updatedElements[i];
@@ -174,10 +179,11 @@ const flipSelectedElements = (
   const updatedElementsMap = arrayToMap(updatedElements);
 
   if (
-    isLiveSceneElements &&
+    hasUniqueSceneIds &&
     elements.length > 64 &&
     updatedElements.length <= 64 &&
-    elements.length === app.scene.getElementsMapIncludingDeleted().size
+    typeof app.scene.hasElementIndexCache === "function" &&
+    app.scene.hasElementIndexCache()
   ) {
     const nextElements = elements.slice();
     for (let i = 0; i < updatedElements.length; i++) {

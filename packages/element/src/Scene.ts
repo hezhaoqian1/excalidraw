@@ -783,6 +783,18 @@ export class Scene {
   }
 
   /**
+   * Returns true iff the lazy `nonDeletedChildrenByFrameId` map is already
+   * built and valid (so one-shot teardown paths like `unwrapFrame` can avoid
+   * allocating a throwaway 10k Map right before invalidating it).
+   */
+  hasNonDeletedChildrenByFrameIdCache() {
+    return (
+      this.nonDeletedChildrenByFrameId !== null &&
+      !this.hasInPlaceIsDeletedMutation
+    );
+  }
+
+  /**
    * Returns true iff every element in `this.elements` has a unique ID.
    * Uses `this.elementsMap` (maintained 1-to-1 with `this.elements`) in O(1)
    * without triggering a lazy `ensureElementIndexById()` map build.

@@ -343,6 +343,7 @@ import { EraserTrail } from "../../eraser";
 import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
 import { getLassoSelectedElementIds } from "../../lasso/utils";
+import * as AppSelectionModule from "../../components/App.selection";
 import {
   AppSelection,
   getSelectionStateAddingElements,
@@ -39712,6 +39713,494 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(edR1.frameId).toBeNull();
       expect(edR1.groupIds).toEqual([gEditNoHl]);
       expect(edR2.groupIds).toEqual([gEditNoHl]);
+    });
+
+    it("47d. post-restart retrospective quality hardening (P1-1 wrapInFrame, P1-2 actionUngroup, P1-3 stickyNote cold 0-sticky, P1-4 cold commit actions, P2 SearchMenu/unwrapFrame/actionFlip)", () => {
+      // -----------------------------------------------------------------------
+      // [P1-1] actionFrame.ts wrapInFrame MUST NOT leak in-place-deleted
+      //        elements into getSelectionStateForElements
+      // -----------------------------------------------------------------------
+      const p11DelFrm = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+      const p11LiveRect = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 200,
+        width: 60,
+        height: 50,
+      });
+      const p11Scene = new Scene(syncInvalidIndices([p11DelFrm, p11LiveRect]), {
+        skipValidation: true,
+      });
+      p11Scene.mutateElement(
+        p11DelFrm as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(p11Scene.hasInPlaceIsDeleted()).toBe(true);
+      const selStateSpyWrap = vi.spyOn(
+        AppSelectionModule,
+        "getSelectionStateForElements",
+      );
+      try {
+        const wrapRes = wrapInFrame(
+          p11Scene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [p11LiveRect.id]: true } }),
+          [p11LiveRect],
+          { scene: p11Scene } as unknown as AppClassProperties,
+        );
+        expect(wrapRes).not.toBe(false);
+        expect(selStateSpyWrap).toHaveBeenCalled();
+        const passedNonDel = selStateSpyWrap.mock.calls[0][1];
+        expect(passedNonDel.some((e) => e.isDeleted)).toBe(false);
+      } finally {
+        selStateSpyWrap.mockRestore();
+      }
+
+      // -----------------------------------------------------------------------
+      // [P1-2] actionGroup.tsx actionUngroup MUST NOT leak in-place-deleted
+      //        elements into nonDeletedNextElements
+      // -----------------------------------------------------------------------
+      const p12Grp = "g47d-ungroup" as GroupId;
+      const p12R1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [p12Grp],
+      });
+      const p12R2 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [p12Grp],
+      });
+      const p12Del = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 0,
+        width: 40,
+        height: 40,
+      });
+      const p12Scene = new Scene(syncInvalidIndices([p12R1, p12R2, p12Del]), {
+        skipValidation: true,
+      });
+      p12Scene.mutateElement(
+        p12Del as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      const selStateSpyUngrp = vi.spyOn(
+        AppSelectionModule,
+        "getSelectionStateForElements",
+      );
+      try {
+        const ungrpRes = actionUngroup.perform(
+          p12Scene.getElementsIncludingDeleted(),
+          createAppState({
+            selectedElementIds: { [p12R1.id]: true, [p12R2.id]: true },
+            selectedGroupIds: { [p12Grp]: true },
+          }),
+          null,
+          { scene: p12Scene } as unknown as AppClassProperties,
+        );
+        expect(ungrpRes).not.toBe(false);
+        expect(selStateSpyUngrp).toHaveBeenCalled();
+        const passedNonDelUngrp = selStateSpyUngrp.mock.calls[0][1];
+        expect(passedNonDelUngrp.some((e) => e.isDeleted)).toBe(false);
+      } finally {
+        selStateSpyUngrp.mockRestore();
+      }
+
+      // -----------------------------------------------------------------------
+      // [P1-3] stickyNote.ts syncStickyNoteInk MUST NOT build elementIndexById
+      //        on cold Scenes (0 stickies OR with stickies)
+      // -----------------------------------------------------------------------
+      const p13ZeroStickiesEls: ExcalidrawElement[] = [];
+      for (let i = 0; i < 80; i++) {
+        p13ZeroStickiesEls.push(
+          newElement({
+            type: "rectangle",
+            x: i * 50,
+            y: 0,
+            width: 40,
+            height: 40,
+          }),
+        );
+      }
+      const p13ZeroScene = new Scene(syncInvalidIndices(p13ZeroStickiesEls), {
+        skipValidation: true,
+      });
+      expect(p13ZeroScene.hasElementIndexCache()).toBe(false);
+      const zeroOut = syncStickyNoteInk(
+        p13ZeroScene.getElementsIncludingDeleted(),
+        p13ZeroScene.getNonDeletedElementsMap(),
+        p13ZeroScene,
+      );
+      expect(zeroOut).toBe(p13ZeroScene.getElementsIncludingDeleted());
+      expect(p13ZeroScene.hasElementIndexCache()).toBe(false);
+
+      const p13Sticky = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 100,
+        width: 120,
+        height: 120,
+        backgroundColor: "#1e1e1e",
+        strokeColor: "#1e1e1e",
+      });
+      const p13WithStickyEls: ExcalidrawElement[] = [
+        ...p13ZeroStickiesEls.map((e) => ({ ...e })),
+        p13Sticky,
+      ];
+      const p13StickyScene = new Scene(syncInvalidIndices(p13WithStickyEls), {
+        skipValidation: true,
+      });
+      expect(p13StickyScene.hasElementIndexCache()).toBe(false);
+      const p13Next = p13StickyScene.getElementsIncludingDeleted().slice();
+      const p13UpdatedSticky = newElementWith(p13Next[p13Next.length - 1], {
+        backgroundColor: "#ffffff",
+      });
+      p13Next[p13Next.length - 1] = p13UpdatedSticky;
+      const stickyColdOut = syncStickyNoteInk(
+        p13Next,
+        p13StickyScene.getNonDeletedElementsMap(),
+        p13StickyScene,
+      );
+      expect(p13StickyScene.hasElementIndexCache()).toBe(false);
+      expect(stickyColdOut[stickyColdOut.length - 1].strokeColor).toBeDefined();
+
+      // -----------------------------------------------------------------------
+      // [P1-4] Shot #27 one-shot commit actions MUST NOT build throwaway 10k
+      //        elementIndexById Maps on cold Scenes (>64 elements)
+      // -----------------------------------------------------------------------
+      const makeColdPad = (n: number) => {
+        const arr: ExcalidrawElement[] = [];
+        for (let i = 0; i < n; i++) {
+          arr.push(
+            newElement({
+              type: "rectangle",
+              x: i * 40,
+              y: 500,
+              width: 30,
+              height: 30,
+            }),
+          );
+        }
+        return arr;
+      };
+
+      // 4a. actionDeleteSelected (plain + linear-editor full delete)
+      const delTarget = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 50,
+      });
+      const delLine = newLinearElement({
+        type: "line",
+        x: 100,
+        y: 0,
+        width: 80,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(80, 0)],
+      });
+      const coldDelScene = new Scene(
+        syncInvalidIndices([...makeColdPad(80), delTarget, delLine]),
+        { skipValidation: true },
+      );
+      expect(coldDelScene.hasElementIndexCache()).toBe(false);
+      const delApp = {
+        scene: coldDelScene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const coldDelRes = actionDeleteSelected.perform(
+        coldDelScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [delTarget.id]: true } }),
+        null,
+        delApp,
+      );
+      expect(coldDelRes).not.toBe(false);
+      expect(coldDelScene.hasElementIndexCache()).toBe(false);
+      const coldLinDelRes = actionDeleteSelected.perform(
+        coldDelScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [delLine.id]: true },
+          selectedLinearElement: new LinearElementEditor(
+            delLine,
+            coldDelScene.getNonDeletedElementsMap(),
+          ),
+        }),
+        null,
+        delApp,
+      );
+      // Either returned false (no points selected) or deleted; either way never warmed index
+      expect(coldLinDelRes).toBeDefined();
+      expect(coldDelScene.hasElementIndexCache()).toBe(false);
+      const linEdWithPts = new LinearElementEditor(
+        delLine,
+        coldDelScene.getNonDeletedElementsMap(),
+      );
+      (
+        linEdWithPts as unknown as {
+          isEditing: boolean;
+          selectedPointsIndices: number[];
+        }
+      ).isEditing = true;
+      (
+        linEdWithPts as unknown as { selectedPointsIndices: number[] }
+      ).selectedPointsIndices = [0, 1];
+      const coldLinFullDel = actionDeleteSelected.perform(
+        coldDelScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: { [delLine.id]: true },
+          selectedLinearElement: linEdWithPts,
+        }),
+        null,
+        delApp,
+      );
+      expect(coldLinFullDel).not.toBe(false);
+      expect(coldDelScene.hasElementIndexCache()).toBe(false);
+
+      // 4b. actionTextAutoResize on cold Scene
+      const freeTxt = newTextElement({
+        x: 0,
+        y: 0,
+        text: "Cold auto resize",
+        autoResize: false,
+      });
+      const coldAutoScene = new Scene(
+        syncInvalidIndices([...makeColdPad(80), freeTxt]),
+        { skipValidation: true },
+      );
+      expect(coldAutoScene.hasElementIndexCache()).toBe(false);
+      const coldAutoRes = actionTextAutoResize.perform(
+        coldAutoScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [freeTxt.id]: true } }),
+        null,
+        { scene: coldAutoScene } as unknown as AppClassProperties,
+      );
+      expect(coldAutoRes).not.toBe(false);
+      expect(coldAutoScene.hasElementIndexCache()).toBe(false);
+
+      // 4c. actionFlipHorizontal on cold Scene (when getSelectedElements did not
+      //     warm elementIndexById, e.g. >64 raw selectedElementIds keys ->
+      //     actionFlip.ts:185 MUST NOT allocate a throwaway 10k Map!)
+      const flipRectA = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const flipArrow = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 30,
+        width: 120,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(120, 0)],
+        elbowed: true,
+      });
+      (flipArrow as Mutable<ExcalidrawArrowElement>).startBinding = {
+        elementId: flipRectA.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      (flipRectA as Mutable<ExcalidrawRectangleElement>).boundElements = [
+        { id: flipArrow.id, type: "arrow" },
+      ];
+      const coldFlipScene = new Scene(
+        syncInvalidIndices([...makeColdPad(80), flipRectA, flipArrow]),
+        { skipValidation: true },
+      );
+      const flipSelIds: Record<string, true> = { [flipArrow.id]: true };
+      for (let i = 0; i < 65; i++) {
+        flipSelIds[`stale-missing-${i}`] = true;
+      }
+      expect(coldFlipScene.hasElementIndexCache()).toBe(false);
+      const coldFlipRes = actionFlipHorizontal.perform(
+        coldFlipScene.getElementsIncludingDeleted(),
+        createAppState({
+          selectedElementIds: flipSelIds,
+        }),
+        null,
+        {
+          scene: coldFlipScene,
+          state: createAppState(),
+        } as unknown as AppClassProperties,
+      );
+      expect(coldFlipRes).not.toBe(false);
+      expect(
+        coldFlipRes &&
+          coldFlipRes.elements &&
+          coldFlipRes.elements.find((e) => e.id === flipArrow.id),
+      ).not.toBe(flipArrow);
+      expect(coldFlipScene.hasElementIndexCache()).toBe(false);
+
+      // 4d. convertElementTypes (generic + linear) on cold Scene MUST NOT call getElementIndex
+      const convRect = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const convLine = newLinearElement({
+        type: "line",
+        x: 150,
+        y: 0,
+        width: 100,
+        height: 0,
+        points: [pointFrom(0, 0), pointFrom(100, 0)],
+      });
+      const coldConvScene = new Scene(
+        syncInvalidIndices([...makeColdPad(80), convRect, convLine]),
+        { skipValidation: true },
+      );
+      const convGetIdxSpy = vi.spyOn(coldConvScene, "getElementIndex");
+      const convApp = {
+        scene: coldConvScene,
+        state: createAppState({ selectedElementIds: { [convRect.id]: true } }),
+        setState: () => {},
+        onChange: () => {},
+        syncActionResult: () => {},
+      } as unknown as App;
+      expect(
+        convertElementTypes(convApp, {
+          conversionType: "generic",
+          nextType: "diamond",
+        }),
+      ).toBe(true);
+      expect(convGetIdxSpy).not.toHaveBeenCalled();
+      (convApp as Mutable<App>).state = createAppState({
+        selectedElementIds: { [convLine.id]: true },
+      });
+      expect(
+        convertElementTypes(convApp, {
+          conversionType: "linear",
+          nextType: "sharpArrow",
+        }),
+      ).toBe(true);
+      expect(convGetIdxSpy).not.toHaveBeenCalled();
+      convGetIdxSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P2-1] SearchMenu MUST skip in-place-deleted text & frame elements
+      // -----------------------------------------------------------------------
+      const p21Txt = newTextElement({ x: 0, y: 0, text: "NeedleDeleted47d" });
+      const p21Frm = newFrameElement({
+        x: 0,
+        y: 100,
+        width: 150,
+        height: 100,
+        name: "NeedleDeleted47d Frame",
+      });
+      const p21LiveTxt = newTextElement({
+        x: 0,
+        y: 250,
+        text: "NeedleDeleted47d Live",
+      });
+      const p21Scene = new Scene(
+        syncInvalidIndices([p21Txt, p21Frm, p21LiveTxt]),
+        { skipValidation: true },
+      );
+      p21Scene.mutateElement(
+        p21Txt as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      p21Scene.mutateElement(
+        p21Frm as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      let p21MatchedIds: string[] = [];
+      executeSearch(
+        "NeedleDeleted47d" as Parameters<typeof executeSearch>[0],
+        {
+          scene: p21Scene,
+          state: getDefaultAppState(),
+          visibleElements: p21Scene.getNonDeletedElements(),
+        } as unknown as AppClassProperties,
+        (items) => {
+          p21MatchedIds = items.map((it) => it.element.id);
+        },
+      );
+      expect(p21MatchedIds).toEqual([p21LiveTxt.id]);
+
+      // -----------------------------------------------------------------------
+      // [P2-2] unwrapFrame on a cold Scene MUST NOT build a throwaway
+      //        nonDeletedChildrenByFrameId Map right before destroying it
+      // -----------------------------------------------------------------------
+      const p22Frm = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const p22Child = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 50,
+        frameId: p22Frm.id,
+      });
+      const p22Scene = new Scene(
+        syncInvalidIndices([...makeColdPad(80), p22Frm, p22Child]),
+        { skipValidation: true },
+      );
+      const p22FrmIdxSpy = vi.spyOn(p22Scene, "getNonDeletedChildrenByFrameId");
+      const p22Res = unwrapFrame(
+        p22Scene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [p22Frm.id]: true } }),
+        p22Frm,
+        { scene: p22Scene } as unknown as AppClassProperties,
+      );
+      expect(p22Res).not.toBe(false);
+      expect(p22Child.frameId).toBeNull();
+      expect(p22FrmIdxSpy).not.toHaveBeenCalled();
+      p22FrmIdxSpy.mockRestore();
+
+      // -----------------------------------------------------------------------
+      // [P2-3] actionFlip allSameRef path MUST guard duplicate-ID scenes
+      // -----------------------------------------------------------------------
+      const dupFlipA = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 40,
+        height: 40,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const dupFlipB = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 10,
+        width: 40,
+        height: 40,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      dupFlipB.id = dupFlipA.id;
+      const dupFlipScene = new Scene(syncInvalidIndices([dupFlipA, dupFlipB]), {
+        skipValidation: true,
+      });
+      const dupFlipRes = actionFlipHorizontal.perform(
+        dupFlipScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [dupFlipA.id]: true } }),
+        null,
+        {
+          scene: dupFlipScene,
+          state: createAppState(),
+        } as unknown as AppClassProperties,
+      );
+      expect(dupFlipRes).not.toBe(false);
+      if (dupFlipRes && dupFlipRes.elements) {
+        // Both duplicate-ID entries resolve to the same updated ref matching elements.map
+        expect(dupFlipRes.elements[0]).toBe(dupFlipRes.elements[1]);
+      }
     });
   });
 });

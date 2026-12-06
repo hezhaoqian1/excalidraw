@@ -235,7 +235,11 @@ export const actionTextAutoResize = register({
       isLiveScene &&
       elements.length > 64 &&
       toggled.size <= 64 &&
-      elements.length === app.scene.getElementsMapIncludingDeleted().size
+      typeof app.scene.hasElementIndexCache === "function" &&
+      app.scene.hasElementIndexCache() &&
+      (typeof app.scene.hasUniqueElementIds === "function"
+        ? app.scene.hasUniqueElementIds()
+        : elements.length === app.scene.getElementsMapIncludingDeleted().size)
     ) {
       nextElements = elements.slice();
       for (const [id, nextText] of toggled) {

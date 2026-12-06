@@ -259,6 +259,8 @@ const deleteSelectedElements = (
     !exceededSmallSelected &&
     elements === app.scene.getElementsIncludingDeleted() &&
     elements.length > 64 &&
+    typeof app.scene.hasElementIndexCache === "function" &&
+    app.scene.hasElementIndexCache() &&
     app.scene.hasUniqueIdsWithoutOrphanBoundText()
   ) {
     if (smallSelectedIds.length > 0) {
@@ -697,6 +699,8 @@ export const actionDeleteSelected = register<{
         if (
           isLiveLinearDeleteScene &&
           elements.length > 64 &&
+          typeof app.scene.hasElementIndexCache === "function" &&
+          app.scene.hasElementIndexCache() &&
           app.scene.hasUniqueIdsWithoutOrphanBoundText()
         ) {
           nextElements = elements.slice();
