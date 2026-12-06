@@ -4,6 +4,10 @@ import { vi } from "vitest";
 import {
   ARROW_TYPE,
   DEFAULT_FONT_FAMILY,
+  DEFAULT_ZOOM,
+  KEYS,
+  LINE_CONFIRM_THRESHOLD,
+  MINIMUM_ARROW_SIZE,
   ROUNDNESS,
   arrayToMap,
   getSizeFromPoints,
@@ -78,7 +82,10 @@ import {
   createRedoAction,
   createUndoAction,
 } from "../../actions/actionHistory";
-import { actionChangeArrowType } from "../../actions/actionProperties";
+import {
+  actionChangeArrowType,
+  actionChangeStrokeColor,
+} from "../../actions/actionProperties";
 import { getDefaultAppState } from "../../appState";
 import { serializeAsJSON } from "../../data/json";
 import {
@@ -89,6 +96,7 @@ import { restoreAppState, restoreElements } from "../../data/restore";
 import { History, HistoryDelta } from "../../history";
 import { API } from "../helpers/api";
 import { Keyboard, Pointer, UI } from "../helpers/ui";
+import { getTextEditor, updateTextEditor } from "../queries/dom";
 import {
   GlobalTestState,
   act,
@@ -7011,6 +7019,607 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
           includeBoundTextValidation: true,
         }),
       ).not.toThrow();
+    });
+
+    it("preserves redoStack and avoids dead Undo entries when canceling brand-new free text or arrow-endpoint text, while still capturing non-empty creation and existing-text deletion (#134)", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const mouse = new Pointer("mouse");
+
+      // 1. Create two rectangles and Undo the second so redoStack has 1 entry
+      const rect1 = UI.createElement("rectangle", {
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+      });
+      const rect2 = UI.createElement("rectangle", {
+        x: 200,
+        y: 20,
+        width: 100,
+        height: 80,
+      });
+      Keyboard.undo();
+
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+        rect1.id,
+      ]);
+
+      // 2a. Text tool click on blank canvas -> Esc without typing must preserve redoStack & avoid dead Undo
+      UI.clickTool("text");
+      mouse.clickAt(350, 250);
+      const escEditor = await getTextEditor();
+      Keyboard.exitTextEditor(escEditor);
+
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+        rect1.id,
+      ]);
+
+      // 2b. Text tool click on blank canvas -> click away (blur) without typing must also preserve redoStack
+      UI.clickTool("text");
+      mouse.clickAt(400, 300);
+      const blurEditor = await getTextEditor();
+      act(() => {
+        blurEditor.blur();
+      });
+
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(1);
+      // Subsequent appState-only durable actions (select / Ctrl+A) must NOT leak
+      // ghost text tombstones into ElementsDelta or wipe redoStack
+      mouse.select(rect1);
+      Keyboard.withModifierKeys({ ctrl: true }, () => {
+        Keyboard.keyPress(KEYS.A);
+      });
+      for (const entry of API.getUndoStack().slice(1)) {
+        expect(entry.elements.isEmpty()).toBe(true);
+      }
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+        rect1.id,
+      ]);
+
+      // Redo must restore rect2 cleanly and Undo must revert rect2 in a single step
+      const undoBeforeRedo = API.getUndoStack().length;
+      Keyboard.redo();
+      expect(API.getUndoStack().length).toBe(undoBeforeRedo + 1);
+      expect(API.getRedoStack().length).toBe(0);
+      expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+        rect1.id,
+        rect2.id,
+      ]);
+      Keyboard.undo();
+      expect(API.getUndoStack().length).toBe(undoBeforeRedo);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+        rect1.id,
+      ]);
+
+      // 3. Arrow-endpoint text: typing transient text (which re-routes arrow) then clearing & canceling
+      //    must remove temporary binding, restore arrow's exact pre-edit geometry, and preserve redoStack
+      //    across subsequent selection / Ctrl+A
+      const arrow1 = UI.createElement("arrow", {
+        x: 100,
+        y: 350,
+        width: 0,
+        height: -150,
+      });
+      const rect3 = UI.createElement("rectangle", {
+        x: 450,
+        y: 20,
+        width: 80,
+        height: 60,
+      });
+      Keyboard.undo();
+      const undoBeforeArrowText = API.getUndoStack().length;
+      expect(API.getRedoStack().length).toBe(1);
+
+      const liveArrowBefore = h.scene.getNonDeletedElement(
+        arrow1.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      const preArrowGeom = {
+        x: liveArrowBefore.x,
+        y: liveArrowBefore.y,
+        width: liveArrowBefore.width,
+        height: liveArrowBefore.height,
+        points: liveArrowBefore.points.map((p) => [p[0], p[1]] as const),
+      };
+      const endPt = liveArrowBefore.points[liveArrowBefore.points.length - 1];
+      const endpointX = liveArrowBefore.x + endPt[0];
+      const endpointY = liveArrowBefore.y + endPt[1];
+
+      UI.clickTool("text");
+      mouse.moveTo(endpointX, endpointY);
+      expect(h.state.textToolHover).toEqual({
+        type: "arrow",
+        elementId: arrow1.id,
+        anchor: "end",
+      });
+      mouse.clickAt(endpointX, endpointY);
+      const endpointEditor = await getTextEditor();
+      // Temporary binding was created during pointerDown before submit
+      expect(
+        (
+          h.scene.getNonDeletedElement(
+            arrow1.id,
+          )! as NonDeleted<ExcalidrawArrowElement>
+        ).endBinding,
+      ).not.toBeNull();
+
+      // Type transient text (mutates arrow geometry via updateBoundElements) then clear to "" and cancel
+      updateTextEditor(endpointEditor, "transient label");
+      updateTextEditor(endpointEditor, "");
+      Keyboard.exitTextEditor(endpointEditor);
+
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoBeforeArrowText);
+      expect(API.getRedoStack().length).toBe(1);
+      // Subsequent selection / Ctrl+A must still preserve redoStack & record zero element deltas
+      mouse.select(rect1);
+      Keyboard.withModifierKeys({ ctrl: true }, () => {
+        Keyboard.keyPress(KEYS.A);
+      });
+
+      const liveArrowAfter = h.scene.getNonDeletedElement(
+        arrow1.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      expect(liveArrowAfter.startBinding).toBeNull();
+      expect(liveArrowAfter.endBinding).toBeNull();
+      expect(liveArrowAfter.x).toBe(preArrowGeom.x);
+      expect(liveArrowAfter.y).toBe(preArrowGeom.y);
+      expect(liveArrowAfter.width).toBe(preArrowGeom.width);
+      expect(liveArrowAfter.height).toBe(preArrowGeom.height);
+      expect(liveArrowAfter.points).toEqual(preArrowGeom.points);
+      for (const entry of API.getUndoStack().slice(undoBeforeArrowText)) {
+        expect(entry.elements.isEmpty()).toBe(true);
+      }
+      expect(API.getRedoStack().length).toBe(1);
+
+      // Redo still restores rect3 cleanly
+      Keyboard.redo();
+      expect(h.scene.getNonDeletedElement(rect3.id)).not.toBeNull();
+
+      // 3b. Small (10x10) container with a bound arrow: double-click opens & expands container;
+      //     typing multi-line whitespace then canceling must restore exact 10x10 container,
+      //     restore bound arrow geometry, and preserve redoStack across selection / Ctrl+A
+      const smallRect = UI.createElement("rectangle", {
+        x: 20,
+        y: 420,
+        width: 10,
+        height: 10,
+      });
+      const containerArrow = UI.createElement("arrow", {
+        x: 200,
+        y: 425,
+        width: -160,
+        height: 0,
+      });
+      act(() => {
+        const liveSmall = h.scene.getNonDeletedElement(
+          smallRect.id,
+        )! as NonDeleted<ExcalidrawBindableElement>;
+        const liveBoundArrow = h.scene.getNonDeletedElement(
+          containerArrow.id,
+        )! as NonDeleted<ExcalidrawArrowElement>;
+        bindBindingElement(
+          liveBoundArrow,
+          liveSmall,
+          "orbit",
+          "end",
+          h.scene,
+          DEFAULT_ZOOM,
+        );
+        updateBoundArrow(
+          liveBoundArrow,
+          h.scene,
+          h.scene.getNonDeletedElementsMap(),
+        );
+      });
+      API.updateScene({
+        elements: h.scene.getElementsIncludingDeleted(),
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const rect4 = UI.createElement("rectangle", {
+        x: 450,
+        y: 120,
+        width: 60,
+        height: 40,
+      });
+      Keyboard.undo();
+      const undoBeforeContainerCancel = API.getUndoStack().length;
+      expect(API.getRedoStack().length).toBe(1);
+
+      const smallBefore = h.scene.getNonDeletedElement(smallRect.id)!;
+      const smallBeforeGeom = {
+        x: smallBefore.x,
+        y: smallBefore.y,
+        width: smallBefore.width,
+        height: smallBefore.height,
+      };
+      const boundArrowBefore = h.scene.getNonDeletedElement(
+        containerArrow.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      const boundArrowBeforeEndGlobal = [
+        boundArrowBefore.x +
+          boundArrowBefore.points[boundArrowBefore.points.length - 1][0],
+        boundArrowBefore.y +
+          boundArrowBefore.points[boundArrowBefore.points.length - 1][1],
+      ];
+
+      API.setSelectedElements([smallBefore]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const containerEditor = await getTextEditor();
+      expect(h.state.editingTextElement?.containerId).toBe(smallRect.id);
+      // Opening editor on 10x10 container expanded it beyond 10x10
+      const expandedSmall = h.scene.getNonDeletedElement(smallRect.id)!;
+      expect(
+        expandedSmall.width > smallBeforeGeom.width ||
+          expandedSmall.height > smallBeforeGeom.height,
+      ).toBe(true);
+
+      // Type multi-line whitespace then cancel
+      updateTextEditor(containerEditor, "   \n   \n   ");
+      Keyboard.exitTextEditor(containerEditor);
+
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoBeforeContainerCancel);
+      expect(API.getRedoStack().length).toBe(1);
+      mouse.select(rect1);
+      Keyboard.withModifierKeys({ ctrl: true }, () => {
+        Keyboard.keyPress(KEYS.A);
+      });
+
+      const smallAfter = h.scene.getNonDeletedElement(smallRect.id)!;
+      expect(smallAfter.x).toBe(smallBeforeGeom.x);
+      expect(smallAfter.y).toBe(smallBeforeGeom.y);
+      expect(smallAfter.width).toBe(smallBeforeGeom.width);
+      expect(smallAfter.height).toBe(smallBeforeGeom.height);
+      expect(
+        (smallAfter.boundElements ?? []).some((b) => b.type === "text"),
+      ).toBe(false);
+
+      const boundArrowAfter = h.scene.getNonDeletedElement(
+        containerArrow.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      const boundArrowAfterEndGlobal = [
+        boundArrowAfter.x +
+          boundArrowAfter.points[boundArrowAfter.points.length - 1][0],
+        boundArrowAfter.y +
+          boundArrowAfter.points[boundArrowAfter.points.length - 1][1],
+      ];
+      expect(boundArrowAfterEndGlobal[0]).toBeCloseTo(
+        boundArrowBeforeEndGlobal[0],
+        1,
+      );
+      expect(boundArrowAfterEndGlobal[1]).toBeCloseTo(
+        boundArrowBeforeEndGlobal[1],
+        1,
+      );
+      for (const entry of API.getUndoStack().slice(undoBeforeContainerCancel)) {
+        expect(entry.elements.isEmpty()).toBe(true);
+      }
+      expect(API.getRedoStack().length).toBe(1);
+
+      Keyboard.redo();
+      expect(h.scene.getNonDeletedElement(rect4.id)).not.toBeNull();
+
+      // 4. Typing non-empty free text still captures creation cleanly, clearing existing text captures deletion,
+      //    and a mid-edit style change on brand-new text followed by clearing to "" still captures deletion
+      const undoBeforeMidEditStyle = API.getUndoStack().length;
+      UI.clickTool("text");
+      mouse.clickAt(350, 220);
+      const midStyleEditor = await getTextEditor();
+      const midStyleTextId = h.state.editingTextElement!.id;
+      updateTextEditor(midStyleEditor, "styled");
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeStrokeColor, "ui", {
+          color: "#e03131",
+        });
+      });
+      // Mid-edit style action committed the brand-new text into store.snapshot
+      expect(h.store.snapshot.elements.get(midStyleTextId)?.isDeleted).toBe(
+        false,
+      );
+      updateTextEditor(midStyleEditor, "");
+      act(() => {
+        midStyleEditor.blur();
+      });
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.scene.getNonDeletedElement(midStyleTextId)).toBeNull();
+      expect(API.getUndoStack().length).toBeGreaterThan(undoBeforeMidEditStyle);
+      Keyboard.undo();
+      const restoredStyledText = h.scene.getNonDeletedElement(
+        midStyleTextId,
+      )! as NonDeleted<ExcalidrawTextElement>;
+      expect(restoredStyledText.text).toBe("styled");
+      expect(restoredStyledText.strokeColor).toBe("#e03131");
+
+      const undoBeforeNonEmpty = API.getUndoStack().length;
+      UI.clickTool("text");
+      mouse.clickAt(350, 260);
+      const createEditor = await getTextEditor();
+      updateTextEditor(createEditor, "hello");
+      act(() => {
+        createEditor.blur();
+      });
+
+      expect(h.state.editingTextElement).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoBeforeNonEmpty + 1);
+      const createdText = h.scene
+        .getNonDeletedElements()
+        .find(
+          (el): el is Ordered<NonDeleted<ExcalidrawTextElement>> =>
+            isTextElement(el) && el.text === "hello",
+        );
+      expect(createdText).toBeDefined();
+
+      Keyboard.undo();
+      expect(h.scene.getNonDeletedElement(createdText!.id)).toBeNull();
+      Keyboard.redo();
+      expect(h.scene.getNonDeletedElement(createdText!.id)).not.toBeNull();
+
+      // Edit existing text and clear it -> deletion MUST be captured in Undo history
+      const undoBeforeClear = API.getUndoStack().length;
+      const liveText = h.scene.getNonDeletedElement(
+        createdText!.id,
+      )! as NonDeleted<ExcalidrawTextElement>;
+      mouse.doubleClickAt(
+        liveText.x + liveText.width / 2,
+        liveText.y + liveText.height / 2,
+      );
+      const editEditor = await getTextEditor();
+      updateTextEditor(editEditor, "");
+      act(() => {
+        editEditor.blur();
+      });
+
+      expect(h.scene.getNonDeletedElement(createdText!.id)).toBeNull();
+      expect(API.getUndoStack().length).toBe(undoBeforeClear + 1);
+      Keyboard.undo();
+      const restoredText = h.scene.getNonDeletedElement(
+        createdText!.id,
+      )! as NonDeleted<ExcalidrawTextElement>;
+      expect(restoredText.text).toBe("hello");
+    });
+
+    it("preserves redoStack and never resurrects ghost 0x0 arrows or lines when canceling 0-length multi-point gestures, while valid multi-point creation still commits cleanly (#134)", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const mouse = new Pointer("mouse");
+
+      for (const tool of ["arrow", "line"] as const) {
+        API.setElements([]);
+        API.updateScene({
+          elements: [],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+        act(() => {
+          h.history.clear();
+        });
+
+        const rectA = UI.createElement("rectangle", {
+          x: 20,
+          y: 20,
+          width: 80,
+          height: 60,
+        });
+        const rectB = UI.createElement("rectangle", {
+          x: 150,
+          y: 20,
+          width: 80,
+          height: 60,
+        });
+        Keyboard.undo();
+
+        const undoBefore = API.getUndoStack().length;
+        expect(undoBefore).toBe(1);
+        expect(API.getRedoStack().length).toBe(1);
+        expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+          rectA.id,
+        ]);
+
+        if (tool === "arrow") {
+          // B1. 0-length multi-point arrow -> move >= LINE_CONFIRM_THRESHOLD -> Esc
+          //     (triggers App.tsx:8713 premature capture of degenerate 0x0 arrow before fix)
+          UI.clickTool(tool);
+          mouse.clickAt(300, 300);
+          mouse.clickAt(300, 300);
+          mouse.moveTo(300 + LINE_CONFIRM_THRESHOLD + 40, 300);
+          Keyboard.keyPress(KEYS.ESCAPE);
+
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+          expect(
+            h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+          ).toHaveLength(0);
+
+          // Redo + Undo must restore/revert rectB cleanly without resurrecting any ghost 0x0 arrow
+          Keyboard.redo();
+          expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+            rectA.id,
+            rectB.id,
+          ]);
+          Keyboard.undo();
+          expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+            rectA.id,
+          ]);
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+
+          // B2. 0-length multi-point arrow -> Esc WITHOUT moving >= LINE_CONFIRM_THRESHOLD
+          //     (triggers actionFinalize.tsx:368-377 with shouldCommit=true before fix)
+          UI.clickTool(tool);
+          mouse.clickAt(320, 320);
+          mouse.clickAt(320, 320);
+          Keyboard.keyPress(KEYS.ESCAPE);
+
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+          expect(
+            h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+          ).toHaveLength(0);
+
+          // B3. 0-length multi-point arrow -> commit-zone click finalize
+          //     (triggers actionFinalize.tsx:214-263 before fix)
+          UI.clickTool(tool);
+          mouse.clickAt(340, 340);
+          mouse.clickAt(340, 340);
+          mouse.clickAt(340, 340);
+
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+          expect(
+            h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+          ).toHaveLength(0);
+
+          // B3b. 0-length elbow arrow -> 2nd click at origin (App.tsx:10217 -> actionFinalize data path)
+          API.setAppState({ currentItemArrowType: ARROW_TYPE.elbow });
+          UI.clickTool(tool);
+          mouse.clickAt(350, 350);
+          mouse.clickAt(350, 350);
+          API.setAppState({ currentItemArrowType: ARROW_TYPE.round });
+
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+          expect(
+            h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+          ).toHaveLength(0);
+
+          // B3c. Grid-mode arrow drag >= MINIMUM_ARROW_SIZE that snaps back to 0x0 on pointerUp
+          //      (triggers App.tsx:11626 premature scheduleCapture overriding actionFinalize NEVER before fix)
+          API.setAppState({ gridModeEnabled: true, gridSize: 50 });
+          UI.clickTool(tool);
+          mouse.downAt(300, 300);
+          mouse.moveTo(300 + MINIMUM_ARROW_SIZE + 2, 300);
+          mouse.upAt(300 + MINIMUM_ARROW_SIZE + 2, 300);
+          API.setAppState({ gridModeEnabled: false });
+
+          expect(API.getUndoStack().length).toBe(undoBefore);
+          expect(API.getRedoStack().length).toBe(1);
+          expect(
+            h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+          ).toHaveLength(0);
+        }
+
+        // B4. Single click -> Esc without moving, and Single click -> move -> Esc (both arrow & line)
+        UI.clickTool(tool);
+        mouse.clickAt(360, 360);
+        Keyboard.keyPress(KEYS.ESCAPE);
+        expect(API.getUndoStack().length).toBe(undoBefore);
+        expect(API.getRedoStack().length).toBe(1);
+        expect(
+          h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+        ).toHaveLength(0);
+
+        UI.clickTool(tool);
+        mouse.clickAt(360, 360);
+        mouse.moveTo(360 + LINE_CONFIRM_THRESHOLD + 40, 360);
+        Keyboard.keyPress(KEYS.ESCAPE);
+        expect(API.getUndoStack().length).toBe(undoBefore);
+        expect(API.getRedoStack().length).toBe(1);
+        expect(
+          h.scene.getNonDeletedElements().filter((el) => el.type === tool),
+        ).toHaveLength(0);
+
+        // Redo + Undo after 1-click cancel must restore/revert rectB cleanly without ghost elements
+        Keyboard.redo();
+        expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+          rectA.id,
+          rectB.id,
+        ]);
+        Keyboard.undo();
+        expect(h.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+          rectA.id,
+        ]);
+
+        // B5. Valid multi-point creation: Click 1 -> move -> Click 2 -> move -> Esc commits 2-point element
+        UI.clickTool(tool);
+        mouse.clickAt(100, 400);
+        mouse.moveTo(220, 400);
+        mouse.clickAt(220, 400);
+        mouse.moveTo(280, 460);
+        Keyboard.keyPress(KEYS.ESCAPE);
+
+        const committed1 = h.scene
+          .getNonDeletedElements()
+          .filter(
+            (
+              el,
+            ): el is Ordered<
+              NonDeleted<ExcalidrawLineElement | ExcalidrawArrowElement>
+            > => isLinearElement(el) && el.type === tool,
+          );
+        expect(committed1).toHaveLength(1);
+        expect(committed1[0].points.length).toBe(2);
+        expect(committed1[0].width).toBeGreaterThan(50);
+
+        Keyboard.undo();
+        expect(h.scene.getNonDeletedElement(committed1[0].id)).toBeNull();
+        Keyboard.redo();
+        expect(h.scene.getNonDeletedElement(committed1[0].id)).not.toBeNull();
+
+        // B6. Valid 2-point creation: Click 1 -> move -> Click 2 -> Esc (no second move) commits cleanly
+        UI.clickTool(tool);
+        mouse.clickAt(100, 500);
+        mouse.moveTo(220, 500);
+        mouse.clickAt(220, 500);
+        Keyboard.keyPress(KEYS.ESCAPE);
+
+        const committed2 = h.scene
+          .getNonDeletedElements()
+          .filter(
+            (
+              el,
+            ): el is Ordered<
+              NonDeleted<ExcalidrawLineElement | ExcalidrawArrowElement>
+            > =>
+              isLinearElement(el) &&
+              el.type === tool &&
+              el.id !== committed1[0].id,
+          );
+        expect(committed2).toHaveLength(1);
+        expect(committed2[0].points.length).toBe(2);
+        expect(committed2[0].width).toBeGreaterThan(50);
+
+        Keyboard.undo();
+        expect(h.scene.getNonDeletedElement(committed2[0].id)).toBeNull();
+        Keyboard.redo();
+        expect(h.scene.getNonDeletedElement(committed2[0].id)).not.toBeNull();
+
+        if (tool === "arrow") {
+          // B7. Collapsing an EXISTING committed arrow to 0x0 and finalizing
+          //     must still record deletion in Undo history so Undo restores it
+          const existingId = committed2[0].id;
+          const undoBeforeCollapse = API.getUndoStack().length;
+          Keyboard.withModifierKeys({ ctrl: true }, () => {
+            Keyboard.keyPress(KEYS.ENTER);
+          });
+          expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+          mouse.downAt(220, 500);
+          mouse.moveTo(100, 500);
+          mouse.up();
+          expect(h.scene.getNonDeletedElement(existingId)).toBeNull();
+          expect(API.getUndoStack().length).toBeGreaterThan(undoBeforeCollapse);
+          Keyboard.undo();
+          expect(h.scene.getNonDeletedElement(existingId)).not.toBeNull();
+        }
+      }
     });
   });
 });

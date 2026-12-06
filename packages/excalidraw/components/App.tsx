@@ -8710,7 +8710,9 @@ class App extends React.Component<AppProps, AppState> {
             lastPoint,
           ) >= LINE_CONFIRM_THRESHOLD
         ) {
-          this.store.scheduleCapture();
+          if (!isInvisiblySmallElement(multiElement)) {
+            this.store.scheduleCapture();
+          }
           flushSync(() => {
             invariant(
               this.state.selectedLinearElement?.initialState,
@@ -11622,8 +11624,6 @@ class App extends React.Component<AppProps, AppState> {
             });
           }
         } else if (pointerDownState.drag.hasOccurred && !multiElement) {
-          this.store.scheduleCapture();
-
           if (isLinearElement(newElement)) {
             this.actionManager.executeAction(actionFinalize, "ui", {
               event: childEvent,
@@ -11700,7 +11700,7 @@ class App extends React.Component<AppProps, AppState> {
         this.cursor.reset();
 
         this.text.handleTextWysiwyg(newElement, {
-          isExistingElement: true,
+          isExistingElement: false,
         });
       }
 
