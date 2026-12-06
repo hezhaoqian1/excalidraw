@@ -1,5 +1,4 @@
 import { pointFrom, pointRotateRads } from "@excalidraw/math";
-import { useMemo } from "react";
 
 import { isTextElement } from "@excalidraw/element";
 
@@ -53,6 +52,7 @@ const collectGroupTargets = (
   nextY: number,
   originalElements: readonly NonDeletedExcalidrawElement[],
   elementsMap: ElementsMap,
+  getChildrenByFrameId?: () => ReturnType<typeof getSceneChildrenByFrameId>,
 ): MoveTarget[] => {
   const [x1, y1] = getCommonBounds(originalElements);
   const offsetX = nextX - x1;
@@ -62,7 +62,10 @@ const collectGroupTargets = (
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
     const latestElement = elementsMap.get(origElement.id);
-    if (!latestElement || isStatsElementLocked(latestElement, elementsMap)) {
+    if (
+      !latestElement ||
+      isStatsElementLocked(latestElement, elementsMap, getChildrenByFrameId)
+    ) {
       continue;
     }
 
@@ -94,6 +97,8 @@ const handlePositionChange: DragInputCallbackType<
   app,
 }) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
 
   if (nextValue !== undefined) {
     const moveTargets: MoveTarget[] = [];
@@ -110,7 +115,13 @@ const handlePositionChange: DragInputCallbackType<
       if (elementsInUnit.length > 1) {
         if (
           elementsInUnit.some(
-            (el) => !isPropertyEditable(el.latest, property, elementsMap),
+            (el) =>
+              !isPropertyEditable(
+                el.latest,
+                property,
+                elementsMap,
+                getChildrenByFrameId,
+              ),
           )
         ) {
           continue;
@@ -126,6 +137,7 @@ const handlePositionChange: DragInputCallbackType<
             newTopLeftY,
             unitOriginals,
             elementsMap,
+            getChildrenByFrameId,
           ),
         );
       } else {
@@ -134,7 +146,12 @@ const handlePositionChange: DragInputCallbackType<
         if (
           origElement &&
           latestElement &&
-          isPropertyEditable(latestElement, property, elementsMap)
+          isPropertyEditable(
+            latestElement,
+            property,
+            elementsMap,
+            getChildrenByFrameId,
+          )
         ) {
           const [topLeftX, topLeftY] = getElementTopLeft(origElement);
           const newTopLeftX = property === "x" ? nextValue : topLeftX;
@@ -177,7 +194,13 @@ const handlePositionChange: DragInputCallbackType<
     if (
       elementsInUnit.length === 0 ||
       elementsInUnit.some(
-        (el) => !isPropertyEditable(el.latest, property, elementsMap),
+        (el) =>
+          !isPropertyEditable(
+            el.latest,
+            property,
+            elementsMap,
+            getChildrenByFrameId,
+          ),
       )
     ) {
       continue;
@@ -216,39 +239,35 @@ const MultiPosition = ({
   scene,
   appState,
 }: MultiPositionProps) => {
-  const positions = useMemo(
-    () =>
-      atomicUnits
-        .map((atomicUnit) => {
-          const elementsInUnit = Object.keys(atomicUnit)
-            .map((id) => elementsMap.get(id))
-            .filter((el) => el !== undefined) as ExcalidrawElement[];
-          if (elementsInUnit.length === 0) {
-            return null;
-          }
+  // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
+  // in place without replacing the Map or `atomicUnits` references.
+  const positions = atomicUnits
+    .map((atomicUnit) => {
+      const elementsInUnit = Object.keys(atomicUnit)
+        .map((id) => elementsMap.get(id))
+        .filter((el) => el !== undefined) as ExcalidrawElement[];
+      if (elementsInUnit.length === 0) {
+        return null;
+      }
 
-          // we're dealing with a group
-          if (elementsInUnit.length > 1) {
-            const [x1, y1] = getCommonBounds(elementsInUnit);
-            return Math.round((property === "x" ? x1 : y1) * 100) / 100;
-          }
+      // we're dealing with a group
+      if (elementsInUnit.length > 1) {
+        const [x1, y1] = getCommonBounds(elementsInUnit);
+        return Math.round((property === "x" ? x1 : y1) * 100) / 100;
+      }
 
-          const [el] = elementsInUnit;
-          const [cx, cy] = [el.x + el.width / 2, el.y + el.height / 2];
+      const [el] = elementsInUnit;
+      const [cx, cy] = [el.x + el.width / 2, el.y + el.height / 2];
 
-          const [topLeftX, topLeftY] = pointRotateRads(
-            pointFrom(el.x, el.y),
-            pointFrom(cx, cy),
-            el.angle,
-          );
+      const [topLeftX, topLeftY] = pointRotateRads(
+        pointFrom(el.x, el.y),
+        pointFrom(cx, cy),
+        el.angle,
+      );
 
-          return (
-            Math.round((property === "x" ? topLeftX : topLeftY) * 100) / 100
-          );
-        })
-        .filter((pos): pos is number => pos !== null),
-    [atomicUnits, elementsMap, property],
-  );
+      return Math.round((property === "x" ? topLeftX : topLeftY) * 100) / 100;
+    })
+    .filter((pos): pos is number => pos !== null);
 
   const value = new Set(positions).size === 1 ? positions[0] : "Mixed";
   // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements

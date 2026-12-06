@@ -57,6 +57,7 @@ export const getSceneChildrenByFrameId = (
   scene: Scene,
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
 ) =>
+  elementsMap === scene.getNonDeletedElementsMap() &&
   scene.getNonDeletedElements().length === elementsMap.size &&
   typeof scene.getNonDeletedChildrenByFrameId === "function"
     ? scene.getNonDeletedChildrenByFrameId()

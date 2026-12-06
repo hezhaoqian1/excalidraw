@@ -313,6 +313,7 @@ export const handleDimensionChange: DragInputCallbackType<
         property === "width" ? "e" : "s",
         {
           shouldMaintainAspectRatio: effectiveKeepAspectRatio,
+          renderEnvironment: app.renderEnvironment,
         },
       );
 
@@ -385,6 +386,7 @@ export const handleDimensionChange: DragInputCallbackType<
         property === "width" ? "e" : "s",
         {
           shouldMaintainAspectRatio: effectiveKeepAspectRatio,
+          renderEnvironment: app.renderEnvironment,
         },
       );
 
