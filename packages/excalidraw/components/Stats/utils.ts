@@ -659,6 +659,7 @@ export const moveElementsWithBindings = (
   removeArrowsWithoutEndInFrame(
     simultaneouslyUpdated,
     scene.getNonDeletedElementsMap(),
+    scene,
   );
 
   if (shouldInformMutation && didMutate) {

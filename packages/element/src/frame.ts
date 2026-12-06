@@ -44,9 +44,9 @@ import {
   isTextElement,
 } from "./typeChecks";
 
-import { getNonDeletedElements, isNonDeletedElement } from ".";
+import { isNonDeletedElement } from ".";
 
-import type { ExcalidrawElementsIncludingDeleted } from "./Scene";
+import type { ExcalidrawElementsIncludingDeleted, Scene } from "./Scene";
 
 import type {
   ElementsMap,
@@ -859,6 +859,8 @@ export const getFrameChildrenInsertionIndex = (
  *
  * @param precomputedElementsMap optional map covering `elementsToAdd` and
  *   their bound text elements (avoids rebuilding a full map from `allElements`).
+ * @param precomputedFramesLikes optional frame-like elements list for
+ *   `omitGroupsContainingFrameLikes` (avoids scanning `allElements`).
  * @returns mutated allElements (same data structure)
  */
 export const addElementsToFrame = <T extends ElementsMapOrArray>(
@@ -866,6 +868,7 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
   elementsToAdd: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
   precomputedElementsMap?: ElementsMap,
+  precomputedFramesLikes?: readonly ExcalidrawFrameLikeElement[],
 ): T => {
   const elementsMap =
     allElements instanceof Map
@@ -893,6 +896,7 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
   const eligibleElements = omitGroupsContainingFrameLikes(
     allElements,
     elementsToAdd,
+    precomputedFramesLikes,
   );
   for (let i = 0; i < eligibleElements.length; i++) {
     const element = eligibleElements[i];
@@ -995,6 +999,7 @@ export const addElementsToFrame = <T extends ElementsMapOrArray>(
 export const removeElementsFromFrame = (
   elementsToRemove: ReadonlySetLike<ExcalidrawElement>,
   elementsMap: ElementsMap,
+  scene?: Scene,
 ) => {
   const _elementsToRemove = new Map<
     ExcalidrawElement["id"],
@@ -1022,6 +1027,9 @@ export const removeElementsFromFrame = (
     mutateElement(element, elementsMap, {
       frameId: null,
     });
+  }
+  if (_elementsToRemove.size > 0 && scene) {
+    scene.invalidateFrameChildrenIndex();
   }
 };
 
@@ -1059,6 +1067,7 @@ export const isArrowEndInFrame = (
 export const removeArrowsWithoutEndInFrame = (
   elements: Iterable<ExcalidrawElement>,
   elementsMap: ElementsMap,
+  scene?: Scene,
 ) => {
   const arrows = new Set<ExcalidrawArrowElement>();
   for (const element of elements) {
@@ -1086,24 +1095,33 @@ export const removeArrowsWithoutEndInFrame = (
       arrowsToRemove.push(arrow);
     }
   }
-  removeElementsFromFrame(arrowsToRemove, elementsMap);
+  removeElementsFromFrame(arrowsToRemove, elementsMap, scene);
 };
 
 /**
  * @param precomputedElementsMap optional map covering `frame`'s children and
  *   their bound text elements (avoids rebuilding a full map from `allElements`).
+ * @param precomputedElementsInFrame optional non-deleted children of `frame`
+ *   (avoids scanning `allElements` when already indexed by `Scene`).
  */
 export const removeAllElementsFromFrame = <T extends ExcalidrawElement>(
   allElements: readonly T[],
   frame: ExcalidrawFrameLikeElement,
   precomputedElementsMap?: ElementsMap,
+  precomputedElementsInFrame?: readonly NonDeleted<ExcalidrawElement>[],
 ) => {
-  const elementsInFrame: NonDeleted<T>[] = [];
-  for (let i = 0; i < allElements.length; i++) {
-    const el = allElements[i];
-    if (!el.isDeleted && el.frameId === frame.id) {
-      elementsInFrame.push(el as NonDeleted<T>);
+  let elementsInFrame: readonly ExcalidrawElement[];
+  if (precomputedElementsInFrame !== undefined) {
+    elementsInFrame = precomputedElementsInFrame;
+  } else {
+    const collected: NonDeleted<T>[] = [];
+    for (let i = 0; i < allElements.length; i++) {
+      const el = allElements[i];
+      if (!el.isDeleted && el.frameId === frame.id) {
+        collected.push(el as NonDeleted<T>);
+      }
     }
+    elementsInFrame = collected;
   }
   if (elementsInFrame.length === 0) {
     return allElements;
@@ -1119,13 +1137,145 @@ export const replaceAllElementsInFrame = <T extends ExcalidrawElement>(
   allElements: readonly T[],
   nextElementsInFrame: ExcalidrawElement[],
   frame: ExcalidrawFrameLikeElement,
+  precomputedElementsMap?: ElementsMap,
 ): T[] => {
-  const elementsMap = arrayToMap(allElements);
+  // Single pass over `allElements` collecting current frame children, any
+  // grouped frame-likes, and a compact `elementsMap` covering only the
+  // relevant elements & relational neighbors (eliminating 3x 10k `arrayToMap`).
+  let hasGroupedNext = false;
+  const neededIds =
+    precomputedElementsMap !== undefined
+      ? null
+      : new Set<ExcalidrawElement["id"]>();
+  const addRelationalIds = (el: ExcalidrawElement, ids: Set<string>) => {
+    ids.add(el.id);
+    if (el.frameId) {
+      ids.add(el.frameId);
+    }
+    if (el.boundElements && el.boundElements.length > 0) {
+      for (let b = 0; b < el.boundElements.length; b++) {
+        ids.add(el.boundElements[b].id);
+      }
+    }
+    if (isArrowElement(el)) {
+      if (el.startBinding) {
+        ids.add(el.startBinding.elementId);
+      }
+      if (el.endBinding) {
+        ids.add(el.endBinding.elementId);
+      }
+    }
+  };
+
+  if (neededIds !== null) {
+    neededIds.add(frame.id);
+  }
+  for (let i = 0; i < nextElementsInFrame.length; i++) {
+    const el = nextElementsInFrame[i];
+    if (el.groupIds.length > 0) {
+      hasGroupedNext = true;
+    }
+    if (neededIds !== null) {
+      addRelationalIds(el, neededIds);
+    }
+  }
+
+  const currentChildren: NonDeleted<T>[] = [];
+  const framesWithGroups: ExcalidrawFrameLikeElement[] = [];
+  const compactMap: Map<ExcalidrawElement["id"], ExcalidrawElement> | null =
+    neededIds !== null ? new Map() : null;
+
+  for (let i = 0; i < allElements.length; i++) {
+    const el = allElements[i];
+    if (!el.isDeleted && el.frameId === frame.id) {
+      currentChildren.push(el as NonDeleted<T>);
+      if (neededIds !== null) {
+        addRelationalIds(el, neededIds);
+      }
+    }
+    if (hasGroupedNext && isFrameLikeElement(el) && el.groupIds.length > 0) {
+      framesWithGroups.push(el);
+    }
+    if (neededIds !== null && neededIds.has(el.id)) {
+      compactMap!.set(el.id, el);
+    }
+  }
+
+  let elementsMap: ElementsMap;
+  if (precomputedElementsMap !== undefined) {
+    elementsMap = precomputedElementsMap;
+  } else {
+    elementsMap = compactMap!;
+    // Resolve any newly-discovered neighbor IDs (from `currentChildren` or
+    // bound arrows) that appeared earlier in `allElements`, preserving
+    // last-wins `arrayToMap` semantics.
+    let missingIds: Set<ExcalidrawElement["id"]> | null = null;
+    for (const id of neededIds!) {
+      if (!compactMap!.has(id)) {
+        if (missingIds === null) {
+          missingIds = new Set();
+        }
+        missingIds.add(id);
+      }
+    }
+    if (missingIds !== null) {
+      for (let i = 0; i < allElements.length; i++) {
+        const el = allElements[i];
+        if (missingIds.has(el.id)) {
+          compactMap!.set(el.id, el);
+        }
+      }
+    }
+    // Bound arrows found in `compactMap` may reference frames, bound texts, or
+    // binding targets needed by `removeArrowsWithoutEndInFrame`.
+    let arrowExtraIds: Set<ExcalidrawElement["id"]> | null = null;
+    for (const el of compactMap!.values()) {
+      if (isArrowElement(el)) {
+        if (el.frameId && !compactMap!.has(el.frameId)) {
+          if (arrowExtraIds === null) {
+            arrowExtraIds = new Set();
+          }
+          arrowExtraIds.add(el.frameId);
+        }
+        if (el.startBinding && !compactMap!.has(el.startBinding.elementId)) {
+          if (arrowExtraIds === null) {
+            arrowExtraIds = new Set();
+          }
+          arrowExtraIds.add(el.startBinding.elementId);
+        }
+        if (el.endBinding && !compactMap!.has(el.endBinding.elementId)) {
+          if (arrowExtraIds === null) {
+            arrowExtraIds = new Set();
+          }
+          arrowExtraIds.add(el.endBinding.elementId);
+        }
+        const btId = getBoundTextElementId(el);
+        if (btId && !compactMap!.has(btId)) {
+          if (arrowExtraIds === null) {
+            arrowExtraIds = new Set();
+          }
+          arrowExtraIds.add(btId);
+        }
+      }
+    }
+    if (arrowExtraIds !== null) {
+      for (let i = 0; i < allElements.length; i++) {
+        const el = allElements[i];
+        if (arrowExtraIds.has(el.id)) {
+          compactMap!.set(el.id, el);
+        }
+      }
+    }
+  }
+
   const nextInFrameIds = new Set<ExcalidrawElement["id"]>();
-  for (const element of omitGroupsContainingFrameLikes(
+  const eligibleNext = omitGroupsContainingFrameLikes(
     allElements,
     nextElementsInFrame,
-  )) {
+    framesWithGroups,
+  );
+  for (let i = 0; i < eligibleNext.length; i++) {
+    const element = eligibleNext[i];
     if (element.isDeleted || isFrameLikeElement(element)) {
       continue;
     }
@@ -1137,24 +1287,33 @@ export const replaceAllElementsInFrame = <T extends ExcalidrawElement>(
     }
   }
 
-  const currentChildren = getNonDeletedElements(
-    getFrameChildren(allElements, frame.id),
-  );
-  const elementsToRemove = currentChildren.filter(
-    (element) => !nextInFrameIds.has(element.id),
-  );
+  const elementsToRemove: NonDeleted<T>[] = [];
+  for (let i = 0; i < currentChildren.length; i++) {
+    const child = currentChildren[i];
+    if (!nextInFrameIds.has(child.id)) {
+      elementsToRemove.push(child);
+    }
+  }
   if (elementsToRemove.length > 0) {
     removeElementsFromFrame(elementsToRemove, elementsMap);
   }
 
-  const nextElements = addElementsToFrame(
+  const reordered = addElementsToFrame(
     allElements,
     nextElementsInFrame,
     frame,
-  ).slice();
+    elementsMap,
+    framesWithGroups,
+  );
+  const nextElements =
+    reordered === allElements ? allElements.slice() : (reordered as T[]);
+  // `addElementsToFrame` mutates `frameId` in place on the exact element
+  // references already stored in `elementsMap`, so no 10k `arrayToMap(nextElements)` is needed.
   removeArrowsWithoutEndInFrame(
-    [...nextElementsInFrame, ...elementsToRemove],
-    arrayToMap(nextElements),
+    elementsToRemove.length > 0
+      ? [...nextElementsInFrame, ...elementsToRemove]
+      : nextElementsInFrame,
+    elementsMap,
   );
   return nextElements;
 };
@@ -1166,18 +1325,21 @@ export const updateFrameMembershipOfSelectedElements = <
   allElements: T,
   appState: AppState,
   app: AppClassProperties,
+  precomputedSelected?: readonly NonDeletedExcalidrawElement[],
 ) => {
   const isSceneElements =
     allElements === app.scene.getElementsIncludingDeleted();
-  const selectedElements = isSceneElements
-    ? app.scene.getSelectedElements({
-        selectedElementIds: appState.selectedElementIds,
-      })
-    : app.scene.getSelectedElements({
-        selectedElementIds: appState.selectedElementIds,
-        // supplying elements explicitly in case we're passed non-state elements
-        elements: allElements,
-      });
+  const selectedElements =
+    precomputedSelected ??
+    (isSceneElements
+      ? app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+        })
+      : app.scene.getSelectedElements({
+          selectedElementIds: appState.selectedElementIds,
+          // supplying elements explicitly in case we're passed non-state elements
+          elements: allElements,
+        }));
 
   let elementsToFilter: Iterable<ExcalidrawElement> = selectedElements;
 
@@ -1247,7 +1409,9 @@ export const omitGroupsContainingFrameLikes = (
    * don't have to filter all elements unnecessarily
    */
   selectedElements?: readonly ExcalidrawElement[],
-) => {
+  /** optional pre-filtered frame-like elements list (avoids scanning allElements) */
+  framesLikes?: readonly ExcalidrawFrameLikeElement[],
+): ExcalidrawElement[] => {
   if (selectedElements) {
     let hasGroupedSelection = false;
     for (let i = 0; i < selectedElements.length; i++) {
@@ -1264,24 +1428,64 @@ export const omitGroupsContainingFrameLikes = (
   const elements = selectedElements || allElements;
   const rejectedGroupIds = new Set<string>();
 
-  for (const el of allElements.values()) {
-    if (isFrameLikeElement(el) && el.groupIds.length > 0) {
-      for (const groupId of el.groupIds) {
-        rejectedGroupIds.add(groupId);
+  if (framesLikes !== undefined) {
+    for (let i = 0; i < framesLikes.length; i++) {
+      const gids = framesLikes[i].groupIds;
+      for (let g = 0; g < gids.length; g++) {
+        rejectedGroupIds.add(gids[g]);
+      }
+    }
+  } else if (Array.isArray(allElements)) {
+    const allArr = allElements as readonly ExcalidrawElement[];
+    for (let i = 0, len = allArr.length; i < len; i++) {
+      const el = allArr[i];
+      if (
+        (el.type === "frame" || el.type === "magicframe") &&
+        el.groupIds.length > 0
+      ) {
+        const gids = el.groupIds;
+        for (let g = 0; g < gids.length; g++) {
+          rejectedGroupIds.add(gids[g]);
+        }
+      }
+    }
+  } else {
+    for (const el of allElements.values()) {
+      if (
+        (el.type === "frame" || el.type === "magicframe") &&
+        el.groupIds.length > 0
+      ) {
+        const gids = el.groupIds;
+        for (let g = 0; g < gids.length; g++) {
+          rejectedGroupIds.add(gids[g]);
+        }
       }
     }
   }
 
   if (rejectedGroupIds.size === 0) {
-    return Array.from(elements.values());
+    return Array.isArray(elements)
+      ? (elements as readonly ExcalidrawElement[]).slice()
+      : Array.from(elements.values());
   }
 
   const ret: ExcalidrawElement[] = [];
 
-  for (const element of elements.values()) {
-    const topMostGroupId = element.groupIds[element.groupIds.length - 1];
-    if (!topMostGroupId || !rejectedGroupIds.has(topMostGroupId)) {
-      ret.push(element);
+  if (Array.isArray(elements)) {
+    const elArr = elements as readonly ExcalidrawElement[];
+    for (let i = 0, len = elArr.length; i < len; i++) {
+      const element = elArr[i];
+      const topMostGroupId = element.groupIds[element.groupIds.length - 1];
+      if (!topMostGroupId || !rejectedGroupIds.has(topMostGroupId)) {
+        ret.push(element);
+      }
+    }
+  } else {
+    for (const element of elements.values()) {
+      const topMostGroupId = element.groupIds[element.groupIds.length - 1];
+      if (!topMostGroupId || !rejectedGroupIds.has(topMostGroupId)) {
+        ret.push(element);
+      }
     }
   }
 
@@ -1531,24 +1735,68 @@ export const getElementsOverlappingFrame = <T extends ExcalidrawElement>(
   elementsMap: ElementsMap,
 ) => {
   const frameBounds = getElementBounds(frame, elementsMap);
+  const fx1 = frameBounds[0];
+  const fy1 = frameBounds[1];
+  const fx2 = frameBounds[2];
+  const fy2 = frameBounds[3];
+  const frameId = frame.id;
+  const result: T[] = [];
 
-  return elements.filter((el) => {
-    const container =
-      isTextElement(el) && el.containerId
-        ? elementsMap.get(el.containerId)
-        : null;
-    // an arrow's label is placed, and thus shown, with its arrow
-    const target = isArrowElement(container) ? container : el;
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const el = elements[i];
+    let target: ExcalidrawElement = el;
+    if (el.type === "text" && el.containerId != null) {
+      const container = elementsMap.get(el.containerId);
+      if (container && isArrowElement(container)) {
+        target = container;
+      }
+    }
 
-    return (
-      // exclude elements which are overlapping, but are in a different frame,
-      // and thus invisible in target frame (unless not clipped by theirs)
-      (!target.frameId ||
-        target.frameId === frame.id ||
-        !isFrameClippable(target, elementsMap)) &&
-      doBoundsIntersect(getElementBounds(target, elementsMap), frameBounds)
-    );
-  });
+    // exclude elements which are overlapping, but are in a different frame,
+    // and thus invisible in target frame (unless not clipped by theirs)
+    if (
+      target.frameId &&
+      target.frameId !== frameId &&
+      isFrameClippable(target, elementsMap)
+    ) {
+      continue;
+    }
+
+    const type = target.type;
+    if (
+      target.angle === 0 &&
+      type !== "line" &&
+      type !== "arrow" &&
+      type !== "freedraw"
+    ) {
+      const tx1 = target.x;
+      const ty1 = target.y;
+      const tx2 = tx1 + target.width;
+      const ty2 = ty1 + target.height;
+      if (
+        Number.isFinite(tx1) &&
+        Number.isFinite(ty1) &&
+        Number.isFinite(tx2) &&
+        Number.isFinite(ty2)
+      ) {
+        const lx1 = tx1 <= tx2 ? tx1 : tx2;
+        const lx2 = tx1 <= tx2 ? tx2 : tx1;
+        const ly1 = ty1 <= ty2 ? ty1 : ty2;
+        const ly2 = ty1 <= ty2 ? ty2 : ty1;
+        // Strict inequalities match `doBoundsIntersect` bit-for-bit.
+        if (lx1 < fx2 && lx2 > fx1 && ly1 < fy2 && ly2 > fy1) {
+          result.push(el);
+        }
+        continue;
+      }
+    }
+
+    if (doBoundsIntersect(getElementBounds(target, elementsMap), frameBounds)) {
+      result.push(el);
+    }
+  }
+
+  return result;
 };
 
 export const frameAndChildrenSelectedTogether = (

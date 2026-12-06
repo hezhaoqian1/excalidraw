@@ -34,6 +34,7 @@ import type {
   ExcalidrawStickyNoteElement,
   ElementsMap,
   ElementsMapOrArray,
+  GroupId,
   SceneElementsMap,
   NonDeletedSceneElementsMap,
   OrderedExcalidrawElement,
@@ -118,6 +119,15 @@ export class Scene {
   private elementIndexById: Map<string, number> | null = null;
   private hasDuplicateElementIds = false;
   private hasOrphanBoundText = false;
+  private hasInPlaceIsDeletedMutation = false;
+  private nonDeletedElementsByGroupId: Map<
+    GroupId,
+    NonDeletedExcalidrawElement[]
+  > | null = null;
+  private nonDeletedChildrenByFrameId: Map<
+    ExcalidrawFrameLikeElement["id"],
+    NonDeletedExcalidrawElement[]
+  > | null = null;
   private selectedElementsCache: {
     selectedElementIds: AppState["selectedElementIds"] | null;
     elements: readonly NonDeletedExcalidrawElement[] | null;
@@ -288,7 +298,8 @@ export class Scene {
             );
             selectedElements = [];
           }
-        } else {
+        }
+        if (selectedElements === null && smallIds.length > 0) {
           const includeBoundText = cacheIdx === 1 || cacheIdx === 3;
           const includeElementsInFrames = cacheIdx === 2 || cacheIdx === 3;
           const indexById = this.ensureElementIndexById();
@@ -307,18 +318,20 @@ export class Scene {
               if (isNonDeletedElement(el)) {
                 if (includeElementsInFrames && isFrameLikeElement(el)) {
                   hasSelectedFrame = true;
-                  break;
                 }
                 resolved.push(el);
               } else {
                 deletedSelectedCount++;
               }
             }
+            const childrenByFrameId = hasSelectedFrame
+              ? this.getNonDeletedChildrenByFrameId()
+              : null;
             // If `includeBoundText` sees an in-place-deleted selected container,
             // fall back to `getSelectedElements` so any live bound text pointing
             // to it is still pulled in without double-logging invariants.
             if (
-              !hasSelectedFrame &&
+              (!hasSelectedFrame || childrenByFrameId !== null) &&
               (!includeBoundText || deletedSelectedCount === 0)
             ) {
               if (includeBoundText) {
@@ -370,7 +383,54 @@ export class Scene {
                     (indexById.get(a.id) ?? -1) - (indexById.get(b.id) ?? -1),
                 );
               }
-              selectedElements = resolved;
+              if (hasSelectedFrame && childrenByFrameId !== null) {
+                const addedElements = new Set<ExcalidrawElement["id"]>();
+                for (let i = 0; i < resolved.length; i++) {
+                  addedElements.add(resolved[i].id);
+                }
+                const elementsToInclude: NonDeletedExcalidrawElement[] = [];
+                for (let i = 0; i < resolved.length; i++) {
+                  const element = resolved[i];
+                  if (isFrameLikeElement(element)) {
+                    const frameChildren = childrenByFrameId.get(element.id);
+                    if (frameChildren) {
+                      for (let j = 0; j < frameChildren.length; j++) {
+                        const child = frameChildren[j];
+                        if (
+                          !isNonDeletedElement(child) ||
+                          child.frameId !== element.id ||
+                          addedElements.has(child.id)
+                        ) {
+                          continue;
+                        }
+                        addedElements.add(child.id);
+                        elementsToInclude.push(child);
+
+                        if (includeBoundText && child.boundElements?.length) {
+                          const boundTextId = getBoundTextElementId(child);
+                          const boundText = boundTextId
+                            ? this.nonDeletedElementsMap.get(boundTextId)
+                            : undefined;
+                          if (
+                            boundText &&
+                            isNonDeletedElement(boundText) &&
+                            boundText.type === "text" &&
+                            boundText.containerId === child.id &&
+                            !addedElements.has(boundText.id)
+                          ) {
+                            addedElements.add(boundText.id);
+                            elementsToInclude.push(boundText);
+                          }
+                        }
+                      }
+                    }
+                  }
+                  elementsToInclude.push(element);
+                }
+                selectedElements = elementsToInclude;
+              } else {
+                selectedElements = resolved;
+              }
             }
           }
         }
@@ -531,6 +591,9 @@ export class Scene {
     this.elementIndexById = null;
     this.hasDuplicateElementIds = false;
     this.hasOrphanBoundText = false;
+    this.hasInPlaceIsDeletedMutation = false;
+    this.nonDeletedElementsByGroupId = null;
+    this.nonDeletedChildrenByFrameId = null;
     this.frames = nextFrameLikes;
     this.nonDeletedFramesLikes = nextNonDeletedFrameLikes;
     this.nonDeletedIframeLikes = nextNonDeletedIframeLikes;
@@ -584,6 +647,9 @@ export class Scene {
     this.elementIndexById = null;
     this.hasDuplicateElementIds = false;
     this.hasOrphanBoundText = false;
+    this.hasInPlaceIsDeletedMutation = false;
+    this.nonDeletedElementsByGroupId = null;
+    this.nonDeletedChildrenByFrameId = null;
     this.selectedElementsCache.selectedElementIds = null;
     this.selectedElementsCache.elements = null;
     this.selectedElementsCache.cache[0] = null;
@@ -676,6 +742,40 @@ export class Scene {
   }
 
   /**
+   * Returns true iff the lazy `elementIndexById` map is already built (so
+   * one-shot commit paths can avoid allocating a throwaway 10k Map on cold scenes).
+   */
+  hasElementIndexCache() {
+    return this.elementIndexById !== null;
+  }
+
+  /**
+   * Returns true iff every element in `this.elements` has a unique ID.
+   */
+  hasUniqueElementIds() {
+    this.ensureElementIndexById();
+    return !this.hasDuplicateElementIds;
+  }
+
+  /**
+   * Returns true iff an in-place `isDeleted` mutation occurred since the last
+   * `replaceAllElements()` (meaning `this.elements.length === this.nonDeletedElements.length`
+   * no longer implies all elements are non-deleted).
+   */
+  hasInPlaceIsDeleted() {
+    return this.hasInPlaceIsDeletedMutation;
+  }
+
+  /**
+   * Drops the lazy `nonDeletedChildrenByFrameId` cache after standalone
+   * `mutateElement` frame-membership updates that do not call
+   * `scene.replaceAllElements()`.
+   */
+  invalidateFrameChildrenIndex() {
+    this.nonDeletedChildrenByFrameId = null;
+  }
+
+  /**
    * Returns true iff every element in `this.elements` has a unique ID and
    * every live bound text element is bidirectionally referenced by its
    * non-deleted container's `boundElements` (so O(K) lookups cannot miss
@@ -684,6 +784,79 @@ export class Scene {
   hasUniqueIdsWithoutOrphanBoundText() {
     this.ensureElementIndexById();
     return !this.hasDuplicateElementIds && !this.hasOrphanBoundText;
+  }
+
+  /**
+   * Lazily indexes non-deleted scene elements by each `GroupId` in exact scene
+   * z-order. Returns `null` if an in-place `isDeleted` mutation occurred since
+   * the last `replaceAllElements()` so callers fall back to an exact scan.
+   */
+  getNonDeletedElementsByGroupId(): ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null {
+    if (this.hasInPlaceIsDeletedMutation) {
+      return null;
+    }
+    if (this.nonDeletedElementsByGroupId === null) {
+      const byGroup = new Map<GroupId, NonDeletedExcalidrawElement[]>();
+      const nonDeleted = this.nonDeletedElements;
+      for (let i = 0; i < nonDeleted.length; i++) {
+        const el = nonDeleted[i];
+        if (el.isDeleted || el.groupIds.length === 0) {
+          continue;
+        }
+        const gids = el.groupIds;
+        for (let g = 0; g < gids.length; g++) {
+          const gid = gids[g];
+          let bucket = byGroup.get(gid);
+          if (!bucket) {
+            bucket = [];
+            byGroup.set(gid, bucket);
+          }
+          if (bucket[bucket.length - 1] !== el) {
+            bucket.push(el);
+          }
+        }
+      }
+      this.nonDeletedElementsByGroupId = byGroup;
+    }
+    return this.nonDeletedElementsByGroupId;
+  }
+
+  /**
+   * Lazily indexes non-deleted frame children by `frameId` in exact scene
+   * z-order. Returns `null` if an in-place `isDeleted` mutation occurred since
+   * the last `replaceAllElements()` so callers fall back to an exact scan.
+   */
+  getNonDeletedChildrenByFrameId(): ReadonlyMap<
+    ExcalidrawFrameLikeElement["id"],
+    readonly NonDeletedExcalidrawElement[]
+  > | null {
+    if (this.hasInPlaceIsDeletedMutation) {
+      return null;
+    }
+    if (this.nonDeletedChildrenByFrameId === null) {
+      const byFrame = new Map<
+        ExcalidrawFrameLikeElement["id"],
+        NonDeletedExcalidrawElement[]
+      >();
+      const nonDeleted = this.nonDeletedElements;
+      for (let i = 0; i < nonDeleted.length; i++) {
+        const el = nonDeleted[i];
+        if (el.isDeleted || !el.frameId) {
+          continue;
+        }
+        let bucket = byFrame.get(el.frameId);
+        if (!bucket) {
+          bucket = [];
+          byFrame.set(el.frameId, bucket);
+        }
+        bucket.push(el);
+      }
+      this.nonDeletedChildrenByFrameId = byFrame;
+    }
+    return this.nonDeletedChildrenByFrameId;
   }
 
   getContainerElement = (
@@ -732,21 +905,30 @@ export class Scene {
   ) {
     const elementsMap = options.elementsMap ?? this.getNonDeletedElementsMap();
 
-    const { version: prevVersion } = element;
-    const { version: nextVersion } = mutateElement(
-      element,
-      elementsMap,
-      updates,
-      options,
-    );
+    const { version: prevVersion, versionNonce: prevVersionNonce } = element;
+    const { version: nextVersion, versionNonce: nextVersionNonce } =
+      mutateElement(element, elementsMap, updates, options);
 
-    if (
-      prevVersion !== nextVersion &&
-      ("containerId" in updates ||
+    if (prevVersion !== nextVersion || prevVersionNonce !== nextVersionNonce) {
+      if (
+        "containerId" in updates ||
         "boundElements" in updates ||
-        "isDeleted" in updates)
-    ) {
-      this.hasOrphanBoundText = true;
+        "isDeleted" in updates
+      ) {
+        this.hasOrphanBoundText = true;
+      }
+      if ("isDeleted" in updates) {
+        this.hasInPlaceIsDeletedMutation = true;
+        this.nonDeletedElementsByGroupId = null;
+        this.nonDeletedChildrenByFrameId = null;
+      } else {
+        if ("groupIds" in updates) {
+          this.nonDeletedElementsByGroupId = null;
+        }
+        if ("frameId" in updates) {
+          this.nonDeletedChildrenByFrameId = null;
+        }
+      }
     }
 
     if (

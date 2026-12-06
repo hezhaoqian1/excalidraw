@@ -665,11 +665,26 @@ export const convertElementTypes = (
     }
 
     const allSceneElements = app.scene.getElementsIncludingDeleted();
-    const nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
-
-    for (let i = 0; i < allSceneElements.length; i++) {
-      const element = allSceneElements[i];
-      nextElements[i] = convertedElements.get(element.id) ?? element;
+    let nextElements: ExcalidrawElement[];
+    if (
+      allSceneElements.length > 64 &&
+      convertedElements.size <= 64 &&
+      allSceneElements.length ===
+        app.scene.getElementsMapIncludingDeleted().size
+    ) {
+      nextElements = allSceneElements.slice();
+      for (const [id, converted] of convertedElements) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1 && nextElements[idx]?.id === id) {
+          nextElements[idx] = converted;
+        }
+      }
+    } else {
+      nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
+      for (let i = 0; i < allSceneElements.length; i++) {
+        const element = allSceneElements[i];
+        nextElements[i] = convertedElements.get(element.id) ?? element;
+      }
     }
 
     app.scene.replaceAllElements(nextElements);
@@ -817,10 +832,26 @@ export const convertElementTypes = (
     }
 
     const allSceneElements = app.scene.getElementsIncludingDeleted();
-    const nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
-    for (let i = 0; i < allSceneElements.length; i++) {
-      const element = allSceneElements[i];
-      nextElements[i] = convertedById.get(element.id) ?? element;
+    let nextElements: ExcalidrawElement[];
+    if (
+      allSceneElements.length > 64 &&
+      convertedById.size <= 64 &&
+      allSceneElements.length ===
+        app.scene.getElementsMapIncludingDeleted().size
+    ) {
+      nextElements = allSceneElements.slice();
+      for (const [id, converted] of convertedById) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1 && nextElements[idx]?.id === id) {
+          nextElements[idx] = converted;
+        }
+      }
+    } else {
+      nextElements = new Array<ExcalidrawElement>(allSceneElements.length);
+      for (let i = 0; i < allSceneElements.length; i++) {
+        const element = allSceneElements[i];
+        nextElements[i] = convertedById.get(element.id) ?? element;
+      }
     }
 
     app.scene.replaceAllElements(nextElements);

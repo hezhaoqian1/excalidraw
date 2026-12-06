@@ -420,7 +420,9 @@ export const actionUnlockAllElements = register({
     const isLiveNoDeletedScene =
       app != null &&
       elements === app.scene.getElementsIncludingDeleted() &&
-      elements.length === app.scene.getNonDeletedElements().length;
+      elements.length === app.scene.getNonDeletedElements().length &&
+      (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+        !app.scene.hasInPlaceIsDeleted());
     const nextElements = elements.slice();
     const nonDeletedList: NonDeletedExcalidrawElement[] | null =
       isLiveNoDeletedScene ? null : [];

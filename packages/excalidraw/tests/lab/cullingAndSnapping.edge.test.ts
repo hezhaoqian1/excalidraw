@@ -72,6 +72,7 @@ import {
   getElementsInGroup,
   getElementsInNewFrame,
   getElementsInResizingFrame,
+  getElementsOverlappingFrame,
   getFreedrawOutlinePoints,
   getHoveredElementForBinding,
   getLineWidth,
@@ -134,6 +135,7 @@ import {
   parseTokens,
   redrawTextBoundingBox,
   removeAllElementsFromFrame,
+  removeArrowsWithoutEndInFrame,
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
@@ -335,6 +337,7 @@ import { History } from "../../history";
 import { LassoTrail } from "../../lasso";
 import { getLassoSelectedElementIds } from "../../lasso/utils";
 import {
+  AppSelection,
   getSelectionStateAddingElements,
   getSelectionStateForElements,
   getSelectionStateRemovingElements,
@@ -36445,6 +36448,1498 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(remFast.selectedElementIds[grpB.id]).toBeUndefined();
       expect(remFast.selectedGroupIds[g1]).toBeUndefined();
       expect(remFast.selectedElementIds[els[0].id]).toBe(true);
+    });
+  });
+
+  describe("46. Phase-3 Shot #27 — Scene Group/Frame Indexes, O(F) App.selection, Sparse Delete & fixBindings, Frame Resize/Overlap/Unwrap, Sparse Convert/AutoResize/Flip & Delta Group Filter", () => {
+    it("46a. verifies Scene lazy group/frame indexes & cacheIdx 2/3 frame selection, App.selection O(F)/nested-group/prototype parity, and sparse actionDeleteSelected + fixBindingsAfterDeletion", () => {
+      // 1. Scene.ts: > 64 elements with frames, framed arrow + frameId:null label, nested groups,
+      // 1-member group, and prototype-named group "toString"
+      const baseEls: OrderedExcalidrawElement[] = [];
+      for (let i = 0; i < 80; i++) {
+        baseEls.push(
+          newElement({
+            type: "rectangle",
+            x: (i % 10) * 140,
+            y: Math.floor(i / 10) * 100,
+            width: 80,
+            height: 50,
+            seed: 46_000 + i,
+          }) as OrderedExcalidrawElement,
+        );
+      }
+
+      const f1 = newFrameElement({
+        x: 2000,
+        y: 0,
+        width: 400,
+        height: 300,
+        seed: 46_100,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const f1Child1 = newElement({
+        type: "rectangle",
+        x: 2020,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: f1.id,
+        seed: 46_101,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const f1Child1Bt = newTextElement({
+        x: 2030,
+        y: 30,
+        text: "F1Lbl",
+        originalText: "F1Lbl",
+        containerId: f1Child1.id,
+        frameId: f1.id,
+        seed: 46_102,
+      }) as Mutable<OrderedExcalidrawElement>;
+      f1Child1.boundElements = [{ id: f1Child1Bt.id, type: "text" }];
+
+      // Framed arrow whose bound text has frameId === null
+      const f1Arrow = newArrowElement({
+        type: "arrow",
+        x: 2100,
+        y: 60,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        frameId: f1.id,
+        seed: 46_103,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const f1ArrowBt = newTextElement({
+        x: 2140,
+        y: 50,
+        text: "ArrLbl",
+        originalText: "ArrLbl",
+        containerId: f1Arrow.id,
+        frameId: null,
+        seed: 46_104,
+      }) as Mutable<OrderedExcalidrawElement>;
+      f1Arrow.boundElements = [{ id: f1ArrowBt.id, type: "text" }];
+
+      const gInner = "g46-inner" as GroupId;
+      const gOuter = "g46-outer" as GroupId;
+      const gSolo = "g46-solo" as GroupId;
+      const gProto = "toString" as GroupId;
+      const gWithFrame = "g46-with-frame" as GroupId;
+
+      const fGrouped = newFrameElement({
+        x: 2600,
+        y: 0,
+        width: 260,
+        height: 200,
+        groupIds: [gWithFrame],
+        seed: 46_110,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const fGroupedChild = newElement({
+        type: "rectangle",
+        x: 2620,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: fGrouped.id,
+        seed: 46_111,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const gFrameSibling = newElement({
+        type: "rectangle",
+        x: 2900,
+        y: 20,
+        width: 60,
+        height: 40,
+        groupIds: [gWithFrame],
+        seed: 46_112,
+      }) as Mutable<OrderedExcalidrawElement>;
+
+      const nestedA = newElement({
+        type: "rectangle",
+        x: 3100,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gInner, gOuter],
+        seed: 46_120,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const nestedB = newElement({
+        type: "rectangle",
+        x: 3170,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gInner, gOuter],
+        seed: 46_121,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const nestedC = newElement({
+        type: "rectangle",
+        x: 3240,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gOuter],
+        seed: 46_122,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const soloMember = newElement({
+        type: "rectangle",
+        x: 3310,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gSolo],
+        seed: 46_123,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const protoA = newElement({
+        type: "rectangle",
+        x: 3380,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gProto],
+        seed: 46_124,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const protoB = newElement({
+        type: "rectangle",
+        x: 3450,
+        y: 0,
+        width: 50,
+        height: 50,
+        groupIds: [gProto],
+        seed: 46_125,
+      }) as Mutable<OrderedExcalidrawElement>;
+
+      const ordered = syncInvalidIndices([
+        ...baseEls,
+        f1Child1,
+        f1Child1Bt,
+        f1Arrow,
+        f1ArrowBt,
+        f1,
+        fGroupedChild,
+        fGrouped,
+        gFrameSibling,
+        nestedA,
+        nestedB,
+        nestedC,
+        soloMember,
+        protoA,
+        protoB,
+      ]);
+
+      const scene = new Scene(ordered, { skipValidation: true });
+      const byGroup = scene.getNonDeletedElementsByGroupId();
+      const byFrame = scene.getNonDeletedChildrenByFrameId();
+      expect(byGroup).not.toBeNull();
+      expect(byFrame).not.toBeNull();
+      expect(byGroup!.get(gOuter)?.map((e) => e.id)).toEqual([
+        nestedA.id,
+        nestedB.id,
+        nestedC.id,
+      ]);
+      expect(byFrame!.get(f1.id)?.map((e) => e.id)).toEqual([
+        f1Child1.id,
+        f1Child1Bt.id,
+        f1Arrow.id,
+      ]);
+
+      // Exact parity of Scene.getSelectedElements (cacheIdx 2 & 3) against standalone getSelectedElements
+      const frameSelCases: Array<Record<string, true>> = [
+        { [f1.id]: true },
+        { [f1.id]: true, [f1Child1.id]: true },
+        { [f1.id]: true, [baseEls[3].id]: true, [fGrouped.id]: true },
+      ];
+      for (const selectedElementIds of frameSelCases) {
+        for (const includeBoundTextElement of [false, true]) {
+          const fast = scene.getSelectedElements({
+            selectedElementIds,
+            includeBoundTextElement,
+            includeElementsInFrames: true,
+          });
+          const oracle = getSelectedElements(
+            scene.getNonDeletedElements(),
+            { selectedElementIds },
+            { includeBoundTextElement, includeElementsInFrames: true },
+          );
+          expect(fast.map((e) => e.id)).toEqual(oracle.map((e) => e.id));
+        }
+      }
+
+      // Pre-build AND post-build mutateElement({ isDeleted }) returns null for lazy indexes
+      const preMutScene = new Scene(
+        syncInvalidIndices(ordered.map((el) => ({ ...el }))),
+        { skipValidation: true },
+      );
+      const preMutTarget = preMutScene.getElementsIncludingDeleted()[0];
+      preMutScene.mutateElement(preMutTarget, { isDeleted: true });
+      expect(preMutScene.getNonDeletedElementsByGroupId()).toBeNull();
+      expect(preMutScene.getNonDeletedChildrenByFrameId()).toBeNull();
+      // Fallback selection still matches standalone getSelectedElements
+      expect(
+        preMutScene
+          .getSelectedElements({
+            selectedElementIds: { [f1.id]: true },
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          })
+          .map((e) => e.id),
+      ).toEqual(
+        getSelectedElements(
+          preMutScene.getNonDeletedElements(),
+          { selectedElementIds: { [f1.id]: true } },
+          { includeBoundTextElement: true, includeElementsInFrames: true },
+        ).map((e) => e.id),
+      );
+
+      // Post-build mutateElement({ groupIds }) & mutateElement({ frameId }) rebuild cleanly
+      const rebuildScene = new Scene(
+        syncInvalidIndices(ordered.map((el) => ({ ...el }))),
+        { skipValidation: true },
+      );
+      expect(rebuildScene.getNonDeletedElementsByGroupId()).not.toBeNull();
+      expect(rebuildScene.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      const movedEl = rebuildScene.getElementsIncludingDeleted()[5];
+      rebuildScene.mutateElement(movedEl, {
+        groupIds: [gOuter],
+        frameId: f1.id,
+      });
+      expect(
+        rebuildScene
+          .getNonDeletedElementsByGroupId()!
+          .get(gOuter)
+          ?.some((e) => e.id === movedEl.id),
+      ).toBe(true);
+      expect(
+        rebuildScene
+          .getNonDeletedChildrenByFrameId()!
+          .get(f1.id)
+          ?.some((e) => e.id === movedEl.id),
+      ).toBe(true);
+      rebuildScene.destroy();
+      expect(rebuildScene.getNonDeletedElementsByGroupId()!.size).toBe(0);
+
+      // 2. App.selection.ts: exact parity with `scene` vs without `scene` across nested groups,
+      // 1-member group, prototype groupId "toString", frame grouped with sibling, and AppSelection.isHittingCommonBoundingBox
+      const nonDelEls = scene.getNonDeletedElements();
+      const nonDelMap = scene.getNonDeletedElementsMap();
+      const selTargets: NonDeletedExcalidrawElement[][] = [
+        [nestedA as NonDeletedExcalidrawElement],
+        [soloMember as NonDeletedExcalidrawElement],
+        [protoA as NonDeletedExcalidrawElement],
+        [
+          gFrameSibling as NonDeletedExcalidrawElement,
+          fGroupedChild as NonDeletedExcalidrawElement,
+        ],
+      ];
+      for (const targets of selTargets) {
+        const st = createAppState();
+        expect(
+          getSelectionStateForElements(
+            targets,
+            nonDelEls,
+            st,
+            false,
+            nonDelMap,
+            scene,
+          ),
+        ).toEqual(
+          getSelectionStateForElements(
+            targets,
+            nonDelEls,
+            st,
+            false,
+            nonDelMap,
+          ),
+        );
+      }
+
+      // Adding gFrameSibling while fGroupedChild is selected deselects fGroupedChild via O(F) framesLikes
+      const addGrpFrameState = createAppState({
+        selectedElementIds: { [fGroupedChild.id]: true },
+      });
+      const addGrpFast = getSelectionStateAddingElements(
+        [gFrameSibling as NonDeletedExcalidrawElement],
+        nonDelEls,
+        addGrpFrameState,
+        nonDelMap,
+        scene,
+      );
+      const addGrpOracle = getSelectionStateAddingElements(
+        [gFrameSibling as NonDeletedExcalidrawElement],
+        nonDelEls,
+        addGrpFrameState,
+        nonDelMap,
+      );
+      expect(addGrpFast).toEqual(addGrpOracle);
+      expect(addGrpFast.selectedElementIds[fGroupedChild.id]).toBeUndefined();
+      expect(addGrpFast.selectedElementIds[fGrouped.id]).toBe(true);
+      expect(addGrpFast.selectedElementIds[gFrameSibling.id]).toBe(true);
+
+      // AppSelection.isHittingCommonBoundingBoxOfSelectedElements threads elementsMap
+      // so stale-(0,0) arrow-bound text uses its arrow's region (NOT (0,0))
+      const farArr = newArrowElement({
+        type: "arrow",
+        x: 5000,
+        y: 5000,
+        width: 200,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(200, 0)],
+        seed: 46_130,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const farArrBt = newTextElement({
+        x: 0,
+        y: 0,
+        text: "Far",
+        originalText: "Far",
+        containerId: farArr.id,
+        seed: 46_131,
+      }) as Mutable<OrderedExcalidrawElement>;
+      farArr.boundElements = [{ id: farArrBt.id, type: "text" }];
+      const hitScene = new Scene(
+        syncInvalidIndices([...ordered, farArr, farArrBt]),
+        { skipValidation: true },
+      );
+      let hitState = createAppState();
+      const hitApp = {
+        scene: hitScene,
+        get state() {
+          return hitState;
+        },
+        setState: (
+          u: Partial<AppState> | ((prev: AppState) => Partial<AppState> | null),
+        ) => {
+          const n = typeof u === "function" ? u(hitState) : u;
+          if (n) {
+            hitState = { ...hitState, ...n };
+          }
+        },
+        finishImageCropping: () => {},
+        store: { scheduleAction: () => {} },
+        text: { textWysiwygSubmitHandler: null },
+      };
+      const appSel = new AppSelection(hitApp as unknown as AppModule.default);
+      // Point near (10, 10) MUST NOT hit [farArr, farArrBt] common bounds (around x=5000, y=5000)
+      expect(
+        appSel.isHittingCommonBoundingBoxOfSelectedElements({ x: 10, y: 10 }, [
+          farArr,
+          farArrBt,
+        ]),
+      ).toBe(false);
+      expect(
+        appSel.isHittingCommonBoundingBoxOfSelectedElements(
+          { x: 5100, y: 5000 },
+          [farArr, farArrBt],
+        ),
+      ).toBe(true);
+
+      // 3. actionDeleteSelected.tsx O(K) sparse delete + fixBindingsAfterDeletion(scene)
+      const delHost = newElement({
+        type: "rectangle",
+        x: 4000,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 46_200,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const delHostBt = newTextElement({
+        x: 4010,
+        y: 10,
+        text: "DelMe",
+        originalText: "DelMe",
+        containerId: delHost.id,
+        seed: 46_201,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const delArrow = newArrowElement({
+        type: "arrow",
+        x: 4100,
+        y: 30,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 46_202,
+      }) as Mutable<ExcalidrawArrowElement>;
+      delArrow.startBinding = {
+        elementId: delHost.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      delHost.boundElements = [
+        { id: delHostBt.id, type: "text" },
+        { id: delArrow.id, type: "arrow" },
+      ];
+
+      const lockedHost = newElement({
+        type: "rectangle",
+        x: 4300,
+        y: 0,
+        width: 100,
+        height: 60,
+        seed: 46_203,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const lockedBt = newTextElement({
+        x: 4310,
+        y: 10,
+        text: "LockedLbl",
+        originalText: "LockedLbl",
+        locked: true,
+        containerId: lockedHost.id,
+        seed: 46_204,
+      }) as Mutable<OrderedExcalidrawElement>;
+      lockedHost.boundElements = [{ id: lockedBt.id, type: "text" }];
+
+      const delOrdered = syncInvalidIndices([
+        ...baseEls,
+        delHost,
+        delHostBt,
+        delArrow as OrderedExcalidrawElement,
+        lockedHost,
+        lockedBt,
+      ]);
+      const delScene = new Scene(
+        delOrdered.map((el) => ({ ...el })),
+        { skipValidation: true },
+      );
+      const delApp = {
+        scene: delScene,
+        state: createAppState(),
+        props: {},
+      } as unknown as AppClassProperties;
+
+      const delState = createAppState({
+        selectedElementIds: {
+          [delHost.id]: true,
+          [lockedHost.id]: true,
+          [baseEls[12].id]: true,
+        },
+      });
+      const delLive = actionDeleteSelected.perform(
+        delScene.getElementsIncludingDeleted(),
+        delState,
+        null,
+        delApp,
+      );
+      const delDetachedScene = new Scene(
+        delOrdered.map((el) => ({ ...el })),
+        { skipValidation: true },
+      );
+      const delDetached = actionDeleteSelected.perform(
+        delDetachedScene.getElementsIncludingDeleted().slice(),
+        delState,
+        null,
+        { ...delApp, scene: delDetachedScene } as unknown as AppClassProperties,
+      );
+      expect(delLive && "elements" in delLive && delLive.elements).toBeTruthy();
+      expect(
+        delDetached && "elements" in delDetached && delDetached.elements,
+      ).toBeTruthy();
+      if (
+        delLive &&
+        "elements" in delLive &&
+        delLive.elements &&
+        delDetached &&
+        "elements" in delDetached &&
+        delDetached.elements
+      ) {
+        expect(delLive.elements.map((e) => e.isDeleted)).toEqual(
+          delDetached.elements.map((e) => e.isDeleted),
+        );
+        expect(
+          delLive.elements.find((e) => e.id === delHost.id)!.isDeleted,
+        ).toBe(true);
+        expect(
+          delLive.elements.find((e) => e.id === delHostBt.id)!.isDeleted,
+        ).toBe(true);
+        // Bound arrow was unbound via fixBindingsAfterDeletion(..., scene)
+        expect(
+          (
+            delLive.elements.find(
+              (e) => e.id === delArrow.id,
+            ) as ExcalidrawArrowElement
+          ).startBinding,
+        ).toBeNull();
+        // Unlocked container with locked bound text MUST NOT be deleted
+        expect(
+          delLive.elements.find((e) => e.id === lockedHost.id)!.isDeleted,
+        ).toBe(false);
+        expect(
+          delLive.elements.find((e) => e.id === lockedBt.id)!.isDeleted,
+        ).toBe(false);
+      }
+
+      // Linear point-edit full-element delete sparse O(1) path (`isEditing === true`,
+      // empty `selectedElementIds` so ONLY the point-edit branch deletes `linDelArrow` + `linDelBt`)
+      const linDelArrow = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 100,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 46_210,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const linDelBt = newTextElement({
+        x: 130,
+        y: 90,
+        text: "LinLbl",
+        originalText: "LinLbl",
+        containerId: linDelArrow.id,
+        seed: 46_211,
+      }) as Mutable<OrderedExcalidrawElement>;
+      linDelArrow.boundElements = [{ id: linDelBt.id, type: "text" }];
+      const linOrdered = syncInvalidIndices([
+        ...baseEls,
+        linDelArrow,
+        linDelBt,
+      ]);
+      const linScene = new Scene(
+        linOrdered.map((el) => ({ ...el })),
+        { skipValidation: true },
+      );
+      const linArrowLive = linScene
+        .getElementsIncludingDeleted()
+        .find(
+          (e) => e.id === linDelArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+      const linState = createAppState({
+        selectedElementIds: {},
+        selectedLinearElement: new LinearElementEditor(
+          linArrowLive,
+          linScene.getNonDeletedElementsMap(),
+          true,
+        ),
+      });
+      (
+        linState.selectedLinearElement as Mutable<LinearElementEditor>
+      ).selectedPointsIndices = [0];
+      const linRes = actionDeleteSelected.perform(
+        linScene.getElementsIncludingDeleted(),
+        linState,
+        null,
+        { ...delApp, scene: linScene } as unknown as AppClassProperties,
+      );
+      const linDetachedScene = new Scene(
+        linOrdered.map((el) => ({ ...el })),
+        { skipValidation: true },
+      );
+      const linDetachedRes = actionDeleteSelected.perform(
+        linDetachedScene.getElementsIncludingDeleted().slice(),
+        linState,
+        null,
+        { ...delApp, scene: linDetachedScene } as unknown as AppClassProperties,
+      );
+      expect(linRes && "elements" in linRes && linRes.elements).toBeTruthy();
+      expect(
+        linDetachedRes &&
+          "elements" in linDetachedRes &&
+          linDetachedRes.elements,
+      ).toBeTruthy();
+      if (
+        linRes &&
+        "elements" in linRes &&
+        linRes.elements &&
+        linDetachedRes &&
+        "elements" in linDetachedRes &&
+        linDetachedRes.elements
+      ) {
+        expect(linRes.appState?.selectedLinearElement).toBeNull();
+        expect(linRes.elements.map((e) => e.isDeleted)).toEqual(
+          linDetachedRes.elements.map((e) => e.isDeleted),
+        );
+        expect(
+          linRes.elements.find((e) => e.id === linDelArrow.id)!.isDeleted,
+        ).toBe(true);
+        expect(
+          linRes.elements.find((e) => e.id === linDelBt.id)!.isDeleted,
+        ).toBe(true);
+      }
+    });
+
+    it("46b. verifies frame overlap/omitGroups/replaceAllElementsInFrame/unwrapFrame, sparse convert/autoResize/flip, and AppStateDelta group filtering parity", () => {
+      // 1. frame.ts: getElementsOverlappingFrame strict < / > boundary + negative/rotated/NaN/arrow-label parity
+      const fr = newFrameElement({
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 150,
+        seed: 46_300,
+      }) as Mutable<ExcalidrawFrameElement>;
+      const touchingLeft = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 120,
+        width: 80, // x2 === 100 === fr.x -> touching ONLY, NOT intersecting!
+        height: 40,
+        seed: 46_301,
+      });
+      const overlappingNeg = newElement({
+        type: "rectangle",
+        x: 150,
+        y: 150,
+        width: -80, // [70, 150] overlaps [100, 300]
+        height: -30, // [120, 150] overlaps [100, 250]
+        seed: 46_302,
+      });
+      const rotatedCornerHit = newElement({
+        type: "diamond",
+        x: 305,
+        y: 120,
+        width: 40,
+        height: 40,
+        angle: (Math.PI / 4) as Radians,
+        seed: 46_303,
+      });
+      const nanRect = newElement({
+        type: "rectangle",
+        x: Number.NaN,
+        y: 120,
+        width: 50,
+        height: 50,
+        seed: 46_304,
+      });
+      const insideArrow = newArrowElement({
+        type: "arrow",
+        x: 120,
+        y: 140,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        seed: 46_305,
+      }) as Mutable<ExcalidrawArrowElement>;
+      const staleArrowLbl = newTextElement({
+        x: 0,
+        y: 0, // stale coords outside frame, but arrow is INSIDE frame!
+        text: "InsideArr",
+        originalText: "InsideArr",
+        containerId: insideArrow.id,
+        seed: 46_306,
+      });
+      insideArrow.boundElements = [{ id: staleArrowLbl.id, type: "text" }];
+
+      const ovEls = [
+        fr,
+        touchingLeft,
+        overlappingNeg,
+        rotatedCornerHit,
+        nanRect,
+        insideArrow,
+        staleArrowLbl,
+      ];
+      const ovMap = arrayToMap(ovEls);
+      const ovIds = getElementsOverlappingFrame(ovEls, fr, ovMap).map(
+        (e) => e.id,
+      );
+      expect(ovIds).not.toContain(touchingLeft.id);
+      expect(ovIds).not.toContain(nanRect.id);
+      expect(ovIds).toContain(overlappingNeg.id);
+      expect(ovIds).toContain(insideArrow.id);
+      expect(ovIds).toContain(staleArrowLbl.id);
+
+      // 2. frame.ts: omitGroupsContainingFrameLikes with & without framesLikes + replaceAllElementsInFrame
+      // compact map (bound arrows unframing when endpoints depart)
+      const gWithFr = "g46-fr" as GroupId;
+      const frInGrp = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        groupIds: [gWithFr],
+        seed: 46_310,
+      });
+      const sibInGrp = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gWithFr],
+        seed: 46_311,
+      });
+      const freeRect = newElement({
+        type: "rectangle",
+        x: 260,
+        y: 0,
+        width: 40,
+        height: 40,
+        seed: 46_312,
+      });
+      const omitAll = [frInGrp, sibInGrp, freeRect];
+      expect(
+        omitGroupsContainingFrameLikes(
+          omitAll,
+          [sibInGrp, freeRect],
+          [frInGrp],
+        ),
+      ).toEqual(omitGroupsContainingFrameLikes(omitAll, [sibInGrp, freeRect]));
+      expect(
+        omitGroupsContainingFrameLikes(
+          omitAll,
+          [sibInGrp, freeRect],
+          [frInGrp],
+        ).map((e) => e.id),
+      ).toEqual([freeRect.id]);
+
+      // replaceAllElementsInFrame: departing bound target also unframes its arrow when no end remains in frame
+      const repFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+        seed: 46_320,
+      }) as Mutable<ExcalidrawFrameElement>;
+      const repStay = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: repFrame.id,
+        seed: 46_321,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const repLeave = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 20,
+        width: 60,
+        height: 40,
+        frameId: repFrame.id,
+        seed: 46_322,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const repBoundArrow = newArrowElement({
+        type: "arrow",
+        x: 460,
+        y: 40,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        frameId: repFrame.id,
+        seed: 46_323,
+      }) as Mutable<ExcalidrawArrowElement>;
+      repBoundArrow.startBinding = {
+        elementId: repLeave.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      repLeave.boundElements = [{ id: repBoundArrow.id, type: "arrow" }];
+      const repArr = syncInvalidIndices([
+        repStay,
+        repLeave,
+        repBoundArrow as OrderedExcalidrawElement,
+        repFrame,
+      ]);
+      const repRes = replaceAllElementsInFrame(repArr, [repStay], repFrame);
+      expect(repRes.find((e) => e.id === repStay.id)!.frameId).toBe(
+        repFrame.id,
+      );
+      expect(repRes.find((e) => e.id === repLeave.id)!.frameId).toBeNull();
+      expect(repRes.find((e) => e.id === repBoundArrow.id)!.frameId).toBeNull();
+
+      // 3. actionFrame.ts: unwrapFrame O(children) fast path + locked child block + tombstone fallback
+      const filler: OrderedExcalidrawElement[] = [];
+      for (let i = 0; i < 75; i++) {
+        filler.push(
+          newElement({
+            type: "rectangle",
+            x: 1000 + i * 80,
+            y: 0,
+            width: 50,
+            height: 40,
+            seed: 46_400 + i,
+          }) as OrderedExcalidrawElement,
+        );
+      }
+      const uwFrame = newFrameElement({
+        x: 0,
+        y: 500,
+        width: 300,
+        height: 200,
+        seed: 46_490,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const uwChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 520,
+        width: 60,
+        height: 40,
+        frameId: uwFrame.id,
+        seed: 46_491,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const uwScene = new Scene(
+        syncInvalidIndices([...filler, uwChild, uwFrame]),
+        { skipValidation: true },
+      );
+      const uwApp = {
+        scene: uwScene,
+        state: createAppState(),
+        props: {},
+      } as unknown as AppClassProperties;
+      const uwRes = unwrapFrame(
+        uwScene.getElementsIncludingDeleted(),
+        createAppState({ selectedElementIds: { [uwFrame.id]: true } }),
+        uwFrame as ExcalidrawFrameElement,
+        uwApp,
+      );
+      expect(uwRes && "appState" in uwRes && uwRes.appState).toBeTruthy();
+      expect(uwFrame.isDeleted).toBe(true);
+      expect(uwChild.frameId).toBeNull();
+      if (uwRes && "appState" in uwRes && uwRes.appState) {
+        expect(uwRes.appState.selectedElementIds?.[uwChild.id]).toBe(true);
+      }
+
+      // Locked child inside frame blocks unwrapFrame via O(children) hasLockedFrameChild
+      const lockedUwFrame = newFrameElement({
+        x: 0,
+        y: 800,
+        width: 200,
+        height: 150,
+        seed: 46_495,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const lockedUwChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 820,
+        width: 50,
+        height: 40,
+        locked: true,
+        frameId: lockedUwFrame.id,
+        seed: 46_496,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const lockedUwScene = new Scene(
+        syncInvalidIndices([...filler, lockedUwChild, lockedUwFrame]),
+        { skipValidation: true },
+      );
+      expect(
+        unwrapFrame(
+          lockedUwScene.getElementsIncludingDeleted(),
+          createAppState({ selectedElementIds: { [lockedUwFrame.id]: true } }),
+          lockedUwFrame as ExcalidrawFrameElement,
+          { ...uwApp, scene: lockedUwScene } as unknown as AppClassProperties,
+        ),
+      ).toBe(false);
+
+      // 4. ConvertElementTypePopup, actionTextAutoResize & actionFlip sparse > 64 paths
+      const convRect = filler[10];
+      const convLine = newLinearElement({
+        type: "line",
+        x: 500,
+        y: 500,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+        seed: 46_500,
+      }) as OrderedExcalidrawElement;
+      const freeTxt = newTextElement({
+        x: 500,
+        y: 600,
+        text: "Toggle AutoResize Width",
+        originalText: "Toggle AutoResize Width",
+        autoResize: true,
+        seed: 46_501,
+      }) as OrderedExcalidrawElement;
+      const eStart = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 700,
+        width: 80,
+        height: 50,
+        seed: 46_502,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const eEnd = newElement({
+        type: "rectangle",
+        x: 740,
+        y: 740,
+        width: 80,
+        height: 50,
+        seed: 46_503,
+      }) as Mutable<OrderedExcalidrawElement>;
+      const eArrow = newArrowElement({
+        type: "arrow",
+        elbowed: true,
+        x: 580,
+        y: 725,
+        width: 160,
+        height: 40,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(80, 0),
+          pointFrom<LocalPoint>(80, 40),
+          pointFrom<LocalPoint>(160, 40),
+        ],
+        startArrowhead: null,
+        endArrowhead: "arrow",
+        seed: 46_504,
+      }) as Mutable<ExcalidrawElbowArrowElement>;
+      eArrow.startBinding = {
+        elementId: eStart.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      eArrow.endBinding = {
+        elementId: eEnd.id,
+        mode: "orbit",
+        fixedPoint: [0, 0.5],
+      };
+      const eArrowBt = newTextElement({
+        x: 640,
+        y: 725,
+        text: "FlipEdge",
+        originalText: "FlipEdge",
+        containerId: eArrow.id,
+        seed: 46_505,
+      }) as Mutable<OrderedExcalidrawElement>;
+      eArrow.boundElements = [{ id: eArrowBt.id, type: "text" }];
+      eStart.boundElements = [{ id: eArrow.id, type: "arrow" }];
+      eEnd.boundElements = [{ id: eArrow.id, type: "arrow" }];
+
+      const opEls = syncInvalidIndices([
+        ...filler,
+        convLine,
+        freeTxt,
+        eStart,
+        eEnd,
+        eArrow as OrderedExcalidrawElement,
+        eArrowBt,
+      ]);
+      const opScene = new Scene(opEls, { skipValidation: true });
+      const opApp = {
+        scene: opScene,
+        state: createAppState(),
+        props: {},
+        renderEnvironment: undefined,
+        text: {
+          getTextViewportOffsets: () => ({
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+          }),
+          getMaxTextWidth: () => 1200,
+        },
+        setState: () => {},
+      } as unknown as AppClassProperties;
+
+      // actionTextAutoResize live sparse vs detached parity
+      const arState = createAppState({
+        selectedElementIds: { [freeTxt.id]: true },
+      });
+      const arLive = actionTextAutoResize.perform(
+        opScene.getElementsIncludingDeleted(),
+        arState,
+        null,
+        opApp,
+      );
+      const arDetached = actionTextAutoResize.perform(
+        opScene.getElementsIncludingDeleted().slice(),
+        arState,
+        null,
+        opApp,
+      );
+      expect(arLive && "elements" in arLive && arLive.elements).toBeTruthy();
+      expect(
+        arDetached && "elements" in arDetached && arDetached.elements,
+      ).toBeTruthy();
+      if (
+        arLive &&
+        "elements" in arLive &&
+        arLive.elements &&
+        arDetached &&
+        "elements" in arDetached &&
+        arDetached.elements
+      ) {
+        const liveT = arLive.elements.find(
+          (e) => e.id === freeTxt.id,
+        ) as ExcalidrawTextElement;
+        const detT = arDetached.elements.find(
+          (e) => e.id === freeTxt.id,
+        ) as ExcalidrawTextElement;
+        expect(liveT.autoResize).toBe(false);
+        expect(liveT.autoResize).toBe(detT.autoResize);
+        expect(liveT.width).toBe(detT.width);
+      }
+
+      // actionFlipHorizontal bound labeled elbow arrow live sparse + compact map vs detached parity
+      const flipState = createAppState({
+        selectedElementIds: { [eArrow.id]: true },
+      });
+      const flipLive = actionFlipHorizontal.perform(
+        opScene.getElementsIncludingDeleted(),
+        flipState,
+        null,
+        opApp,
+      );
+      const flipDetached = actionFlipHorizontal.perform(
+        opScene.getElementsIncludingDeleted().slice(),
+        flipState,
+        null,
+        opApp,
+      );
+      expect(
+        flipLive && "elements" in flipLive && flipLive.elements,
+      ).toBeTruthy();
+      expect(
+        flipDetached && "elements" in flipDetached && flipDetached.elements,
+      ).toBeTruthy();
+      if (
+        flipLive &&
+        "elements" in flipLive &&
+        flipLive.elements &&
+        flipDetached &&
+        "elements" in flipDetached &&
+        flipDetached.elements
+      ) {
+        const liveA = flipLive.elements.find(
+          (e) => e.id === eArrow.id,
+        ) as ExcalidrawElbowArrowElement;
+        const detA = flipDetached.elements.find(
+          (e) => e.id === eArrow.id,
+        ) as ExcalidrawElbowArrowElement;
+        expect(liveA.startArrowhead).toBe("arrow");
+        expect(liveA.endArrowhead).toBeNull();
+        expect(liveA.points).toEqual(detA.points);
+        const liveBt = flipLive.elements.find(
+          (e) => e.id === eArrowBt.id,
+        ) as ExcalidrawTextElement;
+        const detBt = flipDetached.elements.find(
+          (e) => e.id === eArrowBt.id,
+        ) as ExcalidrawTextElement;
+        expect(liveBt.x).toBe(detBt.x);
+        expect(liveBt.y).toBe(detBt.y);
+      }
+
+      // ConvertElementTypePopup sparse replacement (rect -> diamond, line -> elbowArrow)
+      const origRectIdx = opScene.getElementIndex(convRect.id);
+      (opApp as Mutable<AppClassProperties>).state = createAppState({
+        selectedElementIds: { [convRect.id]: true },
+      });
+      expect(
+        convertElementTypes(opApp as unknown as AppModule.default, {
+          conversionType: "generic",
+          nextType: "diamond",
+        }),
+      ).toBe(true);
+      expect(opScene.getElementsIncludingDeleted()[origRectIdx].type).toBe(
+        "diamond",
+      );
+      const origLineIdx = opScene.getElementIndex(convLine.id);
+      (opApp as Mutable<AppClassProperties>).state = createAppState({
+        selectedElementIds: { [convLine.id]: true },
+      });
+      expect(
+        convertElementTypes(opApp as unknown as AppModule.default, {
+          conversionType: "linear",
+          nextType: "elbowArrow",
+        }),
+      ).toBe(true);
+      const convertedArrow = opScene.getElementsIncludingDeleted()[origLineIdx];
+      expect(convertedArrow.type).toBe("arrow");
+      expect((convertedArrow as ExcalidrawElbowArrowElement).elbowed).toBe(
+        true,
+      );
+
+      // 5. delta.ts: AppStateDelta.applyTo group filtering (exit O(1), selectedElementIds shortcut,
+      // fallback scan, deleted group strip, and false-valued own key in selectedGroupIds)
+      const gLive = "g46-delta-live" as GroupId;
+      const gDead = "g46-delta-dead" as GroupId;
+      const liveGrpEl = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gLive],
+        seed: 46_600,
+      });
+      const deadGrpEl = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gDead],
+        seed: 46_601,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      deadGrpEl.isDeleted = true;
+      const deltaMap = arrayToMap([
+        ...filler,
+        liveGrpEl,
+        deadGrpEl,
+      ]) as SceneElementsMap;
+
+      // 5a. Group exit (0 wantedGroupIds -> O(1))
+      const baseDeltaState = createAppState();
+      const withLiveGroup = createAppState({
+        editingGroupId: gLive,
+        selectedGroupIds: { [gLive]: true },
+      });
+      const dExit = AppStateDelta.calculate(withLiveGroup, baseDeltaState);
+      const [sExit, visExit] = dExit.applyTo(withLiveGroup, deltaMap);
+      expect(visExit).toBe(true);
+      expect(sExit.editingGroupId).toBeNull();
+      expect(sExit.selectedGroupIds).toEqual({});
+
+      // 5b. Active group resolved via selectedElementIds shortcut
+      const withLiveSel = createAppState({
+        selectedElementIds: { [liveGrpEl.id]: true },
+        editingGroupId: gLive,
+        selectedGroupIds: { [gLive]: true },
+      });
+      const dEnterShortcut = AppStateDelta.calculate(
+        baseDeltaState,
+        withLiveSel,
+      );
+      const [sShortcut, visShortcut] = dEnterShortcut.applyTo(
+        baseDeltaState,
+        deltaMap,
+      );
+      expect(visShortcut).toBe(true);
+      expect(sShortcut.editingGroupId).toBe(gLive);
+      expect(sShortcut.selectedGroupIds).toEqual({ [gLive]: true });
+
+      // 5c. Deleted group stripped & invisible
+      const withDeadGroup = createAppState({
+        editingGroupId: gDead,
+        selectedGroupIds: { [gDead]: true },
+      });
+      const dDead = AppStateDelta.calculate(baseDeltaState, withDeadGroup);
+      const [sDead, visDead] = dDead.applyTo(baseDeltaState, deltaMap);
+      expect(visDead).toBe(false);
+      expect(sDead.editingGroupId).toBeNull();
+      expect(sDead.selectedGroupIds).toEqual({});
+
+      // 5d. Live group with `false` own key in selectedGroupIds preserved (Object.keys parity)
+      const withFalseLiveKey = createAppState({
+        selectedGroupIds: { [gLive]: false },
+      });
+      const dFalseKey = AppStateDelta.calculate(
+        baseDeltaState,
+        withFalseLiveKey,
+      );
+      const [sFalseKey, visFalseKey] = dFalseKey.applyTo(
+        baseDeltaState,
+        deltaMap,
+      );
+      expect(visFalseKey).toBe(true);
+      expect(sFalseKey.selectedGroupIds).toEqual({ [gLive]: false });
+    });
+
+    it("46c. Retrospective audit regressions: unwrapFrame cold/warm index & fixBindingsAfterDeletion, external new-ID fallback, unlockAll hasInPlaceIsDeleted, same-version Scene.mutateElement & removeArrowsWithoutEndInFrame invalidation", () => {
+      // -----------------------------------------------------------------------
+      // 1. [P2-1] unwrapFrame: cold Scene avoids throwing away a 10k Map, while
+      //    warm Scene still hits O(K) fixBindingsAfterDeletion even after
+      //    scene.mutateElement(frame, { isDeleted: true }) sets hasOrphanBoundText
+      // -----------------------------------------------------------------------
+      const coldFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 160,
+      });
+      const coldChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 50,
+        height: 40,
+        frameId: coldFrame.id,
+      });
+      const coldScene = new Scene(syncInvalidIndices([coldFrame, coldChild]), {
+        skipValidation: true,
+      });
+      expect(coldScene.hasElementIndexCache()).toBe(false);
+      // Warm only childrenByFrameId, leave elementIndexById cold
+      expect(coldScene.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      const coldApp = {
+        scene: coldScene,
+        state: createAppState({ selectedElementIds: { [coldFrame.id]: true } }),
+      } as unknown as AppClassProperties;
+      const coldUnwrapRes = unwrapFrame(
+        coldScene.getElementsIncludingDeleted(),
+        coldApp.state,
+        coldFrame,
+        coldApp,
+      );
+      expect(coldUnwrapRes).not.toBe(false);
+      expect(coldScene.hasElementIndexCache()).toBe(false);
+      expect(coldChild.frameId).toBeNull();
+
+      // Warm Scene with an arrow bound to the unwrapped frame: fixBindingsAfterDeletion
+      // MUST still take the O(K) scene.getElementIndex path after frame.isDeleted=true
+      const warmFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 160,
+      });
+      const warmArrow = newArrowElement({
+        type: "arrow",
+        x: 220,
+        y: 80,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      warmArrow.startBinding = {
+        elementId: warmFrame.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      (warmFrame as Mutable<ExcalidrawFrameElement>).boundElements = [
+        { id: warmArrow.id, type: "arrow" },
+      ];
+      const warmScene = new Scene(syncInvalidIndices([warmFrame, warmArrow]), {
+        skipValidation: true,
+      });
+      // Pre-warm elementIndexById
+      expect(warmScene.getElementIndex(warmFrame.id)).toBe(0);
+      expect(warmScene.hasElementIndexCache()).toBe(true);
+      const getIdxSpy = vi.spyOn(warmScene, "getElementIndex");
+      const warmApp = {
+        scene: warmScene,
+        state: createAppState({ selectedElementIds: { [warmFrame.id]: true } }),
+      } as unknown as AppClassProperties;
+      try {
+        unwrapFrame(
+          warmScene.getElementsIncludingDeleted(),
+          warmApp.state,
+          warmFrame,
+          warmApp,
+        );
+        expect(warmArrow.startBinding).toBeNull();
+        expect(getIdxSpy).toHaveBeenCalledWith(warmArrow.id);
+      } finally {
+        getIdxSpy.mockRestore();
+      }
+
+      // External caller passing same-length array with a newly introduced ID absent from scene
+      const extBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const extOther = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 0,
+        width: 80,
+        height: 60,
+      });
+      const extScene = new Scene(syncInvalidIndices([extBox, extOther]), {
+        skipValidation: true,
+      });
+      expect(extScene.getElementIndex(extBox.id)).toBe(0);
+      const newArr = newArrowElement({
+        type: "arrow",
+        x: 80,
+        y: 30,
+        width: 120,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 0)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      newArr.startBinding = {
+        elementId: extBox.id,
+        mode: "orbit",
+        fixedPoint: [1, 0.5],
+      };
+      const deletedExtBox = {
+        ...extBox,
+        isDeleted: true,
+        boundElements: [{ id: newArr.id, type: "arrow" as const }],
+      };
+      // Same length (2) as extScene, but newArr.id is absent from extScene -> must fall back & unbind
+      fixBindingsAfterDeletion(
+        [deletedExtBox, newArr],
+        [deletedExtBox],
+        extScene,
+      );
+      expect(newArr.startBinding).toBeNull();
+
+      // External caller passing same-length array with newly introduced label ID to syncStickyNoteInk
+      const stOld = newStickyNoteElement({
+        type: "stickynote",
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 160,
+        backgroundColor: "#fff3bf",
+      });
+      const stOldLabel = newTextElement({
+        x: 10,
+        y: 10,
+        text: "Old",
+        containerId: stOld.id,
+        strokeColor: "#1e1e1e",
+      });
+      (stOld as Mutable<ExcalidrawStickyNoteElement>).boundElements = [
+        { id: stOldLabel.id, type: "text" },
+      ];
+      const stScene = new Scene(syncInvalidIndices([stOld, stOldLabel]), {
+        skipValidation: true,
+      });
+      const stNewLabel = newTextElement({
+        x: 10,
+        y: 10,
+        text: "NewLabel",
+        containerId: stOld.id,
+        strokeColor: "#2f9e44",
+      });
+      const stUpdated = {
+        ...stOld,
+        strokeColor: "#1e1e1e",
+        boundElements: [{ id: stNewLabel.id, type: "text" as const }],
+      };
+      const syncedExt = syncStickyNoteInk(
+        [stUpdated, stNewLabel],
+        stScene.getElementsMapIncludingDeleted(),
+        stScene,
+      );
+      // Without [P2-1] fallback, resolveAtSceneIndex(stNewLabel.id) returned null and skipped ink sync
+      expect(syncedExt[0].strokeColor).toBe("#2f9e44");
+
+      // -----------------------------------------------------------------------
+      // 2. [P2-2] actionUnlockAllElements respects hasInPlaceIsDeleted() so a
+      //    deleted grouped frame never suppresses selection of unlocked children
+      // -----------------------------------------------------------------------
+      const gDelFrm = "g46c-del-frame" as GroupId;
+      const delGroupedFrame = newFrameElement({
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 180,
+        groupIds: [gDelFrm],
+      });
+      const lockedChildInDelFrame = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 50,
+        frameId: delGroupedFrame.id,
+        locked: true,
+      });
+      const lockedGroupedSib = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 20,
+        width: 60,
+        height: 50,
+        groupIds: [gDelFrm],
+        locked: true,
+      });
+      const unlockScene = new Scene(
+        syncInvalidIndices([
+          delGroupedFrame,
+          lockedChildInDelFrame,
+          lockedGroupedSib,
+        ]),
+        { skipValidation: true },
+      );
+      // In-place delete frame without replaceAllElements -> elements.length === nonDeletedElements.length
+      unlockScene.mutateElement(
+        delGroupedFrame as Mutable<ExcalidrawFrameElement>,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(unlockScene.hasInPlaceIsDeleted()).toBe(true);
+      const unlockApp = {
+        scene: unlockScene,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const unlockRes = actionUnlockAllElements.perform(
+        unlockScene.getElementsIncludingDeleted(),
+        createAppState(),
+        null,
+        unlockApp,
+      );
+      expect(unlockRes).not.toBe(false);
+      if (unlockRes && "appState" in unlockRes && unlockRes.appState) {
+        expect(
+          unlockRes.appState.selectedElementIds?.[lockedChildInDelFrame.id],
+        ).toBe(true);
+        expect(
+          unlockRes.appState.selectedElementIds?.[lockedGroupedSib.id],
+        ).toBe(true);
+        expect(
+          unlockRes.appState.selectedElementIds?.[delGroupedFrame.id],
+        ).toBeUndefined();
+      }
+
+      // -----------------------------------------------------------------------
+      // 3. [P2-3] Same-version Scene.mutateElement invalidates via versionNonce
+      //    & removeArrowsWithoutEndInFrame(..., scene) clears frame child index
+      // -----------------------------------------------------------------------
+      const gSv = "g46c-same-ver" as GroupId;
+      const svFrame = newFrameElement({ x: 0, y: 0, width: 150, height: 150 });
+      const svEl = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: svFrame.id,
+        groupIds: [gSv],
+      });
+      const svArrow = newArrowElement({
+        type: "arrow",
+        x: 500,
+        y: 500,
+        width: 100,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 0)],
+        frameId: svFrame.id,
+      });
+      const svScene = new Scene(syncInvalidIndices([svFrame, svEl, svArrow]), {
+        skipValidation: true,
+      });
+      expect(
+        svScene
+          .getNonDeletedChildrenByFrameId()!
+          .get(svFrame.id)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id, svArrow.id]);
+      expect(
+        svScene
+          .getNonDeletedElementsByGroupId()!
+          .get(gSv)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id]);
+
+      // Remove arrow outside frame via standalone removeArrowsWithoutEndInFrame(..., svScene)
+      removeArrowsWithoutEndInFrame(
+        [svArrow],
+        svScene.getNonDeletedElementsMap(),
+        svScene,
+      );
+      expect(svArrow.frameId).toBeNull();
+      expect(
+        svScene
+          .getNonDeletedChildrenByFrameId()!
+          .get(svFrame.id)
+          ?.map((e) => e.id),
+      ).toEqual([svEl.id]);
+
+      // Explicit same `version` with updated `frameId` & `groupIds` still invalidates via versionNonce
+      const curVer = svEl.version;
+      svScene.mutateElement(
+        svEl as Mutable<ExcalidrawRectangleElement>,
+        { version: curVer, frameId: null, groupIds: [] },
+        { informMutation: false, isDragging: false },
+      );
+      expect(svEl.version).toBe(curVer);
+      expect(
+        svScene.getNonDeletedChildrenByFrameId()!.get(svFrame.id),
+      ).toBeUndefined();
+      expect(
+        svScene.getNonDeletedElementsByGroupId()!.get(gSv),
+      ).toBeUndefined();
+
+      // Explicit same `version` with `isDeleted: true` sets hasInPlaceIsDeleted & nulls indexes
+      svScene.mutateElement(
+        svEl as Mutable<ExcalidrawRectangleElement>,
+        { version: curVer, isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(svScene.hasInPlaceIsDeleted()).toBe(true);
+      expect(svScene.getNonDeletedChildrenByFrameId()).toBeNull();
+      expect(svScene.getNonDeletedElementsByGroupId()).toBeNull();
+      expect(svScene.hasUniqueIdsWithoutOrphanBoundText()).toBe(false);
     });
   });
 });

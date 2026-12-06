@@ -174,11 +174,14 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   prevElementsMap: ElementsMap,
   scene?: Scene,
 ): readonly T[] => {
+  const sceneAllElements = scene?.getElementsIncludingDeleted();
   if (
     scene &&
-    elements.length === scene.getElementsIncludingDeleted().length &&
+    sceneAllElements &&
+    elements.length === sceneAllElements.length &&
     scene.hasUniqueIdsWithoutOrphanBoundText()
   ) {
+    const isExactSceneArray = elements === sceneAllElements;
     const sceneStickies = scene.getNonDeletedStickyNotes();
     if (sceneStickies.length === 0) {
       return elements;
@@ -198,6 +201,9 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
       }
       const idx = scene.getElementIndex(id);
       if (idx === -1) {
+        if (!isExactSceneArray) {
+          indicesMatch = false;
+        }
         return null;
       }
       const el = elements[idx];

@@ -3080,9 +3080,18 @@ export const fixDuplicatedBindingsAfterDuplication = (
   }
 };
 
+/**
+ * Unbinds deleted elements from their neighbors in `sceneElements`.
+ *
+ * @param scene optional live `Scene` when `sceneElements` is an index- and
+ *   ID-preserving derivative of `scene.getElementsIncludingDeleted()` (enables
+ *   O(`neededIds.size`) lookups via `scene.getElementIndex(id)` with verified
+ *   ID checks, falling back cleanly to the reverse scan on any mismatch).
+ */
 export const fixBindingsAfterDeletion = (
   sceneElements: readonly ExcalidrawElement[],
   deletedElements: readonly ExcalidrawElement[],
+  scene?: Scene,
 ): void => {
   if (deletedElements.length === 0) {
     return;
@@ -3119,14 +3128,49 @@ export const fixBindingsAfterDeletion = (
     return;
   }
 
-  // Reverse scan matches `arrayToMap` last-wins semantics for duplicate IDs.
-  const elements: ElementsMap = new Map();
-  for (let i = sceneElements.length - 1; i >= 0; i--) {
-    const el = sceneElements[i];
-    if (neededIds.has(el.id) && !elements.has(el.id)) {
-      elements.set(el.id, el);
-      if (elements.size === neededIds.size) {
+  let elements: ElementsMap | null = null;
+  const sceneAllElements = scene?.getElementsIncludingDeleted();
+  if (
+    scene &&
+    sceneAllElements &&
+    sceneElements.length === sceneAllElements.length &&
+    scene.hasElementIndexCache() &&
+    scene.hasUniqueElementIds()
+  ) {
+    const isExactSceneArray = sceneElements === sceneAllElements;
+    const indexedElements: ElementsMap = new Map();
+    let indicesMatch = true;
+    for (const id of neededIds) {
+      const idx = scene.getElementIndex(id);
+      if (idx === -1) {
+        if (!isExactSceneArray) {
+          indicesMatch = false;
+          break;
+        }
+        continue;
+      }
+      const el = sceneElements[idx];
+      if (!el || el.id !== id) {
+        indicesMatch = false;
         break;
+      }
+      indexedElements.set(id, el);
+    }
+    if (indicesMatch) {
+      elements = indexedElements;
+    }
+  }
+
+  if (elements === null) {
+    // Reverse scan matches `arrayToMap` last-wins semantics for duplicate IDs.
+    elements = new Map();
+    for (let i = sceneElements.length - 1; i >= 0; i--) {
+      const el = sceneElements[i];
+      if (neededIds.has(el.id) && !elements.has(el.id)) {
+        elements.set(el.id, el);
+        if (elements.size === neededIds.size) {
+          break;
+        }
       }
     }
   }
