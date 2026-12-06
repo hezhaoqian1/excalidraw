@@ -734,6 +734,7 @@ export class AppText {
                 y: snap.y,
                 width: snap.width,
                 height: snap.height,
+                angle: snap.angle,
               });
               updateBoundElements(liveContainer, this.app.scene, {
                 renderEnvironment: this.app.renderEnvironment,
@@ -764,6 +765,7 @@ export class AppText {
                 y: snap.y,
                 width: snap.width,
                 height: snap.height,
+                angle: snap.angle,
                 points: snap.points.map((p) =>
                   pointFrom<LocalPoint>(p[0], p[1]),
                 ),
@@ -798,6 +800,12 @@ export class AppText {
             }
           }
 
+          this.app.store.scheduleAction(CaptureUpdateAction.NEVER);
+        } else if (isStickyNoteEmptyPlaceholder) {
+          // Sticky-note's empty placeholder text was committed with the note
+          // creation snapshot, then deleted on Escape/blur without adding a
+          // separate undo step. Advance `store.snapshot` with NEVER so later
+          // captures or Undo/Redo never resurrect the deleted empty label.
           this.app.store.scheduleAction(CaptureUpdateAction.NEVER);
         }
 
