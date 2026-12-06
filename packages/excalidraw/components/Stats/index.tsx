@@ -1,7 +1,7 @@
 import { round } from "@excalidraw/math";
 import clsx from "clsx";
 import throttle from "lodash.throttle";
-import { useEffect, useMemo, useState, memo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, memo } from "react";
 
 import { STATS_PANELS } from "@excalidraw/common";
 import { getCommonBounds } from "@excalidraw/element";
@@ -33,7 +33,12 @@ import MultiDimension from "./MultiDimension";
 import MultiFontSize from "./MultiFontSize";
 import MultiPosition from "./MultiPosition";
 import Position from "./Position";
-import { getAtomicUnits } from "./utils";
+import {
+  getAtomicUnits,
+  getSceneChildrenByFrameId,
+  isStatsElementLocked,
+  type AtomicUnit,
+} from "./utils";
 
 import "./Stats.scss";
 
@@ -50,6 +55,7 @@ interface StatsProps {
 }
 
 const STATS_TIMEOUT = 50;
+const EMPTY_ATOMIC_UNITS: AtomicUnit[] = [];
 
 export const Stats = (props: StatsProps) => {
   const appState = useExcalidrawAppState();
@@ -169,6 +175,17 @@ export const StatsInner = memo(
       ? getUncroppedWidthAndHeight(singleElement)
       : null;
 
+    const isGeneralStatsOpen = !!(
+      appState.stats.panels & STATS_PANELS.generalStats
+    );
+    const isElementPropertiesOpen = !!(
+      appState.stats.panels & STATS_PANELS.elementProperties
+    );
+    const isInteractiveTransform =
+      appState.selectedElementsAreBeingDragged ||
+      appState.isResizing ||
+      appState.isRotating;
+
     const [sceneDimension, setSceneDimension] = useState<{
       width: number;
       height: number;
@@ -177,27 +194,76 @@ export const StatsInner = memo(
       height: 0,
     });
 
-    const throttledSetSceneDimension = useMemo(
-      () =>
-        throttle(
-          (
-            elements: readonly NonDeletedExcalidrawElement[],
-            elementsMap: NonDeletedSceneElementsMap,
-          ) => {
-            const boundingBox = getCommonBounds(elements, elementsMap);
-            setSceneDimension({
-              width: Math.round(boundingBox[2]) - Math.round(boundingBox[0]),
-              height: Math.round(boundingBox[3]) - Math.round(boundingBox[1]),
-            });
-          },
-          STATS_TIMEOUT,
-        ),
+    const hasDeferredSceneDimensionRef = useRef(true);
+    const lastSyncedSceneDimensionRef = useRef<{
+      sceneNonce: number;
+      elements: readonly NonDeletedExcalidrawElement[];
+      elementsMap: NonDeletedSceneElementsMap;
+    } | null>(null);
+
+    const updateSceneDimension = useCallback(
+      (
+        nextElements: readonly NonDeletedExcalidrawElement[],
+        nextElementsMap: NonDeletedSceneElementsMap,
+        nextSceneNonce: number,
+      ) => {
+        const boundingBox = getCommonBounds(nextElements, nextElementsMap);
+        const width = Math.round(boundingBox[2]) - Math.round(boundingBox[0]);
+        const height = Math.round(boundingBox[3]) - Math.round(boundingBox[1]);
+        lastSyncedSceneDimensionRef.current = {
+          sceneNonce: nextSceneNonce,
+          elements: nextElements,
+          elementsMap: nextElementsMap,
+        };
+        setSceneDimension((prev) =>
+          prev.width === width && prev.height === height
+            ? prev
+            : { width, height },
+        );
+      },
       [],
     );
 
+    const throttledSetSceneDimension = useMemo(
+      () => throttle(updateSceneDimension, STATS_TIMEOUT),
+      [updateSceneDimension],
+    );
+
     useEffect(() => {
-      throttledSetSceneDimension(elements, elementsMap);
-    }, [sceneNonce, elements, elementsMap, throttledSetSceneDimension]);
+      if (!isGeneralStatsOpen || isInteractiveTransform) {
+        hasDeferredSceneDimensionRef.current = true;
+        throttledSetSceneDimension.cancel();
+        return;
+      }
+
+      const lastSynced = lastSyncedSceneDimensionRef.current;
+      if (
+        lastSynced &&
+        lastSynced.sceneNonce === sceneNonce &&
+        lastSynced.elements === elements &&
+        lastSynced.elementsMap === elementsMap
+      ) {
+        hasDeferredSceneDimensionRef.current = false;
+        return;
+      }
+
+      if (hasDeferredSceneDimensionRef.current) {
+        hasDeferredSceneDimensionRef.current = false;
+        throttledSetSceneDimension.cancel();
+        updateSceneDimension(elements, elementsMap, sceneNonce);
+        return;
+      }
+
+      throttledSetSceneDimension(elements, elementsMap, sceneNonce);
+    }, [
+      isGeneralStatsOpen,
+      isInteractiveTransform,
+      sceneNonce,
+      elements,
+      elementsMap,
+      updateSceneDimension,
+      throttledSetSceneDimension,
+    ]);
 
     useEffect(
       () => () => throttledSetSceneDimension.cancel(),
@@ -205,12 +271,24 @@ export const StatsInner = memo(
     );
 
     const atomicUnits = useMemo(() => {
-      return getAtomicUnits(selectedElements, appState);
-    }, [selectedElements, appState]);
+      if (!multipleElements) {
+        return EMPTY_ATOMIC_UNITS;
+      }
+      return getAtomicUnits(multipleElements, appState);
+    }, [multipleElements, appState]);
 
     const _frameAndChildrenSelectedTogether = useMemo(() => {
       return frameAndChildrenSelectedTogether(selectedElements);
     }, [selectedElements]);
+
+    const singleElementLocked =
+      singleElement &&
+      !_frameAndChildrenSelectedTogether &&
+      isElementPropertiesOpen
+        ? isStatsElementLocked(singleElement, elementsMap, () =>
+            getSceneChildrenByFrameId(scene, elementsMap),
+          )
+        : undefined;
 
     return (
       <div
@@ -340,6 +418,7 @@ export const StatsInner = memo(
                           elementsMap={elementsMap}
                           scene={scene}
                           appState={appState}
+                          isElementLocked={singleElementLocked}
                         />
                       </StatsRow>
                       <StatsRow>
@@ -349,6 +428,7 @@ export const StatsInner = memo(
                           elementsMap={elementsMap}
                           scene={scene}
                           appState={appState}
+                          isElementLocked={singleElementLocked}
                         />
                       </StatsRow>
                       <StatsRow>
@@ -357,6 +437,7 @@ export const StatsInner = memo(
                           element={singleElement}
                           scene={scene}
                           appState={appState}
+                          isElementLocked={singleElementLocked}
                         />
                       </StatsRow>
                       <StatsRow>
@@ -365,6 +446,7 @@ export const StatsInner = memo(
                           element={singleElement}
                           scene={scene}
                           appState={appState}
+                          isElementLocked={singleElementLocked}
                         />
                       </StatsRow>
                       <StatsRow>
@@ -373,6 +455,7 @@ export const StatsInner = memo(
                           element={singleElement}
                           scene={scene}
                           appState={appState}
+                          isElementLocked={singleElementLocked}
                         />
                       </StatsRow>
                       <StatsRow>
@@ -474,7 +557,11 @@ export const StatsInner = memo(
       prev.appState.croppingElementId === next.appState.croppingElementId &&
       prev.appState.editingGroupId === next.appState.editingGroupId &&
       prev.appState.selectedGroupIds === next.appState.selectedGroupIds &&
-      prev.appState.viewModeEnabled === next.appState.viewModeEnabled
+      prev.appState.viewModeEnabled === next.appState.viewModeEnabled &&
+      prev.appState.selectedElementsAreBeingDragged ===
+        next.appState.selectedElementsAreBeingDragged &&
+      prev.appState.isResizing === next.appState.isResizing &&
+      prev.appState.isRotating === next.appState.isRotating
     );
   },
 );

@@ -53,6 +53,15 @@ export type StatsInputProperty =
 export const SMALLEST_DELTA = 0.01;
 export const STEP_SIZE = 10;
 
+export const getSceneChildrenByFrameId = (
+  scene: Scene,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+) =>
+  scene.getNonDeletedElements().length === elementsMap.size &&
+  typeof scene.getNonDeletedChildrenByFrameId === "function"
+    ? scene.getNonDeletedChildrenByFrameId()
+    : null;
+
 /**
  * Builds a gesture-start deep-copy snapshot map containing only the relational
  * closure of `seedElements` (the seeds themselves, their frames/frame children,
@@ -90,11 +99,7 @@ export const buildStatsOriginalElementsMap = (
 
   // Only consult frame children when a frame is actually targeted.
   if (seedFrameIds !== null) {
-    const childrenByFrameId =
-      scene.getNonDeletedElements().length === liveMap.size &&
-      typeof scene.getNonDeletedChildrenByFrameId === "function"
-        ? scene.getNonDeletedChildrenByFrameId()
-        : null;
+    const childrenByFrameId = getSceneChildrenByFrameId(scene, liveMap);
     if (childrenByFrameId !== null) {
       for (const frameId of seedFrameIds) {
         const children = childrenByFrameId.get(frameId);
@@ -217,10 +222,10 @@ export const isPropertyEditable = (
       > | null)
     | null,
 ) => {
-  if (isStatsElementLocked(element, elementsMap, childrenByFrameId)) {
+  if (property === "angle" && isFrameLikeElement(element)) {
     return false;
   }
-  if (property === "angle" && isFrameLikeElement(element)) {
+  if (isStatsElementLocked(element, elementsMap, childrenByFrameId)) {
     return false;
   }
   return true;
