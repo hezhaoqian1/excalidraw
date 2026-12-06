@@ -215,10 +215,10 @@ const resizeElementInGroup = (
   });
 
   if (
-    isElbowArrow(latestElement) &&
-    updates.fixedSegments &&
-    updates.fixedSegments.length > 0 &&
-    (latestElement.startBinding || latestElement.endBinding)
+    isBindingElement(latestElement) &&
+    (latestElement.startBinding || latestElement.endBinding) &&
+    (!isElbowArrow(latestElement) ||
+      (updates.fixedSegments !== undefined && updates.fixedSegments.length > 0))
   ) {
     updateBoundArrow(
       latestElement,
@@ -315,11 +315,12 @@ const resizeGroup = (
     latestElements.map((el) => el.id),
   );
 
-  // Pass 1a: scale all non-elbow elements first so bindable targets settle
-  // before any grouped elbow arrow routes against them inside mutateElement.
+  // Pass 1a: scale all non-binding elements first so bindable targets
+  // (including sticky notes and bound-text containers) settle before any
+  // grouped bound arrow snaps or routes against them.
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
-    if (isElbowArrow(origElement)) {
+    if (isBindingElement(origElement)) {
       continue;
     }
     const latestElement = latestElements[i];
@@ -338,10 +339,11 @@ const resizeGroup = (
     );
   }
 
-  // Pass 1b: scale grouped elbow arrows against final target coordinates.
+  // Pass 1b: scale grouped binding elements (simple, curved, and elbow arrows)
+  // against final Pass 1a target coordinates.
   for (let i = 0; i < originalElements.length; i++) {
     const origElement = originalElements[i];
-    if (!isElbowArrow(origElement)) {
+    if (!isBindingElement(origElement)) {
       continue;
     }
     const latestElement = latestElements[i];
