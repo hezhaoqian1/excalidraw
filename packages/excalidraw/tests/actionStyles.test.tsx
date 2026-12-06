@@ -7,8 +7,10 @@ import {
   STROKE_WIDTH,
 } from "@excalidraw/common";
 import {
+  bindBindingElementToFixedPoint,
   distanceToElement,
   getBindingGap,
+  updateBoundArrow,
   updateElbowArrowPoints,
   updateStickyNoteLayout,
 } from "@excalidraw/element";
@@ -21,6 +23,7 @@ import type {
   ExcalidrawStickyNoteElement,
   ExcalidrawTextElement,
   FixedPointBinding,
+  NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
@@ -797,5 +800,341 @@ describe("actionStyles", () => {
     ) as ExcalidrawTextElement;
     expect(undoneLabel.text).toBe(initialLabelText);
     expect(undoneLabel.height).toBeCloseTo(initialLabelHeight, 2);
+  });
+
+  it("actionPasteStyles immediately re-routes unselected and co-selected bound arrows when strokeWidth/roundness change without mutating live refs (#135a)", () => {
+    const srcStyled = API.createElement({
+      type: "rectangle",
+      id: "ps135a-src",
+      x: 500,
+      y: 0,
+      width: 100,
+      height: 100,
+      strokeWidth: STROKE_WIDTH.bold,
+      roundness: { type: ROUNDNESS.ADAPTIVE_RADIUS },
+    });
+    const dstRect = API.createElement({
+      type: "rectangle",
+      id: "ps135a-dst",
+      x: 0,
+      y: 0,
+      width: 120,
+      height: 120,
+      strokeWidth: STROKE_WIDTH.thin,
+      roundness: null,
+    });
+    const elbowTarget = API.createElement({
+      type: "rectangle",
+      id: "ps135a-elbow-target",
+      x: 0,
+      y: 220,
+      width: 120,
+      height: 80,
+      strokeWidth: STROKE_WIDTH.thin,
+      roundness: null,
+    });
+    const unselCornerArrow = API.createElement({
+      type: "arrow",
+      id: "ps135a-unsel-arrow",
+      x: 126,
+      y: 126,
+      width: 174,
+      height: 174,
+      strokeWidth: STROKE_WIDTH.thin,
+      roundness: null,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(174, 174)],
+      boundElements: [{ id: "ps135a-unsel-label", type: "text" }],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const unselLabel = API.createElement({
+      type: "text",
+      id: "ps135a-unsel-label",
+      x: 200,
+      y: 200,
+      width: 60,
+      height: 20,
+      fontSize: 16,
+      text: "Edge",
+      containerId: unselCornerArrow.id,
+    });
+    const coselArrow = API.createElement({
+      type: "arrow",
+      id: "ps135a-cosel-arrow",
+      x: 126,
+      y: 60,
+      width: 174,
+      height: 0,
+      strokeWidth: STROKE_WIDTH.thin,
+      roundness: null,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(174, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const elbowArrow = API.createElement({
+      type: "arrow",
+      id: "ps135a-elbow",
+      x: 126,
+      y: 60,
+      width: 56,
+      height: 154,
+      elbowed: true,
+      roundness: null,
+      startArrowhead: "arrow",
+      endArrowhead: "arrow",
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(56, 154)],
+    }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+    API.setElements([
+      srcStyled,
+      dstRect,
+      elbowTarget,
+      unselCornerArrow,
+      unselLabel,
+      coselArrow,
+      elbowArrow,
+    ]);
+    act(() => {
+      const liveDst = h.app.scene.getNonDeletedElement(
+        dstRect.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveElbowTarget = h.app.scene.getNonDeletedElement(
+        elbowTarget.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveUnsel = h.app.scene.getNonDeletedElement(
+        unselCornerArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const liveCosel = h.app.scene.getNonDeletedElement(
+        coselArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const liveElbow = h.app.scene.getNonDeletedElement(
+        elbowArrow.id,
+      ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      bindBindingElementToFixedPoint(
+        liveUnsel,
+        liveDst,
+        "start",
+        [0.5, 0.5],
+        h.app.scene,
+      );
+      updateBoundArrow(
+        liveUnsel,
+        h.app.scene,
+        h.app.scene.getNonDeletedElementsMap(),
+      );
+
+      bindBindingElementToFixedPoint(
+        liveCosel,
+        liveDst,
+        "start",
+        [0.5, 0.5],
+        h.app.scene,
+      );
+      updateBoundArrow(
+        liveCosel,
+        h.app.scene,
+        h.app.scene.getNonDeletedElementsMap(),
+      );
+
+      bindBindingElementToFixedPoint(
+        liveElbow,
+        liveDst,
+        "start",
+        [1, 0.5],
+        h.app.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveElbow,
+        liveElbowTarget,
+        "end",
+        [1, 0.5],
+        h.app.scene,
+      );
+      updateBoundArrow(
+        liveElbow,
+        h.app.scene,
+        h.app.scene.getNonDeletedElementsMap(),
+      );
+
+      h.app.store.scheduleCapture();
+      h.app.setState({});
+    });
+
+    const preUnselRef = h.app.scene.getNonDeletedElement(
+      unselCornerArrow.id,
+    ) as ExcalidrawArrowElement;
+    const preLabelRef = h.app.scene.getNonDeletedElement(
+      unselLabel.id,
+    ) as ExcalidrawTextElement;
+    const preCoselRef = h.app.scene.getNonDeletedElement(
+      coselArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const preElbowRef = h.app.scene.getNonDeletedElement(
+      elbowArrow.id,
+    ) as ExcalidrawElbowArrowElement;
+
+    const preUnselX = preUnselRef.x;
+    const preUnselY = preUnselRef.y;
+    const preUnselVersion = preUnselRef.version;
+    const preLabelVersion = preLabelRef.version;
+    const preCoselX = preCoselRef.x;
+    const preCoselVersion = preCoselRef.version;
+    const preElbowVersion = preElbowRef.version;
+    const preElbowBendX = preElbowRef.points[1][0];
+
+    API.setSelectedElements([h.app.scene.getNonDeletedElement(srcStyled.id)!]);
+    API.executeAction(actionCopyStyles);
+
+    // Co-select [dstRect, coselArrow] while leaving unselCornerArrow & elbowArrow unselected
+    API.setSelectedElements([
+      h.app.scene.getNonDeletedElement(dstRect.id)!,
+      preCoselRef,
+    ]);
+    API.executeAction(actionPasteStyles);
+
+    // Pre-action live objects must NEVER be mutated in place
+    expect(preUnselRef.x).toBe(preUnselX);
+    expect(preUnselRef.version).toBe(preUnselVersion);
+    expect(preLabelRef.version).toBe(preLabelVersion);
+    expect(preCoselRef.x).toBe(preCoselX);
+    expect(preCoselRef.version).toBe(preCoselVersion);
+    expect(preElbowRef.version).toBe(preElbowVersion);
+
+    const mapAfter = h.app.scene.getNonDeletedElementsMap();
+    const dstAfter = mapAfter.get(
+      dstRect.id,
+    ) as NonDeleted<ExcalidrawBindableElement>;
+    const unselAfter = mapAfter.get(
+      unselCornerArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const coselAfter = mapAfter.get(
+      coselArrow.id,
+    ) as NonDeleted<ExcalidrawArrowElement>;
+    const elbowAfter = mapAfter.get(
+      elbowArrow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+    expect(dstAfter.strokeWidth).toBe(STROKE_WIDTH.bold);
+    expect(dstAfter.roundness).toEqual({ type: ROUNDNESS.ADAPTIVE_RADIUS });
+
+    // Unselected corner arrow pulled inward by rounded corner & maintains exact bold gap
+    expect(preUnselX - unselAfter.x).toBeGreaterThan(4);
+    expect(preUnselY - unselAfter.y).toBeGreaterThan(4);
+    expect(
+      distanceToElement(
+        dstAfter,
+        mapAfter,
+        pointFrom<GlobalPoint>(unselAfter.x, unselAfter.y),
+      ),
+    ).toBeCloseTo(getBindingGap(dstAfter), 1);
+
+    // Co-selected arrow got pasted strokeWidth/roundness AND shifted outward by +1.5px bold gap
+    expect(coselAfter.strokeWidth).toBe(STROKE_WIDTH.bold);
+    expect(coselAfter.roundness).toEqual({
+      type: ROUNDNESS.PROPORTIONAL_RADIUS,
+    });
+    expect(coselAfter.x - preCoselX).toBeCloseTo(
+      (STROKE_WIDTH.bold - STROKE_WIDTH.thin) / 2,
+      2,
+    );
+
+    // Unselected elbow arrow re-routed for bold gap
+    const expectedElbow = updateElbowArrowPoints(elbowAfter, mapAfter, {
+      points: [
+        elbowAfter.points[0],
+        elbowAfter.points[elbowAfter.points.length - 1],
+      ],
+    });
+    const expectedElbowPts = expectedElbow.points ?? elbowAfter.points;
+    expect(elbowAfter.points[1][0]).toBeGreaterThan(preElbowBendX + 5);
+    expect(elbowAfter.points[1][0]).toBeCloseTo(expectedElbowPts[1][0], 2);
+
+    const pastedUnselX = unselAfter.x;
+    const pastedCoselX = coselAfter.x;
+
+    // Undo + Redo restore exact pre-paste and post-paste endpoints with zero jump
+    Keyboard.undo();
+    expect(
+      (
+        h.app.scene.getNonDeletedElement(
+          unselCornerArrow.id,
+        ) as ExcalidrawArrowElement
+      ).x,
+    ).toBeCloseTo(preUnselX, 3);
+    expect(
+      (
+        h.app.scene.getNonDeletedElement(
+          coselArrow.id,
+        ) as ExcalidrawArrowElement
+      ).x,
+    ).toBeCloseTo(preCoselX, 3);
+
+    Keyboard.redo();
+    expect(
+      (
+        h.app.scene.getNonDeletedElement(
+          unselCornerArrow.id,
+        ) as ExcalidrawArrowElement
+      ).x,
+    ).toBeCloseTo(pastedUnselX, 3);
+    expect(
+      (
+        h.app.scene.getNonDeletedElement(
+          coselArrow.id,
+        ) as ExcalidrawArrowElement
+      ).x,
+    ).toBeCloseTo(pastedCoselX, 3);
+  });
+
+  it("actionCopyStyles falls back safely when an element was marked isDeleted in place (#135a)", () => {
+    const rectA = API.createElement({
+      type: "rectangle",
+      id: "cs135a-a",
+      x: 0,
+      y: 0,
+      width: 80,
+      height: 60,
+      strokeColor: "#111111",
+    });
+    const rectB = API.createElement({
+      type: "rectangle",
+      id: "cs135a-b",
+      x: 120,
+      y: 0,
+      width: 80,
+      height: 60,
+      strokeColor: "#222222",
+    });
+
+    API.setElements([rectA, rectB]);
+    const liveElements = h.app.scene.getElementsIncludingDeleted();
+    const liveRectA = liveElements[0];
+
+    // Mark rectA deleted in place (without replaceAllElements), setting hasInPlaceIsDeleted() = true
+    // while keeping elements.length === nonDeletedElements.length === nonDeletedElementsMap.size
+    act(() => {
+      h.app.scene.mutateElement(liveRectA, { isDeleted: true });
+    });
+    expect(h.app.scene.hasInPlaceIsDeleted()).toBe(true);
+    expect(liveElements.length).toBe(
+      h.app.scene.getNonDeletedElements().length,
+    );
+
+    const getSelectedSpy = vi.spyOn(h.app.scene, "getSelectedElements");
+    try {
+      actionCopyStyles.perform(
+        liveElements,
+        {
+          ...h.state,
+          selectedElementIds: { [rectA.id]: true, [rectB.id]: true },
+        },
+        null,
+        h.app,
+      );
+      expect(getSelectedSpy).not.toHaveBeenCalled();
+    } finally {
+      getSelectedSpy.mockRestore();
+    }
+
+    const copied = JSON.parse(copiedStyles)[0];
+    expect(copied.id).toBe(rectA.id);
+    expect(copied.strokeColor).toBe("#111111");
   });
 });

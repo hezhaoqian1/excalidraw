@@ -658,19 +658,28 @@ export const getFormValue = function <T extends Primitive>(
   return ret;
 };
 
+const isSameRoundness = (
+  a: ExcalidrawElement["roundness"] | undefined,
+  b: ExcalidrawElement["roundness"] | undefined,
+): boolean =>
+  a === b ||
+  (a == null
+    ? b == null
+    : b != null && a.type === b.type && a.value === b.value);
+
 const routeBoundArrowsForChangedBindables = (
   prevElementsMap: ElementsMap,
   nextElements: ExcalidrawElement[],
-  candidateBindableIds: ReadonlySet<ExcalidrawElement["id"]>,
+  candidateBindableIds: ReadonlySet<ExcalidrawElement["id"]> | null,
   app: AppClassProperties,
   restyledTextIds?: ReadonlySet<ExcalidrawElement["id"]>,
 ) => {
-  if (!candidateBindableIds.size) {
+  if (!candidateBindableIds || !candidateBindableIds.size) {
     return;
   }
 
-  // First locate resized bindables that actually have bound arrows without
-  // allocating a 10k `nextIndexById` Map when no arrows need re-routing.
+  // First locate outline-changed bindables that actually have bound arrows
+  // without allocating a 10k `nextIndexById` Map when no arrows need re-routing.
   const resizedBindables: NonDeletedExcalidrawElement[] = [];
   for (let i = 0; i < nextElements.length; i++) {
     const el = nextElements[i];
@@ -686,7 +695,9 @@ const routeBoundArrowsForChangedBindables = (
         prev.x === el.x &&
         prev.y === el.y &&
         prev.width === el.width &&
-        prev.height === el.height)
+        prev.height === el.height &&
+        prev.strokeWidth === el.strokeWidth &&
+        isSameRoundness(prev.roundness, el.roundness))
     ) {
       continue;
     }
@@ -1563,17 +1574,40 @@ export const actionChangeStrokeWidth = register<StrokeWidthKey>({
 
     invariant(value, "actionChangeStrokeWidth: value must be defined");
 
+    const scene =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene
+        : undefined;
+    let candidateBindableIds: Set<ExcalidrawElement["id"]> | null = null;
+    const nextElements = changeProperty(
+      elements,
+      appState,
+      (el) => {
+        const nextElement = newElementWith(el, {
+          strokeWidth: getStrokeWidthForElement(el, value),
+        });
+        if (
+          nextElement !== el &&
+          isBindableElement(nextElement) &&
+          nextElement.boundElements?.some((b) => b.type === "arrow")
+        ) {
+          (candidateBindableIds ??= new Set()).add(nextElement.id);
+        }
+        return nextElement;
+      },
+      false,
+      elementsMap,
+      scene,
+    );
+    routeBoundArrowsForChangedBindables(
+      elementsMap,
+      nextElements,
+      candidateBindableIds,
+      app,
+    );
+
     return {
-      elements: changeProperty(
-        elements,
-        appState,
-        (el) =>
-          newElementWith(el, {
-            strokeWidth: getStrokeWidthForElement(el, value),
-          }),
-        false,
-        elementsMap,
-      ),
+      elements: nextElements,
       appState: { ...appState, currentItemStrokeWidthKey: value },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     };
@@ -3148,31 +3182,53 @@ export const actionChangeRoundness = register<"sharp" | "round">({
       return false;
     }
 
+    const scene =
+      elements === app.scene.getElementsIncludingDeleted()
+        ? app.scene
+        : undefined;
+    let candidateBindableIds: Set<ExcalidrawElement["id"]> | null = null;
+    const nextElements = changeProperty(
+      elements,
+      appState,
+      (el) => {
+        if (isElbowArrow(el)) {
+          return el;
+        }
+
+        const nextElement = newElementWith(el, {
+          roundness:
+            value === "round"
+              ? {
+                  type: isUsingAdaptiveRadius(el.type)
+                    ? ROUNDNESS.ADAPTIVE_RADIUS
+                    : ROUNDNESS.PROPORTIONAL_RADIUS,
+                }
+              : null,
+        });
+        if (
+          nextElement !== el &&
+          !isSameRoundness(el.roundness, nextElement.roundness) &&
+          isBindableElement(nextElement) &&
+          nextElement.boundElements?.some((b) => b.type === "arrow")
+        ) {
+          (candidateBindableIds ??= new Set()).add(nextElement.id);
+        }
+
+        return nextElement;
+      },
+      false,
+      elementsMap,
+      scene,
+    );
+    routeBoundArrowsForChangedBindables(
+      elementsMap,
+      nextElements,
+      candidateBindableIds,
+      app,
+    );
+
     return {
-      elements: changeProperty(
-        elements,
-        appState,
-        (el) => {
-          if (isElbowArrow(el)) {
-            return el;
-          }
-
-          const nextElement = newElementWith(el, {
-            roundness:
-              value === "round"
-                ? {
-                    type: isUsingAdaptiveRadius(el.type)
-                      ? ROUNDNESS.ADAPTIVE_RADIUS
-                      : ROUNDNESS.PROPORTIONAL_RADIUS,
-                  }
-                : null,
-          });
-
-          return nextElement;
-        },
-        false,
-        elementsMap,
-      ),
+      elements: nextElements,
       appState: {
         ...appState,
         currentItemRoundness: value,
