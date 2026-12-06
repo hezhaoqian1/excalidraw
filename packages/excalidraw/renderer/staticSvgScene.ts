@@ -65,8 +65,26 @@ type SvgRenderSession = {
   ownerDocument: Document;
   isTest: boolean;
   isDarkTheme: boolean;
+  defsHost: Element;
   cachedDefs: Element | null;
   knownIds: Set<string>;
+};
+
+const XHTML_NS = "http://www.w3.org/1999/xhtml";
+const XMLNS_NS = "http://www.w3.org/2000/xmlns/";
+
+const getSvgDefsHost = (svgRoot: SVGElement): Element => {
+  if (svgRoot.ownerSVGElement) {
+    return svgRoot.ownerSVGElement;
+  }
+  let node: Element | null = svgRoot;
+  while (node) {
+    if (node.tagName.toLowerCase() === "svg") {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return svgRoot;
 };
 
 const roughSVGDrawWithPrecision = (
@@ -102,7 +120,7 @@ const maybeWrapNodesInFrameClipPath = (
     return null;
   }
   const g = ownerDocument.createElementNS(SVG_NS, "g");
-  g.setAttributeNS(SVG_NS, "clip-path", `url(#${containingFrame.id})`);
+  g.setAttribute("clip-path", `url(#${containingFrame.id})`);
   for (let i = 0; i < nodes.length; i++) {
     g.appendChild(nodes[i]);
   }
@@ -365,7 +383,6 @@ const renderElementToSvg = (
         shape,
         MAX_DECIMALS_FOR_SVG_EXPORT,
       );
-      const opacity = element.opacity / 100;
       if (opacity !== 1) {
         node.setAttribute("stroke-opacity", `${opacity}`);
         node.setAttribute("fill-opacity", `${opacity}`);
@@ -377,7 +394,15 @@ const renderElementToSvg = (
           offsetY || 0
         }) rotate(${degree} ${cx} ${cy})`,
       );
-      addToRoot(node, element);
+      const placeholderG = maybeWrapNodesInFrameClipPath(
+        element,
+        [node],
+        renderConfig.frameRendering,
+        elementsMap,
+        containingFrame,
+        ownerDocument,
+      );
+      addToRoot(placeholderG || node, element);
 
       const label = createPlaceholderEmbeddableLabel(
         element,
@@ -401,6 +426,9 @@ const renderElementToSvg = (
         shape,
         MAX_DECIMALS_FOR_SVG_EXPORT,
       );
+      if (opacity !== 1) {
+        embeddableNode.setAttribute("opacity", `${opacity}`);
+      }
       embeddableNode.setAttribute("stroke-linecap", "round");
       embeddableNode.setAttribute(
         "transform",
@@ -425,7 +453,7 @@ const renderElementToSvg = (
         renderConfig.renderEmbeddables === false ||
         embedLink?.type === "document"
       ) {
-        const anchorTag = svgRoot.ownerDocument.createElementNS(SVG_NS, "a");
+        const anchorTag = ownerDocument.createElementNS(SVG_NS, "a");
         anchorTag.setAttribute("href", normalizeLink(element.link || ""));
         anchorTag.setAttribute("target", "_blank");
         anchorTag.setAttribute("rel", "noopener noreferrer");
@@ -433,18 +461,24 @@ const renderElementToSvg = (
 
         embeddableNode.appendChild(anchorTag);
       } else {
-        const foreignObject = svgRoot.ownerDocument.createElementNS(
+        const foreignObject = ownerDocument.createElementNS(
           SVG_NS,
           "foreignObject",
         );
         foreignObject.style.width = `${element.width}px`;
         foreignObject.style.height = `${element.height}px`;
         foreignObject.style.border = "none";
-        const div = foreignObject.ownerDocument.createElementNS(SVG_NS, "div");
-        div.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+        const div = foreignObject.ownerDocument.createElementNS(
+          XHTML_NS,
+          "div",
+        );
+        div.setAttributeNS(XMLNS_NS, "xmlns", XHTML_NS);
         div.style.width = "100%";
         div.style.height = "100%";
-        const iframe = div.ownerDocument.createElement("iframe");
+        const iframe = div.ownerDocument.createElementNS(
+          XHTML_NS,
+          "iframe",
+        ) as HTMLIFrameElement;
         iframe.src = embedLink?.link ?? "";
         iframe.style.width = "100%";
         iframe.style.height = "100%";
@@ -458,7 +492,15 @@ const renderElementToSvg = (
 
         embeddableNode.appendChild(foreignObject);
       }
-      addToRoot(embeddableNode, element);
+      const embeddableG = maybeWrapNodesInFrameClipPath(
+        element,
+        [embeddableNode],
+        renderConfig.frameRendering,
+        elementsMap,
+        containingFrame,
+        ownerDocument,
+      );
+      addToRoot(embeddableG || embeddableNode, element);
       break;
     }
     case "line":
@@ -736,10 +778,7 @@ const renderElementToSvg = (
 
           symbol.appendChild(image);
 
-          const defsTarget =
-            root === svgRoot
-              ? session.cachedDefs || root
-              : root.querySelector("defs") || root;
+          const defsTarget = session.cachedDefs || session.defsHost;
           defsTarget.prepend(symbol);
         }
 
@@ -860,7 +899,7 @@ const renderElementToSvg = (
           clipPath.appendChild(clipRect);
           addToRoot(clipPath, element);
 
-          g.setAttributeNS(SVG_NS, "clip-path", `url(#${clipPath.id})`);
+          g.setAttribute("clip-path", `url(#${clipPath.id})`);
         }
 
         const clipG = maybeWrapNodesInFrameClipPath(
@@ -906,6 +945,9 @@ const renderElementToSvg = (
           ),
         );
         rect.setAttribute("stroke-width", FRAME_STYLE.strokeWidth.toString());
+        if (opacity !== 1) {
+          rect.setAttribute("stroke-opacity", `${opacity}`);
+        }
 
         addToRoot(rect, element);
       }
@@ -945,7 +987,7 @@ const renderElementToSvg = (
         const textAnchor =
           element.textAlign === "center"
             ? "middle"
-            : element.textAlign === "right" || direction === "rtl"
+            : (element.textAlign === "right") !== (direction === "rtl")
             ? "end"
             : "start";
         const fontFamily = getFontFamilyString(element);
@@ -997,8 +1039,9 @@ export const renderSceneToSvg = (
     return;
   }
 
+  const defsHost = getSvgDefsHost(svgRoot);
   const knownIds = new Set<string>();
-  const existingWithIds = svgRoot.querySelectorAll("[id]");
+  const existingWithIds = defsHost.querySelectorAll("[id]");
   for (let i = 0; i < existingWithIds.length; i++) {
     const id = existingWithIds[i].id;
     if (id) {
@@ -1010,7 +1053,8 @@ export const renderSceneToSvg = (
     ownerDocument: svgRoot.ownerDocument,
     isTest: isTestEnv(),
     isDarkTheme: renderConfig.theme === THEME.DARK,
-    cachedDefs: svgRoot.querySelector("defs"),
+    defsHost,
+    cachedDefs: defsHost.querySelector("defs"),
     knownIds,
   };
 

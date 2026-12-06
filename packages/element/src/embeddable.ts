@@ -538,6 +538,8 @@ export const createPlaceholderEmbeddableLabel = (
     textAlign: "center",
     verticalAlign: VERTICAL_ALIGN.MIDDLE,
     angle: element.angle ?? 0,
+    opacity: element.opacity,
+    frameId: element.frameId,
     renderEnvironment,
   });
 };

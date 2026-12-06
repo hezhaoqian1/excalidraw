@@ -163,6 +163,7 @@ const addFrameLabelsAsTextElements = (
                 removeDarkModeFilter(FRAME_STYLE.nameColorDarkTheme)
               : FRAME_STYLE.nameColorLightTheme,
           text: getFrameLikeTitle(element),
+          opacity: element.opacity,
           renderEnvironment: opts.renderEnvironment,
         });
       textElement.y -= textElement.height;
@@ -717,7 +718,7 @@ const configExportDimension = async ({
   if (cfg.environment?.loadFonts) {
     await cfg.environment.loadFonts();
   } else {
-    await Fonts.loadElementsFonts(elements);
+    await Fonts.loadElementsFonts(elements, renderEnvironment.document);
   }
 
   // value used to scale the canvas context. By default, we use this to

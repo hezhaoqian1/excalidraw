@@ -512,7 +512,7 @@ export class Fonts {
       }
 
       // gather unique codepoints only when inlining fonts
-      for (const char of element.originalText) {
+      for (const char of element.text || element.originalText || "") {
         if (!charsPerFamily[element.fontFamily]) {
           charsPerFamily[element.fontFamily] = new Set();
         }

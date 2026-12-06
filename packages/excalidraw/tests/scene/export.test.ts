@@ -3,14 +3,20 @@ import {
   BOUND_TEXT_PADDING,
   FONT_FAMILY,
   FRAME_STYLE,
+  MIME_TYPES,
+  ROUNDNESS,
+  SVG_NS,
   THEME,
 } from "@excalidraw/common";
+import { createPlaceholderEmbeddableLabel } from "@excalidraw/element";
 
 import { pointFrom } from "@excalidraw/math";
 
 import type {
   ExcalidrawElement,
+  ExcalidrawEmbeddableElement,
   ExcalidrawTextElement,
+  FileId,
   FractionalIndex,
   NonDeleted,
   NonDeletedExcalidrawElement,
@@ -20,6 +26,7 @@ import type { LocalPoint } from "@excalidraw/math";
 
 import { getDefaultAppState } from "../../appState";
 import { decodePngMetadata } from "../../data/image";
+import { Fonts } from "../../fonts";
 import * as staticSceneModule from "../../renderer/staticScene";
 import { decodeSvgBase64Payload, exportScene } from "../../scene/export";
 
@@ -33,6 +40,7 @@ import {
 import { API } from "../helpers/api";
 
 import type { ExportSceneData } from "../../scene/export";
+import type { BinaryFiles, DataURL } from "../../types";
 
 describe("exportToSvg", () => {
   const ELEMENT_HEIGHT = 100;
@@ -1347,6 +1355,548 @@ describe("exporting frames", () => {
       expect(decodedPng.elements.map((el) => el.id)).toEqual(
         decodedSvg.elements.map((el) => el.id),
       );
+    });
+  });
+
+  describe("export parity and SVG/PNG invariants (#136)", () => {
+    const TINY_PNG_DATA_URL =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" as DataURL;
+
+    it("sets null-namespace clip-path on framed children and rounded images without XMLSerializer prefix corruption (#136)", async () => {
+      const fileId = "file-rounded-136" as FileId;
+      const files: BinaryFiles = {
+        [fileId]: {
+          id: fileId,
+          dataURL: TINY_PNG_DATA_URL,
+          mimeType: MIME_TYPES.png,
+          created: 1,
+        },
+      };
+      const frame = API.createElement({
+        type: "frame",
+        id: "frame-clip-136",
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 200,
+      });
+      const framedRect = API.createElement({
+        type: "rectangle",
+        id: "rect-in-frame-136",
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 80,
+        frameId: frame.id,
+      });
+      const roundedImg = API.createElement({
+        type: "image",
+        id: "rounded-img-136",
+        x: 300,
+        y: 20,
+        width: 100,
+        height: 100,
+        fileId,
+        status: "saved",
+        roundness: { type: ROUNDNESS.ADAPTIVE_RADIUS },
+      });
+
+      const svg = await exportScene({
+        type: "svg",
+        data: {
+          elements: [framedRect, frame, roundedImg],
+          appState: {},
+          files,
+        },
+        config: { canvasBackgroundColor: false },
+      });
+
+      const framedNode = svg.querySelector(`[data-id="${framedRect.id}"]`);
+      expect(framedNode).not.toBeNull();
+      expect(framedNode?.getAttributeNS(null, "clip-path")).toBe(
+        `url(#${frame.id})`,
+      );
+      expect(framedNode?.getAttributeNS(SVG_NS, "clip-path")).toBeNull();
+
+      const roundedImgNode = svg.querySelector(`g[data-id="${roundedImg.id}"]`);
+      expect(roundedImgNode).not.toBeNull();
+      expect(roundedImgNode?.getAttributeNS(null, "clip-path")).toBe(
+        `url(#image-clipPath-${roundedImg.id})`,
+      );
+      expect(roundedImgNode?.getAttributeNS(SVG_NS, "clip-path")).toBeNull();
+
+      const serialized = new XMLSerializer().serializeToString(svg);
+      expect(serialized).not.toMatch(/ns\d+:clip-path/);
+      expect(serialized).toContain(`clip-path="url(#${frame.id})"`);
+      expect(serialized).toContain(
+        `clip-path="url(#image-clipPath-${roundedImg.id})"`,
+      );
+    });
+
+    it("clips and applies combined frame opacity to embeddable placeholder, label, and foreignObject/link with valid XHTML namespace (#136)", async () => {
+      const XHTML_NS = "http://www.w3.org/1999/xhtml";
+      const frame = API.createElement({
+        type: "frame",
+        id: "frame-emb-136",
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 220,
+        opacity: 50,
+      });
+      const embeddable: NonDeleted<ExcalidrawEmbeddableElement> = {
+        ...API.createElement({
+          type: "embeddable",
+          id: "emb-136",
+          x: 20,
+          y: 20,
+          width: 240,
+          height: 150,
+          opacity: 50,
+          frameId: frame.id,
+        }),
+        type: "embeddable",
+        link: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      };
+
+      // Verify placeholder label preserves opacity and frameId (Canvas & SVG parity)
+      const syntheticLabel = createPlaceholderEmbeddableLabel(embeddable);
+      expect(syntheticLabel.opacity).toBe(50);
+      expect(syntheticLabel.frameId).toBe(frame.id);
+
+      const svgWithEmbed = await exportScene({
+        type: "svg",
+        data: { elements: [embeddable, frame], appState: {}, files: {} },
+        config: { canvasBackgroundColor: false, renderEmbeddables: true },
+      });
+
+      const embNodes = Array.from(
+        svgWithEmbed.querySelectorAll(`[data-id="${embeddable.id}"]`),
+      );
+      expect(embNodes).toHaveLength(2);
+      const [placeholderWrapper, embedWrapper] = embNodes;
+
+      // Placeholder rectangle is frame-clipped and uses combined 0.5 * 0.5 = 0.25 opacity
+      expect(placeholderWrapper.getAttributeNS(null, "clip-path")).toBe(
+        `url(#${frame.id})`,
+      );
+      const placeholderInner = placeholderWrapper.firstElementChild;
+      expect(placeholderInner?.getAttribute("stroke-opacity")).toBe("0.25");
+      expect(placeholderInner?.getAttribute("fill-opacity")).toBe("0.25");
+
+      // Placeholder text label is frame-clipped and uses combined 0.25 opacity
+      const labelText = Array.from(svgWithEmbed.querySelectorAll("text")).find(
+        (el) => el.textContent?.includes("https://"),
+      );
+      expect(labelText).toBeDefined();
+      const labelTextGroup = labelText?.parentElement;
+      expect(labelTextGroup?.getAttribute("stroke-opacity")).toBe("0.25");
+      expect(labelTextGroup?.getAttribute("fill-opacity")).toBe("0.25");
+      expect(
+        labelTextGroup?.parentElement?.getAttributeNS(null, "clip-path"),
+      ).toBe(`url(#${frame.id})`);
+
+      // foreignObject wrapper is frame-clipped and carries combined 0.25 opacity
+      expect(embedWrapper.getAttributeNS(null, "clip-path")).toBe(
+        `url(#${frame.id})`,
+      );
+      const embedInner = embedWrapper.firstElementChild;
+      expect(embedInner?.getAttribute("opacity")).toBe("0.25");
+
+      const foreignObject = embedWrapper.querySelector("foreignObject");
+      expect(foreignObject).not.toBeNull();
+      const div = foreignObject?.firstElementChild;
+      expect(div?.tagName.toLowerCase()).toBe("div");
+      expect(div?.namespaceURI).toBe(XHTML_NS);
+      expect(div?.getAttribute("xmlns")).toBe(XHTML_NS);
+      const iframe = div?.firstElementChild;
+      expect(iframe?.tagName.toLowerCase()).toBe("iframe");
+      expect(iframe?.namespaceURI).toBe(XHTML_NS);
+
+      // XMLSerializer must emit valid XML without duplicate xmlns or ns0:clip-path
+      const serialized = new XMLSerializer().serializeToString(svgWithEmbed);
+      expect(serialized).not.toMatch(/ns\d+:clip-path/);
+      const divOpenTag = serialized.match(/<div\b[^>]*>/);
+      expect(divOpenTag).not.toBeNull();
+      expect(divOpenTag![0].match(/\bxmlns=/g) ?? []).toHaveLength(1);
+      const outerDivOpenTag = svgWithEmbed.outerHTML.match(/<div\b[^>]*>/);
+      expect(outerDivOpenTag).not.toBeNull();
+      expect(outerDivOpenTag![0].match(/\bxmlns=/g) ?? []).toHaveLength(1);
+      expect(svgWithEmbed.outerHTML).toContain(`xmlns="${XHTML_NS}"`);
+
+      // Also verify renderEmbeddables: false (fallback <a> node) gets frame-clipped & 0.25 opacity
+      const svgFallback = await exportScene({
+        type: "svg",
+        data: { elements: [embeddable, frame], appState: {}, files: {} },
+        config: { canvasBackgroundColor: false, renderEmbeddables: false },
+      });
+      const fallbackNodes = Array.from(
+        svgFallback.querySelectorAll(`[data-id="${embeddable.id}"]`),
+      );
+      expect(fallbackNodes).toHaveLength(2);
+      expect(fallbackNodes[1].getAttributeNS(null, "clip-path")).toBe(
+        `url(#${frame.id})`,
+      );
+      expect(fallbackNodes[1].firstElementChild?.getAttribute("opacity")).toBe(
+        "0.25",
+      );
+      expect(fallbackNodes[1].querySelector("a")).not.toBeNull();
+    });
+
+    it("propagates frame opacity to SVG frame stroke and both SVG and Canvas frame labels while preserving opaque defaults (#136)", async () => {
+      const translucentFrame = {
+        ...API.createElement({
+          type: "frame",
+          id: "frame-translucent-136",
+          x: 0,
+          y: 0,
+          width: 200,
+          height: 120,
+          opacity: 40,
+        }),
+        name: "Translucent Frame",
+      };
+      const opaqueFrame = {
+        ...API.createElement({
+          type: "frame",
+          id: "frame-opaque-136",
+          x: 260,
+          y: 0,
+          width: 200,
+          height: 120,
+          opacity: 100,
+        }),
+        name: "Opaque Frame",
+      };
+
+      const svg = await exportScene({
+        type: "svg",
+        data: {
+          elements: [translucentFrame, opaqueFrame],
+          appState: {},
+          files: {},
+        },
+        config: { canvasBackgroundColor: false },
+      });
+
+      const translucentRect = svg.querySelector(
+        `rect[data-id="${translucentFrame.id}"]`,
+      );
+      expect(translucentRect?.getAttribute("stroke-opacity")).toBe("0.4");
+
+      const opaqueRect = svg.querySelector(`rect[data-id="${opaqueFrame.id}"]`);
+      expect(opaqueRect?.getAttribute("stroke-opacity")).toBeNull();
+
+      const textEls = Array.from(svg.querySelectorAll("text"));
+      const translucentLabel = textEls.find(
+        (el) => el.textContent === "Translucent Frame",
+      );
+      expect(
+        translucentLabel?.parentElement?.getAttribute("fill-opacity"),
+      ).toBe("0.4");
+      expect(
+        translucentLabel?.parentElement?.getAttribute("stroke-opacity"),
+      ).toBe("0.4");
+
+      const opaqueLabel = textEls.find(
+        (el) => el.textContent === "Opaque Frame",
+      );
+      expect(
+        opaqueLabel?.parentElement?.getAttribute("fill-opacity"),
+      ).toBeNull();
+
+      // Canvas export must also assign frame opacity to the synthetic frame label
+      const renderSpy = vi.spyOn(staticSceneModule, "renderStaticScene");
+      try {
+        await exportScene({
+          type: "canvas",
+          data: {
+            elements: [translucentFrame, opaqueFrame],
+            appState: {},
+            files: {},
+          },
+          config: { canvasBackgroundColor: false },
+        });
+        expect(renderSpy).toHaveBeenCalledTimes(1);
+        const { visibleElements } = renderSpy.mock.calls[0][0];
+        const canvasTranslucentLabel = visibleElements.find(
+          (el) => el.type === "text" && el.text === "Translucent Frame",
+        );
+        const canvasOpaqueLabel = visibleElements.find(
+          (el) => el.type === "text" && el.text === "Opaque Frame",
+        );
+        expect(canvasTranslucentLabel?.opacity).toBe(40);
+        expect(canvasOpaqueLabel?.opacity).toBe(100);
+      } finally {
+        renderSpy.mockRestore();
+      }
+    });
+
+    it("anchors right-aligned RTL text to start at x=width while preserving LTR and left/center RTL alignment (#136)", async () => {
+      const rtlRight = API.createElement({
+        type: "text",
+        id: "rtl-right-136",
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 30,
+        text: "שלום עולם",
+        textAlign: "right",
+      });
+      const rtlLeft = API.createElement({
+        type: "text",
+        id: "rtl-left-136",
+        x: 0,
+        y: 50,
+        width: 200,
+        height: 30,
+        text: "שלום עולם",
+        textAlign: "left",
+      });
+      const rtlCenter = API.createElement({
+        type: "text",
+        id: "rtl-center-136",
+        x: 0,
+        y: 100,
+        width: 200,
+        height: 30,
+        text: "שלום עולם",
+        textAlign: "center",
+      });
+      const ltrLeft = API.createElement({
+        type: "text",
+        id: "ltr-left-136",
+        x: 0,
+        y: 150,
+        width: 200,
+        height: 30,
+        text: "Hello World",
+        textAlign: "left",
+      });
+      const ltrRight = API.createElement({
+        type: "text",
+        id: "ltr-right-136",
+        x: 0,
+        y: 200,
+        width: 200,
+        height: 30,
+        text: "Hello World",
+        textAlign: "right",
+      });
+
+      const svg = await exportScene({
+        type: "svg",
+        data: {
+          elements: [rtlRight, rtlLeft, rtlCenter, ltrLeft, ltrRight],
+          appState: {},
+          files: {},
+        },
+        config: { canvasBackgroundColor: false },
+      });
+
+      const getTextNode = (id: string) =>
+        svg.querySelector(`[data-id="${id}"] text`);
+
+      expect(getTextNode(rtlRight.id)?.getAttribute("direction")).toBe("rtl");
+      expect(getTextNode(rtlRight.id)?.getAttribute("text-anchor")).toBe(
+        "start",
+      );
+      expect(getTextNode(rtlRight.id)?.getAttribute("x")).toBe("200");
+
+      expect(getTextNode(rtlLeft.id)?.getAttribute("direction")).toBe("rtl");
+      expect(getTextNode(rtlLeft.id)?.getAttribute("text-anchor")).toBe("end");
+      expect(getTextNode(rtlLeft.id)?.getAttribute("x")).toBe("0");
+
+      expect(getTextNode(rtlCenter.id)?.getAttribute("direction")).toBe("rtl");
+      expect(getTextNode(rtlCenter.id)?.getAttribute("text-anchor")).toBe(
+        "middle",
+      );
+      expect(getTextNode(rtlCenter.id)?.getAttribute("x")).toBe("100");
+
+      expect(getTextNode(ltrLeft.id)?.getAttribute("direction")).toBe("ltr");
+      expect(getTextNode(ltrLeft.id)?.getAttribute("text-anchor")).toBe(
+        "start",
+      );
+      expect(getTextNode(ltrLeft.id)?.getAttribute("x")).toBe("0");
+
+      expect(getTextNode(ltrRight.id)?.getAttribute("direction")).toBe("ltr");
+      expect(getTextNode(ltrRight.id)?.getAttribute("text-anchor")).toBe("end");
+      expect(getTextNode(ltrRight.id)?.getAttribute("x")).toBe("200");
+    });
+
+    it("places image <symbol> inside svg > defs for single-frame exports and linked images (#136)", async () => {
+      const fileId = "file-sym-136" as FileId;
+      const files: BinaryFiles = {
+        [fileId]: {
+          id: fileId,
+          dataURL: TINY_PNG_DATA_URL,
+          mimeType: MIME_TYPES.png,
+          created: 1,
+        },
+      };
+
+      // Part A: single-frame export with two images reusing the same fileId
+      const frame = API.createElement({
+        type: "frame",
+        id: "frame-sym-136",
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+      });
+      const frameImg1 = API.createElement({
+        type: "image",
+        id: "frame-img-1-136",
+        x: 10,
+        y: 10,
+        width: 80,
+        height: 80,
+        fileId,
+        status: "saved",
+        frameId: frame.id,
+      });
+      const frameImg2 = API.createElement({
+        type: "image",
+        id: "frame-img-2-136",
+        x: 120,
+        y: 10,
+        width: 80,
+        height: 80,
+        fileId,
+        status: "saved",
+        frameId: frame.id,
+      });
+
+      const frameSvg = await exportScene({
+        type: "svg",
+        data: {
+          elements: [frameImg1, frameImg2, frame],
+          appState: {},
+          files,
+        },
+        config: { exportingFrame: frame, canvasBackgroundColor: false },
+      });
+
+      const frameDefs =
+        Array.from(frameSvg.children).find(
+          (el) => el.tagName.toLowerCase() === "defs",
+        ) ?? null;
+      expect(frameDefs).not.toBeNull();
+      const frameSymbols = Array.from(frameSvg.querySelectorAll("symbol"));
+      expect(frameSymbols).toHaveLength(1);
+      expect(frameSymbols[0].parentElement).toBe(frameDefs);
+      expect(frameSvg.querySelector("g[clip-path] symbol")).toBeNull();
+
+      // Part B: linked image must also place <symbol> in svg > defs, never inside <a>
+      const linkedImg = {
+        ...API.createElement({
+          type: "image",
+          id: "linked-img-136",
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 100,
+          fileId,
+          status: "saved",
+        }),
+        link: "https://example.com",
+      };
+
+      const linkedSvg = await exportScene({
+        type: "svg",
+        data: { elements: [linkedImg], appState: {}, files },
+        config: { canvasBackgroundColor: false },
+      });
+
+      const linkedDefs =
+        Array.from(linkedSvg.children).find(
+          (el) => el.tagName.toLowerCase() === "defs",
+        ) ?? null;
+      expect(linkedDefs).not.toBeNull();
+      const linkedSymbols = Array.from(linkedSvg.querySelectorAll("symbol"));
+      expect(linkedSymbols).toHaveLength(1);
+      expect(linkedSymbols[0].parentElement).toBe(linkedDefs);
+      expect(linkedSvg.querySelector("a symbol")).toBeNull();
+    });
+
+    it("gathers rendered element.text glyphs (NFC/truncated) in Fonts font loading (#136)", async () => {
+      const mockFonts = {
+        has: () => true,
+        add: vi.fn(),
+        check: vi.fn((_font: string, _text?: string) => false),
+        load: vi.fn(async (_font: string, _text?: string) => [] as FontFace[]),
+      };
+      const customDoc = document.implementation.createHTMLDocument();
+      Object.defineProperty(customDoc, "fonts", {
+        value: mockFonts,
+        configurable: true,
+      });
+
+      const nfcTextElement: NonDeleted<ExcalidrawTextElement> = {
+        ...API.createElement({
+          type: "text",
+          id: "nfc-text-136",
+          text: "Caf\u00e9",
+          fontFamily: FONT_FAMILY.Excalifont,
+        }),
+        text: "Caf\u00e9",
+        originalText: "Cafe\u0301",
+      };
+
+      const truncatedTextElement: NonDeleted<ExcalidrawTextElement> = {
+        ...API.createElement({
+          type: "text",
+          id: "trunc-text-136",
+          text: "Hi...",
+          fontFamily: FONT_FAMILY.Excalifont,
+        }),
+        text: "Hi...",
+        originalText: "Hi there",
+      };
+
+      await Fonts.loadElementsFonts(
+        [nfcTextElement, truncatedTextElement],
+        customDoc,
+      );
+
+      expect(mockFonts.load).toHaveBeenCalledTimes(1);
+      const loadedChars = mockFonts.load.mock.calls[0][1];
+      expect(loadedChars).toContain("\u00e9");
+      expect(loadedChars).toContain(".");
+    });
+
+    it("forwards config.environment.document to Fonts.loadElementsFonts during export (#136)", async () => {
+      const customDoc = document.implementation.createHTMLDocument();
+      const loadSpy = vi
+        .spyOn(Fonts, "loadElementsFonts")
+        .mockResolvedValue([]);
+      try {
+        await exportScene({
+          type: "canvas",
+          data: {
+            elements: [
+              API.createElement({
+                type: "text",
+                id: "doc-font-136",
+                text: "Hello",
+                fontFamily: FONT_FAMILY.Excalifont,
+              }),
+            ],
+            appState: {},
+            files: {},
+          },
+          config: {
+            environment: {
+              document: customDoc,
+            },
+          },
+        });
+
+        expect(loadSpy).toHaveBeenCalledTimes(1);
+        expect(loadSpy.mock.calls[0][1]).toBe(customDoc);
+      } finally {
+        loadSpy.mockRestore();
+      }
     });
   });
 });
