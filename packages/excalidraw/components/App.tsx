@@ -115,7 +115,8 @@ import {
   newElement,
   newImageElement,
   newLinearElement,
-  deepCopyElement,
+  LazyOriginalElementsMap,
+  registerPreMutationHook,
   duplicateElements,
   hasBoundTextElement,
   isArrowElement,
@@ -858,6 +859,24 @@ class App extends React.Component<AppProps, AppState> {
     { current: null };
   private interactiveCanvasDirectRenderRef: React.MutableRefObject<InteractiveCanvasDirectRenderFn | null> =
     { current: null };
+  private activeOriginalElementsSnapshot: {
+    originalElements: PointerDownState["originalElements"];
+    dispose: () => void;
+  } | null = null;
+
+  private disposeOriginalElementsSnapshot(
+    originalElements?: PointerDownState["originalElements"],
+  ) {
+    if (
+      this.activeOriginalElementsSnapshot &&
+      (!originalElements ||
+        this.activeOriginalElementsSnapshot.originalElements ===
+          originalElements)
+    ) {
+      this.activeOriginalElementsSnapshot.dispose();
+      this.activeOriginalElementsSnapshot = null;
+    }
+  }
   private directCanvasBatchDepth = 0;
   private directCanvasPendingSceneUpdate = false;
   private directCanvasPendingInteractiveUpdate = false;
@@ -4450,6 +4469,7 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   public componentWillUnmount() {
+    this.disposeOriginalElementsSnapshot();
     this.cancelStatsInputScrub(false);
     // we're recreating the api object reference so that the
     // <ExcalidrawAPIContext.Provider/> picks up on it
@@ -9474,177 +9494,184 @@ class App extends React.Component<AppProps, AppState> {
     // State for the duration of a pointer interaction, which starts with a
     // pointerDown event, ends with a pointerUp event (or another pointerDown)
     const pointerDownState = this.initialPointerDownState(event);
+    let keepOriginalElementsSnapshot = false;
+    try {
+      this.setState({
+        selectedElementsAreBeingDragged: false,
+      });
 
-    this.setState({
-      selectedElementsAreBeingDragged: false,
-    });
+      if (
+        this.text.handleTextAutoResizeHandlePointerDown(
+          selectedElements,
+          pointerDownState.origin,
+        )
+      ) {
+        return;
+      }
 
-    if (
-      this.text.handleTextAutoResizeHandlePointerDown(
-        selectedElements,
-        pointerDownState.origin,
-      )
-    ) {
-      return;
-    }
+      if (this.handleDraggingScrollBar(event, pointerDownState)) {
+        return;
+      }
 
-    if (this.handleDraggingScrollBar(event, pointerDownState)) {
-      return;
-    }
+      this.selectionTool.clearSelectionIfNotUsingSelection();
 
-    this.selectionTool.clearSelectionIfNotUsingSelection();
+      if (
+        this.selectionTool.handleSelectionOnPointerDown(event, pointerDownState)
+      ) {
+        return;
+      }
 
-    if (
-      this.selectionTool.handleSelectionOnPointerDown(event, pointerDownState)
-    ) {
-      return;
-    }
+      const allowOnPointerDown =
+        !this.state.penMode ||
+        event.pointerType !== "touch" ||
+        this.state.activeTool.type === "selection" ||
+        this.state.activeTool.type === "lasso" ||
+        this.state.activeTool.type === "text" ||
+        this.state.activeTool.type === "image";
 
-    const allowOnPointerDown =
-      !this.state.penMode ||
-      event.pointerType !== "touch" ||
-      this.state.activeTool.type === "selection" ||
-      this.state.activeTool.type === "lasso" ||
-      this.state.activeTool.type === "text" ||
-      this.state.activeTool.type === "image";
+      if (!allowOnPointerDown) {
+        return;
+      }
 
-    if (!allowOnPointerDown) {
-      return;
-    }
+      if (this.state.activeTool.type === "lasso") {
+        const hitSelectedElement =
+          pointerDownState.hit.element &&
+          this.selection.isASelectedElement(pointerDownState.hit.element);
+        const shouldForceLassoReselect =
+          event.altKey &&
+          event[KEYS.CTRL_OR_CMD] &&
+          !pointerDownState.resize.handleType;
+        const shouldStartLassoSelection =
+          shouldForceLassoReselect ||
+          (!pointerDownState.hit.hasHitCommonBoundingBoxOfSelectedElements &&
+            !pointerDownState.resize.handleType &&
+            !hitSelectedElement);
 
-    if (this.state.activeTool.type === "lasso") {
-      const hitSelectedElement =
-        pointerDownState.hit.element &&
-        this.selection.isASelectedElement(pointerDownState.hit.element);
-      const shouldForceLassoReselect =
-        event.altKey &&
-        event[KEYS.CTRL_OR_CMD] &&
-        !pointerDownState.resize.handleType;
-      const shouldStartLassoSelection =
-        shouldForceLassoReselect ||
-        (!pointerDownState.hit.hasHitCommonBoundingBoxOfSelectedElements &&
-          !pointerDownState.resize.handleType &&
-          !hitSelectedElement);
+        if (shouldStartLassoSelection) {
+          if (!this.lassoTrail.hasCurrentTrail) {
+            this.lassoTrail.startPath(
+              pointerDownState.origin.x,
+              pointerDownState.origin.y,
+              event.shiftKey,
+            );
+          }
 
-      if (shouldStartLassoSelection) {
-        if (!this.lassoTrail.hasCurrentTrail) {
-          this.lassoTrail.startPath(
-            pointerDownState.origin.x,
-            pointerDownState.origin.y,
-            event.shiftKey,
-          );
+          // block dragging after lasso selection on PCs until the next pointer down
+          // (on mobile or tablet, we want to allow user to drag immediately)
+          pointerDownState.drag.blockDragging =
+            this.editorInterface.formFactor === "desktop";
         }
 
-        // block dragging after lasso selection on PCs until the next pointer down
-        // (on mobile or tablet, we want to allow user to drag immediately)
-        pointerDownState.drag.blockDragging =
-          this.editorInterface.formFactor === "desktop";
-      }
-
-      // only for mobile or tablet, if we hit an element, select it immediately like normal selection
-      if (
-        this.editorInterface.formFactor !== "desktop" &&
-        pointerDownState.hit.element &&
-        !hitSelectedElement
+        // only for mobile or tablet, if we hit an element, select it immediately like normal selection
+        if (
+          this.editorInterface.formFactor !== "desktop" &&
+          pointerDownState.hit.element &&
+          !hitSelectedElement
+        ) {
+          this.selection.add(pointerDownState.hit.element);
+          pointerDownState.hit.wasAddedToSelection = true;
+        }
+      } else if (this.state.activeTool.type === "text") {
+        this.textTool.handlePointerDown(event, pointerDownState);
+      } else if (
+        this.state.activeTool.type === "arrow" ||
+        this.state.activeTool.type === "line"
       ) {
-        this.selection.add(pointerDownState.hit.element);
-        pointerDownState.hit.wasAddedToSelection = true;
+        this.handleLinearElementOnPointerDown(
+          event,
+          this.state.activeTool.type,
+          pointerDownState,
+        );
+      } else if (this.state.activeTool.type === "freedraw") {
+        this.handleFreeDrawElementOnPointerDown(
+          event,
+          this.state.activeTool.type,
+          pointerDownState,
+        );
+      } else if (this.state.activeTool.type === "custom") {
+        this.cursor.applyForTool();
+      } else if (
+        this.state.activeTool.type === TOOL_TYPE.frame ||
+        this.state.activeTool.type === TOOL_TYPE.magicframe
+      ) {
+        this.createFrameElementOnPointerDown(
+          pointerDownState,
+          this.state.activeTool.type,
+        );
+      } else if (this.state.activeTool.type === "laser") {
+        this.laserTrails.startPath(
+          pointerDownState.lastCoords.x,
+          pointerDownState.lastCoords.y,
+        );
+      } else if (this.state.activeTool.type === "autoshape") {
+        this.drawShape.handlePointerDown(pointerDownState);
+      } else if (this.state.activeTool.type === TOOL_TYPE.bucketfill) {
+        // one-shot click tool: pointer down only ARMS the fill — it commits in
+        // the shared pointer-up teardown, and only when the interaction stayed
+        // a single-pointer click (a second finger, a context menu, or a
+        // pointercancel aborts it). Dispatched like any other tool (laser has
+        // the same shape) so the shared pointer lifecycle below — public
+        // onPointerDown/onPointerUp callbacks, pointer-up teardown,
+        // missing-pointer-up cleanup — runs for bucket clicks too. In view
+        // mode this branch is unreachable:
+        // `pan.start` swallows the pointer-down.
+        this.bucketFill.handlePointerDown(scenePointer);
+      } else if (
+        this.state.activeTool.type !== "eraser" &&
+        this.state.activeTool.type !== "hand" &&
+        this.state.activeTool.type !== "image"
+      ) {
+        this.createGenericElementOnPointerDown(
+          this.state.activeTool.type,
+          pointerDownState,
+        );
       }
-    } else if (this.state.activeTool.type === "text") {
-      this.textTool.handlePointerDown(event, pointerDownState);
-    } else if (
-      this.state.activeTool.type === "arrow" ||
-      this.state.activeTool.type === "line"
-    ) {
-      this.handleLinearElementOnPointerDown(
+
+      this.props?.onPointerDown?.(this.state.activeTool, pointerDownState);
+      this.onPointerDownEmitter.trigger(
+        this.state.activeTool,
+        pointerDownState,
         event,
-        this.state.activeTool.type,
-        pointerDownState,
       );
-    } else if (this.state.activeTool.type === "freedraw") {
-      this.handleFreeDrawElementOnPointerDown(
-        event,
-        this.state.activeTool.type,
-        pointerDownState,
+
+      if (
+        this.state.activeTool.type === "eraser" &&
+        !this.state.viewModeEnabled
+      ) {
+        this.eraserTrail.startPath(
+          pointerDownState.lastCoords.x,
+          pointerDownState.lastCoords.y,
+        );
+      }
+
+      const onPointerMove =
+        this.onPointerMoveFromPointerDownHandler(pointerDownState);
+
+      const onPointerUp =
+        this.onPointerUpFromPointerDownHandler(pointerDownState);
+
+      const onKeyDown = this.onKeyDownFromPointerDownHandler(pointerDownState);
+      const onKeyUp = this.onKeyUpFromPointerDownHandler(pointerDownState);
+
+      this.missingPointerEventCleanupEmitter.once((_event) =>
+        onPointerUp(_event || event.nativeEvent),
       );
-    } else if (this.state.activeTool.type === "custom") {
-      this.cursor.applyForTool();
-    } else if (
-      this.state.activeTool.type === TOOL_TYPE.frame ||
-      this.state.activeTool.type === TOOL_TYPE.magicframe
-    ) {
-      this.createFrameElementOnPointerDown(
-        pointerDownState,
-        this.state.activeTool.type,
-      );
-    } else if (this.state.activeTool.type === "laser") {
-      this.laserTrails.startPath(
-        pointerDownState.lastCoords.x,
-        pointerDownState.lastCoords.y,
-      );
-    } else if (this.state.activeTool.type === "autoshape") {
-      this.drawShape.handlePointerDown(pointerDownState);
-    } else if (this.state.activeTool.type === TOOL_TYPE.bucketfill) {
-      // one-shot click tool: pointer down only ARMS the fill — it commits in
-      // the shared pointer-up teardown, and only when the interaction stayed
-      // a single-pointer click (a second finger, a context menu, or a
-      // pointercancel aborts it). Dispatched like any other tool (laser has
-      // the same shape) so the shared pointer lifecycle below — public
-      // onPointerDown/onPointerUp callbacks, pointer-up teardown,
-      // missing-pointer-up cleanup — runs for bucket clicks too. In view
-      // mode this branch is unreachable:
-      // `pan.start` swallows the pointer-down.
-      this.bucketFill.handlePointerDown(scenePointer);
-    } else if (
-      this.state.activeTool.type !== "eraser" &&
-      this.state.activeTool.type !== "hand" &&
-      this.state.activeTool.type !== "image"
-    ) {
-      this.createGenericElementOnPointerDown(
-        this.state.activeTool.type,
-        pointerDownState,
-      );
-    }
 
-    this.props?.onPointerDown?.(this.state.activeTool, pointerDownState);
-    this.onPointerDownEmitter.trigger(
-      this.state.activeTool,
-      pointerDownState,
-      event,
-    );
-
-    if (
-      this.state.activeTool.type === "eraser" &&
-      !this.state.viewModeEnabled
-    ) {
-      this.eraserTrail.startPath(
-        pointerDownState.lastCoords.x,
-        pointerDownState.lastCoords.y,
-      );
-    }
-
-    const onPointerMove =
-      this.onPointerMoveFromPointerDownHandler(pointerDownState);
-
-    const onPointerUp =
-      this.onPointerUpFromPointerDownHandler(pointerDownState);
-
-    const onKeyDown = this.onKeyDownFromPointerDownHandler(pointerDownState);
-    const onKeyUp = this.onKeyUpFromPointerDownHandler(pointerDownState);
-
-    this.missingPointerEventCleanupEmitter.once((_event) =>
-      onPointerUp(_event || event.nativeEvent),
-    );
-
-    if (!this.state.viewModeEnabled || this.isActiveToolPointerCapturing()) {
-      this.ownerWindow.addEventListener(EVENT.POINTER_MOVE, onPointerMove);
-      this.ownerWindow.addEventListener(EVENT.POINTER_UP, onPointerUp);
-      this.ownerWindow.addEventListener(EVENT.KEYDOWN, onKeyDown);
-      this.ownerWindow.addEventListener(EVENT.KEYUP, onKeyUp);
-      pointerDownState.eventListeners.onMove = onPointerMove;
-      pointerDownState.eventListeners.onUp = onPointerUp;
-      pointerDownState.eventListeners.onKeyUp = onKeyUp;
-      pointerDownState.eventListeners.onKeyDown = onKeyDown;
+      if (!this.state.viewModeEnabled || this.isActiveToolPointerCapturing()) {
+        this.ownerWindow.addEventListener(EVENT.POINTER_MOVE, onPointerMove);
+        this.ownerWindow.addEventListener(EVENT.POINTER_UP, onPointerUp);
+        this.ownerWindow.addEventListener(EVENT.KEYDOWN, onKeyDown);
+        this.ownerWindow.addEventListener(EVENT.KEYUP, onKeyUp);
+        pointerDownState.eventListeners.onMove = onPointerMove;
+        pointerDownState.eventListeners.onUp = onPointerUp;
+        pointerDownState.eventListeners.onKeyUp = onKeyUp;
+        pointerDownState.eventListeners.onKeyDown = onKeyDown;
+        keepOriginalElementsSnapshot = true;
+      }
+    } finally {
+      if (!keepOriginalElementsSnapshot) {
+        this.disposeOriginalElementsSnapshot(pointerDownState.originalElements);
+      }
     }
   };
 
@@ -9753,6 +9780,7 @@ class App extends React.Component<AppProps, AppState> {
     this.pan.end();
     this.host.runPendingPointerUp();
     this.missingPointerEventCleanupEmitter.trigger(event).clear();
+    this.disposeOriginalElementsSnapshot();
   };
 
   private updateGestureOnPointerDown(
@@ -9856,6 +9884,18 @@ class App extends React.Component<AppProps, AppState> {
     const [minX, minY, maxX, maxY] = getCommonBounds(selectedElements);
     const isElbowArrowOnly = selectedElements.findIndex(isElbowArrow) === 0;
 
+    this.disposeOriginalElementsSnapshot();
+    const originalElements = new LazyOriginalElementsMap(
+      this.scene.getNonDeletedElementsMap(),
+    );
+    const disposeOriginalElements = registerPreMutationHook((element) => {
+      originalElements.snapshotBeforeMutation(element);
+    });
+    this.activeOriginalElementsSnapshot = {
+      originalElements,
+      dispose: disposeOriginalElements,
+    };
+
     return {
       origin,
       withCmdOrCtrl: event[KEYS.CTRL_OR_CMD],
@@ -9875,12 +9915,7 @@ class App extends React.Component<AppProps, AppState> {
       ),
       // we need to duplicate because we'll be updating this state
       lastCoords: { ...origin },
-      originalElements: this.scene
-        .getNonDeletedElements()
-        .reduce((acc, element) => {
-          acc.set(element.id, deepCopyElement(element));
-          return acc;
-        }, new Map() as PointerDownState["originalElements"]),
+      originalElements,
       resize: {
         handleType: false,
         isResizing: false,
@@ -11196,7 +11231,7 @@ class App extends React.Component<AppProps, AppState> {
   private onPointerUpFromPointerDownHandler(
     pointerDownState: PointerDownState,
   ): (event: PointerEvent) => void {
-    return withBatchedUpdates((childEvent: PointerEvent) => {
+    const handlePointerUp = withBatchedUpdates((childEvent: PointerEvent) => {
       const elementsMap = this.scene.getNonDeletedElementsMap();
 
       this.removePointer(childEvent);
@@ -12184,6 +12219,13 @@ class App extends React.Component<AppProps, AppState> {
         );
       }
     });
+    return (childEvent: PointerEvent) => {
+      try {
+        handlePointerUp(childEvent);
+      } finally {
+        this.disposeOriginalElementsSnapshot(pointerDownState.originalElements);
+      }
+    };
   }
 
   private restoreReadyToEraseElements = () => {
