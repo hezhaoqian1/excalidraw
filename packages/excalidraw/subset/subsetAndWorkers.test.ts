@@ -418,6 +418,81 @@ describe("subset & WorkerPool hardening (#129)", () => {
       }
     });
 
+    it("woff2-loader rejects and clears loadedWasm when Emscripten triggers async onAbort (#139c)", async () => {
+      vi.resetModules();
+      let attempts = 0;
+
+      vi.doMock("./woff2/woff2-wasm", () => ({
+        default: new Uint8Array([0, 97, 115, 109]),
+      }));
+      vi.doMock("./woff2/woff2-bindings", () => ({
+        default: (opts: { onAbort?: (reason: unknown) => void }) => {
+          attempts++;
+          if (attempts === 1) {
+            // Simulate Emscripten legacy 1-arg pseudo-thenable: async WebAssembly.instantiate
+            // failure invokes opts.onAbort(reason) and NEVER fires .then(onFulfilled).
+            queueMicrotask(() => {
+              opts.onAbort?.("wasm instantiate aborted by CSP");
+            });
+            return { then: () => {} };
+          }
+          return {
+            then: (
+              onFulfilled: (mod: {
+                woff2Enc: () => {
+                  size: () => number;
+                  get: (i: number) => number;
+                  delete: () => void;
+                };
+                woff2Dec: () => {
+                  size: () => number;
+                  get: (i: number) => number;
+                  delete: () => void;
+                };
+              }) => void,
+            ) => {
+              onFulfilled({
+                woff2Enc: () => ({
+                  size: () => 1,
+                  get: () => 0x55,
+                  delete: vi.fn(),
+                }),
+                woff2Dec: () => ({
+                  size: () => 1,
+                  get: () => 0xaa,
+                  delete: vi.fn(),
+                }),
+              });
+            },
+          };
+        },
+      }));
+
+      try {
+        const { default: loadWoff2 } = await import("./woff2/woff2-loader");
+        const firstAttempt = Promise.race([
+          loadWoff2(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("HUNG_FOREVER")), 100),
+          ),
+        ]);
+        await expect(firstAttempt).rejects.toThrow(
+          "wasm instantiate aborted by CSP",
+        );
+
+        // Second call must retry (loadedWasm was reset, not poisoned with a hung Promise)
+        const recovered = await loadWoff2();
+        expect(attempts).toBe(2);
+        expect(Array.from(recovered.decompress(new ArrayBuffer(1)))).toEqual([
+          0xaa,
+        ]);
+      } finally {
+        vi.doUnmock("./woff2/woff2-wasm");
+        vi.doUnmock("./woff2/woff2-bindings");
+        vi.resetModules();
+      }
+    });
+
     it("harfbuzz-bindings refreshes heapu8 view when WASM linear memory grows during malloc and hb_subset_or_fail", () => {
       const initialBuffer = new ArrayBuffer(32);
       const staleHeapU8 = new Uint8Array(initialBuffer);

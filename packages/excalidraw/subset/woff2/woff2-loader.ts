@@ -47,7 +47,12 @@ const load = (): Promise<{
     try {
       // initializing the module manually, so that we could pass in the wasm binary
       // note that the `bindings.then` is not not promise/A+ compliant, hence the need for another explicit try/catch
-      bindings({ wasmBinary: binary }).then(
+      bindings({
+        wasmBinary: binary,
+        onAbort: (reason: unknown) => {
+          reject(reason instanceof Error ? reason : new Error(String(reason)));
+        },
+      }).then(
         (module: {
           woff2Enc: (buffer: ArrayBuffer, byteLength: number) => Woff2Vector;
           woff2Dec: (buffer: ArrayBuffer, byteLength: number) => Woff2Vector;
