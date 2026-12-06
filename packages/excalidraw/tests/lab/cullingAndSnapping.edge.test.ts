@@ -69,6 +69,7 @@ import {
   getBoundsFromPoints,
   getCommonBounds,
   getContainerElement,
+  getDragOffsetXY,
   getElementAbsoluteCoords,
   getElementCanvasCacheStats,
   getElementWithTransformHandleType,
@@ -94,6 +95,7 @@ import {
   getTextWidth,
   getTransformHandleTypeFromCoords,
   getUnboundArrowEndpointAtPoint,
+  getVisibleAndNonSelectedElements,
   getWrappedTextLines,
   handleBindTextResize,
   hasBoundingBox,
@@ -46652,6 +46654,511 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         prevColorOnly,
       );
       expect(syncedTransC[1].strokeColor).toBe(defaultStroke);
+    });
+  });
+
+  describe("54. Phase-3 Shot #35: Select-All Drag/Snap (snapping.ts, selection.ts & dragElements.ts)", () => {
+    it("54a. verifies snapDraggedElements empty/null/point-only/gap-only/one-axis SnapCache, 1e-6 rounding, baseBounds WeakMap invalidation & hasInPlaceIsDeleted stale cache[0] guard, getVisibleAndNonSelectedElements fast-exit & dup-ID parity, and dragElements isCachedSelected + getDragOffsetXY(elementsMap)", () => {
+      const baseState: AppState = {
+        ...getDefaultAppState(),
+        width: 800,
+        height: 600,
+        offsetTop: 0,
+        offsetLeft: 0,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        objectsSnapModeEnabled: true,
+        selectedElementIds: {},
+        selectedGroupIds: {},
+        editingGroupId: null,
+      };
+      const evt: KeyboardModifiersObject = {
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+      };
+
+      // 1. snapping.ts: snapDraggedElements
+      const sA = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const sB = newElement({
+        type: "rectangle",
+        x: 160,
+        y: 100,
+        width: 40,
+        height: 40,
+      });
+      const sRef = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const sRef2 = newElement({
+        type: "rectangle",
+        x: 400,
+        y: 100,
+        width: 50,
+        height: 40,
+      });
+      const snapSc = new Scene(syncInvalidIndices([sA, sB, sRef, sRef2]), {
+        skipValidation: true,
+      });
+      const snapSt: AppState = {
+        ...baseState,
+        selectedElementIds: { [sA.id]: true, [sB.id]: true },
+      };
+      const snapApp = {
+        scene: snapSc,
+        state: snapSt,
+      } as unknown as AppClassProperties;
+
+      try {
+        // 1a. Null (destroyed) SnapCache still rounds dragOffset to 1e-6 and normalizes -0 -> +0
+        SnapCache.destroy();
+        const nullOff = { x: 12.6000006, y: -0 };
+        const nullRes = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          nullOff,
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(nullOff.x).toBe(12.600001);
+        expect(Object.is(nullOff.y, 0)).toBe(true);
+        expect(nullRes.snapOffset).toEqual({ x: 0, y: 0 });
+        expect(nullRes.snapLines).toEqual([]);
+
+        // 1b. Empty arrays SnapCache (Select-All scenario) rounds to 1e-6 and early-exits
+        SnapCache.setReferenceSnapPoints([]);
+        SnapCache.setVisibleGaps({ verticalGaps: [], horizontalGaps: [] });
+        const emptyOff = { x: -3.4000004, y: 7.1234567 };
+        const emptyRes = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          emptyOff,
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(emptyOff.x).toBe(-3.4);
+        expect(emptyOff.y).toBe(7.123457);
+        expect(emptyRes.snapOffset).toEqual({ x: 0, y: 0 });
+        expect(emptyRes.snapLines).toEqual([]);
+
+        // 1c. Point-only SnapCache snaps cleanly and populates Pass-2 point snap lines
+        //     ([sA, sB] spans x=[100..200], target ref at x=300 => dragOffset 198 snaps +2)
+        SnapCache.setReferenceSnapPoints([pointFrom<GlobalPoint>(300, 100)]);
+        SnapCache.setVisibleGaps({ verticalGaps: [], horizontalGaps: [] });
+        const ptRes1 = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 198, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(ptRes1.snapOffset.x).toBe(2);
+        expect(ptRes1.snapLines.length).toBeGreaterThan(0);
+
+        // Second call with identical sceneNonce hits baseBounds WeakMap cache identically
+        const ptResCached = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 199, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(ptResCached.snapOffset.x).toBe(1);
+
+        // Moving sA via mutateElement bumps sceneNonce and invalidates cached baseBounds immediately
+        snapSc.mutateElement(snapSc.getElement(sA.id)!, { x: 80 });
+        const ptRes2 = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 218, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(ptRes2.snapOffset.x).toBe(2);
+        const ptResMiss = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 198, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(ptResMiss.snapOffset.x).toBe(0);
+
+        // 1d. Non-live cloned elementsMap (mirrors App.selectionTool pointerDownState.originalElements)
+        //     bypasses scene baseBounds cache even when snapshot coordinates differ
+        const origCloneA = { ...snapSc.getElement(sA.id)!, x: 50 };
+        const origCloneB = { ...snapSc.getElement(sB.id)! };
+        const origMap = arrayToMap([origCloneA, origCloneB, sRef, sRef2]);
+        const origRes = snapDraggedElements(
+          [origCloneA, origCloneB],
+          { x: 248, y: 0 },
+          snapApp,
+          evt,
+          origMap,
+        );
+        expect(origRes.snapOffset.x).toBe(2);
+
+        // 1e. Gap-only SnapCache (empty points) snaps cleanly on horizontal axis only (one-axis populated)
+        //     sRef=[300..350], sRef2=[400..450] (gap=50). [sA,sB] spans [80..200] (w=120).
+        //     Left edge at 450+50=500 => dragOffset=420 (419 snaps +1) with Pass-2 gap snap line.
+        SnapCache.setReferenceSnapPoints([]);
+        const gaps = getVisibleGaps(
+          snapSc.getNonDeletedElements(),
+          snapSc.getSelectedElements(snapSt),
+          snapSt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(gaps.horizontalGaps.length).toBeGreaterThan(0);
+        expect(gaps.verticalGaps.length).toBe(0);
+        SnapCache.setVisibleGaps(gaps);
+        const gapRes = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 419, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(gapRes.snapOffset.x).toBe(1);
+        expect(gapRes.snapLines.some((l) => l.type === "gap")).toBe(true);
+
+        // 1f. In-place isDeleted mutation without informMutation MUST bypass stale Scene cache[0]
+        //     and snapDragBaseBoundsCache (sA at x=80 deleted -> only sB at x=160 remains live).
+        SnapCache.setReferenceSnapPoints([pointFrom<GlobalPoint>(300, 100)]);
+        SnapCache.setVisibleGaps({ verticalGaps: [], horizontalGaps: [] });
+        // Warm Scene cache[0] and snapDragBaseBoundsCache
+        expect(
+          snapDraggedElements(
+            snapSc.getNonDeletedElements(),
+            { x: 218, y: 0 },
+            snapApp,
+            evt,
+            snapSc.getNonDeletedElementsMap(),
+          ).snapOffset.x,
+        ).toBe(2);
+        snapSc.mutateElement(
+          snapSc.getElement(sA.id)!,
+          { isDeleted: true },
+          { informMutation: false, isDragging: false },
+        );
+        const afterDelStale = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 218, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(afterDelStale.snapOffset.x).toBe(0);
+        const afterDelLive = snapDraggedElements(
+          snapSc.getNonDeletedElements(),
+          { x: 138, y: 0 },
+          snapApp,
+          evt,
+          snapSc.getNonDeletedElementsMap(),
+        );
+        expect(afterDelLive.snapOffset.x).toBe(2);
+      } finally {
+        SnapCache.destroy();
+      }
+
+      // 2. selection.ts: getVisibleAndNonSelectedElements Select-All fast exit & edge parity
+      const v1 = newElement({
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 30,
+        height: 30,
+      });
+      const v2 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 10,
+        width: 30,
+        height: 30,
+      });
+      const v3 = newElement({
+        type: "rectangle",
+        x: 110,
+        y: 10,
+        width: 30,
+        height: 30,
+      });
+      const vOff = newElement({
+        type: "rectangle",
+        x: 2500,
+        y: 2500,
+        width: 30,
+        height: 30,
+      });
+      const vMap = arrayToMap([v1, v2, v3, vOff]);
+      expect(getVisibleAndNonSelectedElements([], [], baseState, vMap)).toEqual(
+        [],
+      );
+      expect(
+        getVisibleAndNonSelectedElements([v1], [v1], baseState, vMap),
+      ).toEqual([]);
+      expect(
+        getVisibleAndNonSelectedElements([v1], [v2], baseState, vMap),
+      ).toEqual([v1]);
+      expect(
+        getVisibleAndNonSelectedElements([v1, v2], [v1, v2], baseState, vMap),
+      ).toEqual([]);
+      // Cloned snapshots with matching IDs in scene order also return []
+      expect(
+        getVisibleAndNonSelectedElements(
+          [v1, v2],
+          [{ ...v1 }, { ...v2 }],
+          baseState,
+          vMap,
+        ),
+      ).toEqual([]);
+      // Same length, 1 differing element -> MUST return [v2]
+      expect(
+        getVisibleAndNonSelectedElements([v1, v2], [v1, v3], baseState, vMap),
+      ).toEqual([v2]);
+      // Reversed order Select-All -> still returns []
+      expect(
+        getVisibleAndNonSelectedElements([v1, v2], [v2, v1], baseState, vMap),
+      ).toEqual([]);
+      // Duplicate IDs
+      const v1Dup = { ...v1, x: 20 };
+      expect(
+        getVisibleAndNonSelectedElements(
+          [v1, v1Dup],
+          [v1, v1Dup],
+          baseState,
+          vMap,
+        ),
+      ).toEqual([]);
+      expect(
+        getVisibleAndNonSelectedElements(
+          [v1, v2, v1Dup, vOff],
+          [v1],
+          baseState,
+          vMap,
+        ),
+      ).toEqual([v2]);
+
+      // 3. dragElements.ts: isCachedSelected fast path + invalidation & getDragOffsetXY(elementsMap)
+      const makeDragPair = () => {
+        const d1 = newElement({
+          type: "rectangle",
+          x: 20,
+          y: 30,
+          width: 60,
+          height: 40,
+        });
+        const d2 = newElement({
+          type: "rectangle",
+          x: 120,
+          y: 80,
+          width: 50,
+          height: 30,
+        });
+        const d3 = newElement({
+          type: "rectangle",
+          x: 260,
+          y: 120,
+          width: 40,
+          height: 40,
+        });
+        const sc = new Scene(syncInvalidIndices([d1, d2, d3]), {
+          skipValidation: true,
+        });
+        const pds: Pick<PointerDownState, "originalElements"> = {
+          originalElements: new Map(
+            sc.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+          ),
+        };
+        return { d1, d2, d3, sc, pds: pds as PointerDownState };
+      };
+      const pairCached = makeDragPair();
+      const pairFresh = makeDragPair();
+      const dragSelState = {
+        selectedElementIds: {
+          [pairCached.d1.id]: true as const,
+          [pairCached.d2.id]: true as const,
+        },
+      };
+      const cachedSel = pairCached.sc.getSelectedElements(dragSelState);
+      expect(pairCached.sc.isCachedSelectedElements(cachedSel)).toBe(true);
+      for (const off of [
+        { x: 15, y: 10 },
+        { x: 42, y: -8 },
+        { x: -12, y: 27 },
+      ]) {
+        dragSelectedElements(
+          pairCached.pds,
+          cachedSel,
+          off,
+          pairCached.sc,
+          { x: 0, y: 0 },
+          null,
+        );
+        dragSelectedElements(
+          pairFresh.pds,
+          [pairFresh.d1, pairFresh.d2],
+          off,
+          pairFresh.sc,
+          { x: 0, y: 0 },
+          null,
+        );
+        expect([
+          pairCached.d1.x,
+          pairCached.d1.y,
+          pairCached.d2.x,
+          pairCached.d2.y,
+        ]).toEqual([
+          pairFresh.d1.x,
+          pairFresh.d1.y,
+          pairFresh.d2.x,
+          pairFresh.d2.y,
+        ]);
+      }
+
+      // Switching cached selection to [d1, d3] (same length!) MUST invalidate cache
+      const swappedSel = pairCached.sc.getSelectedElements({
+        selectedElementIds: {
+          [pairCached.d1.id]: true,
+          [pairCached.d3.id]: true,
+        },
+      });
+      const prevD2X = pairCached.d2.x;
+      dragSelectedElements(
+        pairCached.pds,
+        swappedSel,
+        { x: 50, y: 0 },
+        pairCached.sc,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(pairCached.d2.x).toBe(prevD2X);
+      expect(pairCached.d3.x).toBe(310);
+
+      // In-place isDeleted on a frame child mid-drag MUST invalidate cached drag entry
+      // and stop moving the deleted child (while explicit _selectedElements preserves oracle parity).
+      const dFrame = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const dChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 40,
+        height: 40,
+        frameId: dFrame.id,
+      });
+      const dfSc = new Scene(syncInvalidIndices([dChild, dFrame]), {
+        skipValidation: true,
+      });
+      const dfPds = {
+        originalElements: new Map(
+          dfSc.getNonDeletedElements().map((el) => [el.id, { ...el }]),
+        ),
+      } as PointerDownState;
+      const cachedFrameSel = dfSc.getSelectedElements({
+        selectedElementIds: { [dFrame.id]: true },
+      });
+      expect(dfSc.isCachedSelectedElements(cachedFrameSel)).toBe(true);
+      dragSelectedElements(
+        dfPds,
+        cachedFrameSel,
+        { x: 30, y: 0 },
+        dfSc,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(dFrame.x).toBe(30);
+      expect(dChild.x).toBe(50);
+
+      dfSc.mutateElement(
+        dfSc.getElement(dChild.id)!,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      dragSelectedElements(
+        dfPds,
+        cachedFrameSel,
+        { x: 80, y: 0 },
+        dfSc,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect(dFrame.x).toBe(80);
+      expect(dChild.x).toBe(50);
+
+      // In-place isDeleted on explicit cached selection matches uncached fresh oracle bit-for-bit
+      pairCached.sc.mutateElement(
+        pairCached.sc.getElement(pairCached.d1.id)!,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      pairFresh.sc.mutateElement(
+        pairFresh.sc.getElement(pairFresh.d1.id)!,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      dragSelectedElements(
+        pairCached.pds,
+        swappedSel,
+        { x: 90, y: 0 },
+        pairCached.sc,
+        { x: 0, y: 0 },
+        null,
+      );
+      dragSelectedElements(
+        pairFresh.pds,
+        [pairFresh.d1, pairFresh.d3],
+        { x: 90, y: 0 },
+        pairFresh.sc,
+        { x: 0, y: 0 },
+        null,
+      );
+      expect([pairCached.d1.x, pairCached.d3.x]).toEqual([
+        pairFresh.d1.x,
+        pairFresh.d3.x,
+      ]);
+
+      // getDragOffsetXY optional 4th elementsMap parity (incl. rotated rect + arrow w/ bound text)
+      const rotEl = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 120,
+        width: 80,
+        height: 40,
+        angle: 0.7 as Radians,
+      });
+      const lblArrow = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 200,
+        width: 140,
+        height: 60,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 60)],
+      });
+      const lblText = newTextElement({
+        x: 210,
+        y: 210,
+        text: "wide arrow label extending bounds",
+        containerId: lblArrow.id,
+      });
+      (lblArrow as Mutable<ExcalidrawArrowElement>).boundElements = [
+        { id: lblText.id, type: "text" },
+      ];
+      const offEls = [rotEl, lblArrow, lblText];
+      const offMap = arrayToMap(offEls);
+      expect(getDragOffsetXY(offEls, 500, 420, offMap)).toEqual(
+        getDragOffsetXY(offEls, 500, 420),
+      );
     });
   });
 });

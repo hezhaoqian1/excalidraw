@@ -3700,6 +3700,17 @@ const getPointSnaps = (
   }
 };
 
+type SnapDragBaseBoundsCacheEntry = {
+  sceneNonce: number;
+  selectedElements: readonly NonDeletedExcalidrawElement[];
+  baseBounds: Bounds;
+};
+
+const snapDragBaseBoundsCache = new WeakMap<
+  ElementsMap,
+  SnapDragBaseBoundsCacheEntry
+>();
+
 export const snapDraggedElements = (
   elements: readonly ExcalidrawElement[],
   dragOffset: Vector2D,
@@ -3708,8 +3719,14 @@ export const snapDraggedElements = (
   elementsMap: ElementsMap,
 ) => {
   const appState = app.state;
+  const hasNoInPlaceDeleted =
+    !app.scene ||
+    typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+    !app.scene.hasInPlaceIsDeleted();
   const selectedElements =
-    app.scene && elements === app.scene.getNonDeletedElements()
+    app.scene &&
+    hasNoInPlaceDeleted &&
+    elements === app.scene.getNonDeletedElements()
       ? app.scene.getSelectedElements(appState)
       : getSelectedElements(elements, appState);
   if (
@@ -3726,6 +3743,31 @@ export const snapDraggedElements = (
   }
   dragOffset.x = round(dragOffset.x);
   dragOffset.y = round(dragOffset.y);
+
+  const sortedPointsByX = SnapCache.getSortedPointsByX();
+  const sortedPointsByY = SnapCache.getSortedPointsByY();
+  const horizontalGapIndex = SnapCache.getHorizontalGapIndex();
+  const verticalGapIndex = SnapCache.getVerticalGapIndex();
+  const hasPointRefs = Boolean(
+    sortedPointsByX &&
+      sortedPointsByY &&
+      (sortedPointsByX.coords.length > 0 || sortedPointsByY.coords.length > 0),
+  );
+  const hasGapRefs = Boolean(
+    horizontalGapIndex &&
+      verticalGapIndex &&
+      (horizontalGapIndex.count > 0 || verticalGapIndex.count > 0),
+  );
+  if (!hasPointRefs && !hasGapRefs) {
+    return {
+      snapOffset: {
+        x: 0,
+        y: 0,
+      },
+      snapLines: [],
+    };
+  }
+
   const nearestSnapsX: Snaps = [];
   const nearestSnapsY: Snaps = [];
   const snapDistance = getSnapDistance(appState.zoom.value);
@@ -3734,34 +3776,67 @@ export const snapDraggedElements = (
     y: snapDistance,
   };
 
-  const baseBounds = getCommonBounds(selectedElements, elementsMap);
-
-  const selectionPoints = getElementsCorners(selectedElements, elementsMap, {
-    dragOffset,
-    baseBounds,
-  });
+  let baseBounds: Bounds;
+  const canCacheBaseBounds =
+    selectedElements.length > 1 &&
+    Boolean(app.scene) &&
+    hasNoInPlaceDeleted &&
+    elementsMap === app.scene.getNonDeletedElementsMap() &&
+    typeof app.scene.isCachedSelectedElements === "function" &&
+    app.scene.isCachedSelectedElements(selectedElements);
+  const sceneNonce =
+    canCacheBaseBounds && typeof app.scene.getSceneNonce === "function"
+      ? app.scene.getSceneNonce()
+      : undefined;
+  if (sceneNonce !== undefined) {
+    const cached = snapDragBaseBoundsCache.get(elementsMap);
+    if (
+      cached !== undefined &&
+      cached.sceneNonce === sceneNonce &&
+      cached.selectedElements === selectedElements
+    ) {
+      baseBounds = cached.baseBounds;
+    } else {
+      baseBounds = getCommonBounds(selectedElements, elementsMap);
+      snapDragBaseBoundsCache.set(elementsMap, {
+        sceneNonce,
+        selectedElements,
+        baseBounds,
+      });
+    }
+  } else {
+    baseBounds = getCommonBounds(selectedElements, elementsMap);
+  }
 
   // get the nearest horizontal and vertical point and gap snaps
-  getPointSnaps(
-    selectedElements,
-    selectionPoints,
-    app,
-    event,
-    nearestSnapsX,
-    nearestSnapsY,
-    minOffset,
-  );
+  if (hasPointRefs) {
+    const selectionPoints = getElementsCorners(selectedElements, elementsMap, {
+      dragOffset,
+      baseBounds,
+    });
+    getPointSnaps(
+      selectedElements,
+      selectionPoints,
+      app,
+      event,
+      nearestSnapsX,
+      nearestSnapsY,
+      minOffset,
+    );
+  }
 
-  getGapSnaps(
-    selectedElements,
-    dragOffset,
-    app,
-    event,
-    nearestSnapsX,
-    nearestSnapsY,
-    minOffset,
-    baseBounds,
-  );
+  if (hasGapRefs) {
+    getGapSnaps(
+      selectedElements,
+      dragOffset,
+      app,
+      event,
+      nearestSnapsX,
+      nearestSnapsY,
+      minOffset,
+      baseBounds,
+    );
+  }
 
   if (nearestSnapsX.length === 0 && nearestSnapsY.length === 0) {
     return {
@@ -3835,56 +3910,58 @@ export const snapDraggedElements = (
     nearestSnapsX.length = 0;
     nearestSnapsY.length = 0;
 
-    const newSelectionPoints = getElementsCorners(
-      selectedElements,
-      elementsMap,
-      {
-        dragOffset: newDragOffset,
-        baseBounds,
-      },
-    );
-
     const isRotatedSingle =
       selectedElements.length === 1 && selectedElements[0].angle !== 0;
     const skipPointX = !isRotatedSingle && knownEmptyPointX;
     const skipPointY = !isRotatedSingle && knownEmptyPointY;
 
-    if (!skipPointX || !skipPointY) {
-      const sortedPointsByX = SnapCache.getSortedPointsByX();
-      const sortedPointsByY = SnapCache.getSortedPointsByY();
-      if (sortedPointsByX && sortedPointsByY) {
-        if (!skipPointX) {
-          collectAxisPointSnaps(
-            newSelectionPoints,
-            sortedPointsByX,
-            0,
-            nearestSnapsX,
-            minOffset,
-          );
-        }
-        if (!skipPointY) {
-          collectAxisPointSnaps(
-            newSelectionPoints,
-            sortedPointsByY,
-            1,
-            nearestSnapsY,
-            minOffset,
-          );
-        }
+    if (
+      hasPointRefs &&
+      sortedPointsByX &&
+      sortedPointsByY &&
+      (!skipPointX || !skipPointY)
+    ) {
+      const newSelectionPoints = getElementsCorners(
+        selectedElements,
+        elementsMap,
+        {
+          dragOffset: newDragOffset,
+          baseBounds,
+        },
+      );
+      if (!skipPointX) {
+        collectAxisPointSnaps(
+          newSelectionPoints,
+          sortedPointsByX,
+          0,
+          nearestSnapsX,
+          minOffset,
+        );
+      }
+      if (!skipPointY) {
+        collectAxisPointSnaps(
+          newSelectionPoints,
+          sortedPointsByY,
+          1,
+          nearestSnapsY,
+          minOffset,
+        );
       }
     }
   }
 
-  getGapSnaps(
-    selectedElements,
-    newDragOffset,
-    app,
-    event,
-    nearestSnapsX,
-    nearestSnapsY,
-    minOffset,
-    baseBounds,
-  );
+  if (hasGapRefs) {
+    getGapSnaps(
+      selectedElements,
+      newDragOffset,
+      app,
+      event,
+      nearestSnapsX,
+      nearestSnapsY,
+      minOffset,
+      baseBounds,
+    );
+  }
 
   const pointSnapLines = createPointSnapLines(nearestSnapsX, nearestSnapsY);
 

@@ -135,6 +135,22 @@ export const getVisibleAndNonSelectedElements = <
   if (len === 0) {
     return [];
   }
+  const selectedCount = selectedElements.length;
+  if (selectedCount === len) {
+    let allSelectedInOrder = true;
+    for (let i = 0; i < len; i++) {
+      if (
+        elements[i] !== selectedElements[i] &&
+        elements[i].id !== selectedElements[i].id
+      ) {
+        allSelectedInOrder = false;
+        break;
+      }
+    }
+    if (allSelectedInOrder) {
+      return [];
+    }
+  }
 
   const topLeftSceneCoords = viewportCoordsToSceneCoords(
     {
@@ -157,7 +173,6 @@ export const getVisibleAndNonSelectedElements = <
     bottomRightSceneCoords.y,
   ];
 
-  const selectedCount = selectedElements.length;
   const singleSelectedId = selectedCount === 1 ? selectedElements[0].id : null;
   let selectedElementsSet: Set<string> | null = null;
   if (selectedCount > 1) {

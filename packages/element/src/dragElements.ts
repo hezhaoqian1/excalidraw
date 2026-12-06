@@ -55,6 +55,7 @@ type DragSelectedElementsCache = {
   nonDeletedElements: ReturnType<Scene["getNonDeletedElements"]>;
   originalElements: PointerDownState["originalElements"];
   originalElementsSize: number;
+  selectedElementsRef: readonly NonDeletedExcalidrawElement[] | null;
   selectedElementsSnapshot: readonly NonDeletedExcalidrawElement[];
   elementsToUpdateArray: readonly NonDeletedExcalidrawElement[];
   elementsToUpdateFrameIds: readonly ExcalidrawElement["frameId"][];
@@ -76,6 +77,7 @@ const isDragCacheValid = (
   nonDeletedElements: ReturnType<Scene["getNonDeletedElements"]>,
   originalElements: PointerDownState["originalElements"],
   selectedElements: readonly NonDeletedExcalidrawElement[],
+  isCachedSelected: boolean,
 ): boolean => {
   if (
     cache.elementsMap !== elementsMap ||
@@ -87,9 +89,11 @@ const isDragCacheValid = (
     return false;
   }
 
-  for (let i = 0; i < selectedElements.length; i++) {
-    if (cache.selectedElementsSnapshot[i] !== selectedElements[i]) {
-      return false;
+  if (!(isCachedSelected && cache.selectedElementsRef === selectedElements)) {
+    for (let i = 0; i < selectedElements.length; i++) {
+      if (cache.selectedElementsSnapshot[i] !== selectedElements[i]) {
+        return false;
+      }
     }
   }
 
@@ -143,6 +147,11 @@ export const dragSelectedElements = (
   const elementsMap = scene.getNonDeletedElementsMap();
   const nonDeletedElements = scene.getNonDeletedElements();
   const originalElements = pointerDownState.originalElements;
+  const isCachedSelected =
+    (typeof scene.hasInPlaceIsDeleted !== "function" ||
+      !scene.hasInPlaceIsDeleted()) &&
+    typeof scene.isCachedSelectedElements === "function" &&
+    scene.isCachedSelectedElements(_selectedElements);
 
   let cached = dragSelectedElementsCache.get(pointerDownState);
   if (
@@ -153,6 +162,7 @@ export const dragSelectedElements = (
       nonDeletedElements,
       originalElements,
       _selectedElements,
+      isCachedSelected,
     )
   ) {
     let hasBoundElbowArrow = false;
@@ -257,7 +267,11 @@ export const dragSelectedElements = (
       } else {
         for (let i = 0; i < nonDeletedElements.length; i++) {
           const element = nonDeletedElements[i];
-          if (element.frameId && frameIds.has(element.frameId)) {
+          if (
+            !element.isDeleted &&
+            element.frameId &&
+            frameIds.has(element.frameId)
+          ) {
             elementsToUpdate.add(element);
           }
         }
@@ -330,6 +344,7 @@ export const dragSelectedElements = (
       nonDeletedElements,
       originalElements,
       originalElementsSize: originalElements.size,
+      selectedElementsRef: isCachedSelected ? _selectedElements : null,
       selectedElementsSnapshot: _selectedElements.slice(),
       elementsToUpdateArray,
       elementsToUpdateFrameIds,
@@ -603,8 +618,9 @@ export const getDragOffsetXY = (
   selectedElements: NonDeletedExcalidrawElement[],
   x: number,
   y: number,
+  elementsMap?: ElementsMap,
 ): [number, number] => {
-  const [x1, y1] = getCommonBounds(selectedElements);
+  const [x1, y1] = getCommonBounds(selectedElements, elementsMap);
   return [x - x1, y - y1];
 };
 
