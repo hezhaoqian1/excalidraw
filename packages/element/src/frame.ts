@@ -1638,6 +1638,16 @@ export const updateFrameMembershipOfSelectedElements = <
         elementsToRemove.add(element);
         continue;
       }
+      if (!appState.selectedElementsAreBeingDragged) {
+        continue;
+      }
+      if (
+        !isTextElement(element) &&
+        (!appState.selectedElementIds[element.id] ||
+          appState.selectedElementIds[targetFrame.id])
+      ) {
+        continue;
+      }
       let checkedGroups: Map<string, boolean> | undefined;
       if (element.groupIds.length > 0) {
         if (checkedGroupsByFrame === null) {
@@ -2157,12 +2167,71 @@ export const getElementsOverlappingFrame = <T extends ExcalidrawElement>(
 export const frameAndChildrenSelectedTogether = (
   selectedElements: readonly ExcalidrawElement[],
 ) => {
-  const selectedElementsMap = arrayToMap(selectedElements);
+  const len = selectedElements.length;
+  if (len <= 1) {
+    return false;
+  }
+  let singleFrameId: string | null = null;
+  let wantedFrameIds: Set<string> | null = null;
+  let singleSeenFrameLikeId: string | null = null;
+  let seenFrameLikeIds: Set<string> | null = null;
 
-  return (
-    selectedElements.length > 1 &&
-    selectedElements.some(
-      (element) => element.frameId && selectedElementsMap.has(element.frameId),
-    )
-  );
+  for (let i = 0; i < len; i++) {
+    const el = selectedElements[i];
+    const frameId = el.frameId;
+    if (isFrameLikeElement(el)) {
+      const id = el.id;
+      if (
+        wantedFrameIds !== null ? wantedFrameIds.has(id) : singleFrameId === id
+      ) {
+        return true;
+      }
+      if (singleSeenFrameLikeId === null) {
+        singleSeenFrameLikeId = id;
+      } else if (id !== singleSeenFrameLikeId) {
+        if (seenFrameLikeIds === null) {
+          seenFrameLikeIds = new Set<string>();
+          seenFrameLikeIds.add(singleSeenFrameLikeId);
+        }
+        seenFrameLikeIds.add(id);
+      }
+    }
+    if (frameId) {
+      if (
+        seenFrameLikeIds !== null
+          ? seenFrameLikeIds.has(frameId)
+          : singleSeenFrameLikeId === frameId
+      ) {
+        return true;
+      }
+      if (singleFrameId === null) {
+        singleFrameId = frameId;
+      } else if (frameId !== singleFrameId) {
+        if (wantedFrameIds === null) {
+          wantedFrameIds = new Set<string>();
+          wantedFrameIds.add(singleFrameId);
+        }
+        wantedFrameIds.add(frameId);
+      }
+    }
+  }
+  if (singleFrameId === null) {
+    return false;
+  }
+  // Fallback preserving exact `arrayToMap(selectedElements).has(frameId)`
+  // semantics if a malformed `frameId` references a non-frame element.
+  if (wantedFrameIds === null) {
+    for (let i = 0; i < len; i++) {
+      if (selectedElements[i].id === singleFrameId) {
+        return true;
+      }
+    }
+    return false;
+  }
+  for (let i = 0; i < len; i++) {
+    if (wantedFrameIds.has(selectedElements[i].id)) {
+      return true;
+    }
+  }
+  return false;
 };
