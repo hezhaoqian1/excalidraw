@@ -56,6 +56,7 @@ import {
   elementCenterPoint,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
+  elementsAreInSameGroup,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
   generateLinearCollisionShape,
@@ -108,6 +109,7 @@ import {
   isPointInBindingArea,
   isPointInElement,
   isSelectedViaGroup,
+  isSomeElementSelected,
   isTextElement,
   measureText,
   moveAllLeft,
@@ -141,7 +143,9 @@ import {
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
+  resizeSingleElement,
   resizeTest,
+  selectGroup,
   selectGroupsFromGivenElements,
   setElementCanvasCacheMaxPixels,
   shouldIgnoreElementFromSelection,
@@ -248,6 +252,11 @@ import {
   actionZoomToFitSelection,
   actionZoomToFitSelectionInViewport,
 } from "../../actions/actionCanvas";
+import {
+  actionCut,
+  hasAnySelectedForExportToast,
+  hasSelectedTextForCopyText,
+} from "../../actions/actionClipboard";
 import {
   actionDeleteSelected,
   getLockedBoundContainerIds,
@@ -42581,6 +42590,9 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
         { scene: uwSc } as unknown as AppClassProperties,
       );
       expect(uwRes).not.toBe(false);
+      expect(Boolean(uwRes && "appState" in uwRes && uwRes.appState)).toBe(
+        true,
+      );
       if (uwRes && "appState" in uwRes && uwRes.appState) {
         expect(uwRes.appState.selectedElementIds).toEqual({
           [uwLiveChild.id]: true,
@@ -43266,6 +43278,1132 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
             gFrmDetSc,
           ).map((e) => e.id),
         );
+      }
+    });
+  });
+
+  describe("50. Phase-3 Shot #31 — O(1) isSomeElementSelected, Cold-Safe Align/Distribute/Clipboard/Canvas, Batched Single-Element Transform & Zero-Alloc Groups/_selectGroups", () => {
+    it("50a. verifies oracle parity, cache invalidation, and cold-Scene zero-Map guards across all 9 Shot #31 files", () => {
+      const makePad50 = (count: number) =>
+        Array.from({ length: count }, (_, idx) =>
+          newElement({
+            type: "rectangle",
+            x: (idx % 12) * 60,
+            y: Math.floor(idx / 12) * 50,
+            width: 30,
+            height: 25,
+          }),
+        );
+      const noopUpdate = () => {};
+      const noopRender = () => null;
+      const noopAppProps = {} as Parameters<
+        NonNullable<typeof actionAlignTop.PanelComponent>
+      >[0]["appProps"];
+
+      // -----------------------------------------------------------------------
+      // 1. selection.ts: isSomeElementSelected with & without elementsMap
+      //    (prototype-safe, duplicate-ID fallback, cache key isolation)
+      // -----------------------------------------------------------------------
+      isSomeElementSelected.clearCache();
+      const sPad = makePad50(80);
+      const sProto = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 200,
+        width: 40,
+        height: 30,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      sProto.id = "toString";
+      const sTail = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 200,
+        width: 40,
+        height: 30,
+      });
+      const selSc = new Scene(syncInvalidIndices([...sPad, sProto, sTail]), {
+        skipValidation: true,
+      });
+      const selNonDel = selSc.getNonDeletedElements();
+      const selMap = selSc.getNonDeletedElementsMap();
+
+      // Empty selection must NOT treat id="toString" as selected!
+      const emptySelState = createAppState({ selectedElementIds: {} });
+      expect(isSomeElementSelected(selNonDel, emptySelState, selMap)).toBe(
+        false,
+      );
+      expect(isSomeElementSelected(selNonDel, emptySelState)).toBe(false);
+
+      // Tail element selected
+      const tailSelState = createAppState({
+        selectedElementIds: { [sTail.id]: true },
+      });
+      expect(isSomeElementSelected(selNonDel, tailSelState, selMap)).toBe(true);
+      expect(isSomeElementSelected(selNonDel, tailSelState)).toBe(true);
+
+      // Missing ID only -> false
+      const missingSelState = createAppState({
+        selectedElementIds: { "nonexistent-50": true },
+      });
+      expect(isSomeElementSelected(selNonDel, missingSelState, selMap)).toBe(
+        false,
+      );
+      expect(isSomeElementSelected(selNonDel, missingSelState)).toBe(false);
+
+      // Different elementsMap reference must NOT hit stale cache
+      const altMap = new Map(selMap);
+      altMap.delete(sTail.id);
+      altMap.set("dummy-50", selNonDel[0]);
+      expect(altMap.size).toBe(selNonDel.length);
+      expect(isSomeElementSelected(selNonDel, tailSelState, selMap)).toBe(true);
+      expect(isSomeElementSelected(selNonDel, tailSelState, altMap)).toBe(
+        false,
+      );
+
+      // Duplicate IDs (elements.length !== elementsMap.size) falls back safely
+      const dupArr = [...selNonDel, sTail];
+      expect(isSomeElementSelected(dupArr, tailSelState, selMap)).toBe(true);
+      expect(isSomeElementSelected(dupArr, missingSelState, selMap)).toBe(
+        false,
+      );
+
+      // -----------------------------------------------------------------------
+      // 2. actionAlign & actionDistribute: cold zero-Map guard, WeakMap cache
+      //    invalidation on mutateElement, and in-place delete bypass
+      // -----------------------------------------------------------------------
+      const al1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 300,
+        width: 40,
+        height: 40,
+      });
+      const al2 = newElement({
+        type: "rectangle",
+        x: 80,
+        y: 300,
+        width: 40,
+        height: 40,
+      });
+      const al3 = newElement({
+        type: "rectangle",
+        x: 160,
+        y: 300,
+        width: 40,
+        height: 40,
+      });
+      const alignColdSc = new Scene(
+        syncInvalidIndices([...makePad50(80), al1, al2, al3]),
+        { skipValidation: true },
+      );
+      const alignState = createAppState({
+        selectedElementIds: { [al1.id]: true, [al2.id]: true, [al3.id]: true },
+      });
+      const alignColdApp = {
+        scene: alignColdSc,
+        state: alignState,
+      } as unknown as AppClassProperties;
+
+      expect(alignColdSc.hasElementIndexCache()).toBe(false);
+      expect(alignActionsPredicate(alignState, alignColdApp)).toBe(true);
+      expect(distributeActionsPredicate(alignState, alignColdApp)).toBe(true);
+      // Repeated PanelComponent calls hit WeakMap cache & keep Scene cold!
+      const alignBtn = actionAlignTop.PanelComponent!({
+        elements: alignColdSc.getElementsIncludingDeleted(),
+        appState: alignState,
+        updateData: noopUpdate,
+        app: alignColdApp,
+        renderAction: noopRender,
+        appProps: noopAppProps,
+      }) as React.ReactElement<{ hidden?: boolean }>;
+      const distBtn = distributeHorizontally.PanelComponent!({
+        elements: alignColdSc.getElementsIncludingDeleted(),
+        appState: alignState,
+        updateData: noopUpdate,
+        app: alignColdApp,
+        renderAction: noopRender,
+        appProps: noopAppProps,
+      }) as React.ReactElement<{ hidden?: boolean }>;
+      expect(alignBtn.props.hidden).toBe(false);
+      expect(distBtn.props.hidden).toBe(false);
+      expect(alignColdSc.hasElementIndexCache()).toBe(false);
+
+      // Mutating lock state bumps sceneNonce -> cache MUST invalidate immediately!
+      alignColdSc.mutateElement(al2 as ExcalidrawElement, { locked: true });
+      expect(alignActionsPredicate(alignState, alignColdApp)).toBe(false);
+      expect(distributeActionsPredicate(alignState, alignColdApp)).toBe(false);
+      alignColdSc.mutateElement(al2 as ExcalidrawElement, { locked: false });
+      expect(alignActionsPredicate(alignState, alignColdApp)).toBe(true);
+      expect(distributeActionsPredicate(alignState, alignColdApp)).toBe(true);
+
+      // In-place delete even with informMutation=false bypasses cache!
+      alignColdSc.mutateElement(
+        al3 as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      expect(alignActionsPredicate(alignState, alignColdApp)).toBe(true);
+      expect(distributeActionsPredicate(alignState, alignColdApp)).toBe(false);
+      expect(alignColdSc.hasElementIndexCache()).toBe(false);
+
+      // -----------------------------------------------------------------------
+      // 3. resizeElements.ts: batched single triggerUpdate() on resizeSingleElement
+      //    (image w/ scale + bound arrows, shouldInformMutation=false, nextWidth=0)
+      //    & rotateSingleElement (labeled rect), plus off-scene 0-update guard
+      // -----------------------------------------------------------------------
+      const rImg = newImageElement({
+        type: "image",
+        x: 0,
+        y: 500,
+        width: 100,
+        height: 80,
+        fileId: "file-50" as FileId,
+        status: "saved",
+      }) as Mutable<ExcalidrawImageElement>;
+      const rArr1 = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 520,
+        width: 120,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 10)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      rArr1.startBinding = {
+        elementId: rImg.id,
+        fixedPoint: [1, 0.25],
+        mode: "orbit",
+      };
+      const rArr2 = newArrowElement({
+        type: "arrow",
+        x: 100,
+        y: 560,
+        width: 120,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(120, 10)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      rArr2.startBinding = {
+        elementId: rImg.id,
+        fixedPoint: [1, 0.75],
+        mode: "orbit",
+      };
+      rImg.boundElements = [
+        { id: rArr1.id, type: "arrow" },
+        { id: rArr2.id, type: "arrow" },
+      ];
+      const rPlain = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 500,
+        width: 80,
+        height: 60,
+      });
+      const rRotRect = newElement({
+        type: "rectangle",
+        x: 420,
+        y: 500,
+        width: 120,
+        height: 80,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const rRotTxt = newTextElement({
+        x: 440,
+        y: 525,
+        text: "rotate-50",
+        containerId: rRotRect.id,
+      });
+      rRotRect.boundElements = [{ id: rRotTxt.id, type: "text" }];
+
+      const resSc = new Scene(
+        syncInvalidIndices([rImg, rArr1, rArr2, rPlain, rRotRect, rRotTxt]),
+        { skipValidation: true },
+      );
+      let resUpdates = 0;
+      const unsubRes = resSc.onUpdate(() => {
+        resUpdates++;
+      });
+      try {
+        const liveImg = resSc.getElement(
+          rImg.id,
+        ) as NonDeleted<ExcalidrawImageElement>;
+        const origImg = { ...liveImg };
+        resUpdates = 0;
+        resizeSingleElement(
+          150,
+          110,
+          liveImg,
+          origImg,
+          new Map([[origImg.id, origImg]]),
+          resSc,
+          "se",
+        );
+        expect(liveImg.width).toBeCloseTo(150, 4);
+        expect(liveImg.height).toBeCloseTo(110, 4);
+        // scale + geometry + 2 bound arrows batched into EXACTLY 1 triggerUpdate!
+        expect(resUpdates).toBe(1);
+
+        // nextWidth = 0 still triggers 1 update when scale flips on image
+        resUpdates = 0;
+        resizeSingleElement(
+          0,
+          -90,
+          liveImg,
+          origImg,
+          new Map([[origImg.id, origImg]]),
+          resSc,
+          "se",
+        );
+        expect(resUpdates).toBe(1);
+
+        // shouldInformMutation = false on plain rectangle -> 0 updates!
+        const livePlain = resSc.getElement(
+          rPlain.id,
+        ) as NonDeleted<ExcalidrawRectangleElement>;
+        const origPlain = { ...livePlain };
+        resUpdates = 0;
+        resizeSingleElement(
+          120,
+          90,
+          livePlain,
+          origPlain,
+          new Map([[origPlain.id, origPlain]]),
+          resSc,
+          "se",
+          { shouldInformMutation: false },
+        );
+        expect(livePlain.width).toBeCloseTo(120, 4);
+        expect(resUpdates).toBe(0);
+
+        // rotateSingleElement on labeled rectangle -> EXACTLY 1 triggerUpdate!
+        const liveRotR = resSc.getElement(
+          rRotRect.id,
+        ) as NonDeleted<ExcalidrawRectangleElement>;
+        const liveRotT = resSc.getElement(
+          rRotTxt.id,
+        ) as NonDeleted<ExcalidrawTextElement>;
+        const origRotR = { ...liveRotR };
+        const origRotT = { ...liveRotT };
+        resUpdates = 0;
+        transformElements(
+          new Map<string, NonDeletedExcalidrawElement>([
+            [origRotR.id, origRotR],
+            [origRotT.id, origRotT],
+          ]),
+          "rotation",
+          [liveRotR],
+          resSc,
+          false,
+          false,
+          false,
+          origRotR.x + origRotR.width / 2 + 80,
+          origRotR.y + origRotR.height / 2 + 80,
+          origRotR.x + origRotR.width / 2,
+          origRotR.y + origRotR.height / 2,
+        );
+        expect(liveRotR.angle).not.toBe(0);
+        expect(liveRotT.angle).toBe(liveRotR.angle);
+        expect(resUpdates).toBe(1);
+
+        // Off-scene detached element -> 0 scene updates!
+        const offSceneRect = newElement({
+          type: "rectangle",
+          x: 0,
+          y: 0,
+          width: 50,
+          height: 50,
+        });
+        const origOff = { ...offSceneRect };
+        resUpdates = 0;
+        resizeSingleElement(
+          80,
+          70,
+          offSceneRect,
+          origOff,
+          new Map([[origOff.id, origOff]]),
+          resSc,
+          "se",
+        );
+        expect(resUpdates).toBe(0);
+      } finally {
+        unsubRes();
+      }
+
+      // -----------------------------------------------------------------------
+      // 4. actionClipboard.tsx: cold-Scene zero-Map guards & exact oracle parity
+      //    for actionCut (pre-deleted locked bound text, locked frame child,
+      //    bound text in separate locked frame) & copyText.predicate (orphan,
+      //    pre-deleted container, stale boundElements)
+      // -----------------------------------------------------------------------
+      const cLockedFrm = newFrameElement({
+        x: 0,
+        y: 700,
+        width: 140,
+        height: 100,
+        locked: true,
+      });
+      const cFrmWithBoundLocked = newFrameElement({
+        x: 160,
+        y: 700,
+        width: 140,
+        height: 100,
+      });
+      const cFrmChild = newElement({
+        type: "rectangle",
+        x: 170,
+        y: 710,
+        width: 40,
+        height: 30,
+        frameId: cFrmWithBoundLocked.id,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const cBoundInLockedFrm = newTextElement({
+        x: 20,
+        y: 710,
+        text: "locked-frm-txt",
+        containerId: cFrmChild.id,
+        frameId: cLockedFrm.id,
+      });
+      cFrmChild.boundElements = [{ id: cBoundInLockedFrm.id, type: "text" }];
+
+      const cPreDelBox = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 700,
+        width: 40,
+        height: 30,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      cPreDelBox.isDeleted = true;
+      const cPreDelLockedTxt = newTextElement({
+        x: 325,
+        y: 705,
+        text: "pre-del-locked",
+        containerId: cPreDelBox.id,
+        locked: true,
+      });
+      const cOtherBox = newElement({
+        type: "rectangle",
+        x: 380,
+        y: 700,
+        width: 40,
+        height: 30,
+      });
+      const cOrphanBox = newElement({
+        type: "rectangle",
+        x: 440,
+        y: 700,
+        width: 40,
+        height: 30,
+      });
+      const cOrphanTxt = newTextElement({
+        x: 445,
+        y: 705,
+        text: "orphan-50",
+        containerId: cOrphanBox.id,
+      });
+      const cStaleDetachedTxt = newTextElement({
+        x: 500,
+        y: 705,
+        text: "detached-50",
+        containerId: null,
+      });
+      const cStaleBox = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 700,
+        width: 40,
+        height: 30,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      cStaleBox.boundElements = [{ id: cStaleDetachedTxt.id, type: "text" }];
+
+      const clipSc = new Scene(
+        syncInvalidIndices([
+          ...makePad50(80),
+          cLockedFrm,
+          cBoundInLockedFrm,
+          cFrmWithBoundLocked,
+          cFrmChild,
+          cPreDelBox,
+          cPreDelLockedTxt,
+          cOtherBox,
+          cOrphanBox,
+          cOrphanTxt,
+          cStaleDetachedTxt,
+          cStaleBox,
+        ]),
+        { skipValidation: true },
+      );
+      const clipApp = {
+        scene: clipSc,
+        state: createAppState(),
+      } as unknown as AppClassProperties;
+      const clipEls = clipSc.getElementsIncludingDeleted();
+
+      expect(clipSc.hasElementIndexCache()).toBe(false);
+      expect(clipSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+      // Locked frame, frame child w/ bound text in separate locked frame,
+      // and pre-deleted container w/ locked bound text MUST all block actionCut!
+      expect(
+        actionCut.perform(
+          clipEls,
+          createAppState({ selectedElementIds: { [cLockedFrm.id]: true } }),
+          null,
+          clipApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionCut.perform(
+          clipEls,
+          createAppState({
+            selectedElementIds: { [cFrmWithBoundLocked.id]: true },
+          }),
+          null,
+          clipApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionCut.perform(
+          clipEls,
+          createAppState({
+            selectedElementIds: {
+              [cOtherBox.id]: true,
+              [cPreDelBox.id]: true,
+            },
+          }),
+          null,
+          clipApp,
+        ),
+      ).toBe(false);
+      expect(
+        actionCut.perform(
+          clipEls,
+          createAppState({ selectedElementIds: {} }),
+          null,
+          clipApp,
+        ),
+      ).toBe(false);
+
+      // hasSelectedTextForCopyText & hasAnySelectedForExportToast parity
+      // against getSelectedElements oracle (zero cache warming!)
+      const checkCopyText = (selIds: Record<string, true>) => {
+        const st = createAppState({ selectedElementIds: selIds });
+        const actual = hasSelectedTextForCopyText(st, clipSc);
+        const expected = getSelectedElements(
+          clipSc.getNonDeletedElements(),
+          st,
+          { includeBoundTextElement: true },
+        ).some(isTextElement);
+        expect(actual).toBe(expected);
+        const actualToast = hasAnySelectedForExportToast(st, clipSc);
+        const expectedToast =
+          getSelectedElements(clipSc.getNonDeletedElements(), st, {
+            includeBoundTextElement: true,
+            includeElementsInFrames: true,
+          }).length > 0;
+        expect(actualToast).toBe(expectedToast);
+        return actual;
+      };
+      expect(checkCopyText({ [cOtherBox.id]: true })).toBe(false);
+      expect(checkCopyText({ [cOrphanBox.id]: true })).toBe(true);
+      expect(checkCopyText({ [cPreDelBox.id]: true })).toBe(true);
+      expect(checkCopyText({ [cStaleBox.id]: true })).toBe(false);
+      expect(checkCopyText({ [cFrmChild.id]: true })).toBe(true);
+      expect(checkCopyText({ "missing-id-50": true })).toBe(false);
+      expect(hasAnySelectedForExportToast(createAppState(), clipSc)).toBe(
+        false,
+      );
+      expect(clipSc.hasElementIndexCache()).toBe(false);
+      expect(clipSc.hasNonDeletedChildrenByFrameIdCache()).toBe(false);
+
+      // Warm childrenByFrameId branch for actionCut
+      expect(clipSc.getNonDeletedChildrenByFrameId()).not.toBeNull();
+      expect(
+        actionCut.perform(
+          clipEls,
+          createAppState({
+            selectedElementIds: { [cFrmWithBoundLocked.id]: true },
+          }),
+          null,
+          clipApp,
+        ),
+      ).toBe(false);
+
+      // -----------------------------------------------------------------------
+      // 5. groups.ts (elementsAreInSameGroup incl. corrupted internal dup groupIds,
+      //    selectGroup w/ & w/o elementsByGroupId) & App.selection.ts
+      //    (_selectGroups mixed simple+nested groups, hasNoLinear, deep)
+      // -----------------------------------------------------------------------
+      const gA = "g50-A" as GroupId;
+      const gB = "g50-B" as GroupId;
+      const gC = "g50-C" as GroupId;
+      const gS = "g50-Single" as GroupId;
+      const mkBox = (groupIds: GroupId[]) =>
+        newElement({
+          type: "rectangle",
+          x: 0,
+          y: 900,
+          width: 30,
+          height: 30,
+          groupIds,
+        });
+
+      expect(elementsAreInSameGroup([])).toBe(true);
+      expect(elementsAreInSameGroup([mkBox([])])).toBe(false);
+      expect(elementsAreInSameGroup([mkBox([gA])])).toBe(true);
+      expect(elementsAreInSameGroup([mkBox([]), mkBox([])])).toBe(false);
+      expect(elementsAreInSameGroup([mkBox([gA]), mkBox([gA])])).toBe(true);
+      expect(elementsAreInSameGroup([mkBox([gA]), mkBox([gB])])).toBe(false);
+      expect(elementsAreInSameGroup([mkBox([gA, gC]), mkBox([gB, gC])])).toBe(
+        true,
+      );
+      expect(
+        elementsAreInSameGroup([mkBox([gA, gB]), mkBox([gB, gC]), mkBox([gA])]),
+      ).toBe(false);
+      // Corrupted internal duplicate groupIds matches original Map-count oracle
+      expect(elementsAreInSameGroup([mkBox([gA, gA])])).toBe(false);
+      expect(elementsAreInSameGroup([mkBox([gA, gA]), mkBox([])])).toBe(true);
+
+      // Mixed simple + nested groups in _selectGroups:
+      // gA has 1 simple member ["gA"]; gB has 1 nested member ["gA", "gB"] (which
+      // matches gA first!) + 1 simple member ["gB"]; gS has 1 simple member ["gS"].
+      // Result: gA total = 1 simple + 1 nested = 2 (stays true), gB total = 1 (flips false),
+      // gS total = 1 (flips false). Must match detached oracle bit-for-bit!
+      const mSimpleA = mkBox([gA]);
+      const mNestedAB = mkBox([gA, gB]);
+      const mSimpleB = mkBox([gB]);
+      const mSimpleS = mkBox([gS]);
+      const mMultiA1 = mkBox([gC]);
+      const mMultiA2 = mkBox([gC]);
+      const mNestedCA = mkBox([gC, gB]);
+      const mLineInGrp = newLinearElement({
+        type: "line",
+        x: 100,
+        y: 900,
+        width: 50,
+        height: 10,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 10)],
+        groupIds: [gA],
+      });
+
+      const grpSc = new Scene(
+        syncInvalidIndices([
+          ...makePad50(70),
+          mSimpleA,
+          mNestedAB,
+          mSimpleB,
+          mSimpleS,
+          mMultiA1,
+          mMultiA2,
+          mNestedCA,
+        ]),
+        { skipValidation: true },
+      );
+      const grpNonDel = grpSc.getNonDeletedElements();
+      const grpMap = grpSc.getNonDeletedElementsMap();
+      const grpIdx = grpSc.getNonDeletedElementsByGroupId()!;
+      expect(grpIdx).not.toBeNull();
+
+      // selectGroup parity with & without elementsByGroupId
+      expect(selectGroup(gC, createAppState(), grpNonDel, grpIdx)).toEqual(
+        selectGroup(gC, createAppState(), grpNonDel),
+      );
+      expect(
+        selectGroup(
+          gS,
+          createAppState({
+            selectedGroupIds: { [gS]: true },
+            editingGroupId: gS,
+          }),
+          grpNonDel,
+          grpIdx,
+        ),
+      ).toEqual(
+        selectGroup(
+          gS,
+          createAppState({
+            selectedGroupIds: { [gS]: true },
+            editingGroupId: gS,
+          }),
+          grpNonDel,
+        ),
+      );
+
+      // getSelectionStateForElements warm Scene === detached array oracle
+      const warmMixSel = getSelectionStateForElements(
+        [mSimpleA, mSimpleB, mSimpleS, mMultiA1],
+        grpNonDel,
+        createAppState(),
+        false,
+        grpMap,
+        grpSc,
+      );
+      const detMixSel = getSelectionStateForElements(
+        [mSimpleA, mSimpleB, mSimpleS, mMultiA1],
+        grpNonDel.slice(),
+        createAppState(),
+        false,
+      );
+      expect(warmMixSel).toEqual(detMixSel);
+      const warmMixGroupIds = warmMixSel.selectedGroupIds as Record<
+        GroupId,
+        boolean
+      >;
+      expect(warmMixGroupIds[gA]).toBe(true);
+      expect(warmMixGroupIds[gB]).toBe(false);
+      expect(warmMixGroupIds[gS]).toBe(false);
+      expect(warmMixGroupIds[gC]).toBe(true);
+      expect(warmMixSel.selectedLinearElement).toBeNull();
+
+      // deep=true parity (same innermost vs different innermost vs empty)
+      expect(
+        getSelectionStateForElements(
+          [mMultiA1, mMultiA2],
+          grpNonDel,
+          createAppState(),
+          true,
+          grpMap,
+          grpSc,
+        ),
+      ).toEqual(
+        getSelectionStateForElements(
+          [mMultiA1, mMultiA2],
+          grpNonDel.slice(),
+          createAppState(),
+          true,
+        ),
+      );
+      expect(
+        getSelectionStateForElements(
+          [mSimpleA, mSimpleB],
+          grpNonDel,
+          createAppState(),
+          true,
+          grpMap,
+          grpSc,
+        ).editingGroupId,
+      ).toBeNull();
+
+      // Single linear element (deep=true & normal) keeps LinearElementEditor intact
+      const loneLineSc = new Scene(syncInvalidIndices([mLineInGrp]), {
+        skipValidation: true,
+      });
+      const loneLineRes = getSelectionStateForElements(
+        [mLineInGrp],
+        loneLineSc.getNonDeletedElements(),
+        createAppState(),
+        false,
+        loneLineSc.getNonDeletedElementsMap(),
+        loneLineSc,
+      );
+      const detLineRes = getSelectionStateForElements(
+        [mLineInGrp],
+        loneLineSc.getNonDeletedElements().slice(),
+        createAppState(),
+        false,
+      );
+      expect(Boolean(loneLineRes.selectedLinearElement)).toBe(
+        Boolean(detLineRes.selectedLinearElement),
+      );
+      expect(loneLineRes.selectedLinearElement?.elementId).toBe(mLineInGrp.id);
+
+      // -----------------------------------------------------------------------
+      // 6. actionCanvas.tsx: getSceneBounds cache invalidation (mutateElement &
+      //    in-place delete) + cold multi-select zero-Map ZoomToFitSelection
+      // -----------------------------------------------------------------------
+      const z1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+      const z2 = newElement({
+        type: "rectangle",
+        x: 1000,
+        y: 500,
+        width: 100,
+        height: 100,
+      });
+      const zoomSc = new Scene(syncInvalidIndices([...makePad50(80), z1, z2]), {
+        skipValidation: true,
+      });
+      const zoomApp = {
+        scene: zoomSc,
+        state: createAppState({ width: 1200, height: 800 }),
+        isNavigationEnabled: () => true,
+        requestUnfollow: () => {},
+        viewport: {
+          getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+        },
+      } as unknown as AppClassProperties;
+      const zoomState = createAppState({
+        width: 1200,
+        height: 800,
+        selectedElementIds: { [z1.id]: true, [z2.id]: true },
+      });
+
+      expect(zoomSc.hasElementIndexCache()).toBe(false);
+      const coldZoomSel = actionZoomToFitSelection.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        zoomState,
+        null,
+        zoomApp,
+      );
+      const coldZoomVp = actionZoomToFitSelectionInViewport.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        zoomState,
+        null,
+        zoomApp,
+      );
+      expect(coldZoomSel).not.toBe(false);
+      expect(coldZoomVp).not.toBe(false);
+      // Cold multi-select ZoomToFit MUST NOT warm elementIndexById!
+      expect(zoomSc.hasElementIndexCache()).toBe(false);
+
+      // Cached getSceneBounds hits identically, then invalidates on mutateElement
+      // and on silent in-place isDeleted mutation!
+      const fit1 = actionZoomToFit.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        createAppState({ width: 1200, height: 800 }),
+        null,
+        zoomApp,
+      );
+      const fit2 = actionZoomToFit.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        createAppState({ width: 1200, height: 800 }),
+        null,
+        zoomApp,
+      );
+      expect(fit1).toEqual(fit2);
+
+      zoomSc.mutateElement(z2 as ExcalidrawElement, { x: 4000, y: 2000 });
+      const fitAfterMove = actionZoomToFit.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        createAppState({ width: 1200, height: 800 }),
+        null,
+        zoomApp,
+      );
+      expect(fitAfterMove).not.toEqual(fit1);
+
+      zoomSc.mutateElement(
+        z2 as ExcalidrawElement,
+        { isDeleted: true },
+        { informMutation: false, isDragging: false },
+      );
+      const fitAfterDel = actionZoomToFit.perform(
+        zoomSc.getElementsIncludingDeleted(),
+        createAppState({ width: 1200, height: 800 }),
+        null,
+        zoomApp,
+      );
+      const detFitAfterDel = actionZoomToFit.perform(
+        zoomSc.getElementsIncludingDeleted().slice(),
+        createAppState({ width: 1200, height: 800 }),
+        null,
+        zoomApp,
+      );
+      expect(fitAfterDel).toEqual(detFitAfterDel);
+    });
+
+    it("50b. Phase-3 Shot #31 R1 audit regressions: duplicate-ID align/distribute/zoom parity, nCount===1 !hasSimpleMember, proportional bound-text resize & grouped frame exclusion", () => {
+      // -----------------------------------------------------------------------
+      // [P1-1] Duplicate non-deleted IDs in Scene: alignActionsPredicate,
+      //        distributeActionsPredicate, and actionZoomToFitSelection MUST
+      //        match Scene.getSelectedElements(appState) (last-wins Map!)
+      // -----------------------------------------------------------------------
+      const gDup1 = "g50b-dup-1" as GroupId;
+      const gDup2 = "g50b-dup-2" as GroupId;
+      const gDup3 = "g50b-dup-3" as GroupId;
+      const dup1 = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        groupIds: [gDup1],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      dup1.id = "dup-id-50b";
+      const dup2 = newElement({
+        type: "rectangle",
+        x: 5000,
+        y: 5000,
+        width: 40,
+        height: 40,
+        groupIds: [gDup2],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      dup2.id = "dup-id-50b";
+      const dup3 = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 200,
+        width: 40,
+        height: 40,
+        groupIds: [gDup3],
+      }) as Mutable<ExcalidrawRectangleElement>;
+      dup3.id = "dup-id-50b";
+
+      const dupSc = new Scene(syncInvalidIndices([dup1, dup2, dup3]), {
+        skipValidation: true,
+      });
+      // Confirm Scene has duplicate non-deleted IDs (length 3 !== map size 1)
+      expect(dupSc.getNonDeletedElements().length).toBe(3);
+      expect(dupSc.getNonDeletedElementsMap().size).toBe(1);
+
+      const dupSelState = createAppState({
+        width: 1200,
+        height: 800,
+        selectedElementIds: { "dup-id-50b": true },
+        selectedGroupIds: { [gDup1]: true, [gDup2]: true, [gDup3]: true },
+      });
+      const dupApp = {
+        scene: dupSc,
+        state: dupSelState,
+        isNavigationEnabled: () => true,
+        requestUnfollow: () => {},
+        viewport: {
+          getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+        },
+      } as unknown as AppClassProperties;
+
+      // Scene.getSelectedElements(dupSelState) returns ONLY last-wins [dup3] (length 1)
+      expect(dupSc.getSelectedElements(dupSelState)).toHaveLength(1);
+      expect(dupSc.getSelectedElements(dupSelState)[0]).toBe(dup3);
+      expect(alignActionsPredicate(dupSelState, dupApp)).toBe(false);
+      expect(distributeActionsPredicate(dupSelState, dupApp)).toBe(false);
+
+      // actionZoomToFitSelection MUST fit ONLY last-wins dup3 (x=200,y=200),
+      // NOT the stale dup2 at x=5000,y=5000!
+      const dupZoomRes = actionZoomToFitSelection.perform(
+        dupSc.getElementsIncludingDeleted(),
+        dupSelState,
+        null,
+        dupApp,
+      );
+      const singleDup3Sc = new Scene(syncInvalidIndices([dup3]), {
+        skipValidation: true,
+      });
+      const singleDup3App = {
+        ...dupApp,
+        scene: singleDup3Sc,
+      } as unknown as AppClassProperties;
+      const oracleZoomRes = actionZoomToFitSelection.perform(
+        singleDup3Sc.getElementsIncludingDeleted(),
+        dupSelState,
+        null,
+        singleDup3App,
+      );
+      expect(dupZoomRes).toEqual(oracleZoomRes);
+
+      // -----------------------------------------------------------------------
+      // [P1-2a] App.selection.ts: nestedGroupCounts nCount === 1 && !hasSimpleMember
+      //         flips selectedGroupIds[gOnlyNested] to false (matching detached oracle)
+      // -----------------------------------------------------------------------
+      const gOnlyNested = "g50b-only-nested" as GroupId;
+      const gOuter50b = "g50b-outer" as GroupId;
+      const nestedLone = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gOnlyNested, gOuter50b],
+      });
+      const outerPeer1 = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gOuter50b],
+      });
+      const outerPeer2 = newElement({
+        type: "rectangle",
+        x: 120,
+        y: 300,
+        width: 40,
+        height: 40,
+        groupIds: [gOuter50b],
+      });
+      const nestedSc = new Scene(
+        syncInvalidIndices([nestedLone, outerPeer1, outerPeer2]),
+        { skipValidation: true },
+      );
+      expect(nestedSc.getNonDeletedElementsByGroupId()).not.toBeNull();
+      const editOuterState = createAppState({ editingGroupId: gOuter50b });
+      const warmOnlyNested = getSelectionStateForElements(
+        [nestedLone],
+        nestedSc.getNonDeletedElements(),
+        editOuterState,
+        false,
+        nestedSc.getNonDeletedElementsMap(),
+        nestedSc,
+      );
+      const detOnlyNested = getSelectionStateForElements(
+        [nestedLone],
+        nestedSc.getNonDeletedElements().slice(),
+        editOuterState,
+        false,
+      );
+      expect(warmOnlyNested).toEqual(detOnlyNested);
+      expect(
+        (warmOnlyNested.selectedGroupIds as Record<GroupId, boolean>)[
+          gOnlyNested
+        ],
+      ).toBe(false);
+
+      // -----------------------------------------------------------------------
+      // [P1-2b] App.selection.ts: getFramesSelectedViaGroups WITH a grouped frame
+      //         excludes that frame's children, matching detached oracle
+      // -----------------------------------------------------------------------
+      const gFrmGrp = "g50b-with-frame" as GroupId;
+      const groupedFrm = newFrameElement({
+        x: 0,
+        y: 500,
+        width: 180,
+        height: 120,
+        groupIds: [gFrmGrp],
+      });
+      const groupedFrmChild = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 520,
+        width: 40,
+        height: 30,
+        frameId: groupedFrm.id,
+      });
+      const groupedFrmPeer = newElement({
+        type: "rectangle",
+        x: 220,
+        y: 520,
+        width: 40,
+        height: 30,
+        groupIds: [gFrmGrp],
+      });
+      const gFrmSc = new Scene(
+        syncInvalidIndices([groupedFrm, groupedFrmChild, groupedFrmPeer]),
+        { skipValidation: true },
+      );
+      const warmGFrmSel = getSelectionStateForElements(
+        [groupedFrmPeer, groupedFrmChild],
+        gFrmSc.getNonDeletedElements(),
+        createAppState(),
+        false,
+        gFrmSc.getNonDeletedElementsMap(),
+        gFrmSc,
+      );
+      const detGFrmSel = getSelectionStateForElements(
+        [groupedFrmPeer, groupedFrmChild],
+        gFrmSc.getNonDeletedElements().slice(),
+        createAppState(),
+        false,
+      );
+      expect(warmGFrmSel).toEqual(detGFrmSel);
+      expect(warmGFrmSel.selectedElementIds[groupedFrm.id]).toBe(true);
+      expect(warmGFrmSel.selectedElementIds[groupedFrmPeer.id]).toBe(true);
+      expect(
+        warmGFrmSel.selectedElementIds[groupedFrmChild.id],
+      ).toBeUndefined();
+
+      // -----------------------------------------------------------------------
+      // [P1-2c] resizeElements.ts: proportional bound-text container resize
+      //         (L1363-1381) + arrow MIN_FONT_SIZE early return (L1298-1303)
+      // -----------------------------------------------------------------------
+      const btBox = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 700,
+        width: 120,
+        height: 80,
+      }) as Mutable<ExcalidrawRectangleElement>;
+      const btTxt = newTextElement({
+        x: 20,
+        y: 725,
+        text: "Resize Me",
+        fontSize: 20,
+        containerId: btBox.id,
+      });
+      btBox.boundElements = [{ id: btTxt.id, type: "text" }];
+
+      const minArr = newArrowElement({
+        type: "arrow",
+        x: 200,
+        y: 700,
+        width: 100,
+        height: 40,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(100, 40)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      const minArrTxt = newTextElement({
+        x: 230,
+        y: 710,
+        text: "lbl",
+        fontSize: 10,
+        containerId: minArr.id,
+      });
+      minArr.boundElements = [{ id: minArrTxt.id, type: "text" }];
+
+      const btSc = new Scene(
+        syncInvalidIndices([btBox, btTxt, minArr, minArrTxt]),
+        { skipValidation: true },
+      );
+      let btUpdates = 0;
+      const unsubBt = btSc.onUpdate(() => {
+        btUpdates++;
+      });
+      try {
+        const liveBtBox = btSc.getElement(
+          btBox.id,
+        ) as NonDeleted<ExcalidrawRectangleElement>;
+        const liveBtTxt = btSc.getElement(
+          btTxt.id,
+        ) as NonDeleted<ExcalidrawTextElement>;
+        const origBtBox = { ...liveBtBox };
+        const origBtTxt = { ...liveBtTxt };
+        const origBtMap = new Map<string, NonDeletedExcalidrawElement>([
+          [origBtBox.id, origBtBox],
+          [origBtTxt.id, origBtTxt],
+        ]);
+        btUpdates = 0;
+        resizeSingleElement(
+          240,
+          160,
+          liveBtBox,
+          origBtBox,
+          origBtMap,
+          btSc,
+          "se",
+          { shouldMaintainAspectRatio: true },
+        );
+        expect(liveBtBox.width).toBeCloseTo(240, 3);
+        expect(liveBtTxt.fontSize).toBeGreaterThan(origBtTxt.fontSize);
+        // Box + fontSize updates are batched into 1 resizeSingleElement
+        // triggerUpdate (+ redrawTextBoundingBox's untouched internal updates)
+        expect(btUpdates).toBeGreaterThanOrEqual(1);
+        expect(btUpdates).toBeLessThanOrEqual(3);
+
+        // Arrow hitting MIN_FONT_SIZE early return leaves arrow & text untouched
+        const liveMinArr = btSc.getElement(
+          minArr.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        const liveMinTxt = btSc.getElement(
+          minArrTxt.id,
+        ) as NonDeleted<ExcalidrawTextElement>;
+        const origMinArr = { ...liveMinArr };
+        const origMinTxt = { ...liveMinTxt };
+        btUpdates = 0;
+        resizeSingleElement(
+          1,
+          0.4,
+          liveMinArr,
+          origMinArr,
+          new Map<string, NonDeletedExcalidrawElement>([
+            [origMinArr.id, origMinArr],
+            [origMinTxt.id, origMinTxt],
+          ]),
+          btSc,
+          "se",
+          { shouldMaintainAspectRatio: true },
+        );
+        expect(liveMinArr.width).toBe(origMinArr.width);
+        expect(liveMinTxt.fontSize).toBe(origMinTxt.fontSize);
+        expect(btUpdates).toBe(0);
+      } finally {
+        unsubBt();
       }
     });
   });

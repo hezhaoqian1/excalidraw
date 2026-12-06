@@ -21,21 +21,48 @@ export const selectGroup = (
   groupId: GroupId,
   appState: InteractiveCanvasAppState,
   elements: readonly NonDeletedExcalidrawElement[],
+  elementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ): Pick<
   InteractiveCanvasAppState,
   "selectedGroupIds" | "selectedElementIds" | "editingGroupId"
 > => {
-  const elementsInGroup = elements.reduce(
-    (acc: Record<string, true>, element) => {
-      if (element.groupIds.includes(groupId)) {
-        acc[element.id] = true;
-      }
-      return acc;
-    },
-    {},
-  );
+  const elementsInGroup: Record<string, true> = {};
+  let count = 0;
 
-  if (Object.keys(elementsInGroup).length < 2) {
+  if (elementsByGroupId != null) {
+    const bucket = elementsByGroupId.get(groupId);
+    if (bucket) {
+      for (let i = 0, len = bucket.length; i < len; i++) {
+        const element = bucket[i];
+        if (
+          !element.isDeleted &&
+          element.groupIds.includes(groupId) &&
+          !Object.prototype.hasOwnProperty.call(elementsInGroup, element.id)
+        ) {
+          elementsInGroup[element.id] = true;
+          count++;
+        }
+      }
+    }
+  } else {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      const groupIds = element.groupIds;
+      if (
+        groupIds.length > 0 &&
+        groupIds.includes(groupId) &&
+        !Object.prototype.hasOwnProperty.call(elementsInGroup, element.id)
+      ) {
+        elementsInGroup[element.id] = true;
+        count++;
+      }
+    }
+  }
+
+  if (count < 2) {
     if (
       appState.selectedGroupIds[groupId] ||
       appState.editingGroupId === groupId
@@ -312,21 +339,121 @@ export const getNonDeletedGroupIds = (elements: ElementsMap) => {
   return nonDeletedGroupIds;
 };
 
+const hasInternalDuplicateGroupId = (groupIds: readonly GroupId[]): boolean => {
+  const len = groupIds.length;
+  if (len <= 1) {
+    return false;
+  }
+  if (len === 2) {
+    return groupIds[0] === groupIds[1];
+  }
+  for (let i = 0; i < len - 1; i++) {
+    const gid = groupIds[i];
+    for (let j = i + 1; j < len; j++) {
+      if (groupIds[j] === gid) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
 export const elementsAreInSameGroup = (
   elements: readonly ExcalidrawElement[],
 ) => {
-  const allGroups = elements.flatMap((element) => element.groupIds);
-  const groupCount = new Map<string, number>();
-  let maxGroup = 0;
+  const len = elements.length;
+  if (len === 0) {
+    return true;
+  }
 
-  for (const group of allGroups) {
-    groupCount.set(group, (groupCount.get(group) ?? 0) + 1);
-    if (groupCount.get(group)! > maxGroup) {
-      maxGroup = groupCount.get(group)!;
+  const firstGroupIds = elements[0].groupIds;
+  const firstLen = firstGroupIds.length;
+
+  // Fast path: every element has at most 1 groupId (zero internal duplicates
+  // possible, zero allocations).
+  if (firstLen === 0) {
+    let allSimple = true;
+    for (let i = 1; i < len; i++) {
+      if (elements[i].groupIds.length > 1) {
+        allSimple = false;
+        break;
+      }
+    }
+    if (allSimple) {
+      return false;
+    }
+  } else if (firstLen === 1) {
+    const targetGid = firstGroupIds[0];
+    let allSimple = true;
+    let allMatch = true;
+    for (let i = 1; i < len; i++) {
+      const gids = elements[i].groupIds;
+      const gLen = gids.length;
+      if (gLen > 1) {
+        allSimple = false;
+        break;
+      }
+      if (gLen === 0 || gids[0] !== targetGid) {
+        allMatch = false;
+      }
+    }
+    if (allSimple) {
+      return allMatch;
     }
   }
 
-  return maxGroup === elements.length;
+  // Zero-allocation intersection for valid elements (distinct groupIds per
+  // element). Only falls back to Map counting if a corrupted element repeats
+  // the same groupId within its own `groupIds` array.
+  let hasAnyEmpty = firstLen === 0;
+  let hasInternalDuplicate = hasInternalDuplicateGroupId(firstGroupIds);
+  if (!hasInternalDuplicate) {
+    for (let i = 1; i < len; i++) {
+      const gids = elements[i].groupIds;
+      if (gids.length === 0) {
+        hasAnyEmpty = true;
+      } else if (gids.length > 1 && hasInternalDuplicateGroupId(gids)) {
+        hasInternalDuplicate = true;
+        break;
+      }
+    }
+  }
+
+  if (!hasInternalDuplicate) {
+    if (hasAnyEmpty) {
+      return false;
+    }
+    for (let c = 0; c < firstLen; c++) {
+      const candidate = firstGroupIds[c];
+      let sharedByAll = true;
+      for (let i = 1; i < len; i++) {
+        if (!elements[i].groupIds.includes(candidate)) {
+          sharedByAll = false;
+          break;
+        }
+      }
+      if (sharedByAll) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const groupCount = new Map<string, number>();
+  let maxGroup = 0;
+  for (let i = 0; i < len; i++) {
+    const gids = elements[i].groupIds;
+    for (let j = 0, gLen = gids.length; j < gLen; j++) {
+      const group = gids[j];
+      const next = (groupCount.get(group) ?? 0) + 1;
+      groupCount.set(group, next);
+      if (next > maxGroup) {
+        maxGroup = next;
+      }
+    }
+  }
+
+  return maxGroup === len;
 };
 
 export const isInGroup = (element: ExcalidrawElement) => {

@@ -8,14 +8,21 @@ import {
   KEYS,
 } from "@excalidraw/common";
 
-import { getNonDeletedElements } from "@excalidraw/element";
-import { newElementWith } from "@excalidraw/element";
-import { getCommonBounds } from "@excalidraw/element";
-
-import { CaptureUpdateAction } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  getCommonBounds,
+  getNonDeletedElements,
+  getSelectedElements,
+  newElementWith,
+} from "@excalidraw/element";
 
 import type { Bounds } from "@excalidraw/common";
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { Scene } from "@excalidraw/element";
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
+} from "@excalidraw/element/types";
 
 import { getDefaultAppState } from "../appState";
 import { ColorPicker } from "../components/ColorPicker/ColorPicker";
@@ -45,17 +52,72 @@ import { register } from "./register";
 
 import type { AppClassProperties, AppState } from "../types";
 
+const sceneBoundsCache = new WeakMap<
+  NonDeletedSceneElementsMap,
+  { sceneNonce: number; bounds: Bounds }
+>();
+
 const getSceneBounds = (
   elements: readonly ExcalidrawElement[],
   app: AppClassProperties,
 ): Bounds => {
   if (elements === app.scene.getElementsIncludingDeleted()) {
-    return getCommonBounds(
-      app.scene.getNonDeletedElements(),
-      app.scene.getNonDeletedElementsMap(),
-    );
+    const hasNoInPlaceDeleted =
+      typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted();
+    if (hasNoInPlaceDeleted) {
+      const elementsMap = app.scene.getNonDeletedElementsMap();
+      const sceneNonce = app.scene.getSceneNonce();
+      if (sceneNonce !== undefined) {
+        const cached = sceneBoundsCache.get(elementsMap);
+        if (cached && cached.sceneNonce === sceneNonce) {
+          return [
+            cached.bounds[0],
+            cached.bounds[1],
+            cached.bounds[2],
+            cached.bounds[3],
+          ] as Bounds;
+        }
+        const bounds = getCommonBounds(
+          app.scene.getNonDeletedElements(),
+          elementsMap,
+        );
+        sceneBoundsCache.set(elementsMap, { sceneNonce, bounds });
+        return [bounds[0], bounds[1], bounds[2], bounds[3]] as Bounds;
+      }
+      return getCommonBounds(app.scene.getNonDeletedElements(), elementsMap);
+    }
   }
   return getCommonBounds(getNonDeletedElements(elements));
+};
+
+/**
+ * Cold-safe O(K) selection resolver for order-independent `getCommonBounds`
+ * (avoids warming a throwaway 10k `elementIndexById` Map on cold multi-select).
+ */
+const getSelectedElementsForBounds = (
+  appState: Pick<AppState, "selectedElementIds">,
+  scene: Scene,
+): readonly NonDeletedExcalidrawElement[] => {
+  const nonDeletedElements = scene.getNonDeletedElements();
+  const elementsMap = scene.getNonDeletedElementsMap();
+  if (nonDeletedElements.length === elementsMap.size) {
+    const selectedIds = appState.selectedElementIds;
+    const selected: NonDeletedExcalidrawElement[] = [];
+    for (const id in selectedIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+        selectedIds[id]
+      ) {
+        const el = elementsMap.get(id);
+        if (el && !el.isDeleted) {
+          selected.push(el);
+        }
+      }
+    }
+    return selected;
+  }
+  return getSelectedElements(elementsMap, appState);
 };
 
 export const actionChangeViewBackgroundColor = register<Partial<AppState>>({
@@ -357,7 +419,7 @@ export const actionZoomToFitSelectionInViewport = register({
   predicate: (elements, appState, appProps, app) => app.isNavigationEnabled(),
   perform: (elements, appState, _, app) => {
     app.requestUnfollow();
-    const selectedElements = app.scene.getSelectedElements(appState);
+    const selectedElements = getSelectedElementsForBounds(appState, app.scene);
     const bounds = selectedElements.length
       ? getCommonBounds(selectedElements, app.scene.getNonDeletedElementsMap())
       : appState.scrollConstraints
@@ -400,7 +462,7 @@ export const actionZoomToFitSelection = register({
   predicate: (elements, appState, appProps, app) => app.isNavigationEnabled(),
   perform: (elements, appState, _, app) => {
     app.requestUnfollow();
-    const selectedElements = app.scene.getSelectedElements(appState);
+    const selectedElements = getSelectedElementsForBounds(appState, app.scene);
     const bounds = selectedElements.length
       ? getCommonBounds(selectedElements, app.scene.getNonDeletedElementsMap())
       : appState.scrollConstraints

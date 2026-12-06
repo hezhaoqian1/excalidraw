@@ -1,9 +1,17 @@
-import { isTextElement } from "@excalidraw/element";
-import { getTextFromElements } from "@excalidraw/element";
+import {
+  CaptureUpdateAction,
+  getBoundTextElementId,
+  getSelectedElements,
+  getTextFromElements,
+  isBoundToContainer,
+  isFrameLikeElement,
+  isTextElement,
+} from "@excalidraw/element";
 
 import { CODES, KEYS, isFirefox } from "@excalidraw/common";
 
-import { CaptureUpdateAction } from "@excalidraw/element";
+import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type { Scene } from "@excalidraw/element";
 
 import {
   copyTextToSystemClipboard,
@@ -19,9 +27,325 @@ import { t } from "../i18n";
 
 import {
   actionDeleteSelected,
+  getLockedBoundContainerIdsForScene,
   isElementEffectivelyLocked,
 } from "./actionDeleteSelected";
 import { register } from "./register";
+
+import type { AppClassProperties, AppState } from "../types";
+
+const hasAnySelectedId = (
+  selectedElementIds: AppState["selectedElementIds"],
+): boolean => {
+  for (const id in selectedElementIds) {
+    if (
+      Object.prototype.hasOwnProperty.call(selectedElementIds, id) &&
+      selectedElementIds[id]
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isFrameChildOrBoundTextLockedForCut = (
+  child: ExcalidrawElement,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (isElementEffectivelyLocked(child, elementsMap)) {
+    return true;
+  }
+  if (!child.boundElements?.length) {
+    return false;
+  }
+  const boundTextId = getBoundTextElementId(child);
+  if (!boundTextId) {
+    return false;
+  }
+  const boundText = elementsMap.get(boundTextId);
+  return Boolean(
+    boundText &&
+      !boundText.isDeleted &&
+      isBoundToContainer(boundText) &&
+      boundText.containerId === child.id &&
+      isElementEffectivelyLocked(boundText, elementsMap),
+  );
+};
+
+/**
+ * Cold-safe O(K) check equivalent to:
+ * `selectedElements.length > 0 && !selectedElements.some(el => isElementEffectivelyLocked(el, elementsMap))`
+ * for `includeBoundTextElement: true, includeElementsInFrames: true` without
+ * building throwaway 10k Scene caches right before `actionDeleteSelected`.
+ */
+const canCutSelectedElements = (
+  appState: Pick<AppState, "selectedElementIds">,
+  app: AppClassProperties,
+): boolean => {
+  const selectedIds = appState.selectedElementIds;
+  if (!hasAnySelectedId(selectedIds)) {
+    return false;
+  }
+  const nonDeletedElements = app.scene.getNonDeletedElements();
+  const elementsMap = app.scene.getNonDeletedElementsMap();
+  const hasNoInPlaceDeleted =
+    typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+    !app.scene.hasInPlaceIsDeleted();
+
+  if (hasNoInPlaceDeleted && nonDeletedElements.length === elementsMap.size) {
+    let hasLiveSelected = false;
+    let hasMissingSelectedId = false;
+    let selectedFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+    let lockedBoundContainerIds: ReadonlySet<ExcalidrawElement["id"]> | null =
+      null;
+
+    for (const id in selectedIds) {
+      if (
+        !Object.prototype.hasOwnProperty.call(selectedIds, id) ||
+        !selectedIds[id]
+      ) {
+        continue;
+      }
+      const el = elementsMap.get(id);
+      if (!el || el.isDeleted) {
+        hasMissingSelectedId = true;
+        continue;
+      }
+      hasLiveSelected = true;
+      if (isElementEffectivelyLocked(el, elementsMap)) {
+        return false;
+      }
+      if (lockedBoundContainerIds === null) {
+        lockedBoundContainerIds = getLockedBoundContainerIdsForScene(app.scene);
+      }
+      if (
+        lockedBoundContainerIds.size > 0 &&
+        lockedBoundContainerIds.has(el.id)
+      ) {
+        return false;
+      }
+      if (isFrameLikeElement(el)) {
+        if (selectedFrameIds === null) {
+          selectedFrameIds = new Set();
+        }
+        selectedFrameIds.add(el.id);
+      }
+    }
+
+    if (hasMissingSelectedId) {
+      const textElements =
+        typeof app.scene.getNonDeletedTextElements === "function"
+          ? app.scene.getNonDeletedTextElements()
+          : nonDeletedElements;
+      for (let i = 0; i < textElements.length; i++) {
+        const textEl = textElements[i];
+        if (
+          !textEl.isDeleted &&
+          elementsMap.get(textEl.id) === textEl &&
+          isBoundToContainer(textEl) &&
+          Object.prototype.hasOwnProperty.call(
+            selectedIds,
+            textEl.containerId,
+          ) &&
+          selectedIds[textEl.containerId]
+        ) {
+          hasLiveSelected = true;
+          if (isElementEffectivelyLocked(textEl, elementsMap)) {
+            return false;
+          }
+        }
+      }
+    }
+
+    if (!hasLiveSelected) {
+      return false;
+    }
+
+    if (selectedFrameIds !== null) {
+      const childrenByFrameId =
+        typeof app.scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+        app.scene.hasNonDeletedChildrenByFrameIdCache() &&
+        typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+          ? app.scene.getNonDeletedChildrenByFrameId()
+          : null;
+      if (childrenByFrameId !== null) {
+        for (const frameId of selectedFrameIds) {
+          const children = childrenByFrameId.get(frameId);
+          if (!children) {
+            continue;
+          }
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (
+              child.isDeleted ||
+              child.frameId !== frameId ||
+              elementsMap.get(child.id) !== child
+            ) {
+              continue;
+            }
+            if (isFrameChildOrBoundTextLockedForCut(child, elementsMap)) {
+              return false;
+            }
+          }
+        }
+      } else {
+        for (let i = 0; i < nonDeletedElements.length; i++) {
+          const child = nonDeletedElements[i];
+          if (
+            child.isDeleted ||
+            !child.frameId ||
+            !selectedFrameIds.has(child.frameId)
+          ) {
+            continue;
+          }
+          if (isFrameChildOrBoundTextLockedForCut(child, elementsMap)) {
+            return false;
+          }
+        }
+      }
+    }
+
+    return true;
+  }
+
+  const selectedElements = getSelectedElements(nonDeletedElements, appState, {
+    includeBoundTextElement: true,
+    includeElementsInFrames: true,
+  });
+  return (
+    selectedElements.length > 0 &&
+    !selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
+  );
+};
+
+/**
+ * Cold-safe O(1)/O(T) check equivalent to:
+ * `scene.getSelectedElements({ selectedElementIds, includeBoundTextElement: true, includeElementsInFrames: true }).length > 0`
+ */
+export const hasAnySelectedForExportToast = (
+  appState: Pick<AppState, "selectedElementIds">,
+  scene: Scene,
+): boolean => {
+  const selectedIds = appState.selectedElementIds;
+  if (!hasAnySelectedId(selectedIds)) {
+    return false;
+  }
+  const nonDeletedElements = scene.getNonDeletedElements();
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const hasNoInPlaceDeleted =
+    typeof scene.hasInPlaceIsDeleted !== "function" ||
+    !scene.hasInPlaceIsDeleted();
+
+  if (hasNoInPlaceDeleted && nonDeletedElements.length === elementsMap.size) {
+    for (const id in selectedIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+        selectedIds[id]
+      ) {
+        const el = elementsMap.get(id);
+        if (el && !el.isDeleted) {
+          return true;
+        }
+      }
+    }
+    const textElements =
+      typeof scene.getNonDeletedTextElements === "function"
+        ? scene.getNonDeletedTextElements()
+        : nonDeletedElements;
+    for (let i = 0; i < textElements.length; i++) {
+      const textEl = textElements[i];
+      if (
+        !textEl.isDeleted &&
+        elementsMap.get(textEl.id) === textEl &&
+        isBoundToContainer(textEl) &&
+        Object.prototype.hasOwnProperty.call(selectedIds, textEl.containerId) &&
+        selectedIds[textEl.containerId]
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return (
+    getSelectedElements(nonDeletedElements, appState, {
+      includeBoundTextElement: true,
+    }).length > 0
+  );
+};
+
+/**
+ * Cold-safe O(K)/O(T) check equivalent to:
+ * `scene.getSelectedElements({ selectedElementIds, includeBoundTextElement: true }).some(isTextElement)`
+ */
+export const hasSelectedTextForCopyText = (
+  appState: Pick<AppState, "selectedElementIds">,
+  scene: Scene,
+): boolean => {
+  const selectedIds = appState.selectedElementIds;
+  if (!hasAnySelectedId(selectedIds)) {
+    return false;
+  }
+  const nonDeletedElements = scene.getNonDeletedElements();
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const hasNoInPlaceDeleted =
+    typeof scene.hasInPlaceIsDeleted !== "function" ||
+    !scene.hasInPlaceIsDeleted();
+
+  if (hasNoInPlaceDeleted && nonDeletedElements.length === elementsMap.size) {
+    for (const id in selectedIds) {
+      if (
+        !Object.prototype.hasOwnProperty.call(selectedIds, id) ||
+        !selectedIds[id]
+      ) {
+        continue;
+      }
+      const el = elementsMap.get(id);
+      if (!el || el.isDeleted) {
+        continue;
+      }
+      if (isTextElement(el)) {
+        return true;
+      }
+      if (el.boundElements?.length) {
+        const boundTextId = getBoundTextElementId(el);
+        if (boundTextId) {
+          const boundText = elementsMap.get(boundTextId);
+          if (
+            boundText &&
+            !boundText.isDeleted &&
+            isBoundToContainer(boundText) &&
+            boundText.containerId === el.id
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+
+    const textElements =
+      typeof scene.getNonDeletedTextElements === "function"
+        ? scene.getNonDeletedTextElements()
+        : nonDeletedElements;
+    for (let i = 0; i < textElements.length; i++) {
+      const textEl = textElements[i];
+      if (
+        !textEl.isDeleted &&
+        elementsMap.get(textEl.id) === textEl &&
+        isBoundToContainer(textEl) &&
+        Object.prototype.hasOwnProperty.call(selectedIds, textEl.containerId) &&
+        selectedIds[textEl.containerId]
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return getSelectedElements(nonDeletedElements, appState, {
+    includeBoundTextElement: true,
+  }).some(isTextElement);
+};
 
 export const actionCopy = register<ClipboardEvent | null>({
   name: "copy",
@@ -132,20 +456,7 @@ export const actionCut = register<ClipboardEvent | null>({
   icon: cutIcon,
   trackEvent: { category: "element" },
   perform: (elements, appState, event, app) => {
-    if (appState.viewModeEnabled) {
-      return false;
-    }
-
-    const elementsMap = app.scene.getNonDeletedElementsMap();
-    const selectedElements = app.scene.getSelectedElements({
-      selectedElementIds: appState.selectedElementIds,
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    });
-    if (
-      selectedElements.length === 0 ||
-      selectedElements.some((el) => isElementEffectivelyLocked(el, elementsMap))
-    ) {
+    if (appState.viewModeEnabled || !canCutSelectedElements(appState, app)) {
       return false;
     }
 
@@ -192,17 +503,13 @@ export const actionCopyAsSvg = register({
         },
       );
 
-      const selectedElements = app.scene.getSelectedElements({
-        selectedElementIds: appState.selectedElementIds,
-        includeBoundTextElement: true,
-        includeElementsInFrames: true,
-      });
+      const hasSelection = hasAnySelectedForExportToast(appState, app.scene);
 
       return {
         appState: {
           toast: {
             message: t("toast.copyToClipboardAsSvg", {
-              exportSelection: selectedElements.length
+              exportSelection: hasSelection
                 ? t("toast.selection")
                 : t("toast.canvas"),
               exportColorScheme: appState.exportWithDarkMode
@@ -240,11 +547,7 @@ export const actionCopyAsPng = register({
         captureUpdate: CaptureUpdateAction.EVENTUALLY,
       };
     }
-    const selectedElements = app.scene.getSelectedElements({
-      selectedElementIds: appState.selectedElementIds,
-      includeBoundTextElement: true,
-      includeElementsInFrames: true,
-    });
+    const hasSelection = hasAnySelectedForExportToast(appState, app.scene);
 
     const { exportedElements, exportingFrame } = prepareElementsForExport(
       elements,
@@ -262,7 +565,7 @@ export const actionCopyAsPng = register({
           ...appState,
           toast: {
             message: t("toast.copyToClipboardAsPng", {
-              exportSelection: selectedElements.length
+              exportSelection: hasSelection
                 ? t("toast.selection")
                 : t("toast.canvas"),
               exportColorScheme: appState.exportWithDarkMode
@@ -313,12 +616,7 @@ export const copyText = register({
   predicate: (elements, appState, _, app) => {
     return (
       probablySupportsClipboardWriteText &&
-      app.scene
-        .getSelectedElements({
-          selectedElementIds: appState.selectedElementIds,
-          includeBoundTextElement: true,
-        })
-        .some(isTextElement)
+      hasSelectedTextForCopyText(appState, app.scene)
     );
   },
   keywords: ["text", "clipboard", "copy"],

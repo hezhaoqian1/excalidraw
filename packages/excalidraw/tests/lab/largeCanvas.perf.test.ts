@@ -41,6 +41,7 @@ import {
   duplicateElements,
   elementOverlapsWithFrame,
   elementWithCanvasCache,
+  elementsAreInSameGroup,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
   generateLinearCollisionShape,
@@ -55,6 +56,7 @@ import {
   getElementsInNewFrame,
   getElementsInResizingFrame,
   getElementsOverlappingFrame,
+  getElementsWithinSelection,
   getHoveredElementForBinding,
   getMaxCharWidth,
   getMaximumGroups,
@@ -102,6 +104,8 @@ import {
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
+  resizeSingleElement,
+  selectGroup,
   selectGroupsFromGivenElements,
   syncInvalidIndices,
   syncInvalidIndicesDeterministic,
@@ -208,6 +212,7 @@ import {
   actionZoomToFitSelection,
   actionZoomToFitSelectionInViewport,
 } from "../../actions/actionCanvas";
+import { actionCut, copyText } from "../../actions/actionClipboard";
 import {
   actionDeleteSelected,
   getLockedBoundContainerIdsForScene,
@@ -21302,6 +21307,759 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, groupAll=${last38cGroupMs.toFixed(
         2,
       )}ms, moveAllHash=${moveAllHash38c})`,
+    );
+  }, 60_000);
+
+  it("39. Phase-3 Shot #31 Baseline (isSomeElementSelected + align/distribute 8x predicates + 60fps resizeSingle/rotateSingle + actionClipboard cold + groups/selection + actionCanvas ZoomToFit on 10k)", () => {
+    const hashNum39 = (h: number, v: number) =>
+      Math.imul((h ^ Math.round(v * 100)) >>> 0, 16777619) >>> 0;
+    const hashStr39 = (h: number, s: string) => {
+      let acc = h >>> 0;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul((acc ^ s.charCodeAt(i)) >>> 0, 16777619) >>> 0;
+      }
+      return acc;
+    };
+
+    const baseState39: AppState = {
+      ...getDefaultAppState(),
+      width: 1280,
+      height: 800,
+      offsetTop: 0,
+      offsetLeft: 0,
+    };
+
+    // Build a 10,000-element Scene covering all 5 Shot #31 workloads:
+    // - 1 locked frame + 10 children (for 39c cold actionCut)
+    // - 1 image element ("scale" in el) bound to 12 arrows (for 39b resizeSingleElement)
+    // - 1 labeled rectangle bound to 12 arrows (for 39b rotateSingleElement)
+    // - 300 elements across 30 groups (for 39a align/distribute 8x predicates)
+    // - 20 standalone text elements + 40 tail elements (for 39a tail isSomeElementSelected & 39c copyText)
+    // - Remainder plain rectangles to hit exact 10,000 non-deleted elements
+    const els39: ExcalidrawElement[] = [];
+
+    const lockedFrm39 = newFrameElement({
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 240,
+      locked: true,
+    });
+    els39.push(lockedFrm39);
+    for (let i = 0; i < 10; i++) {
+      els39.push(
+        newElement({
+          type: "rectangle",
+          x: 20 + (i % 5) * 45,
+          y: 20 + Math.floor(i / 5) * 45,
+          width: 30,
+          height: 30,
+          frameId: lockedFrm39.id,
+        }),
+      );
+    }
+
+    const resizeImg39 = newImageElement({
+      type: "image",
+      x: 400,
+      y: 40,
+      width: 160,
+      height: 120,
+      fileId: "file-39" as FileId,
+      status: "saved",
+    }) as Mutable<ExcalidrawImageElement>;
+    const imgBoundEntries: { id: string; type: "arrow" }[] = [];
+    const imgArrows39: ExcalidrawArrowElement[] = [];
+    for (let i = 0; i < 12; i++) {
+      const arr = newArrowElement({
+        type: "arrow",
+        x: 560,
+        y: 60 + i * 8,
+        width: 140,
+        height: 20,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(140, 20)],
+      }) as Mutable<ExcalidrawArrowElement>;
+      arr.startBinding = {
+        elementId: resizeImg39.id,
+        fixedPoint: [1, 0.5],
+        mode: "orbit",
+      };
+      imgArrows39.push(arr);
+      imgBoundEntries.push({ id: arr.id, type: "arrow" });
+    }
+    resizeImg39.boundElements = imgBoundEntries;
+    els39.push(resizeImg39, ...imgArrows39);
+
+    const rotRect39 = newElement({
+      type: "rectangle",
+      x: 800,
+      y: 40,
+      width: 140,
+      height: 90,
+    }) as Mutable<ExcalidrawRectangleElement>;
+    const rotTxt39 = newTextElement({
+      x: 820,
+      y: 70,
+      text: "Rotate Label 39",
+      containerId: rotRect39.id,
+    });
+    rotRect39.boundElements = [{ id: rotTxt39.id, type: "text" }];
+    els39.push(rotRect39, rotTxt39);
+
+    // 300 elements across 30 groups (10 elements per group) for align/distribute + groups
+    const groupedEls39: NonDeletedExcalidrawElement[] = [];
+    const alignGroupIds39: GroupId[] = [];
+    for (let g = 0; g < 30; g++) {
+      const gid = `g39-align-${g}` as GroupId;
+      alignGroupIds39.push(gid);
+      for (let m = 0; m < 10; m++) {
+        const el = newElement({
+          type: "rectangle",
+          x: 100 + g * 80 + (m % 5) * 14,
+          y: 350 + Math.floor(m / 5) * 40,
+          width: 35,
+          height: 28,
+          groupIds: [gid],
+        });
+        groupedEls39.push(el);
+        els39.push(el);
+      }
+    }
+
+    // 20 standalone texts near the front/middle
+    const standaloneTexts39: ExcalidrawTextElement[] = [];
+    for (let i = 0; i < 20; i++) {
+      const txt = newTextElement({
+        x: 100 + i * 70,
+        y: 520,
+        text: `note-${i}`,
+      });
+      standaloneTexts39.push(txt);
+      els39.push(txt);
+    }
+
+    // Pad with plain rectangles so total === 10,000 (tail elements at index 9,940..9,999)
+    const padNeeded = 10_000 - els39.length;
+    const padRects39: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0; i < padNeeded; i++) {
+      const r = newElement({
+        type: "rectangle",
+        x: (i % 120) * 65,
+        y: 700 + Math.floor(i / 120) * 50,
+        width: 40,
+        height: 30,
+      });
+      padRects39.push(r);
+      els39.push(r);
+    }
+
+    const syncedEls39 = syncInvalidIndices(els39);
+    const scene39 = new Scene(syncedEls39, { skipValidation: true });
+    const elsAll39 = scene39.getElementsIncludingDeleted();
+    const app39 = {
+      scene: scene39,
+      state: baseState39,
+      props: {},
+      renderEnvironment: undefined,
+      isNavigationEnabled: () => true,
+      requestUnfollow: () => {},
+      viewport: {
+        getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+      },
+    } as unknown as AppClassProperties;
+
+    // -------------------------------------------------------------------------
+    // 39a. isSomeElementSelected (tail IDs) + 6x align & 2x distribute
+    //      PanelComponent/predicates (warm 300-el + cold 10k Scenes)
+    // -------------------------------------------------------------------------
+    const alignPanelActions = [
+      actionAlignTop,
+      actionAlignBottom,
+      actionAlignLeft,
+      actionAlignRight,
+      actionAlignVerticallyCentered,
+      actionAlignHorizontallyCentered,
+      distributeHorizontally,
+      distributeVertically,
+    ];
+    const align300SelIds: Record<string, true> = {};
+    const align300GroupFlags: Record<string, boolean> = {};
+    for (let i = 0; i < groupedEls39.length; i++) {
+      align300SelIds[groupedEls39[i].id] = true;
+    }
+    for (let g = 0; g < alignGroupIds39.length; g++) {
+      align300GroupFlags[alignGroupIds39[g]] = true;
+    }
+    const align300State39a: AppState = {
+      ...baseState39,
+      selectedElementIds: align300SelIds,
+      selectedGroupIds: align300GroupFlags,
+    };
+    // 30 distinct tail-selected ID objects (elements at index 9,940..9,998 -> forces full scan BEFORE!)
+    const tailStates39a: AppState[] = Array.from({ length: 30 }, (_, k) => ({
+      ...baseState39,
+      selectedElementIds: {
+        [padRects39[padRects39.length - 60 + k * 2].id]: true,
+        [padRects39[padRects39.length - 59 + k * 2].id]: true,
+      },
+    }));
+    // 60 pre-built cold 10k Scenes for cold predicate eval (6 runs x 10 -> zero warmup poisoning)
+    const coldAlignScenes39a = Array.from(
+      { length: 60 },
+      () =>
+        new Scene(
+          syncedEls39.map((e) => ({ ...e })),
+          { skipValidation: true },
+        ),
+    );
+    let coldAlignCursor39a = 0;
+    const noopUpdate39 = () => {};
+    const noopRender39 = () => null;
+    const noopAppProps39 = {} as Parameters<
+      NonNullable<typeof actionAlignTop.PanelComponent>
+    >[0]["appProps"];
+
+    let alignDistHash39a = 0;
+    let last39aWarmPanelMs = 0;
+    let last39aColdPredMs = 0;
+    const bench39a = measureBenchmark(
+      "39a. 8x align/distribute PanelComponent (10x tail-sel + 10x 300-el) + 10x cold-Scene predicates on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const tailSt = tailStates39a[i];
+          for (let a = 0; a < alignPanelActions.length; a++) {
+            const btnTail = alignPanelActions[a].PanelComponent!({
+              elements: elsAll39,
+              appState: tailSt,
+              updateData: noopUpdate39,
+              app: app39,
+              renderAction: noopRender39,
+              appProps: noopAppProps39,
+            }) as React.ReactElement<{ disabled?: boolean; hidden?: boolean }>;
+            const btn300 = alignPanelActions[a].PanelComponent!({
+              elements: elsAll39,
+              appState: align300State39a,
+              updateData: noopUpdate39,
+              app: app39,
+              renderAction: noopRender39,
+              appProps: noopAppProps39,
+            }) as React.ReactElement<{ disabled?: boolean; hidden?: boolean }>;
+            h = hashNum39(
+              h,
+              (btnTail?.props?.disabled ? 1 : 0) |
+                (btnTail?.props?.hidden ? 2 : 0) |
+                (btn300?.props?.disabled ? 4 : 0) |
+                (btn300?.props?.hidden ? 8 : 0),
+            );
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const coldSc =
+            coldAlignScenes39a[
+              coldAlignCursor39a++ % coldAlignScenes39a.length
+            ];
+          const coldApp = {
+            scene: coldSc,
+            state: align300State39a,
+          } as unknown as AppClassProperties;
+          const cAlign = alignActionsPredicate(align300State39a, coldApp);
+          const cDist = distributeActionsPredicate(align300State39a, coldApp);
+          h = hashNum39(h, (cAlign ? 1 : 0) | (cDist ? 2 : 0));
+        }
+        last39aWarmPanelMs = t1 - t0;
+        last39aColdPredMs = performance.now() - t1;
+        alignDistHash39a = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 39b. 60fps resizeSingleElement (12-arrow image) + rotateSingleElement
+    //      (labeled rect) on 10k Scene — measuring wall time + triggerUpdate churn
+    // -------------------------------------------------------------------------
+    const scene39b = new Scene(
+      syncedEls39.map((e) => ({
+        ...e,
+        boundElements: e.boundElements
+          ? e.boundElements.map((b) => ({ ...b }))
+          : null,
+      })),
+      { skipValidation: true },
+    );
+    const liveImg39b = scene39b.getElement(
+      resizeImg39.id,
+    ) as NonDeleted<ExcalidrawImageElement>;
+    const liveRotRect39b = scene39b.getElement(
+      rotRect39.id,
+    ) as NonDeleted<ExcalidrawRectangleElement>;
+    const liveRotTxt39b = scene39b.getElement(
+      rotTxt39.id,
+    ) as NonDeleted<ExcalidrawTextElement>;
+    const origImg39b = { ...liveImg39b };
+    const origRotRect39b = { ...liveRotRect39b };
+    const origRotTxt39b = { ...liveRotTxt39b };
+    const origMapImg39b = new Map<string, NonDeletedExcalidrawElement>([
+      [origImg39b.id, origImg39b],
+    ]);
+    const origMapRot39b = new Map<string, NonDeletedExcalidrawElement>([
+      [origRotRect39b.id, origRotRect39b],
+      [origRotTxt39b.id, origRotTxt39b],
+    ]);
+    let triggerUpdates39b = 0;
+    const unsub39b = scene39b.onUpdate(() => {
+      triggerUpdates39b++;
+    });
+
+    let transformHash39b = 0;
+    let last39bUpdates = 0;
+    const bench39b = measureBenchmark(
+      "39b. 60fps resizeSingleElement (60 ticks, 12-arrow image) + rotateSingleElement (60 ticks, labeled rect) on 10k",
+      1,
+      5,
+      () => {
+        triggerUpdates39b = 0;
+        let h = 2166136261;
+        for (let tick = 1; tick <= 60; tick++) {
+          resizeSingleElement(
+            origImg39b.width + tick * 2,
+            origImg39b.height + tick,
+            liveImg39b,
+            origImg39b,
+            origMapImg39b,
+            scene39b,
+            "se",
+          );
+          h = hashNum39(h, liveImg39b.x + liveImg39b.width + liveImg39b.height);
+        }
+        for (let tick = 1; tick <= 60; tick++) {
+          const theta = tick * 0.08;
+          transformElements(
+            origMapRot39b,
+            "rotation",
+            [liveRotRect39b],
+            scene39b,
+            false,
+            false,
+            false,
+            origRotRect39b.x + origRotRect39b.width / 2 + Math.cos(theta) * 120,
+            origRotRect39b.y +
+              origRotRect39b.height / 2 +
+              Math.sin(theta) * 120,
+            origRotRect39b.x + origRotRect39b.width / 2,
+            origRotRect39b.y + origRotRect39b.height / 2,
+          );
+          h = hashNum39(
+            h,
+            liveRotRect39b.angle * 1000 + liveRotTxt39b.x + liveRotTxt39b.y,
+          );
+        }
+        last39bUpdates = triggerUpdates39b;
+        transformHash39b = h;
+      },
+    );
+    unsub39b();
+
+    // -------------------------------------------------------------------------
+    // 39c. actionClipboard: cold-Scene actionCut (locked frame) + copyText.predicate
+    //      (40-el non-text & text-ending multi-select) on pre-built cold 10k Scenes
+    // -------------------------------------------------------------------------
+    const coldClipScenes39c = Array.from(
+      { length: 60 },
+      () =>
+        new Scene(
+          syncedEls39.map((e) => ({ ...e })),
+          { skipValidation: true },
+        ),
+    );
+    let coldClipCursor39c = 0;
+    const cutLockedFrmState39c: AppState = {
+      ...baseState39,
+      selectedElementIds: { [lockedFrm39.id]: true },
+    };
+    const copyNoTextIds39c: Record<string, true> = {};
+    const copyWithTextIds39c: Record<string, true> = {};
+    for (let i = 0; i < 40; i++) {
+      copyNoTextIds39c[padRects39[i * 20].id] = true;
+      copyWithTextIds39c[padRects39[i * 20].id] = true;
+    }
+    copyWithTextIds39c[standaloneTexts39[10].id] = true;
+    const copyNoTextState39c: AppState = {
+      ...baseState39,
+      selectedElementIds: copyNoTextIds39c,
+    };
+    const copyWithTextState39c: AppState = {
+      ...baseState39,
+      selectedElementIds: copyWithTextIds39c,
+    };
+
+    let clipHash39c = 0;
+    const bench39c = measureBenchmark(
+      "39c. actionClipboard cold 10k Scenes: 10x actionCut (locked frame) + 20x copyText.predicate (40-el multi-select)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        for (let i = 0; i < 10; i++) {
+          const coldSc =
+            coldClipScenes39c[coldClipCursor39c++ % coldClipScenes39c.length];
+          const coldEls = coldSc.getElementsIncludingDeleted();
+          const coldApp = {
+            scene: coldSc,
+            state: cutLockedFrmState39c,
+          } as unknown as AppClassProperties;
+          const cutRes = actionCut.perform(
+            coldEls,
+            cutLockedFrmState39c,
+            null,
+            coldApp,
+          );
+          const pNoText = copyText.predicate!(
+            coldEls,
+            copyNoTextState39c,
+            {} as Parameters<NonNullable<typeof copyText.predicate>>[2],
+            coldApp,
+          );
+          const pWithText = copyText.predicate!(
+            coldEls,
+            copyWithTextState39c,
+            {} as Parameters<NonNullable<typeof copyText.predicate>>[2],
+            coldApp,
+          );
+          h = hashNum39(
+            h,
+            (cutRes === false ? 1 : 0) |
+              (pNoText ? 2 : 0) |
+              (pWithText ? 4 : 0),
+          );
+        }
+        clipHash39c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 39d. groups.ts (elementsAreInSameGroup 3,000x + selectGroup 30x) &
+    //      App.selection.ts (getSelectionStateForElements 400x deep + 400x normal)
+    // -------------------------------------------------------------------------
+    const gSameSingle = "g39-same-1" as GroupId;
+    const gSameOuter = "g39-same-outer" as GroupId;
+    const gSameMid = "g39-same-mid" as GroupId;
+    const ungroupedBatch39d = padRects39.slice(0, 40);
+    const singleGroupBatch39d = Array.from({ length: 40 }, (_, i) =>
+      newElement({
+        type: "rectangle",
+        x: i * 20,
+        y: 0,
+        width: 15,
+        height: 15,
+        groupIds: [gSameSingle],
+      }),
+    );
+    const nestedGroupBatch39d = Array.from({ length: 40 }, (_, i) =>
+      newElement({
+        type: "rectangle",
+        x: i * 20,
+        y: 30,
+        width: 15,
+        height: 15,
+        groupIds: [`g39-inner-${i % 4}` as GroupId, gSameMid, gSameOuter],
+      }),
+    );
+    const mixedBatch39d = [
+      ...singleGroupBatch39d.slice(0, 39),
+      padRects39[100],
+    ];
+    const nonDelEls39 = scene39.getNonDeletedElements();
+    const nonDelMap39 = scene39.getNonDeletedElementsMap();
+
+    let groupsSelHash39d = 0;
+    let last39dSameGrpMs = 0;
+    let last39dSelectGrpMs = 0;
+    let last39dSelStateMs = 0;
+    const bench39d = measureBenchmark(
+      "39d. elementsAreInSameGroup (3,000x4) + selectGroup (30x on 10k) + getSelectionStateForElements (800x on 10k)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 3000; i++) {
+          const b0 = elementsAreInSameGroup(ungroupedBatch39d);
+          const b1 = elementsAreInSameGroup(singleGroupBatch39d);
+          const b2 = elementsAreInSameGroup(nestedGroupBatch39d);
+          const b3 = elementsAreInSameGroup(mixedBatch39d);
+          h = hashNum39(
+            h,
+            (b0 ? 1 : 0) | (b1 ? 2 : 0) | (b2 ? 4 : 0) | (b3 ? 8 : 0),
+          );
+        }
+        const t1 = performance.now();
+        for (let g = 0; g < 30; g++) {
+          const res = selectGroup(alignGroupIds39[g], baseState39, nonDelEls39);
+          h = hashNum39(h, Object.keys(res.selectedElementIds).length);
+        }
+        const t2 = performance.now();
+        for (let i = 0; i < 400; i++) {
+          const target = padRects39[i * 20];
+          const groupedTarget = groupedEls39[i % groupedEls39.length];
+          const sDeep = getSelectionStateForElements(
+            [groupedTarget],
+            nonDelEls39,
+            baseState39,
+            true,
+            nonDelMap39,
+            scene39,
+          );
+          const sNorm = getSelectionStateForElements(
+            [target],
+            nonDelEls39,
+            baseState39,
+            false,
+            nonDelMap39,
+            scene39,
+          );
+          h = hashStr39(h, sDeep.editingGroupId ?? "");
+          h = hashNum39(
+            h,
+            (sDeep.selectedElementIds[groupedTarget.id] ? 1 : 0) |
+              (sNorm.selectedElementIds[target.id] ? 2 : 0),
+          );
+        }
+        last39dSameGrpMs = t1 - t0;
+        last39dSelectGrpMs = t2 - t1;
+        last39dSelStateMs = performance.now() - t2;
+        groupsSelHash39d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 39e. actionCanvas: 20x actionZoomToFit (repeat on unchanged 10k Scene) +
+    //      10x cold-Scene actionZoomToFitSelection (40-el multi-select)
+    // -------------------------------------------------------------------------
+    const coldZoomScenes39e = Array.from(
+      { length: 60 },
+      () =>
+        new Scene(
+          syncedEls39.map((e) => ({ ...e })),
+          { skipValidation: true },
+        ),
+    );
+    let coldZoomCursor39e = 0;
+
+    let zoomHash39e = 0;
+    let last39eFitAllMs = 0;
+    let last39eColdSelMs = 0;
+    const bench39e = measureBenchmark(
+      "39e. actionCanvas: 20x actionZoomToFit (10k) + 10x cold-Scene actionZoomToFitSelection (40-el multi-select)",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const res = actionZoomToFit.perform(
+            elsAll39,
+            baseState39,
+            null,
+            app39,
+          );
+          if (res && "appState" in res && res.appState) {
+            h = hashNum39(
+              h,
+              (res.appState.scrollX ?? 0) +
+                (res.appState.scrollY ?? 0) +
+                (res.appState.zoom?.value ?? 0) * 1000,
+            );
+          }
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const coldSc =
+            coldZoomScenes39e[coldZoomCursor39e++ % coldZoomScenes39e.length];
+          const coldEls = coldSc.getElementsIncludingDeleted();
+          const coldApp = {
+            scene: coldSc,
+            state: copyNoTextState39c,
+            isNavigationEnabled: () => true,
+            requestUnfollow: () => {},
+            viewport: {
+              getOffsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+            },
+          } as unknown as AppClassProperties;
+          const res = actionZoomToFitSelection.perform(
+            coldEls,
+            copyNoTextState39c,
+            null,
+            coldApp,
+          );
+          if (res && "appState" in res && res.appState) {
+            h = hashNum39(
+              h,
+              (res.appState.scrollX ?? 0) +
+                (res.appState.scrollY ?? 0) +
+                (res.appState.zoom?.value ?? 0) * 1000,
+            );
+          }
+        }
+        last39eFitAllMs = t1 - t0;
+        last39eColdSelMs = performance.now() - t1;
+        zoomHash39e = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 39f. End-to-End 10k Marquee Box-Selection (20 frames) & 300-el Grouped
+    //      Drag (30 frames): frame time (ms/frame) + JS heap memory (MB)
+    // -------------------------------------------------------------------------
+    const dragScene39f = new Scene(
+      syncedEls39.map((e) => ({ ...e })),
+      { skipValidation: true },
+    );
+    const dragEls39f = groupedEls39.map(
+      (g) => dragScene39f.getElement(g.id) as NonDeletedExcalidrawElement,
+    );
+    const dragOrigMap39f = new Map<string, NonDeletedExcalidrawElement>(
+      dragEls39f.map((el) => [el.id, { ...el }]),
+    );
+    const dragPds39f = {
+      originalElements: dragOrigMap39f,
+    } as unknown as PointerDownState;
+    const marqueeSelEls39f = Array.from({ length: 20 }, (_, f) =>
+      newElement({
+        type: "selection",
+        x: 80,
+        y: 320,
+        width: 180 + f * 120,
+        height: 140 + f * 35,
+      }),
+    );
+
+    let marqueeDragHash39f = 0;
+    let last39fMarqueeMsPerFrame = 0;
+    let last39fDragMsPerFrame = 0;
+    let last39fMarqueeHeapDeltaMB = 0;
+    let last39fDragHeapDeltaMB = 0;
+    let last39fHeapUsedMB = 0;
+    const bench39f = measureBenchmark(
+      "39f. 10k Real Marquee Box-Selection (20 frames w/ PanelComponent) + 300-el Grouped Drag (30 frames) + Heap MB",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const heapBeforeMarquee = process.memoryUsage().heapUsed;
+        const t0 = performance.now();
+        for (let f = 0; f < 20; f++) {
+          const hits = getElementsWithinSelection(
+            nonDelEls39,
+            marqueeSelEls39f[f],
+            nonDelMap39,
+            true,
+            "overlap",
+            null,
+            scene39,
+          );
+          const selState = getSelectionStateForElements(
+            hits,
+            nonDelEls39,
+            baseState39,
+            false,
+            nonDelMap39,
+            scene39,
+          );
+          const frameAppState: AppState = {
+            ...baseState39,
+            selectedElementIds: selState.selectedElementIds,
+            selectedGroupIds: selState.selectedGroupIds,
+            editingGroupId: selState.editingGroupId,
+          };
+          for (let a = 0; a < alignPanelActions.length; a++) {
+            const btn = alignPanelActions[a].PanelComponent!({
+              elements: elsAll39,
+              appState: frameAppState,
+              updateData: noopUpdate39,
+              app: app39,
+              renderAction: noopRender39,
+              appProps: noopAppProps39,
+            }) as React.ReactElement<{ disabled?: boolean; hidden?: boolean }>;
+            h = hashNum39(
+              h,
+              (btn?.props?.disabled ? 1 : 0) | (btn?.props?.hidden ? 2 : 0),
+            );
+          }
+          h = hashNum39(h, hits.length);
+        }
+        const t1 = performance.now();
+        const heapAfterMarquee = process.memoryUsage().heapUsed;
+
+        for (let f = 1; f <= 30; f++) {
+          dragSelectedElements(
+            dragPds39f,
+            dragEls39f,
+            { x: f * 3, y: f * 2 },
+            dragScene39f,
+            { x: 0, y: 0 },
+            null,
+          );
+          const sameGrp = elementsAreInSameGroup(dragEls39f);
+          h = hashNum39(h, dragEls39f[0].x + (sameGrp ? 1 : 0));
+        }
+        const t2 = performance.now();
+        const heapAfterDrag = process.memoryUsage().heapUsed;
+
+        last39fMarqueeMsPerFrame = (t1 - t0) / 20;
+        last39fDragMsPerFrame = (t2 - t1) / 30;
+        last39fMarqueeHeapDeltaMB =
+          (heapAfterMarquee - heapBeforeMarquee) / (1024 * 1024);
+        last39fDragHeapDeltaMB =
+          (heapAfterDrag - heapAfterMarquee) / (1024 * 1024);
+        last39fHeapUsedMB = heapAfterDrag / (1024 * 1024);
+        marqueeDragHash39f = h;
+      },
+    );
+
+    expect(scene39.getNonDeletedElements()).toHaveLength(10_000);
+    expect(bench39a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench39b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench39c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench39d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench39e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench39f.medianMs).toBeGreaterThanOrEqual(0);
+    expect(alignDistHash39a).not.toBe(0);
+    expect(transformHash39b).not.toBe(0);
+    expect(clipHash39c).not.toBe(0);
+    expect(groupsSelHash39d).not.toBe(0);
+    expect(zoomHash39e).not.toBe(0);
+    expect(marqueeDragHash39f).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #31 Baseline: 39a(warmPanel=${last39aWarmPanelMs.toFixed(
+        2,
+      )}ms, coldPred=${last39aColdPredMs.toFixed(
+        2,
+      )}ms, alignDistHash=${alignDistHash39a}), 39b(triggerUpdates=${last39bUpdates}, transformHash=${transformHash39b}), 39c(clipHash=${clipHash39c}), 39d(sameGrp=${last39dSameGrpMs.toFixed(
+        2,
+      )}ms, selectGrp=${last39dSelectGrpMs.toFixed(
+        2,
+      )}ms, selState=${last39dSelStateMs.toFixed(
+        2,
+      )}ms, groupsSelHash=${groupsSelHash39d}), 39e(fitAll=${last39eFitAllMs.toFixed(
+        2,
+      )}ms, coldSel=${last39eColdSelMs.toFixed(
+        2,
+      )}ms, zoomHash=${zoomHash39e}), 39f(marquee=${last39fMarqueeMsPerFrame.toFixed(
+        2,
+      )}ms/f, marqueeHeapDelta=${last39fMarqueeHeapDeltaMB.toFixed(
+        2,
+      )}MB, drag=${last39fDragMsPerFrame.toFixed(
+        2,
+      )}ms/f, dragHeapDelta=${last39fDragHeapDeltaMB.toFixed(
+        2,
+      )}MB, heapUsed=${last39fHeapUsedMB.toFixed(
+        1,
+      )}MB, marqueeDragHash=${marqueeDragHash39f})`,
     );
   }, 60_000);
 });
