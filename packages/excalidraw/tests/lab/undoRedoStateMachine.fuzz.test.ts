@@ -85,6 +85,7 @@ import {
 import {
   actionChangeArrowType,
   actionChangeStrokeColor,
+  actionIncreaseFontSize,
 } from "../../actions/actionProperties";
 import { getDefaultAppState } from "../../appState";
 import { serializeAsJSON } from "../../data/json";
@@ -7620,6 +7621,498 @@ describe("Undo/Redo State-Machine Fuzzer (2,000+ Sequences + ddmin Shrinker) & P
           expect(h.scene.getNonDeletedElement(existingId)).not.toBeNull();
         }
       }
+    });
+
+    it("preserves concurrent updateScene container and arrow geometry when an open empty new text editor closes (#134b)", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const mouse = new Pointer("mouse");
+
+      // A. Container pre-edit snapshot invalidated by concurrent updateScene (EVENTUALLY and NEVER)
+      for (const captureUpdate of [
+        CaptureUpdateAction.EVENTUALLY,
+        CaptureUpdateAction.NEVER,
+      ] as const) {
+        const smallRect = UI.createElement("rectangle", {
+          x: 20,
+          y: 40,
+          width: 10,
+          height: 10,
+        });
+        const liveSmall = h.scene.getNonDeletedElement(smallRect.id)!;
+        API.setSelectedElements([liveSmall]);
+        Keyboard.keyPress(KEYS.ENTER);
+        const containerEditor = await getTextEditor();
+        expect(h.state.editingTextElement?.containerId).toBe(smallRect.id);
+
+        // Concurrent remote/host updateScene moves & resizes the container while empty editor is open
+        const concurrentElements = h.scene
+          .getElementsIncludingDeleted()
+          .map((el) =>
+            el.id === smallRect.id
+              ? newElementWith(el, {
+                  x: 400,
+                  y: 300,
+                  width: 200,
+                  height: 150,
+                })
+              : el,
+          );
+        API.updateScene({
+          elements: concurrentElements,
+          captureUpdate,
+        });
+
+        // Closing the empty editor must NOT revert the container to stale (20, 40, 10, 10)
+        Keyboard.exitTextEditor(containerEditor);
+        expect(h.state.editingTextElement).toBeNull();
+
+        const containerAfter = h.scene.getNonDeletedElement(smallRect.id)!;
+        expect(containerAfter.x).toBe(400);
+        expect(containerAfter.y).toBe(300);
+        expect(containerAfter.width).toBe(200);
+        expect(containerAfter.height).toBe(150);
+      }
+
+      // B. Arrow-endpoint pre-edit snapshot invalidated by concurrent updateScene (EVENTUALLY and NEVER)
+      for (const captureUpdate of [
+        CaptureUpdateAction.EVENTUALLY,
+        CaptureUpdateAction.NEVER,
+      ] as const) {
+        const arrow = UI.createElement("arrow", {
+          x: 100,
+          y: 350,
+          width: 0,
+          height: -150,
+        });
+        const liveArrow = h.scene.getNonDeletedElement(
+          arrow.id,
+        )! as NonDeleted<ExcalidrawArrowElement>;
+        const endPt = liveArrow.points[liveArrow.points.length - 1];
+        const endpointX = liveArrow.x + endPt[0];
+        const endpointY = liveArrow.y + endPt[1];
+
+        UI.clickTool("text");
+        mouse.moveTo(endpointX, endpointY);
+        expect(h.state.textToolHover).toEqual({
+          type: "arrow",
+          elementId: arrow.id,
+          anchor: "end",
+        });
+        mouse.clickAt(endpointX, endpointY);
+        const arrowEditor = await getTextEditor();
+        expect(h.state.editingTextElement).not.toBeNull();
+
+        const movedPoints = [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(140, 60),
+        ];
+        const concurrentElements = h.scene
+          .getElementsIncludingDeleted()
+          .map((el) =>
+            el.id === arrow.id && isArrowElement(el)
+              ? newElementWith(el, {
+                  x: 500,
+                  y: 250,
+                  width: 140,
+                  height: 60,
+                  points: movedPoints,
+                })
+              : el,
+          );
+        API.updateScene({
+          elements: concurrentElements,
+          captureUpdate,
+        });
+
+        Keyboard.exitTextEditor(arrowEditor);
+        expect(h.state.editingTextElement).toBeNull();
+
+        const arrowAfter = h.scene.getNonDeletedElement(
+          arrow.id,
+        )! as NonDeleted<ExcalidrawArrowElement>;
+        expect(arrowAfter.x).toBe(500);
+        expect(arrowAfter.y).toBe(250);
+        expect(arrowAfter.width).toBe(140);
+        expect(arrowAfter.height).toBe(60);
+        expect(arrowAfter.points).toEqual(movedPoints);
+      }
+
+      // C. Unrelated concurrent updateScene (moving only a sibling) must NOT wipe
+      //    pendingNewTextPreEdit: closing empty editor must still restore smallRect & arrow
+      const siblingRect = UI.createElement("rectangle", {
+        x: 600,
+        y: 20,
+        width: 80,
+        height: 60,
+      });
+      const smallForUnrelated = UI.createElement("rectangle", {
+        x: 20,
+        y: 40,
+        width: 10,
+        height: 10,
+      });
+      API.setSelectedElements([
+        h.scene.getNonDeletedElement(smallForUnrelated.id)!,
+      ]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const unrelatedContainerEditor = await getTextEditor();
+      expect(
+        h.scene.getNonDeletedElement(smallForUnrelated.id)!.height,
+      ).toBeGreaterThan(10);
+
+      API.updateScene({
+        elements: h.scene
+          .getElementsIncludingDeleted()
+          .map((el) =>
+            el.id === siblingRect.id
+              ? newElementWith(el, { x: 700, y: 80 })
+              : el,
+          ),
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      });
+
+      Keyboard.exitTextEditor(unrelatedContainerEditor);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.scene.getNonDeletedElement(siblingRect.id)!.x).toBe(700);
+      const smallRestored = h.scene.getNonDeletedElement(smallForUnrelated.id)!;
+      expect(smallRestored.x).toBe(20);
+      expect(smallRestored.y).toBe(40);
+      expect(smallRestored.width).toBe(10);
+      expect(smallRestored.height).toBe(10);
+
+      // Same for arrow-endpoint text + unrelated sibling updateScene
+      const arrowForUnrelated = UI.createElement("arrow", {
+        x: 100,
+        y: 420,
+        width: 0,
+        height: -150,
+      });
+      const liveArrowUnrelated = h.scene.getNonDeletedElement(
+        arrowForUnrelated.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      const preUnrelatedArrow = {
+        x: liveArrowUnrelated.x,
+        y: liveArrowUnrelated.y,
+        width: liveArrowUnrelated.width,
+        height: liveArrowUnrelated.height,
+        points: liveArrowUnrelated.points.map((p) => [p[0], p[1]] as const),
+      };
+      const endPtUnrel =
+        liveArrowUnrelated.points[liveArrowUnrelated.points.length - 1];
+      const endXUnrel = liveArrowUnrelated.x + endPtUnrel[0];
+      const endYUnrel = liveArrowUnrelated.y + endPtUnrel[1];
+
+      UI.clickTool("text");
+      mouse.moveTo(endXUnrel, endYUnrel);
+      mouse.clickAt(endXUnrel, endYUnrel);
+      const unrelatedArrowEditor = await getTextEditor();
+      updateTextEditor(unrelatedArrowEditor, "transient");
+      updateTextEditor(unrelatedArrowEditor, "");
+
+      API.updateScene({
+        elements: h.scene
+          .getElementsIncludingDeleted()
+          .map((el) =>
+            el.id === siblingRect.id
+              ? newElementWith(el, { x: 740, y: 120 })
+              : el,
+          ),
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      });
+
+      Keyboard.exitTextEditor(unrelatedArrowEditor);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.scene.getNonDeletedElement(siblingRect.id)!.x).toBe(740);
+      const arrowRestored = h.scene.getNonDeletedElement(
+        arrowForUnrelated.id,
+      )! as NonDeleted<ExcalidrawArrowElement>;
+      expect(arrowRestored.x).toBe(preUnrelatedArrow.x);
+      expect(arrowRestored.y).toBe(preUnrelatedArrow.y);
+      expect(arrowRestored.width).toBe(preUnrelatedArrow.width);
+      expect(arrowRestored.height).toBe(preUnrelatedArrow.height);
+      expect(arrowRestored.points).toEqual(preUnrelatedArrow.points);
+
+      // D. External angle change on container & external fixedSegments change on elbow arrow
+      //    must invalidate pre-edit snapshot and not be clobbered on Escape
+      const rectForAngle = UI.createElement("rectangle", {
+        x: 30,
+        y: 500,
+        width: 10,
+        height: 10,
+      });
+      API.setSelectedElements([h.scene.getNonDeletedElement(rectForAngle.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const angleEditor = await getTextEditor();
+      const expandedHeightBeforeRotate = h.scene.getNonDeletedElement(
+        rectForAngle.id,
+      )!.height;
+      expect(expandedHeightBeforeRotate).toBeGreaterThan(10);
+
+      API.updateScene({
+        elements: h.scene
+          .getElementsIncludingDeleted()
+          .map((el) =>
+            el.id === rectForAngle.id
+              ? newElementWith(el, { angle: 0.5 as Radians })
+              : el,
+          ),
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      });
+      Keyboard.exitTextEditor(angleEditor);
+      const rectAfterAngle = h.scene.getNonDeletedElement(rectForAngle.id)!;
+      expect(rectAfterAngle.angle).toBeCloseTo(0.5, 4);
+      expect(rectAfterAngle.height).toBe(expandedHeightBeforeRotate);
+
+      // External fixedSegments change on elbow arrow while endpoint text editor is open
+      const elbowForFixSeg = API.createElement({
+        type: "arrow",
+        id: "e134b-elbow-fixseg",
+        elbowed: true,
+        roundness: null,
+        x: 200,
+        y: 500,
+        width: 120,
+        height: 80,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(60, 0),
+          pointFrom<LocalPoint>(60, 80),
+          pointFrom<LocalPoint>(120, 80),
+        ],
+      }) as NonDeleted<ExcalidrawElbowArrowElement>;
+      API.updateScene({
+        elements: [...h.scene.getElementsIncludingDeleted(), elbowForFixSeg],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const liveElbow = h.scene.getNonDeletedElement(
+        elbowForFixSeg.id,
+      )! as NonDeleted<ExcalidrawElbowArrowElement>;
+      const elbowEndPt = liveElbow.points[liveElbow.points.length - 1];
+      const elbowEndX = liveElbow.x + elbowEndPt[0];
+      const elbowEndY = liveElbow.y + elbowEndPt[1];
+
+      UI.clickTool("text");
+      mouse.moveTo(elbowEndX, elbowEndY);
+      mouse.clickAt(elbowEndX, elbowEndY);
+      const elbowEditor = await getTextEditor();
+      updateTextEditor(elbowEditor, "temp");
+      updateTextEditor(elbowEditor, "");
+
+      const liveElbowNow = h.scene.getNonDeletedElement(
+        elbowForFixSeg.id,
+      )! as NonDeleted<ExcalidrawElbowArrowElement>;
+      const pinnedSegment: FixedSegment = {
+        index: 2,
+        start: pointFrom<LocalPoint>(
+          liveElbowNow.points[1][0],
+          liveElbowNow.points[1][1],
+        ),
+        end: pointFrom<LocalPoint>(
+          liveElbowNow.points[2][0],
+          liveElbowNow.points[2][1],
+        ),
+      };
+      API.updateScene({
+        elements: h.scene.getElementsIncludingDeleted().map((el) =>
+          el.id === elbowForFixSeg.id && isElbowArrow(el)
+            ? newElementWith(el, {
+                fixedSegments: [pinnedSegment],
+              })
+            : el,
+        ),
+        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+      });
+
+      Keyboard.exitTextEditor(elbowEditor);
+      const elbowAfterFixSeg = h.scene.getNonDeletedElement(
+        elbowForFixSeg.id,
+      )! as NonDeleted<ExcalidrawElbowArrowElement>;
+      expect(elbowAfterFixSeg.fixedSegments).toHaveLength(1);
+      expect(elbowAfterFixSeg.fixedSegments![0].index).toBe(2);
+    });
+
+    it("invalidates Scene.nonDeletedChildrenByFrameId when nudging an arrow or dragging a linear endpoint out of a frame (#134b)", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const mouse = new Pointer("mouse");
+
+      // A. App.tsx:6864 keyboard nudge removes arrow without an end in frame
+      const frame1 = API.createElement({
+        type: "frame",
+        id: "f134b-frame-1",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+      });
+      const frameArrow = API.createElement({
+        type: "arrow",
+        id: "f134b-arrow-1",
+        x: 95,
+        y: 50,
+        width: 55,
+        height: 0,
+        frameId: frame1.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(55, 0)],
+      });
+      // B. App.tsx:11878 linear editor point drag removes non-overlapping line from frame
+      const frame2 = API.createElement({
+        type: "frame",
+        id: "f134b-frame-2",
+        x: 0,
+        y: 200,
+        width: 100,
+        height: 100,
+      });
+      const frameLine = API.createElement({
+        type: "line",
+        id: "f134b-line-2",
+        x: 95,
+        y: 250,
+        width: 55,
+        height: 0,
+        frameId: frame2.id,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(55, 0)],
+      });
+
+      API.setElements([frame1, frameArrow, frame2, frameLine]);
+
+      // Warm Scene.nonDeletedChildrenByFrameId index
+      const warmedBefore = h.scene.getNonDeletedChildrenByFrameId();
+      expect(warmedBefore).not.toBeNull();
+      expect(warmedBefore!.get(frame1.id)?.map((el) => el.id)).toContain(
+        frameArrow.id,
+      );
+      expect(warmedBefore!.get(frame2.id)?.map((el) => el.id)).toContain(
+        frameLine.id,
+      );
+
+      // A. Shift+ArrowRight nudges frameArrow strictly outside frame1 (x > 100)
+      API.setSelectedElements([h.scene.getNonDeletedElement(frameArrow.id)!]);
+      Keyboard.withModifierKeys({ shift: true }, () => {
+        Keyboard.keyPress(KEYS.ARROW_RIGHT);
+        Keyboard.keyPress(KEYS.ARROW_RIGHT);
+      });
+
+      expect(h.scene.getNonDeletedElement(frameArrow.id)!.frameId).toBeNull();
+      const childrenAfterNudge = h.scene.getNonDeletedChildrenByFrameId();
+      expect(childrenAfterNudge).not.toBeNull();
+      expect(
+        (childrenAfterNudge!.get(frame1.id) ?? []).some(
+          (el) => el.id === frameArrow.id,
+        ),
+      ).toBe(false);
+
+      // B. Enter linear editor on frameLine, re-warm index, drag start endpoint outside frame2
+      API.setSelectedElements([h.scene.getNonDeletedElement(frameLine.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
+      expect(
+        h.scene
+          .getNonDeletedChildrenByFrameId()!
+          .get(frame2.id)
+          ?.map((el) => el.id),
+      ).toContain(frameLine.id);
+
+      mouse.downAt(95, 250);
+      mouse.moveTo(125, 250);
+      mouse.upAt(125, 250);
+
+      expect(h.scene.getNonDeletedElement(frameLine.id)!.frameId).toBeNull();
+      const childrenAfterDrag = h.scene.getNonDeletedChildrenByFrameId();
+      expect(childrenAfterDrag).not.toBeNull();
+      expect(
+        (childrenAfterDrag!.get(frame2.id) ?? []).some(
+          (el) => el.id === frameLine.id,
+        ),
+      ).toBe(false);
+    });
+
+    it("does not leave ghost empty text in StoreSnapshot or resurrect it on unrelated Undo after mid-edit actionIncreaseFontSize on empty non-sticky text (#134b)", async () => {
+      await render(
+        React.createElement(Excalidraw, {
+          handleKeyboardGlobally: true,
+        }),
+      );
+      const { h } =
+        GlobalTestState.interactiveCanvas.ownerDocument.defaultView!;
+      const mouse = new Pointer("mouse");
+
+      // A. Brand-new standalone canvas text: actionIncreaseFontSize while empty -> Escape
+      UI.clickTool("text");
+      mouse.clickAt(200, 150);
+      const freeEditor = await getTextEditor();
+      const freeTextId = h.state.editingTextElement!.id;
+
+      act(() => {
+        h.app.actionManager.executeAction(actionIncreaseFontSize, "keyboard");
+      });
+      expect(h.store.snapshot.elements.get(freeTextId)?.isDeleted).toBe(false);
+
+      Keyboard.exitTextEditor(freeEditor);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.scene.getNonDeletedElement(freeTextId)).toBeNull();
+      expect(h.store.snapshot.elements.get(freeTextId)?.isDeleted).toBe(true);
+
+      // Draw unrelated rectangle R2 and Undo -> must delete R2 WITHOUT resurrecting empty freeTextId
+      const r2AfterFree = UI.createElement("rectangle", {
+        x: 320,
+        y: 120,
+        width: 80,
+        height: 60,
+      });
+      Keyboard.undo();
+      expect(h.scene.getNonDeletedElement(r2AfterFree.id)).toBeNull();
+      expect(h.scene.getNonDeletedElement(freeTextId)).toBeNull();
+
+      // B. Brand-new rectangle-bound text: actionIncreaseFontSize while empty -> Escape
+      const r1 = UI.createElement("rectangle", {
+        x: 40,
+        y: 260,
+        width: 120,
+        height: 80,
+      });
+      API.setSelectedElements([h.scene.getNonDeletedElement(r1.id)!]);
+      Keyboard.keyPress(KEYS.ENTER);
+      const boundEditor = await getTextEditor();
+      const boundTextId = h.state.editingTextElement!.id;
+      expect(h.state.editingTextElement!.containerId).toBe(r1.id);
+
+      act(() => {
+        h.app.actionManager.executeAction(actionIncreaseFontSize, "keyboard");
+      });
+      expect(h.store.snapshot.elements.get(boundTextId)?.isDeleted).toBe(false);
+
+      Keyboard.exitTextEditor(boundEditor);
+      expect(h.state.editingTextElement).toBeNull();
+      expect(h.scene.getNonDeletedElement(boundTextId)).toBeNull();
+      expect(h.store.snapshot.elements.get(boundTextId)?.isDeleted).toBe(true);
+
+      // Draw unrelated rectangle R3 and Undo -> R3 deleted, boundTextId stays deleted, R1 has no ghost binding
+      const r3AfterBound = UI.createElement("rectangle", {
+        x: 320,
+        y: 260,
+        width: 80,
+        height: 60,
+      });
+      Keyboard.undo();
+      expect(h.scene.getNonDeletedElement(r3AfterBound.id)).toBeNull();
+      expect(h.scene.getNonDeletedElement(boundTextId)).toBeNull();
+      const r1AfterUndo = h.scene.getNonDeletedElement(r1.id)!;
+      expect(
+        (r1AfterUndo.boundElements ?? []).some((b) => b.id === boundTextId),
+      ).toBe(false);
     });
   });
 });

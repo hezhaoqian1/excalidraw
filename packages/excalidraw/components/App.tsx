@@ -5888,6 +5888,7 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (elements) {
+        this.text.prepareExternalSceneUpdate(elements);
         this.scene.replaceAllElements(elements);
       }
 
@@ -6864,6 +6865,7 @@ class App extends React.Component<AppProps, AppState> {
         removeArrowsWithoutEndInFrame(
           movedElements,
           this.scene.getNonDeletedElementsMap(),
+          this.scene,
         );
 
         if (didMutate || movedElements.length > 0) {
@@ -11878,6 +11880,7 @@ class App extends React.Component<AppProps, AppState> {
                 removeElementsFromFrame(
                   [linearElement],
                   this.scene.getNonDeletedElementsMap(),
+                  this.scene,
                 );
 
                 this.scene.triggerUpdate();
