@@ -10,6 +10,8 @@
 import bindings from "./harfbuzz-bindings";
 import binary from "./harfbuzz-wasm";
 
+import type { HbSubsetWasmExports } from "./harfbuzz-bindings";
+
 /**
  * Lazy loads wasm and respective bindings for font subsetting based on the harfbuzzjs.
  */
@@ -25,12 +27,23 @@ const load = (): Promise<{
   return new Promise(async (resolve, reject) => {
     try {
       const module = await WebAssembly.instantiate(binary);
-      const harfbuzzJsWasm = module.instance.exports;
-      // @ts-expect-error since `.buffer` is custom prop
-      const heapu8 = new Uint8Array(harfbuzzJsWasm.memory.buffer);
+      const harfbuzzJsWasm = module.instance
+        .exports as unknown as HbSubsetWasmExports;
+      const memory = harfbuzzJsWasm.memory;
+      let heapu8 =
+        memory instanceof WebAssembly.Memory
+          ? new Uint8Array(memory.buffer)
+          : new Uint8Array(0);
 
       const hbSubset = {
         subset: (fontBuffer: ArrayBuffer, codePoints: ReadonlySet<number>) => {
+          if (
+            memory instanceof WebAssembly.Memory &&
+            heapu8.buffer !== memory.buffer
+          ) {
+            heapu8 = new Uint8Array(memory.buffer);
+          }
+
           return bindings.subset(
             harfbuzzJsWasm,
             heapu8,
@@ -50,7 +63,13 @@ const load = (): Promise<{
 // lazy load the default export
 export default (): ReturnType<typeof load> => {
   if (!loadedWasm) {
-    loadedWasm = load();
+    const pending = load().catch((error) => {
+      if (loadedWasm === pending) {
+        loadedWasm = null;
+      }
+      throw error;
+    });
+    loadedWasm = pending;
   }
 
   return loadedWasm;
