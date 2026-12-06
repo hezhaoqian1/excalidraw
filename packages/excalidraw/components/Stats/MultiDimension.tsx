@@ -3,9 +3,12 @@ import { useMemo } from "react";
 
 import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import {
+  computeBoundTextPosition,
   getElementsInResizingFrame,
   getNonDeletedElements,
+  isArrowElement,
   isBindingElement,
+  isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
   replaceAllElementsInFrame,
@@ -152,6 +155,53 @@ const getResizedUpdates = (
   };
 };
 
+const syncArrowBoundTextPosition = (
+  arrow: NonDeletedExcalidrawElement,
+  scene: Scene,
+) => {
+  if (!isArrowElement(arrow)) {
+    return;
+  }
+  const elementsMap = scene.getNonDeletedElementsMap();
+  const boundText = getBoundTextElement(arrow, elementsMap);
+  if (boundText && isBoundToContainer(boundText)) {
+    const nextPos = computeBoundTextPosition(arrow, boundText, elementsMap);
+    if (
+      Number.isFinite(nextPos.x) &&
+      Number.isFinite(nextPos.y) &&
+      (nextPos.x !== boundText.x || nextPos.y !== boundText.y)
+    ) {
+      scene.mutateElement(boundText, nextPos, {
+        informMutation: false,
+        isDragging: false,
+      });
+    }
+  }
+};
+
+const syncBoundArrowLabelsForElement = (
+  element: NonDeletedExcalidrawElement,
+  scene: Scene,
+) => {
+  if (isArrowElement(element)) {
+    syncArrowBoundTextPosition(element, scene);
+    return;
+  }
+  const boundElements = element.boundElements;
+  if (!boundElements) {
+    return;
+  }
+  const elementsMap = scene.getNonDeletedElementsMap();
+  for (let i = 0; i < boundElements.length; i++) {
+    if (boundElements[i].type === "arrow") {
+      const boundArrow = elementsMap.get(boundElements[i].id);
+      if (boundArrow) {
+        syncArrowBoundTextPosition(boundArrow, scene);
+      }
+    }
+  }
+};
+
 const resizeElementInGroup = (
   anchorX: number,
   anchorY: number,
@@ -168,10 +218,14 @@ const resizeElementInGroup = (
 
   if (
     isTextElement(latestElement) &&
-    isStickyNoteBoundText(latestElement, elementsMap)
+    (isStickyNoteBoundText(latestElement, elementsMap) ||
+      (latestElement.containerId !== null &&
+        groupElementIds.has(latestElement.containerId) &&
+        elementsMap.has(latestElement.containerId)))
   ) {
-    // a group unit lists the note's label too; the note's layout owns it
-    // entirely (a direct scale here would overwrite the fitted size)
+    // Container/arrow owns its bound text's fontSize, wrapping, and position
+    // (Pass 1a containers via updateStickyNoteLayout/handleBindTextResize,
+    // Pass 1b arrows via updateBoundArrow/handleBindTextResize/computeBoundTextPosition).
     return;
   }
 
@@ -277,6 +331,7 @@ const resizeElementInGroup = (
         renderEnvironment,
         false,
       );
+      syncArrowBoundTextPosition(latestElement, scene);
     }
   }
 };
@@ -372,6 +427,12 @@ const resizeGroup = (
       informMutation: false,
       updatedArrowIds,
     });
+  }
+  for (const arrowId of updatedArrowIds) {
+    const arrow = scene.getNonDeletedElement(arrowId);
+    if (arrow) {
+      syncArrowBoundTextPosition(arrow, scene);
+    }
   }
 };
 
@@ -494,6 +555,7 @@ const handleDimensionChange: DragInputCallbackType<
               renderEnvironment: app.renderEnvironment,
             },
           );
+          syncBoundArrowLabelsForElement(latestElement, scene);
 
           // Handle frame membership update for resized frames
           if (isFrameLikeElement(latestElement)) {
@@ -637,6 +699,7 @@ const handleDimensionChange: DragInputCallbackType<
             renderEnvironment: app.renderEnvironment,
           },
         );
+        syncBoundArrowLabelsForElement(latestElement, scene);
 
         // Handle highlighting frame element candidates
         if (isFrameLikeElement(latestElement)) {
