@@ -6,14 +6,17 @@ import {
   DEFAULT_ELEMENT_BACKGROUND_PICKS,
   FREEDRAW_STROKE_WIDTH,
   FONT_FAMILY,
+  ROUNDNESS,
   STROKE_WIDTH,
 } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
+  bindBindingElementToFixedPoint,
   distanceToElement,
   getBindingGap,
   LinearElementEditor,
   redrawTextBoundingBox,
+  updateBoundArrow,
   updateBoundElements,
   updateElbowArrowPoints,
 } from "@excalidraw/element";
@@ -39,6 +42,8 @@ import {
   actionChangeArrowType,
   actionChangeFontFamily,
   actionChangeFontSize,
+  actionChangeRoundness,
+  actionChangeStrokeWidth,
 } from "./actionProperties";
 import { actionTextAutoResize } from "./actionTextAutoResize";
 
@@ -1663,6 +1668,755 @@ describe("element locking", () => {
       expect(undoneArrow.width).toBeCloseTo(preArrow.width, 2);
       expect(undoneText.text).toBe(preTextContent);
       expect(undoneText.width).toBeCloseTo(preTextWidth, 2);
+    });
+
+    it("actionChangeRoundness immediately re-routes bound simple and elbow arrows across sharp/round outlines with zero Undo/Redo jump (#135a)", () => {
+      const h = getTestHook();
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "rnd135a-rect",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 120,
+        strokeWidth: STROKE_WIDTH.bold,
+        roundness: null,
+      });
+      const diamond = API.createElement({
+        type: "diamond",
+        id: "rnd135a-diamond",
+        x: 0,
+        y: 300,
+        width: 120,
+        height: 120,
+        strokeWidth: STROKE_WIDTH.bold,
+        roundness: null,
+      });
+      const cornerArrow = API.createElement({
+        type: "arrow",
+        id: "rnd135a-corner-arrow",
+        x: 126,
+        y: 126,
+        width: 174,
+        height: 174,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(174, 174)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const diamondArrow = API.createElement({
+        type: "arrow",
+        id: "rnd135a-diamond-arrow",
+        x: 127,
+        y: 360,
+        width: 173,
+        height: 0,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(173, 0)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const elbowTarget = API.createElement({
+        type: "rectangle",
+        id: "rnd135a-elbow-target",
+        x: 320,
+        y: 20,
+        width: 100,
+        height: 80,
+        roundness: null,
+      });
+      const elbowArrow = API.createElement({
+        type: "arrow",
+        id: "rnd135a-elbow-arrow",
+        x: 127,
+        y: 10,
+        width: 186,
+        height: 50,
+        elbowed: true,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(186, 50)],
+      }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      API.updateScene({
+        elements: [
+          rect,
+          diamond,
+          elbowTarget,
+          cornerArrow,
+          diamondArrow,
+          elbowArrow,
+        ],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      act(() => {
+        const liveRect = h.app.scene.getNonDeletedElement(
+          rect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveDiamond = h.app.scene.getNonDeletedElement(
+          diamond.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveElbowTarget = h.app.scene.getNonDeletedElement(
+          elbowTarget.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveCorner = h.app.scene.getNonDeletedElement(
+          cornerArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        const liveDiamondArrow = h.app.scene.getNonDeletedElement(
+          diamondArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          elbowArrow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+        bindBindingElementToFixedPoint(
+          liveCorner,
+          liveRect,
+          "start",
+          [0.5, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveCorner,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+
+        bindBindingElementToFixedPoint(
+          liveDiamondArrow,
+          liveDiamond,
+          "start",
+          [0.5, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveDiamondArrow,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+
+        bindBindingElementToFixedPoint(
+          liveElbow,
+          liveRect,
+          "start",
+          [1, 0.08],
+          h.app.scene,
+        );
+        bindBindingElementToFixedPoint(
+          liveElbow,
+          liveElbowTarget,
+          "end",
+          [0, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveElbow,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+
+        h.app.store.scheduleCapture();
+        h.app.setState({});
+      });
+
+      const sharpCornerStart = getArrowEndGlobal(
+        h.app.scene.getNonDeletedElement(
+          cornerArrow.id,
+        ) as ExcalidrawArrowElement,
+        "start",
+      );
+      const sharpDiamondStart = getArrowEndGlobal(
+        h.app.scene.getNonDeletedElement(
+          diamondArrow.id,
+        ) as ExcalidrawArrowElement,
+        "start",
+      );
+      const sharpElbowStart = getArrowEndGlobal(
+        h.app.scene.getNonDeletedElement(
+          elbowArrow.id,
+        ) as ExcalidrawArrowElement,
+        "start",
+      );
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement(rect.id)!,
+        h.app.scene.getNonDeletedElement(diamond.id)!,
+      ]);
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeRoundness, "ui", "round");
+      });
+
+      const mapRound = h.app.scene.getNonDeletedElementsMap();
+      const rectRound = mapRound.get(
+        rect.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const diamondRound = mapRound.get(
+        diamond.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const cornerRound = mapRound.get(
+        cornerArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const diamondArrowRound = mapRound.get(
+        diamondArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const elbowRound = mapRound.get(
+        elbowArrow.id,
+      ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      const roundCornerStart = getArrowEndGlobal(cornerRound, "start");
+      const roundDiamondStart = getArrowEndGlobal(diamondArrowRound, "start");
+      const roundElbowStart = getArrowEndGlobal(elbowRound, "start");
+
+      // Rounding pulls corner/vertex outline inward significantly (> 5px)
+      expect(sharpCornerStart[0] - roundCornerStart[0]).toBeGreaterThan(5);
+      expect(sharpCornerStart[1] - roundCornerStart[1]).toBeGreaterThan(5);
+      expect(
+        distanceToElement(rectRound, mapRound, roundCornerStart),
+      ).toBeCloseTo(getBindingGap(rectRound), 1);
+
+      expect(sharpDiamondStart[0] - roundDiamondStart[0]).toBeGreaterThan(3);
+      expect(
+        distanceToElement(diamondRound, mapRound, roundDiamondStart),
+      ).toBeCloseTo(getBindingGap(diamondRound), 1);
+
+      // Elbow arrow remains validly routed against the rounded rectangle
+      expect(elbowRound.startBinding?.elementId).toBe(rect.id);
+      expect(elbowRound.endBinding?.elementId).toBe(elbowTarget.id);
+
+      // Undo restores sharp outlines & exact sharp arrow endpoints (zero jump)
+      API.executeAction(h.app.actionManager.actions.undo);
+      const mapUndo = h.app.scene.getNonDeletedElementsMap();
+      const cornerUndoStart = getArrowEndGlobal(
+        mapUndo.get(cornerArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const diamondUndoStart = getArrowEndGlobal(
+        mapUndo.get(diamondArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const elbowUndoStart = getArrowEndGlobal(
+        mapUndo.get(elbowArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      expect(cornerUndoStart[0]).toBeCloseTo(sharpCornerStart[0], 3);
+      expect(cornerUndoStart[1]).toBeCloseTo(sharpCornerStart[1], 3);
+      expect(diamondUndoStart[0]).toBeCloseTo(sharpDiamondStart[0], 3);
+      expect(elbowUndoStart[0]).toBeCloseTo(sharpElbowStart[0], 3);
+      expect(elbowUndoStart[1]).toBeCloseTo(sharpElbowStart[1], 3);
+
+      // Redo restores exact round endpoints with zero jump
+      API.executeAction(h.app.actionManager.actions.redo);
+      const mapRedo = h.app.scene.getNonDeletedElementsMap();
+      const cornerRedoStart = getArrowEndGlobal(
+        mapRedo.get(cornerArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const diamondRedoStart = getArrowEndGlobal(
+        mapRedo.get(diamondArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const elbowRedoStart = getArrowEndGlobal(
+        mapRedo.get(elbowArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      expect(cornerRedoStart[0]).toBeCloseTo(roundCornerStart[0], 3);
+      expect(cornerRedoStart[1]).toBeCloseTo(roundCornerStart[1], 3);
+      expect(diamondRedoStart[0]).toBeCloseTo(roundDiamondStart[0], 3);
+      expect(elbowRedoStart[0]).toBeCloseTo(roundElbowStart[0], 3);
+      expect(elbowRedoStart[1]).toBeCloseTo(roundElbowStart[1], 3);
+
+      // Toggle back round -> sharp restores exact sharp outline immediately
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement(rect.id)!,
+        h.app.scene.getNonDeletedElement(diamond.id)!,
+      ]);
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeRoundness, "ui", "sharp");
+      });
+      const mapSharpAgain = h.app.scene.getNonDeletedElementsMap();
+      const cornerSharpAgain = getArrowEndGlobal(
+        mapSharpAgain.get(cornerArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const diamondSharpAgain = getArrowEndGlobal(
+        mapSharpAgain.get(diamondArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      expect(cornerSharpAgain[0]).toBeCloseTo(sharpCornerStart[0], 2);
+      expect(cornerSharpAgain[1]).toBeCloseTo(sharpCornerStart[1], 2);
+      expect(diamondSharpAgain[0]).toBeCloseTo(sharpDiamondStart[0], 2);
+    });
+
+    it("actionChangeStrokeWidth immediately adjusts bound simple & elbow arrows by strokeWidth/2 and preserves Undo/Redo parity (#135a)", () => {
+      const h = getTestHook();
+      const rectA = API.createElement({
+        type: "rectangle",
+        id: "sw135a-rect-a",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 80,
+        strokeWidth: STROKE_WIDTH.thin,
+        roundness: null,
+      });
+      const rectB = API.createElement({
+        type: "rectangle",
+        id: "sw135a-rect-b",
+        x: 260,
+        y: 0,
+        width: 100,
+        height: 80,
+        strokeWidth: STROKE_WIDTH.thin,
+        roundness: null,
+      });
+      const rectC = API.createElement({
+        type: "rectangle",
+        id: "sw135a-rect-c",
+        x: 0,
+        y: 180,
+        width: 100,
+        height: 80,
+        strokeWidth: STROKE_WIDTH.thin,
+        roundness: null,
+      });
+      const simpleArrow = API.createElement({
+        type: "arrow",
+        id: "sw135a-simple",
+        x: 106,
+        y: 40,
+        width: 148,
+        height: 0,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(148, 0)],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const elbowArrow = API.createElement({
+        type: "arrow",
+        id: "sw135a-elbow",
+        x: 106,
+        y: 40,
+        width: 56,
+        height: 134,
+        elbowed: true,
+        roundness: null,
+        startArrowhead: "arrow",
+        endArrowhead: "arrow",
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(56, 134)],
+      }) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      API.updateScene({
+        elements: [rectA, rectB, rectC, simpleArrow, elbowArrow],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      act(() => {
+        const liveA = h.app.scene.getNonDeletedElement(
+          rectA.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveB = h.app.scene.getNonDeletedElement(
+          rectB.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveC = h.app.scene.getNonDeletedElement(
+          rectC.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveSimple = h.app.scene.getNonDeletedElement(
+          simpleArrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        const liveElbow = h.app.scene.getNonDeletedElement(
+          elbowArrow.id,
+        ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+        bindBindingElementToFixedPoint(
+          liveSimple,
+          liveA,
+          "start",
+          [0.5, 0.5],
+          h.app.scene,
+        );
+        bindBindingElementToFixedPoint(
+          liveSimple,
+          liveB,
+          "end",
+          [0.5, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveSimple,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+
+        bindBindingElementToFixedPoint(
+          liveElbow,
+          liveA,
+          "start",
+          [1, 0.5],
+          h.app.scene,
+        );
+        bindBindingElementToFixedPoint(
+          liveElbow,
+          liveC,
+          "end",
+          [1, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveElbow,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+
+        h.app.store.scheduleCapture();
+        h.app.setState({});
+      });
+
+      const thinSimpleStart = getArrowEndGlobal(
+        h.app.scene.getNonDeletedElement(
+          simpleArrow.id,
+        ) as ExcalidrawArrowElement,
+        "start",
+      );
+      const thinElbowPoints = (
+        h.app.scene.getNonDeletedElement(
+          elbowArrow.id,
+        ) as ExcalidrawElbowArrowElement
+      ).points.map((pt) => [pt[0], pt[1]]);
+      expect(thinSimpleStart[0]).toBeCloseTo(
+        100 + getBindingGap({ strokeWidth: STROKE_WIDTH.thin }),
+        2,
+      );
+
+      // Change strokeWidth: thin (1) -> bold (4) => binding gap grows +1.5px (5.5 -> 7.0)
+      API.setSelectedElements([h.app.scene.getNonDeletedElement(rectA.id)!]);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeStrokeWidth,
+          "ui",
+          "bold",
+        );
+      });
+
+      const mapBold = h.app.scene.getNonDeletedElementsMap();
+      const rectABold = mapBold.get(
+        rectA.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const simpleBold = mapBold.get(
+        simpleArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const elbowBold = mapBold.get(
+        elbowArrow.id,
+      ) as NonDeleted<ExcalidrawElbowArrowElement>;
+
+      const boldSimpleStart = getArrowEndGlobal(simpleBold, "start");
+      expect(rectABold.strokeWidth).toBe(STROKE_WIDTH.bold);
+      expect(boldSimpleStart[0]).toBeCloseTo(100 + getBindingGap(rectABold), 2);
+      expect(boldSimpleStart[0] - thinSimpleStart[0]).toBeCloseTo(
+        (STROKE_WIDTH.bold - STROKE_WIDTH.thin) / 2,
+        2,
+      );
+
+      // Elbow arrow route must match fresh updateElbowArrowPoints oracle for bold strokeWidth
+      const expectedElbowBold = updateElbowArrowPoints(elbowBold, mapBold, {
+        points: [
+          elbowBold.points[0],
+          elbowBold.points[elbowBold.points.length - 1],
+        ],
+      });
+      const expectedBoldPts = expectedElbowBold.points ?? elbowBold.points;
+      expect(elbowBold.points).toHaveLength(expectedBoldPts.length);
+      for (let i = 0; i < expectedBoldPts.length; i++) {
+        expect(elbowBold.points[i][0]).toBeCloseTo(expectedBoldPts[i][0], 2);
+        expect(elbowBold.points[i][1]).toBeCloseTo(expectedBoldPts[i][1], 2);
+      }
+      // Elbow horizontal dongle shifted outward when rectA's gap grew from 5.5 -> 7.0
+      expect(elbowBold.points[1][0]).toBeGreaterThan(thinElbowPoints[1][0] + 5);
+
+      const boldElbowPtsSnapshot = elbowBold.points.map((pt) => [pt[0], pt[1]]);
+
+      // Undo restores exact thin gap & elbow points with zero jump
+      API.executeAction(h.app.actionManager.actions.undo);
+      const mapUndo = h.app.scene.getNonDeletedElementsMap();
+      const simpleUndoStart = getArrowEndGlobal(
+        mapUndo.get(simpleArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const elbowUndo = mapUndo.get(
+        elbowArrow.id,
+      ) as ExcalidrawElbowArrowElement;
+      expect(simpleUndoStart[0]).toBeCloseTo(thinSimpleStart[0], 3);
+      expect(elbowUndo.points[1][0]).toBeCloseTo(thinElbowPoints[1][0], 3);
+
+      // Redo restores exact bold gap & elbow points with zero jump
+      API.executeAction(h.app.actionManager.actions.redo);
+      const mapRedo = h.app.scene.getNonDeletedElementsMap();
+      const simpleRedoStart = getArrowEndGlobal(
+        mapRedo.get(simpleArrow.id) as ExcalidrawArrowElement,
+        "start",
+      );
+      const elbowRedo = mapRedo.get(
+        elbowArrow.id,
+      ) as ExcalidrawElbowArrowElement;
+      expect(simpleRedoStart[0]).toBeCloseTo(boldSimpleStart[0], 3);
+      expect(elbowRedo.points[1][0]).toBeCloseTo(boldElbowPtsSnapshot[1][0], 3);
+
+      // Change back bold -> thin restores exact thin gap immediately
+      API.setSelectedElements([h.app.scene.getNonDeletedElement(rectA.id)!]);
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeStrokeWidth,
+          "ui",
+          "thin",
+        );
+      });
+      const simpleThinAgain = getArrowEndGlobal(
+        h.app.scene.getNonDeletedElement(
+          simpleArrow.id,
+        ) as ExcalidrawArrowElement,
+        "start",
+      );
+      expect(simpleThinAgain[0]).toBeCloseTo(thinSimpleStart[0], 2);
+    });
+
+    it("co-selected shape + labeled bound arrow keep updated strokeWidth/roundness, re-route immutably, and support detached arrays (#135a)", () => {
+      const h = getTestHook();
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "cosel135a-rect",
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 120,
+        strokeWidth: STROKE_WIDTH.thin,
+        roundness: null,
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "cosel135a-arrow",
+        x: 126,
+        y: 126,
+        width: 174,
+        height: 174,
+        strokeWidth: STROKE_WIDTH.thin,
+        roundness: null,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(174, 174)],
+        boundElements: [{ id: "cosel135a-label", type: "text" }],
+      }) as NonDeleted<ExcalidrawArrowElement>;
+      const label = API.createElement({
+        type: "text",
+        id: "cosel135a-label",
+        x: 200,
+        y: 200,
+        width: 60,
+        height: 20,
+        fontSize: 16,
+        text: "Connector",
+        containerId: arrow.id,
+      });
+
+      API.updateScene({
+        elements: [rect, arrow, label],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      act(() => {
+        const liveRect = h.app.scene.getNonDeletedElement(
+          rect.id,
+        ) as NonDeleted<ExcalidrawBindableElement>;
+        const liveArrow = h.app.scene.getNonDeletedElement(
+          arrow.id,
+        ) as NonDeleted<ExcalidrawArrowElement>;
+        bindBindingElementToFixedPoint(
+          liveArrow,
+          liveRect,
+          "start",
+          [0.5, 0.5],
+          h.app.scene,
+        );
+        updateBoundArrow(
+          liveArrow,
+          h.app.scene,
+          h.app.scene.getNonDeletedElementsMap(),
+        );
+        h.app.store.scheduleCapture();
+        h.app.setState({});
+      });
+
+      const preRectRef = h.app.scene.getNonDeletedElement(rect.id)!;
+      const preArrowRef = h.app.scene.getNonDeletedElement(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const preLabelRef = h.app.scene.getNonDeletedElement(
+        label.id,
+      ) as ExcalidrawTextElement;
+      const preArrowVersion = preArrowRef.version;
+      const preArrowX = preArrowRef.x;
+      const preArrowStrokeWidth = preArrowRef.strokeWidth;
+      const preLabelVersion = preLabelRef.version;
+
+      // Co-select [rect, arrow] (leaving label unselected)
+      API.setSelectedElements([preRectRef, preArrowRef]);
+
+      act(() => {
+        h.app.actionManager.executeAction(
+          actionChangeStrokeWidth,
+          "ui",
+          "bold",
+        );
+      });
+
+      // Live pre-action objects must NEVER be mutated in place
+      expect(preArrowRef.version).toBe(preArrowVersion);
+      expect(preArrowRef.x).toBe(preArrowX);
+      expect(preArrowRef.strokeWidth).toBe(preArrowStrokeWidth);
+      expect(preLabelRef.version).toBe(preLabelVersion);
+
+      const mapAfterSW = h.app.scene.getNonDeletedElementsMap();
+      const rectAfterSW = mapAfterSW.get(
+        rect.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const arrowAfterSW = mapAfterSW.get(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+
+      expect(rectAfterSW.strokeWidth).toBe(STROKE_WIDTH.bold);
+      expect(arrowAfterSW.strokeWidth).toBe(STROKE_WIDTH.bold);
+      expect(
+        distanceToElement(
+          rectAfterSW,
+          mapAfterSW,
+          getArrowEndGlobal(arrowAfterSW, "start"),
+        ),
+      ).toBeCloseTo(getBindingGap(rectAfterSW), 1);
+
+      // Now change roundness on the same co-selection
+      const preArrowRef2 = h.app.scene.getNonDeletedElement(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const preArrowVersion2 = preArrowRef2.version;
+      const preArrowX2 = preArrowRef2.x;
+      const preLabelRef2 = h.app.scene.getNonDeletedElement(
+        label.id,
+      ) as ExcalidrawTextElement;
+      const preLabelVersion2 = preLabelRef2.version;
+
+      API.setSelectedElements([
+        h.app.scene.getNonDeletedElement(rect.id)!,
+        preArrowRef2,
+      ]);
+      act(() => {
+        h.app.actionManager.executeAction(actionChangeRoundness, "ui", "round");
+      });
+
+      expect(preArrowRef2.version).toBe(preArrowVersion2);
+      expect(preArrowRef2.x).toBe(preArrowX2);
+      expect(preArrowRef2.roundness).toBeNull();
+      expect(preLabelRef2.version).toBe(preLabelVersion2);
+
+      const mapAfterRnd = h.app.scene.getNonDeletedElementsMap();
+      const rectAfterRnd = mapAfterRnd.get(
+        rect.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const arrowAfterRnd = mapAfterRnd.get(
+        arrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      expect(rectAfterRnd.roundness).toEqual({
+        type: ROUNDNESS.ADAPTIVE_RADIUS,
+      });
+      expect(arrowAfterRnd.roundness).toEqual({
+        type: ROUNDNESS.PROPORTIONAL_RADIUS,
+      });
+      expect(
+        distanceToElement(
+          rectAfterRnd,
+          mapAfterRnd,
+          getArrowEndGlobal(arrowAfterRnd, "start"),
+        ),
+      ).toBeCloseTo(getBindingGap(rectAfterRnd), 1);
+      expect(preArrowX2 - arrowAfterRnd.x).toBeGreaterThan(5);
+
+      // Detached custom elements array passed directly to perform()
+      const detached = h.app.scene.getElementsIncludingDeleted().slice();
+      const detachedRect = detached.find((e) => e.id === rect.id)!;
+      const detachedArrow = detached.find(
+        (e) => e.id === arrow.id,
+      ) as ExcalidrawArrowElement;
+      const detachedArrowXBefore = detachedArrow.x;
+      const detachedRes = actionChangeRoundness.perform(
+        detached,
+        {
+          ...h.state,
+          selectedElementIds: { [detachedRect.id]: true },
+        },
+        "sharp",
+        h.app,
+      );
+      expect(
+        detachedRes && !("then" in detachedRes) && detachedRes.elements,
+      ).toBeTruthy();
+      if (detachedRes && !("then" in detachedRes) && detachedRes.elements) {
+        const nextDetachedArrow = detachedRes.elements.find(
+          (e) => e.id === arrow.id,
+        ) as ExcalidrawArrowElement;
+        expect(detachedArrow.x).toBe(detachedArrowXBefore);
+        expect(nextDetachedArrow.x - detachedArrowXBefore).toBeGreaterThan(5);
+
+        // Legacy element with `roundness: undefined` must not throw:
+        // "sharp" treats undefined == null as no-op; "round" re-routes cleanly
+        const sharpDetachedRect = detachedRes.elements.find(
+          (e) => e.id === rect.id,
+        )!;
+        const legacyRect = {
+          ...sharpDetachedRect,
+          roundness: undefined,
+        } as unknown as NonDeleted<ExcalidrawBindableElement>;
+        const legacyElements = detachedRes.elements.map((e) =>
+          e.id === rect.id ? legacyRect : e,
+        ) as unknown as typeof detached;
+
+        const legacySharpRes = actionChangeRoundness.perform(
+          legacyElements,
+          {
+            ...h.state,
+            selectedElementIds: { [legacyRect.id]: true },
+          },
+          "sharp",
+          h.app,
+        );
+        expect(
+          legacySharpRes &&
+            !("then" in legacySharpRes) &&
+            legacySharpRes.elements,
+        ).toBeTruthy();
+        if (
+          legacySharpRes &&
+          !("then" in legacySharpRes) &&
+          legacySharpRes.elements
+        ) {
+          const arrowAfterLegacySharp = legacySharpRes.elements.find(
+            (e) => e.id === arrow.id,
+          ) as ExcalidrawArrowElement;
+          expect(arrowAfterLegacySharp).toBe(nextDetachedArrow);
+        }
+
+        const legacyRoundRes = actionChangeRoundness.perform(
+          legacyElements,
+          {
+            ...h.state,
+            selectedElementIds: { [legacyRect.id]: true },
+          },
+          "round",
+          h.app,
+        );
+        expect(
+          legacyRoundRes &&
+            !("then" in legacyRoundRes) &&
+            legacyRoundRes.elements,
+        ).toBeTruthy();
+        if (
+          legacyRoundRes &&
+          !("then" in legacyRoundRes) &&
+          legacyRoundRes.elements
+        ) {
+          const arrowAfterLegacyRound = legacyRoundRes.elements.find(
+            (e) => e.id === arrow.id,
+          ) as ExcalidrawArrowElement;
+          expect(nextDetachedArrow.x - arrowAfterLegacyRound.x).toBeGreaterThan(
+            5,
+          );
+        }
+      }
     });
   });
 });

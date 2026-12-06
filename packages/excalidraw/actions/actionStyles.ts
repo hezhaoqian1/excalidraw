@@ -60,6 +60,15 @@ import {
 } from "./actionDeleteSelected";
 import { register } from "./register";
 
+const isSameRoundness = (
+  a: ExcalidrawElement["roundness"] | undefined,
+  b: ExcalidrawElement["roundness"] | undefined,
+): boolean =>
+  a === b ||
+  (a == null
+    ? b == null
+    : b != null && a.type === b.type && a.value === b.value);
+
 // `copiedStyles` is exported only for tests.
 export let copiedStyles: string = "{}";
 
@@ -73,7 +82,8 @@ export const actionCopyStyles = register({
     const element =
       elements === app.scene.getElementsIncludingDeleted() &&
       elements.length === app.scene.getNonDeletedElements().length &&
-      elements.length === app.scene.getNonDeletedElementsMap().size
+      elements.length === app.scene.getNonDeletedElementsMap().size &&
+      !app.scene.hasInPlaceIsDeleted()
         ? app.scene.getSelectedElements(appState)[0]
         : elements.find((el) => appState.selectedElementIds[el.id]);
     elementsCopied.push(element);
@@ -452,7 +462,9 @@ export const actionPasteStyles = register({
         (prev.width === element.width &&
           prev.height === element.height &&
           prev.x === element.x &&
-          prev.y === element.y)
+          prev.y === element.y &&
+          prev.strokeWidth === element.strokeWidth &&
+          isSameRoundness(prev.roundness, element.roundness))
       ) {
         return;
       }
