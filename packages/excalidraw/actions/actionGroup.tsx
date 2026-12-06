@@ -870,7 +870,9 @@ export const actionUngroup = register({
     const isLiveNoDeletedScene =
       elements === app.scene.getElementsIncludingDeleted() &&
       elements.length === app.scene.getNonDeletedElements().length &&
-      elements.length === app.scene.getNonDeletedElementsMap().size;
+      elements.length === app.scene.getNonDeletedElementsMap().size &&
+      (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+        !app.scene.hasInPlaceIsDeleted());
     const nextElements = elements.slice();
     let nonDeletedNextElements: readonly NonDeletedExcalidrawElement[];
     const nextSelectedElements: NonDeletedExcalidrawElement[] = [];

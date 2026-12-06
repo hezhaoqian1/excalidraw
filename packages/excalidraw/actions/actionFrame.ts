@@ -429,9 +429,12 @@ export const unwrapFrame = (
   const elementsMap = app.scene.getNonDeletedElementsMap();
   const isLiveSceneElements =
     elements === app.scene.getElementsIncludingDeleted();
-  const childrenByFrameId = isLiveSceneElements
-    ? app.scene.getNonDeletedChildrenByFrameId()
-    : null;
+  const childrenByFrameId =
+    isLiveSceneElements &&
+    typeof app.scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+    app.scene.hasNonDeletedChildrenByFrameIdCache()
+      ? app.scene.getNonDeletedChildrenByFrameId()
+      : null;
   if (
     appState.viewModeEnabled ||
     frame.isDeleted ||
@@ -780,7 +783,9 @@ export const wrapInFrame = (
   );
 
   const hasNoDeletedSource =
-    sceneElements.length === app.scene.getNonDeletedElements().length;
+    sceneElements.length === app.scene.getNonDeletedElements().length &&
+    (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted());
 
   const frameSelectionMap = new Map<ExcalidrawElement["id"], ExcalidrawElement>(
     [[frame.id, frame]],

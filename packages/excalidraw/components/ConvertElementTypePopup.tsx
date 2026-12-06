@@ -669,8 +669,12 @@ export const convertElementTypes = (
     if (
       allSceneElements.length > 64 &&
       convertedElements.size <= 64 &&
-      allSceneElements.length ===
-        app.scene.getElementsMapIncludingDeleted().size
+      typeof app.scene.hasElementIndexCache === "function" &&
+      app.scene.hasElementIndexCache() &&
+      (typeof app.scene.hasUniqueElementIds === "function"
+        ? app.scene.hasUniqueElementIds()
+        : allSceneElements.length ===
+          app.scene.getElementsMapIncludingDeleted().size)
     ) {
       nextElements = allSceneElements.slice();
       for (const [id, converted] of convertedElements) {
@@ -836,8 +840,12 @@ export const convertElementTypes = (
     if (
       allSceneElements.length > 64 &&
       convertedById.size <= 64 &&
-      allSceneElements.length ===
-        app.scene.getElementsMapIncludingDeleted().size
+      typeof app.scene.hasElementIndexCache === "function" &&
+      app.scene.hasElementIndexCache() &&
+      (typeof app.scene.hasUniqueElementIds === "function"
+        ? app.scene.hasUniqueElementIds()
+        : allSceneElements.length ===
+          app.scene.getElementsMapIncludingDeleted().size)
     ) {
       nextElements = allSceneElements.slice();
       for (const [id, converted] of convertedById) {

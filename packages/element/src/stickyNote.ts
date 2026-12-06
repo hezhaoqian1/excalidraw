@@ -179,120 +179,130 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
     scene &&
     sceneAllElements &&
     elements.length === sceneAllElements.length &&
-    scene.hasUniqueIdsWithoutOrphanBoundText()
+    (typeof scene.hasUniqueElementIds === "function"
+      ? scene.hasUniqueElementIds()
+      : sceneAllElements.length ===
+        scene.getElementsMapIncludingDeleted().size) &&
+    (typeof scene.hasInPlaceIsDeleted !== "function" ||
+      !scene.hasInPlaceIsDeleted())
   ) {
     const isExactSceneArray = elements === sceneAllElements;
     const sceneStickies = scene.getNonDeletedStickyNotes();
     if (sceneStickies.length === 0) {
       return elements;
     }
-    const stickyLookupMap = new Map<
-      ExcalidrawElement["id"],
-      ExcalidrawElement
-    >();
-    const unlockedStickies: T[] = [];
-    let indicesMatch = true;
-    const resolveAtSceneIndex = (
-      id: ExcalidrawElement["id"],
-    ): ExcalidrawElement | null => {
-      const cached = stickyLookupMap.get(id);
-      if (cached !== undefined) {
-        return cached;
-      }
-      const idx = scene.getElementIndex(id);
-      if (idx === -1) {
-        if (!isExactSceneArray) {
-          indicesMatch = false;
+    if (
+      typeof scene.hasElementIndexCache === "function" &&
+      scene.hasElementIndexCache()
+    ) {
+      const stickyLookupMap = new Map<
+        ExcalidrawElement["id"],
+        ExcalidrawElement
+      >();
+      const unlockedStickies: T[] = [];
+      let indicesMatch = true;
+      const resolveAtSceneIndex = (
+        id: ExcalidrawElement["id"],
+      ): ExcalidrawElement | null => {
+        const cached = stickyLookupMap.get(id);
+        if (cached !== undefined) {
+          return cached;
         }
-        return null;
-      }
-      const el = elements[idx];
-      if (!el || el.id !== id) {
-        indicesMatch = false;
-        return null;
-      }
-      stickyLookupMap.set(id, el);
-      return el;
-    };
-
-    for (let i = 0; i < sceneStickies.length; i++) {
-      const s = sceneStickies[i];
-      const cur = resolveAtSceneIndex(s.id);
-      if (!indicesMatch) {
-        break;
-      }
-      if (!cur || !isStickyNoteElement(cur) || cur.isDeleted || cur.locked) {
-        continue;
-      }
-      unlockedStickies.push(cur as T);
-      if (cur.frameId) {
-        resolveAtSceneIndex(cur.frameId);
-      }
-      const btId = getBoundTextElementId(cur);
-      if (btId) {
-        const label = resolveAtSceneIndex(btId);
-        if (label && label.frameId) {
-          resolveAtSceneIndex(label.frameId);
-        }
-      }
-      if (!indicesMatch) {
-        break;
-      }
-    }
-
-    if (indicesMatch) {
-      if (unlockedStickies.length === 0) {
-        return elements;
-      }
-      const inkById = new Map<string, string>();
-      for (let i = 0; i < unlockedStickies.length; i++) {
-        const container = unlockedStickies[i];
-        if (isInLockedFrame(container, stickyLookupMap)) {
-          continue;
-        }
-        const label = getBoundTextElement(container, stickyLookupMap);
-        if (
-          !label ||
-          label.locked ||
-          isInLockedFrame(label, stickyLookupMap) ||
-          label.strokeColor === container.strokeColor
-        ) {
-          continue;
-        }
-        const containerChanged =
-          prevElementsMap.get(container.id)?.strokeColor !==
-          container.strokeColor;
-        const labelChanged =
-          prevElementsMap.get(label.id)?.strokeColor !== label.strokeColor;
-        if (
-          isTransparent(label.strokeColor) ||
-          (containerChanged && !labelChanged)
-        ) {
-          inkById.set(
-            label.id,
-            normalizeStickyNoteStrokeColor(container.strokeColor),
-          );
-        } else {
-          inkById.set(
-            container.id,
-            normalizeStickyNoteStrokeColor(label.strokeColor),
-          );
-        }
-      }
-      if (!inkById.size) {
-        return elements;
-      }
-      const nextElements = elements.slice();
-      for (const [id, strokeColor] of inkById) {
         const idx = scene.getElementIndex(id);
-        if (idx !== -1 && nextElements[idx]?.id === id) {
-          nextElements[idx] = newElementWith(
-            nextElements[idx] as ExcalidrawElement,
-            { strokeColor },
-          ) as T;
+        if (idx === -1) {
+          if (!isExactSceneArray) {
+            indicesMatch = false;
+          }
+          return null;
+        }
+        const el = elements[idx];
+        if (!el || el.id !== id) {
+          indicesMatch = false;
+          return null;
+        }
+        stickyLookupMap.set(id, el);
+        return el;
+      };
+
+      for (let i = 0; i < sceneStickies.length; i++) {
+        const s = sceneStickies[i];
+        const cur = resolveAtSceneIndex(s.id);
+        if (!indicesMatch) {
+          break;
+        }
+        if (!cur || !isStickyNoteElement(cur) || cur.isDeleted || cur.locked) {
+          continue;
+        }
+        unlockedStickies.push(cur as T);
+        if (cur.frameId) {
+          resolveAtSceneIndex(cur.frameId);
+        }
+        const btId = getBoundTextElementId(cur);
+        if (btId) {
+          const label = resolveAtSceneIndex(btId);
+          if (label && label.frameId) {
+            resolveAtSceneIndex(label.frameId);
+          }
+        }
+        if (!indicesMatch) {
+          break;
         }
       }
-      return nextElements;
+
+      if (indicesMatch) {
+        if (unlockedStickies.length === 0) {
+          return elements;
+        }
+        const inkById = new Map<string, string>();
+        for (let i = 0; i < unlockedStickies.length; i++) {
+          const container = unlockedStickies[i];
+          if (isInLockedFrame(container, stickyLookupMap)) {
+            continue;
+          }
+          const label = getBoundTextElement(container, stickyLookupMap);
+          if (
+            !label ||
+            label.locked ||
+            isInLockedFrame(label, stickyLookupMap) ||
+            label.strokeColor === container.strokeColor
+          ) {
+            continue;
+          }
+          const containerChanged =
+            prevElementsMap.get(container.id)?.strokeColor !==
+            container.strokeColor;
+          const labelChanged =
+            prevElementsMap.get(label.id)?.strokeColor !== label.strokeColor;
+          if (
+            isTransparent(label.strokeColor) ||
+            (containerChanged && !labelChanged)
+          ) {
+            inkById.set(
+              label.id,
+              normalizeStickyNoteStrokeColor(container.strokeColor),
+            );
+          } else {
+            inkById.set(
+              container.id,
+              normalizeStickyNoteStrokeColor(label.strokeColor),
+            );
+          }
+        }
+        if (!inkById.size) {
+          return elements;
+        }
+        const nextElements = elements.slice();
+        for (const [id, strokeColor] of inkById) {
+          const idx = scene.getElementIndex(id);
+          if (idx !== -1 && nextElements[idx]?.id === id) {
+            nextElements[idx] = newElementWith(
+              nextElements[idx] as ExcalidrawElement,
+              { strokeColor },
+            ) as T;
+          }
+        }
+        return nextElements;
+      }
     }
   }
 

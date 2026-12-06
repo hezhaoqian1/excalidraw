@@ -1034,12 +1034,18 @@ export const executeSearch = (
     if (lowerAsciiCodes !== null) {
       for (let i = 0; i < textElements.length; i++) {
         const el = textElements[i];
-        if (containsAsciiCaseInsensitive(el.originalText, lowerAsciiCodes)) {
+        if (
+          !el.isDeleted &&
+          containsAsciiCaseInsensitive(el.originalText, lowerAsciiCodes)
+        ) {
           matchedTexts.push(el);
         }
       }
       for (let i = 0; i < frameElements.length; i++) {
         const el = frameElements[i];
+        if (el.isDeleted) {
+          continue;
+        }
         const name = el.name ?? getDefaultFrameName(el);
         if (containsAsciiCaseInsensitive(name, lowerAsciiCodes)) {
           matchedFrames.push(el);
@@ -1048,7 +1054,7 @@ export const executeSearch = (
     } else {
       for (let i = 0; i < textElements.length; i++) {
         const el = textElements[i];
-        if (el.originalText.length >= queryLen) {
+        if (!el.isDeleted && el.originalText.length >= queryLen) {
           regex.lastIndex = 0;
           if (regex.test(el.originalText)) {
             matchedTexts.push(el);
@@ -1057,6 +1063,9 @@ export const executeSearch = (
       }
       for (let i = 0; i < frameElements.length; i++) {
         const el = frameElements[i];
+        if (el.isDeleted) {
+          continue;
+        }
         const name = el.name ?? getDefaultFrameName(el);
         if (name.length >= queryLen) {
           regex.lastIndex = 0;
