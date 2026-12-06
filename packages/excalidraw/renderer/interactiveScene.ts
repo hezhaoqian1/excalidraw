@@ -1955,14 +1955,66 @@ const _renderInteractiveScene = ({
       const remoteSelectedElementIds = renderConfig.remoteSelectedElementIds;
       const remoteSize = remoteSelectedElementIds.size;
 
+      const addSelectionForGroupElements = (
+        groupElements: readonly NonDeletedExcalidrawElement[],
+      ) => {
+        let needsLocalMap = false;
+        let hasLocked = false;
+        for (let i = 0; i < groupElements.length; i++) {
+          const el = groupElements[i];
+          if (el.locked) {
+            hasLocked = true;
+          }
+          if (
+            !needsLocalMap &&
+            ((isLinearElement(el) &&
+              el.boundElements &&
+              el.boundElements.length > 0) ||
+              isBoundToContainer(el))
+          ) {
+            needsLocalMap = true;
+          }
+        }
+        const [x1, y1, x2, y2] = needsLocalMap
+          ? getCommonBounds(groupElements)
+          : getCommonBounds(groupElements, elementsMap);
+        selections.push({
+          angle: 0,
+          x1,
+          x2,
+          y1,
+          y2,
+          selectionColors: hasLocked
+            ? [lockedSelectionColor]
+            : [groupSelectionColor],
+          dashed: true,
+          cx: x1 + (x2 - x1) / 2,
+          cy: y1 + (y2 - y1) / 2,
+          activeEmbeddable: false,
+        });
+      };
+
+      const isLiveSceneNonDeletedMap =
+        Boolean(app?.scene?.isCachedSelectedElements) &&
+        (elementsMap as unknown) === app.scene.getNonDeletedElementsMap();
       const isDirectLocalMultiSelect =
         !needGroupScan &&
         remoteSize === 0 &&
         localCount > 1 &&
         localCount <= elementsMap.size &&
-        Boolean(app?.scene?.isCachedSelectedElements) &&
-        (elementsMap as unknown) === app.scene.getNonDeletedElementsMap() &&
+        isLiveSceneNonDeletedMap &&
         app.scene.isCachedSelectedElements(selectedElements);
+      const liveElementsByGroupId =
+        needGroupScan &&
+        remoteSize === 0 &&
+        isLiveSceneNonDeletedMap &&
+        typeof app.scene.getNonDeletedElementsByGroupId === "function" &&
+        app.scene.getNonDeletedElements().length === elementsMap.size &&
+        (localCount <= 1 ||
+          (localCount <= elementsMap.size &&
+            app.scene.isCachedSelectedElements(selectedElements)))
+          ? app.scene.getNonDeletedElementsByGroupId()
+          : null;
 
       if (
         !needGroupScan &&
@@ -2021,6 +2073,70 @@ const _renderInteractiveScene = ({
               );
             }
           }
+        }
+      } else if (liveElementsByGroupId !== null) {
+        for (let i = 0; i < localCount; i++) {
+          const element = elementsMap.get(selectedElements[i].id);
+          if (element) {
+            appendElementSelectionBorder(
+              element,
+              true,
+              undefined,
+              isSingleLinearElementSelected,
+              appState,
+              elementsMap,
+              selectionColor,
+              lockedSelectionColor,
+              selections,
+            );
+          }
+        }
+
+        const addSelectionForIndexedGroupId = (groupId: GroupId) => {
+          const indexed = liveElementsByGroupId.get(groupId);
+          if (!indexed || indexed.length === 0) {
+            addSelectionForGroupElements([]);
+            return;
+          }
+          // Verify all indexed members match live elementsMap (in case of direct
+          // test mutations bypassing Scene.mutateElement); reuse slice-free when valid.
+          let allValid = true;
+          for (let i = 0; i < indexed.length; i++) {
+            const el = indexed[i];
+            if (
+              el.isDeleted ||
+              elementsMap.get(el.id) !== el ||
+              !el.groupIds.includes(groupId)
+            ) {
+              allValid = false;
+              break;
+            }
+          }
+          if (allValid) {
+            addSelectionForGroupElements(indexed);
+          } else {
+            const filtered: NonDeletedExcalidrawElement[] = [];
+            for (let i = 0; i < indexed.length; i++) {
+              const el = indexed[i];
+              if (
+                !el.isDeleted &&
+                elementsMap.get(el.id) === el &&
+                el.groupIds.includes(groupId)
+              ) {
+                filtered.push(el);
+              }
+            }
+            addSelectionForGroupElements(filtered);
+          }
+        };
+
+        for (let i = 0; i < selectedGroupIds.length; i++) {
+          // TODO: support multiplayer selected group IDs
+          addSelectionForIndexedGroupId(selectedGroupIds[i]);
+        }
+
+        if (editingGroupId) {
+          addSelectionForIndexedGroupId(editingGroupId);
         }
       } else {
         const singleLocalId = localCount === 1 ? selectedElements[0].id : null;
@@ -2095,51 +2211,15 @@ const _renderInteractiveScene = ({
         }
 
         if (groupBuckets !== null) {
-          const addSelectionForGroupId = (groupId: GroupId) => {
-            const groupElements = groupBuckets!.get(groupId)!;
-            let needsLocalMap = false;
-            let hasLocked = false;
-            for (let i = 0; i < groupElements.length; i++) {
-              const el = groupElements[i];
-              if (el.locked) {
-                hasLocked = true;
-              }
-              if (
-                !needsLocalMap &&
-                ((isLinearElement(el) &&
-                  el.boundElements &&
-                  el.boundElements.length > 0) ||
-                  isBoundToContainer(el))
-              ) {
-                needsLocalMap = true;
-              }
-            }
-            const [x1, y1, x2, y2] = needsLocalMap
-              ? getCommonBounds(groupElements)
-              : getCommonBounds(groupElements, elementsMap);
-            selections.push({
-              angle: 0,
-              x1,
-              x2,
-              y1,
-              y2,
-              selectionColors: hasLocked
-                ? [lockedSelectionColor]
-                : [groupSelectionColor],
-              dashed: true,
-              cx: x1 + (x2 - x1) / 2,
-              cy: y1 + (y2 - y1) / 2,
-              activeEmbeddable: false,
-            });
-          };
-
           for (let i = 0; i < selectedGroupIds.length; i++) {
             // TODO: support multiplayer selected group IDs
-            addSelectionForGroupId(selectedGroupIds[i]);
+            addSelectionForGroupElements(
+              groupBuckets.get(selectedGroupIds[i])!,
+            );
           }
 
           if (editingGroupId) {
-            addSelectionForGroupId(editingGroupId);
+            addSelectionForGroupElements(groupBuckets.get(editingGroupId)!);
           }
         }
       }

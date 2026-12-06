@@ -57,7 +57,7 @@ const isSingleFrameSelected = (
   );
 };
 
-const hasLockedFrameChild = (
+export const hasLockedFrameChild = (
   frameId: ExcalidrawFrameLikeElement["id"],
   elementsMap: ElementsMap,
   childrenByFrameId?: ReadonlyMap<
@@ -75,6 +75,7 @@ const hasLockedFrameChild = (
       if (
         child.frameId === frameId &&
         !child.isDeleted &&
+        elementsMap.get(child.id) === child &&
         isElementOrBoundTextLocked(child, elementsMap)
       ) {
         return true;
@@ -115,15 +116,43 @@ export const actionSelectAllElementsInFrame = register({
     const nonDeletedElements = isLiveSceneElements
       ? app.scene.getNonDeletedElements()
       : getNonDeletedElements(elements);
+    const liveElementsMap = isLiveSceneElements
+      ? app.scene.getNonDeletedElementsMap()
+      : undefined;
+    const childrenByFrameId =
+      isLiveSceneElements &&
+      liveElementsMap !== undefined &&
+      nonDeletedElements.length === liveElementsMap.size &&
+      typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? app.scene.getNonDeletedChildrenByFrameId()
+        : null;
     const elementsInFrame: NonDeletedExcalidrawElement[] = [];
-    for (let i = 0; i < nonDeletedElements.length; i++) {
-      const element = nonDeletedElements[i];
-      if (
-        element.frameId === selectedElement.id &&
-        !isBoundToContainer(element) &&
-        !element.locked
-      ) {
-        elementsInFrame.push(element);
+    if (childrenByFrameId !== null && liveElementsMap !== undefined) {
+      const children = childrenByFrameId.get(selectedElement.id);
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          const element = children[i];
+          if (
+            !element.isDeleted &&
+            element.frameId === selectedElement.id &&
+            liveElementsMap.get(element.id) === element &&
+            !isBoundToContainer(element) &&
+            !element.locked
+          ) {
+            elementsInFrame.push(element);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < nonDeletedElements.length; i++) {
+        const element = nonDeletedElements[i];
+        if (
+          element.frameId === selectedElement.id &&
+          !isBoundToContainer(element) &&
+          !element.locked
+        ) {
+          elementsInFrame.push(element);
+        }
       }
     }
 
@@ -139,9 +168,8 @@ export const actionSelectAllElementsInFrame = register({
             editingGroupId: null,
           },
           undefined,
-          isLiveSceneElements
-            ? app.scene.getNonDeletedElementsMap()
-            : undefined,
+          liveElementsMap,
+          isLiveSceneElements ? app.scene : undefined,
         ),
       },
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -167,23 +195,56 @@ export const actionRemoveAllElementsFromFrame = register({
     const selectedElements = app.scene.getSelectedElements(appState);
     const selectedElement =
       selectedElements.length === 1 ? selectedElements[0] : null;
+    if (!isFrameLikeElement(selectedElement) || selectedElement.locked) {
+      return false;
+    }
     const elementsMap = app.scene.getNonDeletedElementsMap();
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const childrenByFrameId =
+      app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? app.scene.getNonDeletedChildrenByFrameId()
+        : null;
 
     if (
-      !isFrameLikeElement(selectedElement) ||
-      selectedElement.locked ||
-      hasLockedFrameChild(selectedElement.id, elementsMap)
+      hasLockedFrameChild(selectedElement.id, elementsMap, childrenByFrameId)
     ) {
       return false;
+    }
+
+    let precomputedElementsInFrame:
+      | readonly NonDeletedExcalidrawElement[]
+      | undefined;
+    if (isLiveSceneElements && childrenByFrameId !== null) {
+      const indexed = childrenByFrameId.get(selectedElement.id);
+      if (!indexed || indexed.length === 0) {
+        precomputedElementsInFrame = [];
+      } else {
+        const verified: NonDeletedExcalidrawElement[] = [];
+        for (let i = 0; i < indexed.length; i++) {
+          const child = indexed[i];
+          if (
+            !child.isDeleted &&
+            child.frameId === selectedElement.id &&
+            elementsMap.get(child.id) === child
+          ) {
+            verified.push(child);
+          }
+        }
+        precomputedElementsInFrame = verified;
+      }
     }
 
     return {
       elements: removeAllElementsFromFrame(
         elements,
         selectedElement,
-        elements === app.scene.getElementsIncludingDeleted()
+        isLiveSceneElements
           ? app.scene.getElementsMapIncludingDeleted()
           : undefined,
+        precomputedElementsInFrame,
+        isLiveSceneElements ? app.scene : undefined,
       ),
       appState: {
         ...appState,
@@ -202,9 +263,16 @@ export const actionRemoveAllElementsFromFrame = register({
     if (!isFrameLikeElement(selectedElement) || selectedElement.locked) {
       return false;
     }
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const childrenByFrameId =
+      app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? app.scene.getNonDeletedChildrenByFrameId()
+        : null;
     return !hasLockedFrameChild(
       selectedElement.id,
-      app.scene.getNonDeletedElementsMap(),
+      elementsMap,
+      childrenByFrameId,
     );
   },
 });
@@ -240,6 +308,16 @@ const FRAME_PADDING = 16;
 export const getFrameToUnwrap = (
   selectedElements: readonly ExcalidrawElement[],
   elementsMap: ElementsMap,
+  childrenByFrameId?:
+    | ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      >
+    | (() => ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ): ExcalidrawFrameLikeElement | null => {
   let selectedFrame: ExcalidrawFrameLikeElement | null = null;
   let firstNonBoundFrameId: ExcalidrawElement["frameId"] = null;
@@ -286,21 +364,50 @@ export const getFrameToUnwrap = (
     }
   }
 
-  // Single zero-allocation pass over elementsMap checking both locked children
-  // and (when no frame itself is selected) whether all non-bound children are
-  // selected, exiting early as soon as either invariant fails.
+  // Single zero-allocation pass checking both locked children and (when no
+  // frame itself is selected) whether all non-bound children are selected,
+  // exiting early as soon as either invariant fails.
   let liveNonBoundChildCount = 0;
-  for (const child of elementsMap.values()) {
-    if (child.frameId !== frame.id || child.isDeleted) {
-      continue;
+  const resolvedChildrenByFrameId =
+    typeof childrenByFrameId === "function"
+      ? childrenByFrameId()
+      : childrenByFrameId;
+  if (resolvedChildrenByFrameId != null) {
+    const indexedChildren = resolvedChildrenByFrameId.get(frame.id);
+    if (indexedChildren) {
+      for (let i = 0; i < indexedChildren.length; i++) {
+        const child = indexedChildren[i];
+        if (
+          child.frameId !== frame.id ||
+          child.isDeleted ||
+          elementsMap.get(child.id) !== child
+        ) {
+          continue;
+        }
+        if (isElementOrBoundTextLocked(child, elementsMap)) {
+          return null;
+        }
+        if (!selectedFrame && !isBoundToContainer(child)) {
+          liveNonBoundChildCount++;
+          if (liveNonBoundChildCount > selectedChildrenCount) {
+            return null;
+          }
+        }
+      }
     }
-    if (isElementOrBoundTextLocked(child, elementsMap)) {
-      return null;
-    }
-    if (!selectedFrame && !isBoundToContainer(child)) {
-      liveNonBoundChildCount++;
-      if (liveNonBoundChildCount > selectedChildrenCount) {
+  } else {
+    for (const child of elementsMap.values()) {
+      if (child.frameId !== frame.id || child.isDeleted) {
+        continue;
+      }
+      if (isElementOrBoundTextLocked(child, elementsMap)) {
         return null;
+      }
+      if (!selectedFrame && !isBoundToContainer(child)) {
+        liveNonBoundChildCount++;
+        if (liveNonBoundChildCount > selectedChildrenCount) {
+          return null;
+        }
       }
     }
   }
@@ -711,13 +818,21 @@ export const canWrapElementsInFrame = (
 
 export const actionWrapSelectionInFrame = register({
   name: "wrapSelectionInFrame",
-  label: (elements, appState, app) =>
-    getFrameToUnwrap(
+  label: (elements, appState, app) => {
+    const elementsMap = app.scene.getNonDeletedElementsMap();
+    const getChildrenByFrameId = () =>
+      app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    return getFrameToUnwrap(
       app.scene.getSelectedElements(appState),
-      app.scene.getNonDeletedElementsMap(),
+      elementsMap,
+      getChildrenByFrameId,
     )
       ? "labels.removeFrame"
-      : "labels.wrapSelectionInFrame",
+      : "labels.wrapSelectionInFrame";
+  },
   trackEvent: { category: "element" },
   predicate: (elements, appState, _, app) => {
     if (appState.viewModeEnabled) {
@@ -741,8 +856,17 @@ export const actionWrapSelectionInFrame = register({
         ? app.scene.getSelectedElements(appState)
         : getSelectedElements(elements, appState);
     const elementsMap = app.scene.getNonDeletedElementsMap();
+    const getChildrenByFrameId = () =>
+      app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? app.scene.getNonDeletedChildrenByFrameId()
+        : null;
     // selecting all of a frame's children unwraps them instead
-    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    const frameToUnwrap = getFrameToUnwrap(
+      selectedElements,
+      elementsMap,
+      getChildrenByFrameId,
+    );
 
     if (frameToUnwrap) {
       return unwrapFrame(elements, appState, frameToUnwrap, app);

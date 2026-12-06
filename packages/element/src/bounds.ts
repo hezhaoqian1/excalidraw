@@ -2554,6 +2554,9 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   shouldIgnoreElementFromSelection,
   includeStroke = true,
   editingGroupId = null,
+  elementsByGroupId = null,
+  getElementsByGroupId,
+  getElementIndex,
 }: {
   elements: readonly T[];
   elementsMap?: ElementsMap;
@@ -2569,10 +2572,49 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   includeStroke?: boolean;
   /** when editing a group, restrict selection and group containment to its members */
   editingGroupId?: GroupId | null;
+  /**
+   * Optional Scene group index (`scene.getNonDeletedElementsByGroupId()`),
+   * supplied only when `elements` matches `scene.getNonDeletedElements()` and
+   * `elementsMap` matches `scene.getNonDeletedElementsMap()`.
+   */
+  elementsByGroupId?: ReadonlyMap<GroupId, readonly ExcalidrawElement[]> | null;
+  /**
+   * Lazy supplier for `elementsByGroupId` so cold scenes avoid building a
+   * full group index when `!editingGroupId` and no grouped elements match.
+   */
+  getElementsByGroupId?: () => ReadonlyMap<
+    GroupId,
+    readonly ExcalidrawElement[]
+  > | null;
+  /**
+   * Optional monotonic scene index lookup (`scene.getElementIndex`) used to
+   * preserve exact scene z-order when expanding `"overlap"` groups via
+   * `elementsByGroupId`.
+   */
+  getElementIndex?: (id: ExcalidrawElement["id"]) => number;
 }) => {
   if (!elementsMap) {
     elementsMap = arrayToMap(elements) as ElementsMap;
   }
+  const hasUniqueElementsMap = elements.length === elementsMap.size;
+  let resolvedElementsByGroupId:
+    | ReadonlyMap<GroupId, readonly ExcalidrawElement[]>
+    | null
+    | undefined =
+    elementsByGroupId !== null
+      ? hasUniqueElementsMap
+        ? elementsByGroupId
+        : null
+      : undefined;
+  const getResolvedElementsByGroupId = () => {
+    if (resolvedElementsByGroupId === undefined) {
+      resolvedElementsByGroupId =
+        hasUniqueElementsMap && getElementsByGroupId
+          ? getElementsByGroupId()
+          : null;
+    }
+    return resolvedElementsByGroupId;
+  };
   const selectionBounds = isExcalidrawElement(bounds)
     ? getElementBounds(bounds, elementsMap)
     : bounds;
@@ -2591,8 +2633,22 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   let lastFrame: ExcalidrawFrameLikeElement | null = null;
   let lastFrameAABB: Bounds | null = null;
 
-  for (let i = 0, len = elements.length; i < len; i++) {
-    const element = elements[i];
+  const editingGroupIndex = editingGroupId
+    ? getResolvedElementsByGroupId()
+    : null;
+  const usingEditingGroupBucket = editingGroupIndex !== null;
+  const candidateElements: readonly T[] = usingEditingGroupBucket
+    ? (editingGroupIndex.get(editingGroupId!) as readonly T[] | undefined) ?? []
+    : elements;
+
+  for (let i = 0, len = candidateElements.length; i < len; i++) {
+    const element = candidateElements[i];
+    if (
+      usingEditingGroupBucket &&
+      (element.isDeleted || elementsMap.get(element.id) !== element)
+    ) {
+      continue;
+    }
     if (shouldIgnoreElementFromSelection?.(element)) {
       continue;
     }
@@ -3021,6 +3077,59 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   }
 
   if (type === "overlap") {
+    const overlapGroupIndex = getElementIndex
+      ? getResolvedElementsByGroupId()
+      : null;
+    if (overlapGroupIndex !== null && getElementIndex) {
+      let addedCount = 0;
+      const expanded = new Set<T>(elementsInSelection);
+      let overflowed = false;
+      const maxIndexedResult = Math.max(64, elements.length >>> 2);
+
+      for (const gid of touchedGroupIds) {
+        const bucket = overlapGroupIndex.get(gid);
+        if (!bucket) {
+          continue;
+        }
+        for (let i = 0; i < bucket.length; i++) {
+          const el = bucket[i] as T;
+          if (
+            expanded.has(el) ||
+            el.isDeleted ||
+            elementsMap.get(el.id) !== el ||
+            (framesInSelection &&
+              el.frameId &&
+              framesInSelection.has(el.frameId)) ||
+            shouldIgnoreElementFromSelection?.(el) ||
+            (editingGroupId && !el.groupIds.includes(editingGroupId))
+          ) {
+            continue;
+          }
+          const effGid = getEffectiveSelectionGroupId(el, editingGroupId);
+          if (effGid && touchedGroupIds.has(effGid)) {
+            expanded.add(el);
+            addedCount++;
+            if (expanded.size > maxIndexedResult) {
+              overflowed = true;
+              break;
+            }
+          }
+        }
+        if (overflowed) {
+          break;
+        }
+      }
+
+      if (!overflowed) {
+        if (addedCount === 0) {
+          return Array.from(elementsInSelection);
+        }
+        const result = Array.from(expanded);
+        result.sort((a, b) => getElementIndex(a.id) - getElementIndex(b.id));
+        return result;
+      }
+    }
+
     // Combine group expansion and original-order emission into a single pass.
     const result: T[] = [];
     for (let i = 0, len = elements.length; i < len; i++) {
@@ -3049,25 +3158,60 @@ export const elementsOverlappingBBox = <T extends ExcalidrawElement>({
   // type === "contain": omit any group that has at least one selectable member
   // outside `elementsInSelection`.
   let incompleteGroupIds: Set<GroupId> | null = null;
-  for (let i = 0, len = elements.length; i < len; i++) {
-    const element = elements[i];
-    if (
-      element.groupIds.length === 0 ||
-      elementsInSelection.has(element) ||
-      (framesInSelection &&
-        element.frameId &&
-        framesInSelection.has(element.frameId)) ||
-      shouldIgnoreElementFromSelection?.(element) ||
-      (editingGroupId && !element.groupIds.includes(editingGroupId))
-    ) {
-      continue;
-    }
-    const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
-    if (groupId && touchedGroupIds.has(groupId)) {
-      if (incompleteGroupIds === null) {
-        incompleteGroupIds = new Set();
+  const containGroupIndex = getResolvedElementsByGroupId();
+  if (containGroupIndex !== null) {
+    for (const gid of touchedGroupIds) {
+      const bucket = containGroupIndex.get(gid);
+      if (!bucket) {
+        continue;
       }
-      incompleteGroupIds.add(groupId);
+      for (let i = 0; i < bucket.length; i++) {
+        const el = bucket[i] as T;
+        if (
+          el.isDeleted ||
+          elementsMap.get(el.id) !== el ||
+          elementsInSelection.has(el) ||
+          (framesInSelection &&
+            el.frameId &&
+            framesInSelection.has(el.frameId)) ||
+          shouldIgnoreElementFromSelection?.(el) ||
+          (editingGroupId && !el.groupIds.includes(editingGroupId))
+        ) {
+          continue;
+        }
+        const effGid = getEffectiveSelectionGroupId(el, editingGroupId);
+        if (effGid && touchedGroupIds.has(effGid)) {
+          if (incompleteGroupIds === null) {
+            incompleteGroupIds = new Set();
+          }
+          incompleteGroupIds.add(effGid);
+          if (effGid === gid) {
+            break;
+          }
+        }
+      }
+    }
+  } else {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      if (
+        element.groupIds.length === 0 ||
+        elementsInSelection.has(element) ||
+        (framesInSelection &&
+          element.frameId &&
+          framesInSelection.has(element.frameId)) ||
+        shouldIgnoreElementFromSelection?.(element) ||
+        (editingGroupId && !element.groupIds.includes(editingGroupId))
+      ) {
+        continue;
+      }
+      const groupId = getEffectiveSelectionGroupId(element, editingGroupId);
+      if (groupId && touchedGroupIds.has(groupId)) {
+        if (incompleteGroupIds === null) {
+          incompleteGroupIds = new Set();
+        }
+        incompleteGroupIds.add(groupId);
+      }
     }
   }
 

@@ -2,7 +2,6 @@ import {
   CaptureUpdateAction,
   fixBindingsAfterDeletion,
   getBoundTextElement,
-  getFrameChildren,
   getNonDeletedElements,
   hasBoundTextElement,
   isArrowElement,
@@ -43,6 +42,7 @@ import {
 import {
   canWrapElementsInFrame,
   getFrameToUnwrap,
+  hasLockedFrameChild,
   unwrapFrame,
   wrapInFrame,
 } from "../actions/actionFrame";
@@ -213,11 +213,29 @@ export class AppWrap {
       );
     }
 
-    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    let cachedChildrenByFrameId:
+      | ReturnType<App["scene"]["getNonDeletedChildrenByFrameId"]>
+      | undefined;
+    const getChildrenByFrameId = () => {
+      if (cachedChildrenByFrameId === undefined) {
+        cachedChildrenByFrameId =
+          this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+          typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+            ? this.app.scene.getNonDeletedChildrenByFrameId()
+            : null;
+      }
+      return cachedChildrenByFrameId;
+    };
+    const frameToUnwrap = getFrameToUnwrap(
+      selectedElements,
+      elementsMap,
+      getChildrenByFrameId,
+    );
     if (frameToUnwrap) {
-      return !getFrameChildren(elementsMap, frameToUnwrap.id).some(
-        (child) =>
-          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
+      return !hasLockedFrameChild(
+        frameToUnwrap.id,
+        elementsMap,
+        getChildrenByFrameId(),
       );
     }
 
@@ -344,16 +362,32 @@ export class AppWrap {
       );
     }
 
-    const frameToUnwrap = getFrameToUnwrap(selectedElements, elementsMap);
+    let cachedChildrenByFrameId:
+      | ReturnType<App["scene"]["getNonDeletedChildrenByFrameId"]>
+      | undefined;
+    const getChildrenByFrameId = () => {
+      if (cachedChildrenByFrameId === undefined) {
+        cachedChildrenByFrameId =
+          this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+          typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+            ? this.app.scene.getNonDeletedChildrenByFrameId()
+            : null;
+      }
+      return cachedChildrenByFrameId;
+    };
+    const frameToUnwrap = getFrameToUnwrap(
+      selectedElements,
+      elementsMap,
+      getChildrenByFrameId,
+    );
     if (frameToUnwrap) {
-      const hasLockedFrameChild = getFrameChildren(
-        elementsMap,
-        frameToUnwrap.id,
-      ).some(
-        (child) =>
-          !child.isDeleted && isElementOrBoundTextLocked(child, elementsMap),
-      );
-      if (hasLockedFrameChild) {
+      if (
+        hasLockedFrameChild(
+          frameToUnwrap.id,
+          elementsMap,
+          getChildrenByFrameId(),
+        )
+      ) {
         return false;
       }
       return unwrapFrame(elements, appState, frameToUnwrap, this.app);

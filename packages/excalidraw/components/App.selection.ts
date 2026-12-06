@@ -82,10 +82,13 @@ const selectGroupsImpl = (function () {
     elements: readonly NonDeletedExcalidrawElement[],
     appState: Pick<AppState, "selectedElementIds" | "editingGroupId">,
     prevAppState: InteractiveCanvasAppState,
-    elementsByGroupId?: ReadonlyMap<
-      GroupId,
-      readonly NonDeletedExcalidrawElement[]
-    > | null,
+    elementsByGroupId?:
+      | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+      | (() => ReadonlyMap<
+          GroupId,
+          readonly NonDeletedExcalidrawElement[]
+        > | null)
+      | null,
   ): SelectGroupsInternalResult => {
     if (
       lastReturnValue !== null &&
@@ -133,7 +136,11 @@ const selectGroupsImpl = (function () {
       // Gather all the elements within selected groups
       const groupElementsCount = new Map<GroupId, number>();
       const selectedElementIdsInGroups: Record<string, true> = {};
-      if (elementsByGroupId != null) {
+      const resolvedElementsByGroupId =
+        typeof elementsByGroupId === "function"
+          ? elementsByGroupId()
+          : elementsByGroupId;
+      if (resolvedElementsByGroupId != null) {
         const visitedElements = new Set<NonDeletedExcalidrawElement>();
         for (const gid in selectedGroupIds) {
           if (
@@ -142,7 +149,7 @@ const selectGroupsImpl = (function () {
           ) {
             continue;
           }
-          const bucket = elementsByGroupId.get(gid as GroupId);
+          const bucket = resolvedElementsByGroupId.get(gid as GroupId);
           if (!bucket) {
             continue;
           }
@@ -266,9 +273,11 @@ const selectGroupsImpl = (function () {
     }
 
     const resolvedScene = scene ?? app?.scene ?? null;
-    const elementsByGroupId =
-      resolvedScene && elements === resolvedScene.getNonDeletedElements()
-        ? resolvedScene.getNonDeletedElementsByGroupId()
+    const getElementsByGroupId =
+      resolvedScene &&
+      elements === resolvedScene.getNonDeletedElements() &&
+      typeof resolvedScene.getNonDeletedElementsByGroupId === "function"
+        ? () => resolvedScene.getNonDeletedElementsByGroupId()
         : null;
 
     return _selectGroups(
@@ -276,7 +285,7 @@ const selectGroupsImpl = (function () {
       elements,
       appState,
       prevAppState,
-      elementsByGroupId,
+      getElementsByGroupId,
     );
   };
 

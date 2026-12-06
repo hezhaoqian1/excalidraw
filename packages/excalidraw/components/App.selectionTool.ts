@@ -22,6 +22,7 @@ import {
   getElementWithTransformHandleType,
   getResizeArrowDirection,
   getResizeOffsetXY,
+  getTargetFrame,
   getTransformHandleTypeFromCoords,
   getUncroppedWidthAndHeight,
   handleFocusPointPointerDown,
@@ -63,7 +64,9 @@ import {
 import type { TransformHandleType } from "@excalidraw/element";
 import type {
   ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   ExcalidrawImageElement,
+  GroupId,
   NonDeleted,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
@@ -92,6 +95,16 @@ import type App from "./App";
 export const hasLockedElementOrFrameDescendant = (
   elements: readonly ExcalidrawElement[],
   elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+  childrenByFrameId?:
+    | ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      >
+    | (() => ReadonlyMap<
+        ExcalidrawFrameLikeElement["id"],
+        readonly NonDeletedExcalidrawElement[]
+      > | null)
+    | null,
 ): boolean => {
   let frameIds: Set<ExcalidrawElement["id"]> | null = null;
   for (const element of elements) {
@@ -106,6 +119,29 @@ export const hasLockedElementOrFrameDescendant = (
     }
   }
   if (!frameIds) {
+    return false;
+  }
+  const resolvedChildrenByFrameId =
+    typeof childrenByFrameId === "function"
+      ? childrenByFrameId()
+      : childrenByFrameId;
+  if (resolvedChildrenByFrameId != null) {
+    for (const frameId of frameIds) {
+      const children = resolvedChildrenByFrameId.get(frameId);
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (
+            !child.isDeleted &&
+            child.frameId === frameId &&
+            elementsMap.get(child.id) === child &&
+            isElementOrBoundTextLocked(child, elementsMap)
+          ) {
+            return true;
+          }
+        }
+      }
+    }
     return false;
   }
   for (const child of elementsMap.values()) {
@@ -647,7 +683,18 @@ export class AppSelectionTool {
 
     const elementsMap = this.app.scene.getNonDeletedElementsMap();
     const selectedElements = this.app.scene.getSelectedElements(this.app.state);
-    if (hasLockedElementOrFrameDescendant(selectedElements, elementsMap)) {
+    const getChildrenByFrameId = () =>
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    if (
+      hasLockedElementOrFrameDescendant(
+        selectedElements,
+        elementsMap,
+        getChildrenByFrameId,
+      )
+    ) {
       return false;
     }
     const selectedFrames = selectedElements.filter(isFrameLikeElement);
@@ -787,12 +834,41 @@ export class AppSelectionTool {
           }
         } else {
           const elementsToHighlightSet = new Set<NonDeletedExcalidrawElement>();
+          const nonDeletedForResize = this.app.scene.getNonDeletedElements();
+          const nonDeletedMapForResize =
+            this.app.scene.getNonDeletedElementsMap();
+          let cachedResizeElementsByGroupId:
+            | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+            | null
+            | undefined;
+          const getResizeElementsByGroupId = () => {
+            if (cachedResizeElementsByGroupId === undefined) {
+              cachedResizeElementsByGroupId =
+                typeof this.app.scene.getNonDeletedElementsByGroupId ===
+                "function"
+                  ? this.app.scene.getNonDeletedElementsByGroupId()
+                  : null;
+            }
+            return cachedResizeElementsByGroupId;
+          };
+          const resizeFrameOpts =
+            nonDeletedForResize.length === nonDeletedMapForResize.size
+              ? {
+                  childrenByFrameId:
+                    typeof this.app.scene.getNonDeletedChildrenByFrameId ===
+                    "function"
+                      ? this.app.scene.getNonDeletedChildrenByFrameId()
+                      : null,
+                  getElementsByGroupId: getResizeElementsByGroupId,
+                }
+              : undefined;
           selectedFrames.forEach((frame) => {
             getElementsInResizingFrame(
-              this.app.scene.getNonDeletedElements(),
+              nonDeletedForResize,
               frame,
               this.app.state,
-              this.app.scene.getNonDeletedElementsMap(),
+              nonDeletedMapForResize,
+              resizeFrameOpts,
             ).forEach((element) => {
               if (isNonDeletedElement(element)) {
                 elementsToHighlightSet.add(element);
@@ -1192,6 +1268,7 @@ export class AppSelectionTool {
               false,
               this.app.state.boxSelectionMode,
               activeEditingGroupId,
+              this.app.scene,
             )
           : [];
 
@@ -1227,6 +1304,7 @@ export class AppSelectionTool {
                 },
                 false,
                 nonDeletedElementsMap,
+                this.app.scene,
               );
             } else {
               const liveHitElement = nonDeletedElementsMap.get(
@@ -1239,6 +1317,7 @@ export class AppSelectionTool {
                     prevState,
                     true,
                     nonDeletedElementsMap,
+                    this.app.scene,
                   )
                 : getSelectionStateForElements(
                     [],
@@ -1250,6 +1329,7 @@ export class AppSelectionTool {
                     },
                     false,
                     nonDeletedElementsMap,
+                    this.app.scene,
                   );
             }
           } else {
@@ -1299,6 +1379,7 @@ export class AppSelectionTool {
               baseState,
               false,
               nonDeletedElementsMap,
+              this.app.scene,
             );
           }
 
@@ -1480,10 +1561,54 @@ export class AppSelectionTool {
       });
     };
 
+    const hasNoDeletedForDragEnd =
+      this.app.scene.getElementsIncludingDeleted().length ===
+        this.app.scene.getNonDeletedElements().length &&
+      (typeof this.app.scene.hasInPlaceIsDeleted !== "function" ||
+        !this.app.scene.hasInPlaceIsDeleted());
+    const canUseDragEndGroupIndex =
+      hasNoDeletedForDragEnd &&
+      this.app.scene.getNonDeletedElements().length ===
+        this.app.scene.getNonDeletedElementsMap().size &&
+      typeof this.app.scene.getNonDeletedElementsByGroupId === "function";
+    let dragEndElementsByGroupId:
+      | ReadonlyMap<GroupId, readonly NonDeletedExcalidrawElement[]>
+      | null
+      | undefined;
+    const getDragEndElementsByGroupId = () => {
+      if (dragEndElementsByGroupId === undefined) {
+        dragEndElementsByGroupId = canUseDragEndGroupIndex
+          ? this.app.scene.getNonDeletedElementsByGroupId()
+          : null;
+      }
+      return dragEndElementsByGroupId;
+    };
+
     if (topLayerFrame && !appState.selectedElementIds[topLayerFrame.id]) {
-      const elementsToAdd = selectedElements.filter((element) =>
-        isElementInFrame(element, nextElements, appState),
-      );
+      let checkedGroupsByFrameAdd: Map<string, Map<string, boolean>> | null =
+        null;
+      const elementsToAdd = selectedElements.filter((element) => {
+        const targetFrame = getTargetFrame(element, nextElements, appState);
+        if (!targetFrame) {
+          return false;
+        }
+        let checkedGroups: Map<string, boolean> | undefined;
+        if (element.groupIds.length > 0) {
+          if (checkedGroupsByFrameAdd === null) {
+            checkedGroupsByFrameAdd = new Map();
+          }
+          checkedGroups = checkedGroupsByFrameAdd.get(targetFrame.id);
+          if (!checkedGroups) {
+            checkedGroups = new Map();
+            checkedGroupsByFrameAdd.set(targetFrame.id, checkedGroups);
+          }
+        }
+        return isElementInFrame(element, nextElements, appState, {
+          targetFrame,
+          checkedGroups,
+          getElementsByGroupId: getDragEndElementsByGroupId,
+        });
+      });
 
       if (appState.editingGroupId) {
         updateGroupIdsAfterEditingGroup(
@@ -1500,11 +1625,35 @@ export class AppSelectionTool {
       );
     } else if (!topLayerFrame) {
       if (appState.editingGroupId) {
-        const elementsToRemove = selectedElements.filter(
-          (element) =>
-            element.frameId &&
-            !isElementInFrame(element, nextElements, appState),
-        );
+        let checkedGroupsByFrameRemove: Map<
+          string,
+          Map<string, boolean>
+        > | null = null;
+        const elementsToRemove = selectedElements.filter((element) => {
+          if (!element.frameId) {
+            return false;
+          }
+          const targetFrame = getTargetFrame(element, nextElements, appState);
+          if (!targetFrame) {
+            return true;
+          }
+          let checkedGroups: Map<string, boolean> | undefined;
+          if (element.groupIds.length > 0) {
+            if (checkedGroupsByFrameRemove === null) {
+              checkedGroupsByFrameRemove = new Map();
+            }
+            checkedGroups = checkedGroupsByFrameRemove.get(targetFrame.id);
+            if (!checkedGroups) {
+              checkedGroups = new Map();
+              checkedGroupsByFrameRemove.set(targetFrame.id, checkedGroups);
+            }
+          }
+          return !isElementInFrame(element, nextElements, appState, {
+            targetFrame,
+            checkedGroups,
+            getElementsByGroupId: getDragEndElementsByGroupId,
+          });
+        });
 
         updateGroupIdsAfterEditingGroup(elementsToRemove);
       }
@@ -1514,6 +1663,7 @@ export class AppSelectionTool {
       nextElements,
       appState,
       this.app,
+      selectedElements,
     );
     // the dragged arrows, and those bound to the dragged elements
     removeArrowsWithoutEndInFrame(selectedElements, nextElements);
@@ -1541,11 +1691,24 @@ export class AppSelectionTool {
     transformHandleType: TransformHandleType;
   } | null {
     const { state, editorInterface } = this.app;
-    const elementsMap = this.app.scene.getNonDeletedElementsMap();
     if (
       state.viewModeEnabled ||
-      state.openDialog?.name === "elementLinkSelector" ||
-      hasLockedElementOrFrameDescendant(selectedElements, elementsMap)
+      state.openDialog?.name === "elementLinkSelector"
+    ) {
+      return null;
+    }
+    const elementsMap = this.app.scene.getNonDeletedElementsMap();
+    const getChildrenByFrameId = () =>
+      this.app.scene.getNonDeletedElements().length === elementsMap.size &&
+      typeof this.app.scene.getNonDeletedChildrenByFrameId === "function"
+        ? this.app.scene.getNonDeletedChildrenByFrameId()
+        : null;
+    if (
+      hasLockedElementOrFrameDescendant(
+        selectedElements,
+        elementsMap,
+        getChildrenByFrameId,
+      )
     ) {
       return null;
     }
@@ -1743,6 +1906,7 @@ export class AppSelectionTool {
               prevState,
               false,
               nonDeletedElementsMap,
+              this.app.scene,
             );
             const selectedIds = Object.keys(selectionState.selectedElementIds);
             const singleSelectedElement =

@@ -184,6 +184,7 @@ export class LassoTrail extends AnimatedTrail {
         baseState,
         false,
         nonDeletedElementsMap,
+        this.app.scene,
       );
       let soleSelectedElement: NonDeletedExcalidrawElement | null = null;
       const nextSelectedIds = nextSelection.selectedElementIds;
@@ -291,6 +292,15 @@ export class LassoTrail extends AnimatedTrail {
             }
           : undefined;
 
+      const getElementsByGroupId =
+        (Boolean(editingGroupId) ||
+          this.app.state.boxSelectionMode === "contain") &&
+        this.app.scene.getNonDeletedElements().length ===
+          nonDeletedElementsMap.size &&
+        typeof this.app.scene.getNonDeletedElementsByGroupId === "function"
+          ? () => this.app.scene.getNonDeletedElementsByGroupId()
+          : undefined;
+
       const { selectedElementIds } = getLassoSelectedElementIds({
         lassoPath,
         elements: this.app.visibleElements,
@@ -304,6 +314,7 @@ export class LassoTrail extends AnimatedTrail {
         lazySegments: true,
         groupMemberCounts,
         onGroupMemberCountsBuilt,
+        getElementsByGroupId,
       });
 
       this.selectElementsFromIds(selectedElementIds);

@@ -21,6 +21,7 @@ import {
 
 import { isNonDeletedElement } from ".";
 
+import type { Scene } from "./Scene";
 import type {
   ElementsMap,
   ElementsMapOrArray,
@@ -77,6 +78,7 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
   excludeElementsInFrames: boolean = true,
   boxSelectionMode: BoxSelectionMode = "contain",
   editingGroupId: GroupId | null = null,
+  scene?: Scene,
 ): T[] => {
   const [selectionStartX, selectionStartY, selectionEndX, selectionEndY] =
     getElementAbsoluteCoords(selection, elementsMap);
@@ -91,6 +93,23 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
     selectionY2,
   ] as Bounds;
 
+  const useSceneIndex =
+    scene !== undefined &&
+    elements === scene.getNonDeletedElements() &&
+    elementsMap === scene.getNonDeletedElementsMap() &&
+    elements.length === elementsMap.size &&
+    typeof scene.getNonDeletedElementsByGroupId === "function";
+  const getElementsByGroupId = useSceneIndex
+    ? () => scene.getNonDeletedElementsByGroupId()
+    : undefined;
+  const getElementIndex =
+    useSceneIndex &&
+    boxSelectionMode === "overlap" &&
+    typeof scene.hasUniqueElementIds === "function" &&
+    scene.hasUniqueElementIds()
+      ? (id: ExcalidrawElement["id"]) => scene.getElementIndex(id)
+      : undefined;
+
   return elementsOverlappingBBox({
     elements,
     bounds: selectionBounds,
@@ -99,6 +118,8 @@ export const getElementsWithinSelection = <T extends ExcalidrawElement>(
     shouldIgnoreElementFromSelection,
     excludeElementsInFrames,
     editingGroupId,
+    getElementsByGroupId,
+    getElementIndex,
   });
 };
 

@@ -205,10 +205,61 @@ export const dragSelectedElements = (
     }
 
     if (frameIds !== null) {
-      for (let i = 0; i < nonDeletedElements.length; i++) {
-        const element = nonDeletedElements[i];
-        if (element.frameId && frameIds.has(element.frameId)) {
-          elementsToUpdate.add(element);
+      const childrenByFrameId =
+        typeof scene.getNonDeletedChildrenByFrameId === "function" &&
+        nonDeletedElements.length === elementsMap.size
+          ? scene.getNonDeletedChildrenByFrameId()
+          : null;
+      if (childrenByFrameId !== null && frameIds.size === 1) {
+        const soleFrameId = frameIds.values().next().value!;
+        const children = childrenByFrameId.get(soleFrameId);
+        if (children) {
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (
+              !child.isDeleted &&
+              child.frameId === soleFrameId &&
+              elementsMap.get(child.id) === child
+            ) {
+              elementsToUpdate.add(child);
+            }
+          }
+        }
+      } else if (
+        childrenByFrameId !== null &&
+        typeof scene.hasUniqueElementIds === "function" &&
+        scene.hasUniqueElementIds()
+      ) {
+        const collectedChildren: NonDeletedExcalidrawElement[] = [];
+        for (const frameId of frameIds) {
+          const children = childrenByFrameId.get(frameId);
+          if (children) {
+            for (let i = 0; i < children.length; i++) {
+              const child = children[i];
+              if (
+                !child.isDeleted &&
+                child.frameId === frameId &&
+                elementsMap.get(child.id) === child
+              ) {
+                collectedChildren.push(child);
+              }
+            }
+          }
+        }
+        if (collectedChildren.length > 1) {
+          collectedChildren.sort(
+            (a, b) => scene.getElementIndex(a.id) - scene.getElementIndex(b.id),
+          );
+        }
+        for (let i = 0; i < collectedChildren.length; i++) {
+          elementsToUpdate.add(collectedChildren[i]);
+        }
+      } else {
+        for (let i = 0; i < nonDeletedElements.length; i++) {
+          const element = nonDeletedElements[i];
+          if (element.frameId && frameIds.has(element.frameId)) {
+            elementsToUpdate.add(element);
+          }
         }
       }
     }
