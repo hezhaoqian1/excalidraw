@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
+
+import rough from "roughjs/bin/rough";
+
 import {
   applyDarkModeFilter,
   BOUND_TEXT_PADDING,
   FONT_FAMILY,
   FRAME_STYLE,
+  MAX_DECIMALS_FOR_SVG_EXPORT,
   MIME_TYPES,
   ROUNDNESS,
   SVG_NS,
@@ -29,6 +34,7 @@ import { getDefaultAppState } from "../../appState";
 import { decodePngMetadata } from "../../data/image";
 import { Fonts } from "../../fonts";
 import * as staticSceneModule from "../../renderer/staticScene";
+import { roughSVGDrawWithPrecision } from "../../renderer/staticSvgScene";
 import { decodeSvgBase64Payload, exportScene } from "../../scene/export";
 
 import { prepareElementsForExport } from "../../data";
@@ -39,6 +45,8 @@ import {
   textFixture,
 } from "../fixtures/elementFixture";
 import { API } from "../helpers/api";
+
+import type { Drawable, OpSet } from "roughjs/bin/core";
 
 import type { ExportSceneData } from "../../scene/export";
 import type { BinaryFiles, DataURL } from "../../types";
@@ -1676,6 +1684,283 @@ describe("exporting frames", () => {
       expect(docAnchors[0].getAttribute("href")).toBe(documentEmbed.link);
       expect(docAnchors[0].getAttribute("target")).toBe("_blank");
       expect(docAnchors[0].getAttribute("rel")).toBe("noopener noreferrer");
+    });
+
+    it("roughSVGDrawWithPrecision matches RoughSVG.draw byte-for-byte and SHA-256 across all RoughJS op/fill/dash variants and float64 half-cent boundaries without calling toFixed on standard coords (#143)", () => {
+      const sha256 = (s: string) =>
+        createHash("sha256").update(s, "utf8").digest("hex");
+
+      const svgRoot = document.createElementNS(SVG_NS, "svg");
+      const rsvg = rough.svg(svgRoot);
+      const drawOracle = (drawable: Drawable, precision?: number) => {
+        if (typeof precision === "undefined") {
+          return rsvg.draw(drawable);
+        }
+        return rsvg.draw({
+          sets: drawable.sets,
+          shape: drawable.shape,
+          options: { ...drawable.options, fixedDecimalPlaceDigits: precision },
+        });
+      };
+
+      // 1. All RoughJS drawable types: path, fillPath (rect/curve/polygon), fillSketch
+      //    (fillWeight < 0 and >= 0), strokeLineDash/Offset, fillLineDash/Offset
+      const baseOpts = rsvg.getDefaultOptions();
+      const shapeDrawables: Drawable[] = [
+        rsvg.generator.rectangle(10.1234, 20.5678, 120.912, 80.345, {
+          seed: 143_001,
+          fill: "#ff0000",
+          fillStyle: "hachure",
+          fillWeight: -1,
+          strokeLineDash: [8, 4],
+          strokeLineDashOffset: 2,
+          fillLineDash: [6, 3],
+          fillLineDashOffset: 1.5,
+        }),
+        rsvg.generator.ellipse(50.333, 60.666, 90.111, 70.777, {
+          seed: 143_002,
+          fill: "#00ff00",
+          fillStyle: "solid",
+          fillWeight: 2.5,
+        }),
+        rsvg.generator.polygon(
+          [
+            [0.123, 0.456],
+            [80.789, 15.321],
+            [40.654, 95.987],
+          ],
+          {
+            seed: 143_003,
+            fill: "#0000ff",
+            fillStyle: "solid",
+          },
+        ),
+        rsvg.generator.curve(
+          [
+            [1.111, 2.222],
+            [30.333, 12.444],
+            [60.555, 45.666],
+            [10.777, 80.888],
+          ],
+          {
+            seed: 143_004,
+            fill: "#abcdef",
+            fillStyle: "solid",
+          },
+        ),
+        {
+          shape: "path",
+          sets: [{ type: "path", ops: [] }],
+          options: { ...baseOpts, stroke: "#111", strokeWidth: 2 },
+        },
+      ];
+
+      for (const drawable of shapeDrawables) {
+        for (const precision of [
+          MAX_DECIMALS_FOR_SVG_EXPORT,
+          0,
+          3,
+          undefined,
+        ]) {
+          const expectedHtml = drawOracle(drawable, precision).outerHTML;
+          const actualHtml = roughSVGDrawWithPrecision(
+            rsvg,
+            drawable,
+            precision,
+          ).outerHTML;
+          expect(actualHtml).toBe(expectedHtml);
+          expect(sha256(actualHtml)).toBe(sha256(expectedHtml));
+        }
+      }
+
+      // 2. Exhaustive float64 half-cent & edge-value oracle parity (precision = 2)
+      const edgeNums = [
+        0,
+        -0,
+        1,
+        -1,
+        0.004,
+        -0.004,
+        0.0049999,
+        -0.0049999,
+        0.005,
+        -0.005,
+        0.0050001,
+        -0.0050001,
+        0.009,
+        -0.009,
+        0.01,
+        -0.01,
+        0.015,
+        -0.015,
+        0.145,
+        -0.145,
+        0.15,
+        -0.15,
+        1.005,
+        -1.005,
+        1.15,
+        -1.15,
+        2.675,
+        -2.675,
+        9.995,
+        -9.995,
+        9.999,
+        -9.999,
+        99.995,
+        -99.995,
+        1e-7,
+        -1e-7,
+        1e-6,
+        -1e-6,
+        5e-324,
+        -5e-324,
+        Number.EPSILON,
+        9999999.994,
+        9999999.995,
+        9999999.996,
+        9999999.999,
+        -9999999.999,
+        1e7,
+        -1e7,
+        1e20,
+        1e21,
+        1e25,
+        1e308,
+        -1e308,
+        2147483647,
+        -2147483648,
+        2147483648,
+        -2147483649,
+        Number.MAX_SAFE_INTEGER,
+        -Number.MAX_SAFE_INTEGER,
+        NaN,
+        Infinity,
+        -Infinity,
+      ];
+      const halfCentNums: number[] = [...edgeNums];
+      const perturbs = [
+        0, 1e-12, -1e-12, 1e-9, -1e-9, 1e-7, -1e-7, 1e-5, -1e-5,
+      ];
+      for (let k = -500; k <= 500; k++) {
+        const base = k * 0.005;
+        for (const p of perturbs) {
+          halfCentNums.push(base + p);
+        }
+      }
+
+      const boundaryOps: OpSet["ops"] = [];
+      for (let i = 0; i + 5 < halfCentNums.length; i += 6) {
+        boundaryOps.push({
+          op: "move",
+          data: [halfCentNums[i], halfCentNums[i + 1]],
+        });
+        boundaryOps.push({
+          op: "lineTo",
+          data: [halfCentNums[i + 2], halfCentNums[i + 3]],
+        });
+        boundaryOps.push({
+          op: "bcurveTo",
+          data: [
+            halfCentNums[i],
+            halfCentNums[i + 1],
+            halfCentNums[i + 2],
+            halfCentNums[i + 3],
+            halfCentNums[i + 4],
+            halfCentNums[i + 5],
+          ],
+        });
+      }
+      const boundaryDrawable: Drawable = {
+        shape: "path",
+        sets: [{ type: "path", ops: boundaryOps }],
+        options: { ...baseOpts, stroke: "#1e1e1e", strokeWidth: 2 },
+      };
+      const expectedBoundary = drawOracle(
+        boundaryDrawable,
+        MAX_DECIMALS_FOR_SVG_EXPORT,
+      ).outerHTML;
+      const actualBoundary = roughSVGDrawWithPrecision(
+        rsvg,
+        boundaryDrawable,
+        MAX_DECIMALS_FOR_SVG_EXPORT,
+      ).outerHTML;
+      expect(actualBoundary).toBe(expectedBoundary);
+      expect(sha256(actualBoundary)).toBe(sha256(expectedBoundary));
+
+      // 3. Standard non-half-cent coordinates avoid Number.prototype.toFixed completely
+      const standardDrawable: Drawable = {
+        shape: "rectangle",
+        sets: [
+          {
+            type: "path",
+            ops: [
+              { op: "move", data: [0, -0] },
+              { op: "lineTo", data: [12.342, -56.789] },
+              {
+                op: "bcurveTo",
+                data: [0.004, -0.004, 1.102, -1.102, 99.999, -99.999],
+              },
+              { op: "lineTo", data: [42, -17] },
+            ],
+          },
+        ],
+        options: { ...baseOpts, stroke: "#1e1e1e", strokeWidth: 2 },
+      };
+      const expectedStd = drawOracle(
+        standardDrawable,
+        MAX_DECIMALS_FOR_SVG_EXPORT,
+      ).outerHTML;
+      const toFixedSpy = vi.spyOn(Number.prototype, "toFixed");
+      try {
+        const actualStd = roughSVGDrawWithPrecision(
+          rsvg,
+          standardDrawable,
+          MAX_DECIMALS_FOR_SVG_EXPORT,
+        ).outerHTML;
+        expect(actualStd).toBe(expectedStd);
+        expect(sha256(actualStd)).toBe(sha256(expectedStd));
+        expect(toFixedSpy).toHaveBeenCalledTimes(0);
+      } finally {
+        toFixedSpy.mockRestore();
+      }
+
+      // 4. Malformed short op data and spied rsvg.draw cleanly fall back identically
+      const shortDataDrawable: Drawable = {
+        shape: "path",
+        sets: [
+          {
+            type: "path",
+            ops: [
+              { op: "move", data: [1.234] },
+              { op: "bcurveTo", data: [1.234, 2.345] },
+            ],
+          },
+        ],
+        options: { ...baseOpts, stroke: "#1e1e1e", strokeWidth: 2 },
+      };
+      expect(
+        roughSVGDrawWithPrecision(
+          rsvg,
+          shortDataDrawable,
+          MAX_DECIMALS_FOR_SVG_EXPORT,
+        ).outerHTML,
+      ).toBe(
+        drawOracle(shortDataDrawable, MAX_DECIMALS_FOR_SVG_EXPORT).outerHTML,
+      );
+
+      const drawSpy = vi.spyOn(rsvg, "draw");
+      try {
+        const spiedHtml = roughSVGDrawWithPrecision(
+          rsvg,
+          standardDrawable,
+          MAX_DECIMALS_FOR_SVG_EXPORT,
+        ).outerHTML;
+        expect(drawSpy).toHaveBeenCalledTimes(1);
+        expect(spiedHtml).toBe(expectedStd);
+      } finally {
+        drawSpy.mockRestore();
+      }
     });
 
     it("propagates frame opacity to SVG frame stroke and both SVG and Canvas frame labels while preserving opaque defaults (#136)", async () => {

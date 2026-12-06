@@ -49,6 +49,8 @@ import {
   getElementBounds,
 } from "@excalidraw/element";
 
+import { RoughSVG } from "roughjs/bin/svg";
+
 import type {
   ExcalidrawElement,
   ExcalidrawFrameLikeElement,
@@ -58,8 +60,8 @@ import type {
 
 import type { RenderableElementsMap, SVGRenderConfig } from "../scene/types";
 import type { AppState, BinaryFiles } from "../types";
-import type { Drawable } from "roughjs/bin/core";
-import type { RoughSVG } from "roughjs/bin/svg";
+
+import type { Drawable, OpSet } from "roughjs/bin/core";
 
 type SvgRenderSession = {
   ownerDocument: Document;
@@ -87,20 +89,301 @@ const getSvgDefsHost = (svgRoot: SVGElement): Element => {
   return svgRoot;
 };
 
-const roughSVGDrawWithPrecision = (
+const ROUGH_FIXED2_SUFFIX = Array.from({ length: 100 }, (_, i) =>
+  i === 0 ? "" : i % 10 === 0 ? `.${i / 10}` : i < 10 ? `.0${i}` : `.${i}`,
+);
+
+const formatRoughFixed2 = (d: number): string => {
+  if ((d | 0) === d) {
+    return `${d}`;
+  }
+  const abs = d < 0 ? -d : d;
+  // For |d| < 1e7, |fl(abs * 100) - 100 * abs| <= 0.5 * ulp(1e9) = 2^-24 (~5.96e-8).
+  // Staying > 1e-5 away from the 0.5 half-cent boundary (>165x margin) proves
+  // exact agreement with ECMA-262 `${+d.toFixed(2)}` (including -0.004 -> "0",
+  // trailing-zero stripping, and 9999999.999 -> "10000000").
+  if (abs < 1e7) {
+    const scaled = abs * 100;
+    const floor = scaled | 0;
+    const rem = scaled - floor;
+    if (rem < 0.49999 || rem > 0.50001) {
+      const t = rem > 0.5 ? floor + 1 : floor;
+      if (t === 0) {
+        return "0";
+      }
+      const whole = (t / 100) | 0;
+      const frac = t - whole * 100;
+      return d < 0
+        ? `-${whole}${ROUGH_FIXED2_SUFFIX[frac]}`
+        : `${whole}${ROUGH_FIXED2_SUFFIX[frac]}`;
+    }
+  }
+  return `${+d.toFixed(2)}`;
+};
+
+const roughOpsToPathFast = (
+  rsvg: RoughSVG,
+  drawing: OpSet,
+  fixedDecimals?: number,
+): string => {
+  const ops = drawing.ops;
+  const len = ops.length;
+  if (!len) {
+    return "";
+  }
+
+  let path = "";
+  if (fixedDecimals === 2) {
+    for (let i = 0; i < len; i++) {
+      const item = ops[i];
+      const data = item.data;
+      switch (item.op) {
+        case "move": {
+          if (
+            data.length < 2 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `M${formatRoughFixed2(data[0])} ${formatRoughFixed2(
+            data[1],
+          )} `;
+          break;
+        }
+        case "bcurveTo": {
+          if (
+            data.length < 6 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number" ||
+            typeof data[2] !== "number" ||
+            typeof data[3] !== "number" ||
+            typeof data[4] !== "number" ||
+            typeof data[5] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `C${formatRoughFixed2(data[0])} ${formatRoughFixed2(
+            data[1],
+          )}, ${formatRoughFixed2(data[2])} ${formatRoughFixed2(
+            data[3],
+          )}, ${formatRoughFixed2(data[4])} ${formatRoughFixed2(data[5])} `;
+          break;
+        }
+        case "lineTo": {
+          if (
+            data.length < 2 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `L${formatRoughFixed2(data[0])} ${formatRoughFixed2(
+            data[1],
+          )} `;
+          break;
+        }
+        default:
+          return rsvg.opsToPath(drawing, fixedDecimals);
+      }
+    }
+  } else if (typeof fixedDecimals === "number" && fixedDecimals >= 0) {
+    if (!Number.isInteger(fixedDecimals) || fixedDecimals > 100) {
+      return rsvg.opsToPath(drawing, fixedDecimals);
+    }
+    for (let i = 0; i < len; i++) {
+      const item = ops[i];
+      const data = item.data;
+      switch (item.op) {
+        case "move": {
+          if (
+            data.length < 2 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `M${+data[0].toFixed(fixedDecimals)} ${+data[1].toFixed(
+            fixedDecimals,
+          )} `;
+          break;
+        }
+        case "bcurveTo": {
+          if (
+            data.length < 6 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number" ||
+            typeof data[2] !== "number" ||
+            typeof data[3] !== "number" ||
+            typeof data[4] !== "number" ||
+            typeof data[5] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `C${+data[0].toFixed(fixedDecimals)} ${+data[1].toFixed(
+            fixedDecimals,
+          )}, ${+data[2].toFixed(fixedDecimals)} ${+data[3].toFixed(
+            fixedDecimals,
+          )}, ${+data[4].toFixed(fixedDecimals)} ${+data[5].toFixed(
+            fixedDecimals,
+          )} `;
+          break;
+        }
+        case "lineTo": {
+          if (
+            data.length < 2 ||
+            typeof data[0] !== "number" ||
+            typeof data[1] !== "number"
+          ) {
+            return rsvg.opsToPath(drawing, fixedDecimals);
+          }
+          path += `L${+data[0].toFixed(fixedDecimals)} ${+data[1].toFixed(
+            fixedDecimals,
+          )} `;
+          break;
+        }
+        default:
+          return rsvg.opsToPath(drawing, fixedDecimals);
+      }
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      const item = ops[i];
+      const data = item.data;
+      switch (item.op) {
+        case "move":
+          path += `M${data[0]} ${data[1]} `;
+          break;
+        case "bcurveTo":
+          path += `C${data[0]} ${data[1]}, ${data[2]} ${data[3]}, ${data[4]} ${data[5]} `;
+          break;
+        case "lineTo":
+          path += `L${data[0]} ${data[1]} `;
+          break;
+        default:
+          return rsvg.opsToPath(drawing, fixedDecimals);
+      }
+    }
+    return path.trim();
+  }
+
+  return path.length > 0 && path.charCodeAt(path.length - 1) === 32
+    ? path.slice(0, -1)
+    : path.trim();
+};
+
+const getRoughSvgOwnerDocument = (
+  rsvg: RoughSVG,
+  ownerDocument?: Document,
+): Document | null => {
+  if (ownerDocument) {
+    return ownerDocument;
+  }
+  return (
+    (rsvg as unknown as { svg?: SVGSVGElement }).svg?.ownerDocument ?? null
+  );
+};
+
+export const roughSVGDrawWithPrecision = (
   rsvg: RoughSVG,
   drawable: Drawable,
   precision?: number,
-) => {
-  if (typeof precision === "undefined") {
-    return rsvg.draw(drawable);
+  ownerDocument?: Document,
+): SVGGElement => {
+  const doc = getRoughSvgOwnerDocument(rsvg, ownerDocument);
+  if (
+    !doc ||
+    rsvg.draw !== RoughSVG.prototype.draw ||
+    rsvg.opsToPath !== RoughSVG.prototype.opsToPath
+  ) {
+    if (typeof precision === "undefined") {
+      return rsvg.draw(drawable);
+    }
+    const pshape: Drawable = {
+      sets: drawable.sets,
+      shape: drawable.shape,
+      options: { ...drawable.options, fixedDecimalPlaceDigits: precision },
+    };
+    return rsvg.draw(pshape);
   }
-  const pshape: Drawable = {
-    sets: drawable.sets,
-    shape: drawable.shape,
-    options: { ...drawable.options, fixedDecimalPlaceDigits: precision },
-  };
-  return rsvg.draw(pshape);
+
+  const sets = drawable.sets || [];
+  const o = drawable.options || rsvg.getDefaultOptions();
+  const effectivePrecision =
+    typeof precision === "undefined"
+      ? drawable.options?.fixedDecimalPlaceDigits
+      : precision;
+  const g = doc.createElementNS(SVG_NS, "g") as SVGGElement;
+
+  for (let i = 0; i < sets.length; i++) {
+    const drawing = sets[i];
+    let path: SVGPathElement | null = null;
+    switch (drawing.type) {
+      case "path": {
+        path = doc.createElementNS(SVG_NS, "path") as SVGPathElement;
+        path.setAttribute(
+          "d",
+          roughOpsToPathFast(rsvg, drawing, effectivePrecision),
+        );
+        path.setAttribute("stroke", o.stroke);
+        path.setAttribute("stroke-width", `${o.strokeWidth}`);
+        path.setAttribute("fill", "none");
+        if (o.strokeLineDash) {
+          path.setAttribute(
+            "stroke-dasharray",
+            o.strokeLineDash.join(" ").trim(),
+          );
+        }
+        if (o.strokeLineDashOffset) {
+          path.setAttribute("stroke-dashoffset", `${o.strokeLineDashOffset}`);
+        }
+        break;
+      }
+      case "fillPath": {
+        path = doc.createElementNS(SVG_NS, "path") as SVGPathElement;
+        path.setAttribute(
+          "d",
+          roughOpsToPathFast(rsvg, drawing, effectivePrecision),
+        );
+        path.setAttribute("stroke", "none");
+        path.setAttribute("stroke-width", "0");
+        path.setAttribute("fill", o.fill || "");
+        if (drawable.shape === "curve" || drawable.shape === "polygon") {
+          path.setAttribute("fill-rule", "evenodd");
+        }
+        break;
+      }
+      case "fillSketch": {
+        let fweight = o.fillWeight;
+        if (fweight < 0) {
+          fweight = o.strokeWidth / 2;
+        }
+        path = doc.createElementNS(SVG_NS, "path") as SVGPathElement;
+        path.setAttribute(
+          "d",
+          roughOpsToPathFast(rsvg, drawing, effectivePrecision),
+        );
+        path.setAttribute("stroke", o.fill || "");
+        path.setAttribute("stroke-width", `${fweight}`);
+        path.setAttribute("fill", "none");
+        if (o.fillLineDash) {
+          path.setAttribute(
+            "stroke-dasharray",
+            o.fillLineDash.join(" ").trim(),
+          );
+        }
+        if (o.fillLineDashOffset) {
+          path.setAttribute("stroke-dashoffset", `${o.fillLineDashOffset}`);
+        }
+        break;
+      }
+    }
+    if (path) {
+      g.appendChild(path);
+    }
+  }
+
+  return g;
 };
 
 const maybeWrapNodesInFrameClipPath = (
@@ -351,6 +634,7 @@ const renderElementToSvg = (
         rsvg,
         shape,
         MAX_DECIMALS_FOR_SVG_EXPORT,
+        ownerDocument,
       );
       if (opacity !== 1) {
         node.setAttribute("stroke-opacity", `${opacity}`);
@@ -384,6 +668,7 @@ const renderElementToSvg = (
         rsvg,
         shape,
         MAX_DECIMALS_FOR_SVG_EXPORT,
+        ownerDocument,
       );
       if (opacity !== 1) {
         node.setAttribute("stroke-opacity", `${opacity}`);
@@ -427,6 +712,7 @@ const renderElementToSvg = (
         rsvg,
         shape,
         MAX_DECIMALS_FOR_SVG_EXPORT,
+        ownerDocument,
       );
       if (opacity !== 1) {
         embeddableNode.setAttribute("opacity", `${opacity}`);
@@ -641,6 +927,7 @@ const renderElementToSvg = (
           rsvg,
           shape,
           MAX_DECIMALS_FOR_SVG_EXPORT,
+          ownerDocument,
         );
         if (opacity !== 1) {
           node.setAttribute("stroke-opacity", `${opacity}`);
@@ -707,6 +994,7 @@ const renderElementToSvg = (
             rsvg,
             shape,
             MAX_DECIMALS_FOR_SVG_EXPORT,
+            ownerDocument,
           );
 
           // if children wrapped in <g>, unwrap it
