@@ -69,10 +69,48 @@ const STICKY_NOTE_RENDER_ROUGHNESS = [0, 1.5, 8] as const;
 const STICKY_NOTE_CORNER_RADIUS_RATIO = 0.04;
 const STICKY_NOTE_MAX_CORNER_RADIUS = 16;
 
+const isHexChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) ||
+  (code >= 65 && code <= 70) ||
+  (code >= 97 && code <= 102);
+
+/**
+ * Fast path equivalent to `isTransparent` (`tinycolor(color).getAlpha() === 0`)
+ * for common colors without invoking `tinycolor` on every sticky note.
+ * Delegates `""` and all other formats to `isTransparent`.
+ */
+const isTransparentFast = (color: string): boolean => {
+  if (color === "transparent") {
+    return true;
+  }
+  const len = color.length;
+  if (len === 7 && color.charCodeAt(0) === 35) {
+    if (
+      isHexChar(color.charCodeAt(1)) &&
+      isHexChar(color.charCodeAt(2)) &&
+      isHexChar(color.charCodeAt(3)) &&
+      isHexChar(color.charCodeAt(4)) &&
+      isHexChar(color.charCodeAt(5)) &&
+      isHexChar(color.charCodeAt(6))
+    ) {
+      return false;
+    }
+  } else if (len === 4 && color.charCodeAt(0) === 35) {
+    if (
+      isHexChar(color.charCodeAt(1)) &&
+      isHexChar(color.charCodeAt(2)) &&
+      isHexChar(color.charCodeAt(3))
+    ) {
+      return false;
+    }
+  }
+  return isTransparent(color);
+};
+
 export const normalizeStickyNoteStrokeColor = (
   strokeColor: string | null | undefined,
 ) => {
-  return !strokeColor || isTransparent(strokeColor)
+  return !strokeColor || isTransparentFast(strokeColor)
     ? DEFAULT_ELEMENT_PROPS.strokeColor
     : strokeColor;
 };
@@ -80,7 +118,7 @@ export const normalizeStickyNoteStrokeColor = (
 export const normalizeStickyNoteBackgroundColor = (
   backgroundColor: string | null | undefined,
 ) => {
-  return !backgroundColor || isTransparent(backgroundColor)
+  return !backgroundColor || isTransparentFast(backgroundColor)
     ? DEFAULT_STICKY_NOTE_BG
     : backgroundColor;
 };
@@ -441,7 +479,7 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
     const labelChanged =
       prevElementsMap.get(label.id)?.strokeColor !== label.strokeColor;
     if (
-      isTransparent(label.strokeColor) ||
+      isTransparentFast(label.strokeColor) ||
       (containerChanged && !labelChanged)
     ) {
       inkById.set(
@@ -1168,25 +1206,17 @@ export const updateStickyNoteLayout = (
   return layout;
 };
 
-const STICKY_NOTE_LAYOUT_INPUTS = {
-  container: ["x", "y", "width", "baseHeight", "angle"],
-  text: [
-    "originalText",
-    "baseFontSize",
-    "fontFamily",
-    "lineHeight",
-    "textAlign",
-    "verticalAlign",
-  ],
-} as const;
-
 const hasStickyNoteLayoutInputChanged = (
   container: ExcalidrawStickyNoteElement,
   textElement: ExcalidrawTextElement | null,
   prevElementsMap: ElementsMap,
 ) => {
-  const prevContainer = prevElementsMap.get(container.id);
-  const prevText = textElement ? prevElementsMap.get(textElement.id) : null;
+  const prevContainer = prevElementsMap.get(container.id) as
+    | ExcalidrawStickyNoteElement
+    | undefined;
+  const prevText = textElement
+    ? (prevElementsMap.get(textElement.id) as ExcalidrawTextElement | undefined)
+    : undefined;
   if (
     !prevContainer ||
     (textElement && !prevText) ||
@@ -1195,15 +1225,26 @@ const hasStickyNoteLayoutInputChanged = (
   ) {
     return true;
   }
-  return (
-    STICKY_NOTE_LAYOUT_INPUTS.container.some(
-      (key) => (prevContainer as any)[key] !== container[key],
-    ) ||
-    (!!textElement &&
-      STICKY_NOTE_LAYOUT_INPUTS.text.some(
-        (key) => (prevText as any)[key] !== textElement[key],
-      ))
-  );
+  if (
+    prevContainer.x !== container.x ||
+    prevContainer.y !== container.y ||
+    prevContainer.width !== container.width ||
+    prevContainer.baseHeight !== container.baseHeight ||
+    prevContainer.angle !== container.angle
+  ) {
+    return true;
+  }
+  if (textElement && prevText) {
+    return (
+      prevText.originalText !== textElement.originalText ||
+      prevText.baseFontSize !== textElement.baseFontSize ||
+      prevText.fontFamily !== textElement.fontFamily ||
+      prevText.lineHeight !== textElement.lineHeight ||
+      prevText.textAlign !== textElement.textAlign ||
+      prevText.verticalAlign !== textElement.verticalAlign
+    );
+  }
+  return false;
 };
 
 /**
@@ -1219,13 +1260,28 @@ export const relayoutStickyNotes = <T extends ExcalidrawElement>(
   affectedIds: ReadonlySet<ExcalidrawElement["id"]>,
   opts?: {
     prevElementsMap?: ElementsMap;
+    elementsMap?: ElementsMap;
     renderEnvironment?: RenderEnvironment;
   },
 ): readonly T[] => {
-  if (!affectedIds.size) {
+  if (!affectedIds.size || !elements.length) {
     return elements;
   }
-  const elementsMap = arrayToMap(elements);
+  let elementsMap = opts?.elementsMap;
+  if (!elementsMap) {
+    let hasLiveStickyNote = false;
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (!el.isDeleted && isStickyNoteElement(el)) {
+        hasLiveStickyNote = true;
+        break;
+      }
+    }
+    if (!hasLiveStickyNote) {
+      return elements;
+    }
+    elementsMap = arrayToMap(elements);
+  }
   const containerIds = new Set<ExcalidrawElement["id"]>();
   for (const id of affectedIds) {
     const element = elementsMap.get(id);
