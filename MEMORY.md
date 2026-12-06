@@ -1,10 +1,33 @@
 # Lab Operational Memory (`MEMORY.md`)
 
-> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-01 23:39 +08:00`
+> Branch: `ai-lab/excalidraw-pro` (base: `master` `dabd83c`, fork remote: `github` -> `hezhaoqian1/excalidraw`) | Workspace: `D:\oss-labs\excalidraw` | Ephemeral Dev Server Port: `16573` (`http://127.0.0.1:16573`) | Last Updated: `2026-12-06 16:06 +08:00`
 
 ---
 
-## 子代理交接 — `canvas-core-agent` 轮换（2026-12-01 23:39，会话 `b1883906` → 后继）
+## 子代理交接 — `canvas-core-agent` 轮换（2026-12-06 16:06，会话 `476f6c04` → 后继）
+
+- **轮换原因**：原 `canvas-core-agent`（`476f6c04`）连续承接 `#105`–`#134` 约 30 轮提交后上下文体积过大，连续 3 次触发 `streamGenerateContent?alt=sse: EOF`，按 `SUBAGENT_POLICY.md`（上下文吃紧/连续出错）执行干净交接。`reviewer-agent`（`5433775c`）状态健康，继续长期复用不轮换。
+- **已完成并本地提交（当前 `HEAD = 6220599`，工作区干净，连续 `80/80` 提交红队 CLEAN，`0` `.snap` 改动）**：
+  - Wave 11–14（`#105`–`#128`）及 Wave 15（`#129` `4b96005`、`#130` `ea2612d`、`#131` `6954343`、`#132` `b545f2b`）全绿落地；
+  - Partner Perf Phase 1–3 **Shots #1–#26**（含 `028cb65` 精度修补与 `59b4509` Shot #26）全部红队复审合入；
+  - 4-Domain 专项修复已落地 2 笔：
+    - **`#133`（`80a82bf`）**：`Stats/MultiDimension.tsx` 组缩放外端解绑（含 `scale === 1` 混合单位保护）、肘形箭头 `fixedSegments`/`startIsSpecial`/`endIsSpecial` 缩放与 `updateBoundArrow` 吸附；
+    - **`#134`（`6220599`）**：`App.tsx` + `App.text.ts` + `actionFinalize.tsx` + `actionHistory.tsx` + `types.ts` + `undoRedoStateMachine.fuzz.test.ts`（取消空新建文本恢复容器/箭头预编辑几何并发 `CaptureUpdateAction.NEVER` 保 `redoStack`；途中改样式清空正确录删；单击 0×0 折线/网格吸附 0×0 箭头取消不清空 `redoStack` 且不复活幽灵 0×0；`actionHistory.tsx` 补 `app.scene?.` 空安全；140/140 活跃用例全绿含 `history.test.tsx` 71/71）。
+- **待修的 4-Domain 审计剩余队列（与 Partner `oss-excalidraw-2` 的 Shot #27/#28/#29 **100% 零文件重叠**）**：
+  1. **`#133b` `[P1]`（绑定箭头）**：`packages/excalidraw/components/Stats/MultiDimension.tsx` + `Stats/stats.test.tsx` — `resizeGroup` 将组内**全部**绑定箭头（含普通/曲线箭头，不仅是带 `fixedSegments` 的肘形箭头）移至 Pass 1b（Pass 1a 定稿普通图形/便签/绑定文本容器之后）并在 `scene.mutateElement` 后调 `updateBoundArrow(latestElement, scene, scene.getNonDeletedElementsMap(), renderEnvironment, false, false)`，消除 3× 缩放 6px→18px 间距拉伸及便签/绑定文本容器高度变化导致的脱靶。
+  2. **`#135a` `[P1]`（绑定箭头）**：`packages/excalidraw/actions/actionProperties.tsx` + `actionStyles.ts` — `actionChangeStrokeWidth`、`actionChangeRoundness` 及 `actionPasteStyles` 修改可绑定图形的 `strokeWidth`/`roundness` 后重算绑定箭头（与 `delta.ts:2456-2470` `hasBindableOutlineDiff` 对齐；合完 `1fb748b` 后顺手在 `actionStyles.ts:76` 补 `&& !app.scene.hasInPlaceIsDeleted()`）。
+  3. **`#135b` `[P1]`（撤销重做）**：`packages/excalidraw/actions/actionProperties.tsx:2455-2550` — `actionChangeFontFamily` 异步 `ownerDocument.fonts.load().then(...)` 后同步 `StoreSnapshot` 并确保 Undo 正确还原容器高度与绑定箭头。
+  4. **`#136` `[P0]`（导出对齐 + 真实文件逐字节 diff）**：`packages/excalidraw/renderer/staticSvgScene.ts` — 将 `L105`/`L863` 的 `setAttributeNS(SVG_NS, "clip-path", ...)` 改为 `setAttribute("clip-path", ...)`；`iframe`/`embeddable` 补齐 Frame 裁切、Frame 透明度、`XHTML_NS` `<div>`；半透明 Frame 补 `stroke-opacity`。验收必跑前后真实导出文件逐字节 diff + SHA-256。
+  5. **`#137` `[P1]`（拖动掉帧）**：先跑实机大画布 Frame 拖动/缩放 V8 CPU Profile 锁定最大开销项，再定向修（审计候选：`Stats/index.tsx`、`excalidraw-app/collab/{Collab,Portal}.tsx`、`staticScene.ts`/`StaticCanvas.tsx`）。
+- **铁律与复现命令（务必复述边界）**：
+  - 严禁 `git commit`/`git push`（留未提交给 `5433775c` 红队审阅）；严禁改 `.snap`、增删 action keys、新增 UI 按钮、加 `any`/`@ts-ignore`/`eslint-disable`/`.skip`；DOM 用 `app.ownerDocument`/`app.ownerWindow` 或挂载节点 `ownerDocument`/`defaultView`；类型覆写用 `Merge<Base, Overrides>`。
+  - **永久低内存单 worker 铁律**：同一时刻严格只跑 1 个重命令（Prettier → ESLint `--max-warnings=0` → `yarn.cmd test:typecheck` → 每次 1 个测试文件 `--minWorkers=1 --maxWorkers=1 --testTimeout=30000`）；PowerShell 5.1 禁 `&&`（用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE };`）。
+  - **永久超时判据**：遇 `still loading` 超时必对该单测文件孤立单跑复验并如实报告双份输出，绝不当噪音忽略。
+  - 快速复现验证：`.\node_modules\.bin\vitest.cmd run --minWorkers=1 --maxWorkers=1 --testTimeout=30000 packages/excalidraw/components/Stats/stats.test.tsx`
+
+---
+
+## 历史交接归档（2026-12-01）
 
 - **轮换原因**：Perf-1 / Perf-2 赛道全部收官验收完成，按 `SUBAGENT_POLICY.md`（赛道切换 + 人类总监指令）执行干净轮换。
 - **本轮已合入并验证的提交（当前 `HEAD = ba15054`，工作区干净，全量单测 `165/165` 文件 / `3,105/3,105` 活跃用例全绿，`0` `.snap` 改动）**：

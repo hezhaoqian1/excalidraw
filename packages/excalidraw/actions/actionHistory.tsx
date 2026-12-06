@@ -88,7 +88,7 @@ export const createUndoAction: ActionCreator = (history) => ({
   perform: (elements, appState, value, app) =>
     executeHistoryAction(app, appState, () =>
       history.undo(
-        elements === app.scene.getElementsIncludingDeleted()
+        elements === app.scene?.getElementsIncludingDeleted()
           ? app.scene.getElementsMapIncludingDeleted()
           : (arrayToMap(elements) as SceneElementsMap),
         appState,
@@ -133,7 +133,7 @@ export const createRedoAction: ActionCreator = (history) => ({
   perform: (elements, appState, __, app) =>
     executeHistoryAction(app, appState, () =>
       history.redo(
-        elements === app.scene.getElementsIncludingDeleted()
+        elements === app.scene?.getElementsIncludingDeleted()
           ? app.scene.getElementsMapIncludingDeleted()
           : (arrayToMap(elements) as SceneElementsMap),
         appState,

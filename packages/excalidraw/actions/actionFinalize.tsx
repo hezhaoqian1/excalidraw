@@ -227,6 +227,12 @@ export const actionFinalize = register<FormData>({
         }
 
         const activeToolLocked = appState.activeTool?.locked;
+        const hasSnapshot = Boolean(app.store?.snapshot);
+        const snapshotElement = app.store?.snapshot.elements.get(element.id);
+        const shouldSkipCommit =
+          shouldDeleteElement &&
+          hasSnapshot &&
+          (!snapshotElement || snapshotElement.isDeleted);
 
         return {
           elements: newElements,
@@ -259,7 +265,9 @@ export const actionFinalize = register<FormData>({
             newElement: null,
             multiElement: null,
           },
-          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+          captureUpdate: shouldSkipCommit
+            ? CaptureUpdateAction.NEVER
+            : CaptureUpdateAction.IMMEDIATELY,
         };
       }
     }
@@ -374,6 +382,11 @@ export const actionFinalize = register<FormData>({
         const result = deleteDiscardedElement(newElements, element.id);
         newElements = result.nextElements;
         newlyDeletedElements = result.newlyDeletedElements;
+        const hasSnapshot = Boolean(app.store?.snapshot);
+        const snapshotElement = app.store?.snapshot.elements.get(element.id);
+        if (hasSnapshot && (!snapshotElement || snapshotElement.isDeleted)) {
+          shouldCommit = false;
+        }
       }
 
       if (

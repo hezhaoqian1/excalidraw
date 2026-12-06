@@ -3,12 +3,21 @@ import { act, fireEvent, queryByTestId } from "@testing-library/react";
 import React from "react";
 import { vi } from "vitest";
 
-import { DEFAULT_ZOOM, setDateTimeForTests, reseed } from "@excalidraw/common";
+import {
+  DEFAULT_ZOOM,
+  ROUNDNESS,
+  STICKY_NOTE_MIN_SIZE,
+  setDateTimeForTests,
+  reseed,
+} from "@excalidraw/common";
 
 import {
   CaptureUpdateAction,
   LinearElementEditor,
   bindBindingElement,
+  bindBindingElementToFixedPoint,
+  distanceToElement,
+  getBindingGap,
   getGlobalFixedPointForBindableElement,
   isImageElement,
   isInGroup,
@@ -3098,6 +3107,572 @@ describe("bound arrows during Stats Inspector edits", () => {
         4,
       );
     }
+  });
+
+  it("keeps grouped simple and curved bound arrows snapped at exact binding gap when scaling 3x via MultiDimension and restores atomically on Undo (#133b)", () => {
+    const grp = "md133b-grp-f";
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "md133b-f-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "md133b-f-r2",
+      x: 300,
+      y: 0,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp],
+    });
+    const simpleArrow = API.createElement({
+      type: "arrow",
+      id: "md133b-f-simple",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 0,
+      roundness: null,
+      groupIds: [grp],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(188, 0)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+    const curvedArrow = API.createElement({
+      type: "arrow",
+      id: "md133b-f-curved",
+      x: 106,
+      y: 40,
+      width: 188,
+      height: 60,
+      roundness: { type: ROUNDNESS.PROPORTIONAL_RADIUS },
+      groupIds: [grp],
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(94, 60),
+        pointFrom<LocalPoint>(188, 0),
+      ],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([r1, r2, simpleArrow, curvedArrow]);
+    act(() => {
+      const liveR1 = h.scene.getNonDeletedElement(
+        r1.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveR2 = h.scene.getNonDeletedElement(
+        r2.id,
+      ) as NonDeleted<ExcalidrawBindableElement>;
+      const liveSimple = h.scene.getNonDeletedElement(
+        simpleArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      const liveCurved = h.scene.getNonDeletedElement(
+        curvedArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+
+      bindBindingElementToFixedPoint(
+        liveSimple,
+        liveR1,
+        "start",
+        [0.5, 0.5],
+        h.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveSimple,
+        liveR2,
+        "end",
+        [0.5, 0.5],
+        h.scene,
+      );
+      updateBoundArrow(liveSimple, h.scene, h.scene.getNonDeletedElementsMap());
+
+      bindBindingElementToFixedPoint(
+        liveCurved,
+        liveR1,
+        "start",
+        [0.5, 0.5],
+        h.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveCurved,
+        liveR2,
+        "end",
+        [0.5, 0.5],
+        h.scene,
+      );
+      updateBoundArrow(liveCurved, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+
+    // Commit bound baseline to store snapshot so Undo restores the bound state atomically
+    const boundSnapshot = h.scene
+      .getNonDeletedElements()
+      .map((el) => ({ ...el }));
+    API.setElements([]);
+    API.updateScene({
+      elements: boundSnapshot,
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+
+    const mapBefore = h.scene.getNonDeletedElementsMap();
+    const liveR1Before = mapBefore.get(
+      r1.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const liveR2Before = mapBefore.get(
+      r2.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const liveSimpleBefore = mapBefore.get(
+      simpleArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+    const liveCurvedBefore = mapBefore.get(
+      curvedArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+
+    const origSimpleStart =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        liveSimpleBefore,
+        0,
+        mapBefore,
+      );
+    const origSimpleEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      liveSimpleBefore,
+      -1,
+      mapBefore,
+    );
+    const origCurvedStart =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        liveCurvedBefore,
+        0,
+        mapBefore,
+      );
+    const origCurvedMid = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      liveCurvedBefore,
+      1,
+      mapBefore,
+    );
+    const origCurvedEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      liveCurvedBefore,
+      -1,
+      mapBefore,
+    );
+
+    const groupMembers = [
+      liveR1Before,
+      liveR2Before,
+      liveSimpleBefore,
+      liveCurvedBefore,
+    ];
+    const [gx1, gy1, gx2] = getCommonBounds(groupMembers);
+    const scale = 3;
+    const targetGroupWidth = Math.round((gx2 - gx1) * scale);
+
+    API.setSelectedElements(groupMembers);
+    API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+    const widthInput = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInput).toBeDefined();
+    UI.updateInput(widthInput, String(targetGroupWidth));
+
+    const mapAfter = h.scene.getNonDeletedElementsMap();
+    const r1After = mapAfter.get(
+      r1.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const r2After = mapAfter.get(
+      r2.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const simpleAfter = mapAfter.get(
+      simpleArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+    const curvedAfter = mapAfter.get(
+      curvedArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(r1After.width).toBeCloseTo(300, 1);
+    expect(r2After.x).toBeCloseTo(900, 1);
+
+    // Simple 2-point bound arrow stays snapped at exact getBindingGap (6px, not 18px)
+    const gapR1 = getBindingGap(r1After);
+    const gapR2 = getBindingGap(r2After);
+    expect(simpleAfter.startBinding?.elementId).toBe(r1.id);
+    expect(simpleAfter.endBinding?.elementId).toBe(r2.id);
+    const simpleStartAfter =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        simpleAfter,
+        0,
+        mapAfter,
+      );
+    const simpleEndAfter = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      simpleAfter,
+      -1,
+      mapAfter,
+    );
+    expect(simpleStartAfter[0]).toBeCloseTo(
+      r1After.x + r1After.width + gapR1,
+      1,
+    );
+    expect(simpleEndAfter[0]).toBeCloseTo(r2After.x - gapR2, 1);
+    expect(distanceToElement(r1After, mapAfter, simpleStartAfter)).toBeCloseTo(
+      gapR1,
+      1,
+    );
+    expect(distanceToElement(r2After, mapAfter, simpleEndAfter)).toBeCloseTo(
+      gapR2,
+      1,
+    );
+
+    // 3-point curved bound arrow preserves its 3x scaled midpoint while snapping both ends
+    expect(curvedAfter.startBinding?.elementId).toBe(r1.id);
+    expect(curvedAfter.endBinding?.elementId).toBe(r2.id);
+    expect(curvedAfter.points).toHaveLength(3);
+    const curvedStartAfter =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        curvedAfter,
+        0,
+        mapAfter,
+      );
+    const curvedMidAfter = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      curvedAfter,
+      1,
+      mapAfter,
+    );
+    const curvedEndAfter = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      curvedAfter,
+      -1,
+      mapAfter,
+    );
+    expect(curvedMidAfter[0]).toBeCloseTo(
+      gx1 + (origCurvedMid[0] - gx1) * scale,
+      1,
+    );
+    expect(curvedMidAfter[1]).toBeCloseTo(
+      gy1 + (origCurvedMid[1] - gy1) * scale,
+      1,
+    );
+    expect(distanceToElement(r1After, mapAfter, curvedStartAfter)).toBeCloseTo(
+      gapR1,
+      1,
+    );
+    expect(distanceToElement(r2After, mapAfter, curvedEndAfter)).toBeCloseTo(
+      gapR2,
+      1,
+    );
+
+    // Single atomic Undo restores shapes and both arrows' exact pre-scale geometry & bindings
+    Keyboard.undo();
+    const mapUndo = h.scene.getNonDeletedElementsMap();
+    const r1Undo = mapUndo.get(r1.id)!;
+    const r2Undo = mapUndo.get(r2.id)!;
+    const simpleUndo = mapUndo.get(
+      simpleArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+    const curvedUndo = mapUndo.get(
+      curvedArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(r1Undo.width).toBeCloseTo(100, 1);
+    expect(r2Undo.x).toBeCloseTo(300, 1);
+    expect(simpleUndo.startBinding?.elementId).toBe(r1.id);
+    expect(simpleUndo.endBinding?.elementId).toBe(r2.id);
+    expect(curvedUndo.startBinding?.elementId).toBe(r1.id);
+    expect(curvedUndo.endBinding?.elementId).toBe(r2.id);
+
+    const simpleStartUndo =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        simpleUndo,
+        0,
+        mapUndo,
+      );
+    const simpleEndUndo = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      simpleUndo,
+      -1,
+      mapUndo,
+    );
+    expect(simpleStartUndo[0]).toBeCloseTo(origSimpleStart[0], 1);
+    expect(simpleStartUndo[1]).toBeCloseTo(origSimpleStart[1], 1);
+    expect(simpleEndUndo[0]).toBeCloseTo(origSimpleEnd[0], 1);
+    expect(simpleEndUndo[1]).toBeCloseTo(origSimpleEnd[1], 1);
+
+    const curvedStartUndo =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        curvedUndo,
+        0,
+        mapUndo,
+      );
+    const curvedMidUndo = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      curvedUndo,
+      1,
+      mapUndo,
+    );
+    const curvedEndUndo = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      curvedUndo,
+      -1,
+      mapUndo,
+    );
+    expect(curvedStartUndo[0]).toBeCloseTo(origCurvedStart[0], 1);
+    expect(curvedStartUndo[1]).toBeCloseTo(origCurvedStart[1], 1);
+    expect(curvedMidUndo[0]).toBeCloseTo(origCurvedMid[0], 1);
+    expect(curvedMidUndo[1]).toBeCloseTo(origCurvedMid[1], 1);
+    expect(curvedEndUndo[0]).toBeCloseTo(origCurvedEnd[0], 1);
+    expect(curvedEndUndo[1]).toBeCloseTo(origCurvedEnd[1], 1);
+  });
+
+  it("snaps grouped simple bound arrows onto text-expanded containers and min-size-clamped sticky notes after Pass 1a layout in MultiDimension (#133b)", () => {
+    // Sub-case G1: 6-line bound-text container expands non-proportionally in Pass 1a
+    const grp1 = "md133b-grp-g1";
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "md133b-g1-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp1],
+    });
+    const r1Text = API.createElement({
+      type: "text",
+      id: "md133b-g1-r1-text",
+      x: 10,
+      y: 10,
+      width: 80,
+      height: 60,
+      text: "One\nTwo\nThree\nFour\nFive\nSix",
+      fontSize: 20,
+      containerId: r1.id,
+      groupIds: [grp1],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "md133b-g1-r2",
+      x: 0,
+      y: 520,
+      width: 100,
+      height: 80,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp1],
+    });
+    const textArrow = API.createElement({
+      type: "arrow",
+      id: "md133b-g1-arrow",
+      x: 50,
+      y: 86,
+      width: 0,
+      height: 428,
+      roundness: null,
+      groupIds: [grp1],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 428)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([r1, r1Text, r2, textArrow]);
+    act(() => {
+      h.scene.mutateElement(h.scene.getNonDeletedElement(r1.id)!, {
+        boundElements: [{ type: "text", id: r1Text.id }],
+      });
+      const liveArrow = h.scene.getNonDeletedElement(
+        textArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElementToFixedPoint(
+        liveArrow,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "start",
+        [0.5, 0.5],
+        h.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveArrow,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "end",
+        [0.5, 0.5],
+        h.scene,
+      );
+      updateBoundArrow(liveArrow, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+
+    const g1Members = [
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r1Text.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+      h.scene.getNonDeletedElement(textArrow.id)!,
+    ];
+    const [g1x1, , g1x2] = getCommonBounds(g1Members);
+    const targetG1Width = Math.round((g1x2 - g1x1) * 2);
+
+    API.setSelectedElements(g1Members);
+    API.setAppState({ selectedGroupIds: { [grp1]: true } });
+
+    const widthInputG1 = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInputG1).toBeDefined();
+    UI.updateInput(widthInputG1, String(targetG1Width));
+
+    const mapAfterG1 = h.scene.getNonDeletedElementsMap();
+    const r1After = mapAfterG1.get(
+      r1.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const r2After = mapAfterG1.get(
+      r2.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const textArrowAfter = mapAfterG1.get(
+      textArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+
+    // Pass 1a handleBindTextResize expanded r1 well past raw 80 * 2 = 160
+    expect(r1After.height).toBeGreaterThan(250);
+    expect(textArrowAfter.startBinding?.elementId).toBe(r1.id);
+    expect(textArrowAfter.endBinding?.elementId).toBe(r2.id);
+
+    const textArrowStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      textArrowAfter,
+      0,
+      mapAfterG1,
+    );
+    const textArrowEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      textArrowAfter,
+      -1,
+      mapAfterG1,
+    );
+    // Arrow start must snap outside r1's text-expanded bottom outline (not pierce inside at y=172)
+    expect(textArrowStart[1]).toBeGreaterThan(r1After.y + r1After.height);
+    expect(textArrowStart[1]).toBeCloseTo(
+      r1After.y + r1After.height + getBindingGap(r1After),
+      1,
+    );
+    expect(distanceToElement(r1After, mapAfterG1, textArrowStart)).toBeCloseTo(
+      getBindingGap(r1After),
+      1,
+    );
+    expect(distanceToElement(r2After, mapAfterG1, textArrowEnd)).toBeCloseTo(
+      getBindingGap(r2After),
+      1,
+    );
+
+    // Sub-case G2: Sticky note clamps to STICKY_NOTE_MIN_SIZE when scaling group down
+    API.setSelectedElements([]);
+    const grp2 = "md133b-grp-g2";
+    const note = API.createElement({
+      type: "stickynote",
+      id: "md133b-g2-note",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 200,
+      baseHeight: 200,
+      groupIds: [grp2],
+    });
+    const target = API.createElement({
+      type: "rectangle",
+      id: "md133b-g2-target",
+      x: 0,
+      y: 600,
+      width: 200,
+      height: 100,
+      strokeWidth: 2,
+      roundness: null,
+      groupIds: [grp2],
+    });
+    const noteArrow = API.createElement({
+      type: "arrow",
+      id: "md133b-g2-arrow",
+      x: 100,
+      y: 206,
+      width: 0,
+      height: 388,
+      roundness: null,
+      groupIds: [grp2],
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(0, 388)],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([note, target, noteArrow]);
+    act(() => {
+      const liveNoteArrow = h.scene.getNonDeletedElement(
+        noteArrow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElementToFixedPoint(
+        liveNoteArrow,
+        h.scene.getNonDeletedElement(
+          note.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "start",
+        [0.5, 0.5],
+        h.scene,
+      );
+      bindBindingElementToFixedPoint(
+        liveNoteArrow,
+        h.scene.getNonDeletedElement(
+          target.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "end",
+        [0.5, 0.5],
+        h.scene,
+      );
+      updateBoundArrow(
+        liveNoteArrow,
+        h.scene,
+        h.scene.getNonDeletedElementsMap(),
+      );
+    });
+
+    const g2Members = [
+      h.scene.getNonDeletedElement(note.id)!,
+      h.scene.getNonDeletedElement(target.id)!,
+      h.scene.getNonDeletedElement(noteArrow.id)!,
+    ];
+    API.setSelectedElements(g2Members);
+    API.setAppState({ selectedGroupIds: { [grp2]: true } });
+
+    const widthInputG2 = UI.queryStatsProperty("W")?.querySelector(
+      ".drag-input",
+    ) as HTMLInputElement;
+    expect(widthInputG2).toBeDefined();
+    // Scale 0.25x (200 -> 50): raw note would be 50x50, clamped to STICKY_NOTE_MIN_SIZE (75x75)
+    UI.updateInput(widthInputG2, "50");
+
+    const mapAfterG2 = h.scene.getNonDeletedElementsMap();
+    const noteAfter = mapAfterG2.get(
+      note.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const targetAfter = mapAfterG2.get(
+      target.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const noteArrowAfter = mapAfterG2.get(
+      noteArrow.id,
+    )! as NonDeleted<ExcalidrawArrowElement>;
+
+    expect(noteAfter.height).toBeGreaterThanOrEqual(STICKY_NOTE_MIN_SIZE);
+    expect(noteArrowAfter.startBinding?.elementId).toBe(note.id);
+    expect(noteArrowAfter.endBinding?.elementId).toBe(target.id);
+
+    const noteArrowStart = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      noteArrowAfter,
+      0,
+      mapAfterG2,
+    );
+    const noteArrowEnd = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      noteArrowAfter,
+      -1,
+      mapAfterG2,
+    );
+    // Arrow start must snap outside the min-size-clamped sticky note (not pierce inside at y ~51.5)
+    expect(noteArrowStart[1]).toBeGreaterThan(noteAfter.y + noteAfter.height);
+    expect(
+      distanceToElement(noteAfter, mapAfterG2, noteArrowStart),
+    ).toBeCloseTo(getBindingGap(noteAfter), 1);
+    expect(
+      distanceToElement(targetAfter, mapAfterG2, noteArrowEnd),
+    ).toBeCloseTo(getBindingGap(targetAfter), 1);
   });
 });
 

@@ -1261,6 +1261,7 @@ export type AppClassProperties = {
   files: BinaryFiles;
   editorInterface: App["editorInterface"];
   scene: App["scene"];
+  store: App["store"];
   scheduleCapture: App["scheduleCapture"];
   syncActionResult: App["syncActionResult"];
   fonts: App["fonts"];

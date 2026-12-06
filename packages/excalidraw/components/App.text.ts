@@ -20,10 +20,12 @@ import {
   pointFrom,
   pointRotateRads,
   type GlobalPoint,
+  type LocalPoint,
   type Radians,
 } from "@excalidraw/math";
 
 import {
+  CaptureUpdateAction,
   DEFAULT_BOUND_TEXT_LABEL_POSITION,
   canResizeFromSides,
   deepCopyElement,
@@ -40,9 +42,11 @@ import {
   getLineHeightInPx,
   getResizeOffsetXY,
   getStickyNoteLayout,
+  handleBindTextResize,
   hitElementItself,
   isArrowElement,
   isBindableElement,
+  isElbowArrow,
   isFrameLikeElement,
   isFreeDrawElement,
   isLinearElement,
@@ -62,9 +66,11 @@ import {
 
 import type { ArrowEndpoint } from "@excalidraw/element";
 import type {
+  ExcalidrawElbowArrowElement,
   ExcalidrawElement,
   ExcalidrawTextContainer,
   ExcalidrawTextElement,
+  FixedSegment,
   NonDeleted,
   NonDeletedExcalidrawElement,
 } from "@excalidraw/element/types";
@@ -102,6 +108,34 @@ type AppTextDependencies = {
   getStylesPanelMode: () => StylesPanelMode;
 };
 
+type PreEditContainerSnapshot = {
+  id: ExcalidrawElement["id"];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type PreEditArrowSnapshot = {
+  id: ExcalidrawElement["id"];
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  points: LocalPoint[];
+  elbow?: {
+    fixedSegments: FixedSegment[] | null;
+    startIsSpecial: ExcalidrawElbowArrowElement["startIsSpecial"];
+    endIsSpecial: ExcalidrawElbowArrowElement["endIsSpecial"];
+  };
+};
+
+type PendingNewTextPreEdit = {
+  textId: ExcalidrawTextElement["id"];
+  containerSnapshot?: PreEditContainerSnapshot;
+  arrowSnapshot?: PreEditArrowSnapshot;
+};
+
 /**
  * Texts, but for the text tool's pointer interaction (`AppTextTool`):
  *
@@ -120,6 +154,7 @@ export class AppText {
   constructor(private app: App, private dependencies: AppTextDependencies) {}
 
   public textWysiwygSubmitHandler: ReturnType<typeof textWysiwyg> | null = null;
+  private pendingNewTextPreEdit: PendingNewTextPreEdit | null = null;
 
   /**
    * Tears down an open text editor with the app: its listeners on the window
@@ -128,6 +163,7 @@ export class AppText {
   public destroy = () => {
     this.textWysiwygSubmitHandler?.();
     this.textWysiwygSubmitHandler = null;
+    this.pendingNewTextPreEdit = null;
   };
   private getTextCreationGridPoint = (x: number, y: number) => {
     const effectiveGridSize = this.app.getEffectiveGridSize();
@@ -425,14 +461,119 @@ export class AppText {
           });
         }
 
+        const preEdit =
+          this.pendingNewTextPreEdit?.textId === element.id
+            ? this.pendingNewTextPreEdit
+            : null;
+        if (preEdit) {
+          this.pendingNewTextPreEdit = null;
+        }
+
         if (isDeleted) {
           fixBindingsAfterDeletion(this.app.scene.getNonDeletedElements(), [
             element,
           ]);
         }
 
-        if (!isDeleted || isExistingElement) {
+        const snapshotElement = this.app.store.snapshot.elements.get(
+          element.id,
+        );
+        const wasCommitted =
+          isExistingElement ||
+          (!!snapshotElement && !snapshotElement.isDeleted);
+
+        if (!isDeleted || wasCommitted) {
           this.app.store.scheduleCapture();
+        } else {
+          // Brand-new text was canceled empty without ever being committed:
+          // restore any temporary container/arrow geometry mutations made
+          // while opening or typing whitespace/transient text, then sync
+          // `store.snapshot` with NEVER so subsequent appState-only actions
+          // never wipe `redoStack`.
+          if (preEdit?.containerSnapshot) {
+            const snap = preEdit.containerSnapshot;
+            const liveContainer = this.app.scene.getNonDeletedElement(snap.id);
+            if (
+              liveContainer &&
+              (liveContainer.x !== snap.x ||
+                liveContainer.y !== snap.y ||
+                liveContainer.width !== snap.width ||
+                liveContainer.height !== snap.height)
+            ) {
+              this.app.scene.mutateElement(liveContainer, {
+                x: snap.x,
+                y: snap.y,
+                width: snap.width,
+                height: snap.height,
+              });
+              updateBoundElements(liveContainer, this.app.scene, {
+                renderEnvironment: this.app.renderEnvironment,
+              });
+            }
+          }
+
+          if (preEdit?.arrowSnapshot) {
+            const snap = preEdit.arrowSnapshot;
+            const liveArrow = this.app.scene.getNonDeletedElement(snap.id);
+            if (liveArrow && isLinearElement(liveArrow)) {
+              const pointsChanged =
+                liveArrow.points.length !== snap.points.length ||
+                liveArrow.points.some(
+                  (pt, idx) =>
+                    pt[0] !== snap.points[idx][0] ||
+                    pt[1] !== snap.points[idx][1],
+                );
+              if (
+                liveArrow.x !== snap.x ||
+                liveArrow.y !== snap.y ||
+                liveArrow.width !== snap.width ||
+                liveArrow.height !== snap.height ||
+                pointsChanged
+              ) {
+                this.app.scene.mutateElement(liveArrow, {
+                  x: snap.x,
+                  y: snap.y,
+                  width: snap.width,
+                  height: snap.height,
+                  points: snap.points.map((p) =>
+                    pointFrom<LocalPoint>(p[0], p[1]),
+                  ),
+                  ...(isElbowArrow(liveArrow) && snap.elbow
+                    ? {
+                        fixedSegments: snap.elbow.fixedSegments
+                          ? snap.elbow.fixedSegments.map((seg) => ({
+                              ...seg,
+                              start: pointFrom<LocalPoint>(
+                                seg.start[0],
+                                seg.start[1],
+                              ),
+                              end: pointFrom<LocalPoint>(
+                                seg.end[0],
+                                seg.end[1],
+                              ),
+                            }))
+                          : null,
+                        startIsSpecial: snap.elbow.startIsSpecial,
+                        endIsSpecial: snap.elbow.endIsSpecial,
+                      }
+                    : {}),
+                });
+                if (liveArrow.boundElements?.some((b) => b.type === "text")) {
+                  handleBindTextResize(
+                    liveArrow,
+                    this.app.scene,
+                    false,
+                    false,
+                    false,
+                    false,
+                    this.app.renderEnvironment,
+                  );
+                }
+              }
+            }
+          }
+
+          this.app.store.scheduleAction(CaptureUpdateAction.NEVER);
         }
 
         flushSync(() => {
@@ -1128,6 +1269,18 @@ export class AppText {
       return;
     }
 
+    this.pendingNewTextPreEdit = null;
+    const preEditContainerSnapshot: PreEditContainerSnapshot | undefined =
+      !existingTextElement && shouldBindToContainer && container
+        ? {
+            id: container.id,
+            x: container.x,
+            y: container.y,
+            width: container.width,
+            height: container.height,
+          }
+        : undefined;
+
     const fontFamily =
       existingTextElement?.fontFamily || this.app.state.currentItemFontFamily;
 
@@ -1286,6 +1439,47 @@ export class AppText {
       } else {
         this.app.insertNewElement(element);
       }
+    }
+
+    let preEditArrowSnapshot: PreEditArrowSnapshot | undefined;
+    if (!existingTextElement && arrowEndpoint && arrowEndpointBinding) {
+      const targetArrow = arrowEndpoint.arrow;
+      preEditArrowSnapshot = {
+        id: targetArrow.id,
+        x: targetArrow.x,
+        y: targetArrow.y,
+        width: targetArrow.width,
+        height: targetArrow.height,
+        points: targetArrow.points.map((p) =>
+          pointFrom<LocalPoint>(p[0], p[1]),
+        ),
+        ...(isElbowArrow(targetArrow)
+          ? {
+              elbow: {
+                fixedSegments: targetArrow.fixedSegments
+                  ? targetArrow.fixedSegments.map((seg) => ({
+                      ...seg,
+                      start: pointFrom<LocalPoint>(seg.start[0], seg.start[1]),
+                      end: pointFrom<LocalPoint>(seg.end[0], seg.end[1]),
+                    }))
+                  : null,
+                startIsSpecial: targetArrow.startIsSpecial,
+                endIsSpecial: targetArrow.endIsSpecial,
+              },
+            }
+          : {}),
+      };
+    }
+
+    if (
+      !existingTextElement &&
+      (preEditContainerSnapshot || preEditArrowSnapshot)
+    ) {
+      this.pendingNewTextPreEdit = {
+        textId: element.id,
+        containerSnapshot: preEditContainerSnapshot,
+        arrowSnapshot: preEditArrowSnapshot,
+      };
     }
 
     if (arrowEndpoint && arrowEndpointBinding) {
