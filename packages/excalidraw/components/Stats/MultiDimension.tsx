@@ -1,13 +1,16 @@
-import { pointFrom, type GlobalPoint } from "@excalidraw/math";
+import { pointFrom, type GlobalPoint, type LocalPoint } from "@excalidraw/math";
 import { useMemo } from "react";
 
 import { MIN_WIDTH_OR_HEIGHT } from "@excalidraw/common";
 import {
   getElementsInResizingFrame,
   getNonDeletedElements,
+  isBindingElement,
   isElbowArrow,
   isFrameLikeElement,
   replaceAllElementsInFrame,
+  unbindBindingElement,
+  updateBoundArrow,
   updateBoundElements,
 } from "@excalidraw/element";
 import {
@@ -29,6 +32,7 @@ import { getCommonBounds } from "@excalidraw/utils";
 import type {
   ElementsMap,
   ExcalidrawElement,
+  FixedSegment,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
 } from "@excalidraw/element/types";
@@ -103,12 +107,47 @@ const getResizedUpdates = (
     return null;
   }
 
+  const rescaled = rescalePointsInElement(
+    origElement,
+    nextWidth,
+    nextHeight,
+    false,
+  );
+  let nextFixedSegments: FixedSegment[] | undefined;
+  if (
+    isElbowArrow(origElement) &&
+    origElement.fixedSegments &&
+    rescaled.points
+  ) {
+    const rescaledPts = rescaled.points;
+    nextFixedSegments = [];
+    for (let s = 0; s < origElement.fixedSegments.length; s++) {
+      const segment = origElement.fixedSegments[s];
+      if (segment.index > 0 && segment.index < rescaledPts.length) {
+        const startPt = rescaledPts[segment.index - 1];
+        const endPt = rescaledPts[segment.index];
+        nextFixedSegments.push({
+          ...segment,
+          start: pointFrom<LocalPoint>(startPt[0], startPt[1]),
+          end: pointFrom<LocalPoint>(endPt[0], endPt[1]),
+        });
+      }
+    }
+  }
+
   return {
     width: nextWidth,
     height: nextHeight,
     x,
     y,
-    ...rescalePointsInElement(origElement, nextWidth, nextHeight, false),
+    ...rescaled,
+    ...(isElbowArrow(origElement) && nextFixedSegments !== undefined
+      ? {
+          fixedSegments: nextFixedSegments,
+          startIsSpecial: origElement.startIsSpecial,
+          endIsSpecial: origElement.endIsSpecial,
+        }
+      : {}),
     ...(nextFontSize !== undefined ? { fontSize: nextFontSize } : {}),
   };
 };
@@ -121,6 +160,7 @@ const resizeElementInGroup = (
   latestElement: NonDeletedExcalidrawElement,
   origElement: NonDeletedExcalidrawElement,
   originalElementsMap: ElementsMap,
+  groupElementIds: ReadonlySet<ExcalidrawElement["id"]>,
   scene: Scene,
   renderEnvironment?: RenderEnvironment,
 ) => {
@@ -140,10 +180,55 @@ const resizeElementInGroup = (
     return;
   }
 
+  if (isBindingElement(latestElement)) {
+    const hasExternalStart =
+      !!latestElement.startBinding &&
+      !groupElementIds.has(latestElement.startBinding.elementId);
+    const hasExternalEnd =
+      !!latestElement.endBinding &&
+      !groupElementIds.has(latestElement.endBinding.elementId);
+
+    if (scale === 1 && (hasExternalStart || hasExternalEnd)) {
+      // Group did not scale (and never scaled earlier in this gesture, or its
+      // external ends would already be unbound); preserve routing performed by
+      // any earlier atomic unit that resized the external target.
+      return;
+    }
+
+    if (scale !== 1) {
+      if (hasExternalStart) {
+        unbindBindingElement(latestElement, "start", scene, {
+          informMutation: false,
+        });
+      }
+      if (hasExternalEnd) {
+        unbindBindingElement(latestElement, "end", scene, {
+          informMutation: false,
+        });
+      }
+    }
+  }
+
   scene.mutateElement(latestElement, updates, {
     informMutation: false,
     isDragging: false,
   });
+
+  if (
+    isElbowArrow(latestElement) &&
+    updates.fixedSegments &&
+    updates.fixedSegments.length > 0 &&
+    (latestElement.startBinding || latestElement.endBinding)
+  ) {
+    updateBoundArrow(
+      latestElement,
+      scene,
+      scene.getNonDeletedElementsMap(),
+      renderEnvironment,
+      false,
+      false,
+    );
+  }
 
   if (isStickyNoteElement(latestElement)) {
     // group scaling is uniform: base height and font ceiling scale with the
@@ -226,6 +311,10 @@ const resizeGroup = (
     return;
   }
 
+  const groupElementIds = new Set<ExcalidrawElement["id"]>(
+    latestElements.map((el) => el.id),
+  );
+
   // Pass 1a: scale all non-elbow elements first so bindable targets settle
   // before any grouped elbow arrow routes against them inside mutateElement.
   for (let i = 0; i < originalElements.length; i++) {
@@ -243,6 +332,7 @@ const resizeGroup = (
       latestElement,
       origElement,
       originalElementsMap,
+      groupElementIds,
       scene,
       renderEnvironment,
     );
@@ -264,6 +354,7 @@ const resizeGroup = (
       latestElement,
       origElement,
       originalElementsMap,
+      groupElementIds,
       scene,
       renderEnvironment,
     );
