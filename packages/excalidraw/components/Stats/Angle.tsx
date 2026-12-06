@@ -1,7 +1,11 @@
 import { degreesToRadians, radiansToDegrees } from "@excalidraw/math";
 
 import { getBoundTextElement } from "@excalidraw/element";
-import { isArrowElement, isElbowArrow } from "@excalidraw/element";
+import {
+  isArrowElement,
+  isElbowArrow,
+  isFrameLikeElement,
+} from "@excalidraw/element";
 
 import { updateBindings } from "@excalidraw/element";
 
@@ -14,7 +18,11 @@ import type { Scene } from "@excalidraw/element";
 import { angleIcon } from "../icons";
 
 import DragInput from "./DragInput";
-import { getStepSizedValue, isPropertyEditable } from "./utils";
+import {
+  getSceneChildrenByFrameId,
+  getStepSizedValue,
+  isPropertyEditable,
+} from "./utils";
 
 import type { DragInputCallbackType } from "./DragInput";
 import type { AppState } from "../../types";
@@ -24,6 +32,7 @@ interface AngleProps {
   scene: Scene;
   appState: AppState;
   property: "angle";
+  isElementLocked?: boolean;
 }
 
 const STEP_SIZE = 15;
@@ -42,7 +51,9 @@ const handleDegreeChange: DragInputCallbackType<AngleProps["property"]> = ({
     const latestElement = elementsMap.get(origElement.id);
     if (
       !latestElement ||
-      !isPropertyEditable(latestElement, "angle", elementsMap)
+      !isPropertyEditable(latestElement, "angle", elementsMap, () =>
+        getSceneChildrenByFrameId(scene, elementsMap),
+      )
     ) {
       return;
     }
@@ -91,7 +102,24 @@ const handleDegreeChange: DragInputCallbackType<AngleProps["property"]> = ({
   }
 };
 
-const Angle = ({ element, scene, appState, property }: AngleProps) => {
+const Angle = ({
+  element,
+  scene,
+  appState,
+  property,
+  isElementLocked,
+}: AngleProps) => {
+  const editable = isFrameLikeElement(element)
+    ? false
+    : isElementLocked !== undefined
+    ? !isElementLocked
+    : (() => {
+        const elementsMap = scene.getNonDeletedElementsMap();
+        return isPropertyEditable(element, "angle", elementsMap, () =>
+          getSceneChildrenByFrameId(scene, elementsMap),
+        );
+      })();
+
   return (
     <DragInput
       label="A"
@@ -99,11 +127,7 @@ const Angle = ({ element, scene, appState, property }: AngleProps) => {
       value={Math.round((radiansToDegrees(element.angle) % 360) * 100) / 100}
       elements={[element]}
       dragInputCallback={handleDegreeChange}
-      editable={isPropertyEditable(
-        element,
-        "angle",
-        scene.getNonDeletedElementsMap(),
-      )}
+      editable={editable}
       scene={scene}
       appState={appState}
       property={property}

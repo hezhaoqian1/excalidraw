@@ -43,7 +43,12 @@ import type {
 import type { RenderEnvironment, Scene } from "@excalidraw/element";
 
 import DragInput from "./DragInput";
-import { getAtomicUnits, getStepSizedValue, isPropertyEditable } from "./utils";
+import {
+  getAtomicUnits,
+  getSceneChildrenByFrameId,
+  getStepSizedValue,
+  isPropertyEditable,
+} from "./utils";
 import { getElementsInAtomicUnit } from "./utils";
 
 import type {
@@ -820,12 +825,19 @@ const MultiDimension = ({
 
   // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
   // in place without replacing the Map reference (e.g. toggling a frame's lock).
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
   const editable = atomicUnits.some((atomicUnit) => {
     const elementsInUnit = getElementsInAtomicUnit(atomicUnit, elementsMap);
     return (
       elementsInUnit.length > 0 &&
       elementsInUnit.every((el) =>
-        isPropertyEditable(el.latest, property, elementsMap),
+        isPropertyEditable(
+          el.latest,
+          property,
+          elementsMap,
+          getChildrenByFrameId,
+        ),
       )
     );
   });

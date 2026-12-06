@@ -15,6 +15,7 @@ import type { Scene } from "@excalidraw/element";
 
 import StatsDragInput from "./DragInput";
 import {
+  getSceneChildrenByFrameId,
   getStepSizedValue,
   isPropertyEditable,
   moveElement,
@@ -30,6 +31,7 @@ interface PositionProps {
   elementsMap: ElementsMap;
   scene: Scene;
   appState: AppState;
+  isElementLocked?: boolean;
 }
 
 const isPositiveFinite = (value: number): boolean =>
@@ -63,7 +65,9 @@ const handlePositionChange: DragInputCallbackType<"x" | "y"> = ({
   const latestElement = elementsMap.get(origElement.id);
   if (
     !latestElement ||
-    !isPropertyEditable(latestElement, property, elementsMap)
+    !isPropertyEditable(latestElement, property, elementsMap, () =>
+      getSceneChildrenByFrameId(scene, elementsMap),
+    )
   ) {
     return;
   }
@@ -253,6 +257,7 @@ const Position = ({
   elementsMap,
   scene,
   appState,
+  isElementLocked,
 }: PositionProps) => {
   const [topLeftX, topLeftY] = pointRotateRads(
     pointFrom(element.x, element.y),
@@ -285,7 +290,13 @@ const Position = ({
       dragInputCallback={handlePositionChange}
       scene={scene}
       value={value}
-      editable={isPropertyEditable(element, property, elementsMap)}
+      editable={
+        isElementLocked !== undefined
+          ? !isElementLocked
+          : isPropertyEditable(element, property, elementsMap, () =>
+              getSceneChildrenByFrameId(scene, elementsMap),
+            )
+      }
       property={property}
       appState={appState}
     />

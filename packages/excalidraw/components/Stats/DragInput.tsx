@@ -101,7 +101,14 @@ const StatsDragInput = <
   const isEditingBlockedRef = useRef(isEditingBlocked);
   isEditingBlockedRef.current = isEditingBlocked;
 
-  const [inputValue, setInputValue] = useState(value.toString());
+  const valueString = value.toString();
+  const [prevPropValueString, setPrevPropValueString] = useState(valueString);
+  const [inputValue, setInputValue] = useState(valueString);
+
+  if (valueString !== prevPropValueString) {
+    setPrevPropValueString(valueString);
+    setInputValue(valueString);
+  }
 
   const stateRef = useRef<{
     originalAppState: AppState;
@@ -121,10 +128,8 @@ const StatsDragInput = <
   }
 
   useEffect(() => {
-    const inputValue = value.toString();
-    setInputValue(inputValue);
-    stateRef.current.lastUpdatedValue = inputValue;
-  }, [value]);
+    stateRef.current.lastUpdatedValue = valueString;
+  }, [valueString]);
 
   const handleInputValue = (
     updatedValue: string,

@@ -21,7 +21,11 @@ import type { Scene } from "@excalidraw/element";
 import { angleIcon } from "../icons";
 
 import DragInput from "./DragInput";
-import { getStepSizedValue, isPropertyEditable } from "./utils";
+import {
+  getSceneChildrenByFrameId,
+  getStepSizedValue,
+  isPropertyEditable,
+} from "./utils";
 
 import type { DragInputCallbackType } from "./DragInput";
 import type { AppState } from "../../types";
@@ -148,20 +152,20 @@ const MultiAngle = ({
   property,
 }: MultiAngleProps) => {
   const elementsMap = scene.getNonDeletedElementsMap();
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
   const editableLatestIndividualElements = elements.filter(
     (el) =>
       !isSelectedViaGroup(appState, el) &&
       !isElbowArrow(el) &&
-      isPropertyEditable(el, "angle", elementsMap),
+      isPropertyEditable(el, "angle", elementsMap, getChildrenByFrameId),
   );
   const angles = editableLatestIndividualElements.map(
     (el) => Math.round((radiansToDegrees(el.angle) % 360) * 100) / 100,
   );
   const value = new Set(angles).size === 1 ? angles[0] : "Mixed";
 
-  const editable = editableLatestIndividualElements.some((el) =>
-    isPropertyEditable(el, "angle", elementsMap),
-  );
+  const editable = editableLatestIndividualElements.length > 0;
 
   return (
     <DragInput

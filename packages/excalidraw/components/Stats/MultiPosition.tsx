@@ -17,6 +17,7 @@ import StatsDragInput from "./DragInput";
 import {
   getAtomicUnits,
   getElementsInAtomicUnit,
+  getSceneChildrenByFrameId,
   getStepSizedValue,
   isPropertyEditable,
   isStatsElementLocked,
@@ -252,6 +253,8 @@ const MultiPosition = ({
   const value = new Set(positions).size === 1 ? positions[0] : "Mixed";
   // Do not memoize on `elementsMap` alone: Scene.mutateElement updates elements
   // in place without replacing the Map reference (e.g. toggling a frame's lock).
+  const getChildrenByFrameId = () =>
+    getSceneChildrenByFrameId(scene, elementsMap);
   const editable = atomicUnits.some((atomicUnit) => {
     const elementsInUnit = Object.keys(atomicUnit)
       .map((id) => elementsMap.get(id))
@@ -259,7 +262,7 @@ const MultiPosition = ({
     return (
       elementsInUnit.length > 0 &&
       elementsInUnit.every((el) =>
-        isPropertyEditable(el, property, elementsMap),
+        isPropertyEditable(el, property, elementsMap, getChildrenByFrameId),
       )
     );
   });

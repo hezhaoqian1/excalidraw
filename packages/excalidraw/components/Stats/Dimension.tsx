@@ -21,7 +21,11 @@ import type {
 import type { Scene } from "@excalidraw/element";
 
 import DragInput from "./DragInput";
-import { getStepSizedValue, isPropertyEditable } from "./utils";
+import {
+  getSceneChildrenByFrameId,
+  getStepSizedValue,
+  isPropertyEditable,
+} from "./utils";
 
 import type {
   DragFinishedCallbackType,
@@ -34,6 +38,7 @@ interface DimensionDragInputProps {
   element: NonDeletedExcalidrawElement;
   scene: Scene;
   appState: AppState;
+  isElementLocked?: boolean;
 }
 
 const STEP_SIZE = 10;
@@ -73,7 +78,9 @@ export const handleDimensionChange: DragInputCallbackType<
   if (
     origElement &&
     latestElement &&
-    isPropertyEditable(latestElement, property, elementsMap)
+    isPropertyEditable(latestElement, property, elementsMap, () =>
+      getSceneChildrenByFrameId(scene, elementsMap),
+    )
   ) {
     const keepAspectRatio =
       shouldKeepAspectRatio || _shouldKeepAspectRatio(origElement);
@@ -412,7 +419,11 @@ const handleDragFinished: DragFinishedCallbackType = ({
 
   // Handle frame membership update for resized frames
   if (latestElement && isFrameLikeElement(latestElement)) {
-    if (isPropertyEditable(latestElement, "width", elementsMap)) {
+    if (
+      isPropertyEditable(latestElement, "width", elementsMap, () =>
+        getSceneChildrenByFrameId(app.scene, elementsMap),
+      )
+    ) {
       const nextElementsInFrame = getElementsInResizingFrame(
         app.scene.getElementsIncludingDeleted(),
         latestElement,
@@ -440,6 +451,7 @@ const DimensionDragInput = ({
   element,
   scene,
   appState,
+  isElementLocked,
 }: DimensionDragInputProps) => {
   const rawDim = property === "width" ? element.width : element.height;
   let value = round(Number.isFinite(rawDim) ? rawDim : 0, 2);
@@ -484,11 +496,16 @@ const DimensionDragInput = ({
       elements={[element]}
       dragInputCallback={handleDimensionChange}
       value={value}
-      editable={isPropertyEditable(
-        element,
-        property,
-        scene.getNonDeletedElementsMap(),
-      )}
+      editable={
+        isElementLocked !== undefined
+          ? !isElementLocked
+          : (() => {
+              const elementsMap = scene.getNonDeletedElementsMap();
+              return isPropertyEditable(element, property, elementsMap, () =>
+                getSceneChildrenByFrameId(scene, elementsMap),
+              );
+            })()
+      }
       scene={scene}
       appState={appState}
       property={property}
