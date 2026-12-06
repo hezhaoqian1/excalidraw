@@ -203,33 +203,65 @@ export const getVisibleAndNonSelectedElements = <
 // FIXME move this into the editor instance to keep utility methods stateless
 export const isSomeElementSelected = (function () {
   let lastElements: readonly NonDeletedExcalidrawElement[] | null = null;
+  let lastElementsMap: ElementsMap | undefined = undefined;
   let lastSelectedElementIds: AppState["selectedElementIds"] | null = null;
   let isSelected: boolean | null = null;
 
   const ret = (
     elements: readonly NonDeletedExcalidrawElement[],
     appState: Pick<AppState, "selectedElementIds">,
+    elementsMap?: ElementsMap,
   ): boolean => {
     if (
       isSelected != null &&
       elements === lastElements &&
+      elementsMap === lastElementsMap &&
       appState.selectedElementIds === lastSelectedElementIds
     ) {
       return isSelected;
     }
 
     const selectedIds = appState.selectedElementIds;
-    let hasAnySelectedId = false;
-    for (const id in selectedIds) {
-      if (selectedIds[id]) {
-        hasAnySelectedId = true;
-        break;
+    let found = false;
+    if (elementsMap !== undefined && elements.length === elementsMap.size) {
+      for (const id in selectedIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+          selectedIds[id] &&
+          elementsMap.has(id)
+        ) {
+          found = true;
+          break;
+        }
+      }
+    } else {
+      let hasAnySelectedId = false;
+      for (const id in selectedIds) {
+        if (
+          Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+          selectedIds[id]
+        ) {
+          hasAnySelectedId = true;
+          break;
+        }
+      }
+      if (hasAnySelectedId) {
+        for (let i = 0, len = elements.length; i < len; i++) {
+          const id = elements[i].id;
+          if (
+            Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+            selectedIds[id]
+          ) {
+            found = true;
+            break;
+          }
+        }
       }
     }
 
-    isSelected =
-      hasAnySelectedId && elements.some((element) => selectedIds[element.id]);
+    isSelected = found;
     lastElements = elements;
+    lastElementsMap = elementsMap;
     lastSelectedElementIds = selectedIds;
 
     return isSelected;
@@ -237,6 +269,7 @@ export const isSomeElementSelected = (function () {
 
   ret.clearCache = () => {
     lastElements = null;
+    lastElementsMap = undefined;
     lastSelectedElementIds = null;
     isSelected = null;
   };

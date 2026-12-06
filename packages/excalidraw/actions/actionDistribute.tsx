@@ -3,6 +3,7 @@ import {
   distributeElements,
   getBoundTextElement,
   getNonDeletedElements,
+  getSelectedElements,
   getSelectedGroupIds,
   isBoundToContainer,
   isFrameLikeElement,
@@ -12,7 +13,11 @@ import {
 
 import { CODES, KEYS, arrayToMap } from "@excalidraw/common";
 
-import type { ExcalidrawElement } from "@excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+  NonDeletedSceneElementsMap,
+} from "@excalidraw/element/types";
 
 import type { Distribution } from "@excalidraw/element";
 
@@ -38,12 +43,24 @@ const hasSelectedElementsForDistributePanel = (
   appState: UIAppState,
   app: AppClassProperties,
 ) =>
-  isSomeElementSelected(
-    elements === app.scene.getElementsIncludingDeleted()
-      ? app.scene.getNonDeletedElements()
-      : getNonDeletedElements(elements),
-    appState,
-  );
+  elements === app.scene.getElementsIncludingDeleted()
+    ? isSomeElementSelected(
+        app.scene.getNonDeletedElements(),
+        appState,
+        app.scene.getNonDeletedElementsMap(),
+      )
+    : isSomeElementSelected(getNonDeletedElements(elements), appState);
+
+const distributePredicateCache = new WeakMap<
+  NonDeletedSceneElementsMap,
+  {
+    sceneNonce: number;
+    selectedElementIds: UIAppState["selectedElementIds"];
+    selectedGroupIds: UIAppState["selectedGroupIds"];
+    editingGroupId: UIAppState["editingGroupId"];
+    result: boolean;
+  }
+>();
 
 export const distributeActionsPredicate = (
   appState: UIAppState,
@@ -53,9 +70,59 @@ export const distributeActionsPredicate = (
     return false;
   }
   const elementsMap = app.scene.getNonDeletedElementsMap();
-  const selectedElements = app.scene.getSelectedElements(appState);
+  const hasNoInPlaceDeleted =
+    typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+    !app.scene.hasInPlaceIsDeleted();
+  const sceneNonce = app.scene.getSceneNonce();
+  if (sceneNonce !== undefined && hasNoInPlaceDeleted) {
+    const cached = distributePredicateCache.get(elementsMap);
+    if (
+      cached &&
+      cached.sceneNonce === sceneNonce &&
+      cached.selectedElementIds === appState.selectedElementIds &&
+      cached.selectedGroupIds === appState.selectedGroupIds &&
+      cached.editingGroupId === appState.editingGroupId
+    ) {
+      return cached.result;
+    }
+  }
+
+  const nonDeletedElements = app.scene.getNonDeletedElements();
+  let selectedElements: readonly NonDeletedExcalidrawElement[];
+  if (hasNoInPlaceDeleted && nonDeletedElements.length === elementsMap.size) {
+    const resolved: NonDeletedExcalidrawElement[] = [];
+    const selectedIds = appState.selectedElementIds;
+    for (const id in selectedIds) {
+      if (
+        Object.prototype.hasOwnProperty.call(selectedIds, id) &&
+        selectedIds[id]
+      ) {
+        const el = elementsMap.get(id);
+        if (el && !el.isDeleted) {
+          resolved.push(el);
+        }
+      }
+    }
+    selectedElements = resolved;
+  } else {
+    selectedElements = getSelectedElements(elementsMap, appState);
+  }
+
+  const cacheResult = (result: boolean) => {
+    if (sceneNonce !== undefined && hasNoInPlaceDeleted) {
+      distributePredicateCache.set(elementsMap, {
+        sceneNonce,
+        selectedElementIds: appState.selectedElementIds,
+        selectedGroupIds: appState.selectedGroupIds,
+        editingGroupId: appState.editingGroupId,
+        result,
+      });
+    }
+    return result;
+  };
+
   if (selectedElements.length <= 2) {
-    return false;
+    return cacheResult(false);
   }
 
   const selectedGroupIds = getSelectedGroupIds(appState);
@@ -80,15 +147,15 @@ export const distributeActionsPredicate = (
     const el = selectedElements[i];
     // TODO enable distributing frames when implemented properly
     if (isFrameLikeElement(el)) {
-      return false;
+      return cacheResult(false);
     }
     if (isElementEffectivelyLocked(el, elementsMap)) {
-      return false;
+      return cacheResult(false);
     }
     if (el.boundElements && el.boundElements.length > 0) {
       const boundText = getBoundTextElement(el, elementsMap);
       if (boundText && isElementEffectivelyLocked(boundText, elementsMap)) {
-        return false;
+        return cacheResult(false);
       }
     }
 
@@ -129,7 +196,7 @@ export const distributeActionsPredicate = (
     }
   }
 
-  return hasEnoughBuckets;
+  return cacheResult(hasEnoughBuckets);
 };
 
 const distributeSelectedElements = (

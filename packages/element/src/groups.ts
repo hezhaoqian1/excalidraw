@@ -21,21 +21,48 @@ export const selectGroup = (
   groupId: GroupId,
   appState: InteractiveCanvasAppState,
   elements: readonly NonDeletedExcalidrawElement[],
+  elementsByGroupId?: ReadonlyMap<
+    GroupId,
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ): Pick<
   InteractiveCanvasAppState,
   "selectedGroupIds" | "selectedElementIds" | "editingGroupId"
 > => {
-  const elementsInGroup = elements.reduce(
-    (acc: Record<string, true>, element) => {
-      if (element.groupIds.includes(groupId)) {
-        acc[element.id] = true;
-      }
-      return acc;
-    },
-    {},
-  );
+  const elementsInGroup: Record<string, true> = {};
+  let count = 0;
 
-  if (Object.keys(elementsInGroup).length < 2) {
+  if (elementsByGroupId != null) {
+    const bucket = elementsByGroupId.get(groupId);
+    if (bucket) {
+      for (let i = 0, len = bucket.length; i < len; i++) {
+        const element = bucket[i];
+        if (
+          !element.isDeleted &&
+          element.groupIds.includes(groupId) &&
+          !Object.prototype.hasOwnProperty.call(elementsInGroup, element.id)
+        ) {
+          elementsInGroup[element.id] = true;
+          count++;
+        }
+      }
+    }
+  } else {
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      const groupIds = element.groupIds;
+      if (
+        groupIds.length > 0 &&
+        groupIds.includes(groupId) &&
+        !Object.prototype.hasOwnProperty.call(elementsInGroup, element.id)
+      ) {
+        elementsInGroup[element.id] = true;
+        count++;
+      }
+    }
+  }
+
+  if (count < 2) {
     if (
       appState.selectedGroupIds[groupId] ||
       appState.editingGroupId === groupId
@@ -312,21 +339,121 @@ export const getNonDeletedGroupIds = (elements: ElementsMap) => {
   return nonDeletedGroupIds;
 };
 
+const hasInternalDuplicateGroupId = (groupIds: readonly GroupId[]): boolean => {
+  const len = groupIds.length;
+  if (len <= 1) {
+    return false;
+  }
+  if (len === 2) {
+    return groupIds[0] === groupIds[1];
+  }
+  for (let i = 0; i < len - 1; i++) {
+    const gid = groupIds[i];
+    for (let j = i + 1; j < len; j++) {
+      if (groupIds[j] === gid) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
 export const elementsAreInSameGroup = (
   elements: readonly ExcalidrawElement[],
 ) => {
-  const allGroups = elements.flatMap((element) => element.groupIds);
-  const groupCount = new Map<string, number>();
-  let maxGroup = 0;
+  const len = elements.length;
+  if (len === 0) {
+    return true;
+  }
 
-  for (const group of allGroups) {
-    groupCount.set(group, (groupCount.get(group) ?? 0) + 1);
-    if (groupCount.get(group)! > maxGroup) {
-      maxGroup = groupCount.get(group)!;
+  const firstGroupIds = elements[0].groupIds;
+  const firstLen = firstGroupIds.length;
+
+  // Fast path: every element has at most 1 groupId (zero internal duplicates
+  // possible, zero allocations).
+  if (firstLen === 0) {
+    let allSimple = true;
+    for (let i = 1; i < len; i++) {
+      if (elements[i].groupIds.length > 1) {
+        allSimple = false;
+        break;
+      }
+    }
+    if (allSimple) {
+      return false;
+    }
+  } else if (firstLen === 1) {
+    const targetGid = firstGroupIds[0];
+    let allSimple = true;
+    let allMatch = true;
+    for (let i = 1; i < len; i++) {
+      const gids = elements[i].groupIds;
+      const gLen = gids.length;
+      if (gLen > 1) {
+        allSimple = false;
+        break;
+      }
+      if (gLen === 0 || gids[0] !== targetGid) {
+        allMatch = false;
+      }
+    }
+    if (allSimple) {
+      return allMatch;
     }
   }
 
-  return maxGroup === elements.length;
+  // Zero-allocation intersection for valid elements (distinct groupIds per
+  // element). Only falls back to Map counting if a corrupted element repeats
+  // the same groupId within its own `groupIds` array.
+  let hasAnyEmpty = firstLen === 0;
+  let hasInternalDuplicate = hasInternalDuplicateGroupId(firstGroupIds);
+  if (!hasInternalDuplicate) {
+    for (let i = 1; i < len; i++) {
+      const gids = elements[i].groupIds;
+      if (gids.length === 0) {
+        hasAnyEmpty = true;
+      } else if (gids.length > 1 && hasInternalDuplicateGroupId(gids)) {
+        hasInternalDuplicate = true;
+        break;
+      }
+    }
+  }
+
+  if (!hasInternalDuplicate) {
+    if (hasAnyEmpty) {
+      return false;
+    }
+    for (let c = 0; c < firstLen; c++) {
+      const candidate = firstGroupIds[c];
+      let sharedByAll = true;
+      for (let i = 1; i < len; i++) {
+        if (!elements[i].groupIds.includes(candidate)) {
+          sharedByAll = false;
+          break;
+        }
+      }
+      if (sharedByAll) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const groupCount = new Map<string, number>();
+  let maxGroup = 0;
+  for (let i = 0; i < len; i++) {
+    const gids = elements[i].groupIds;
+    for (let j = 0, gLen = gids.length; j < gLen; j++) {
+      const group = gids[j];
+      const next = (groupCount.get(group) ?? 0) + 1;
+      groupCount.set(group, next);
+      if (next > maxGroup) {
+        maxGroup = next;
+      }
+    }
+  }
+
+  return maxGroup === len;
 };
 
 export const isInGroup = (element: ExcalidrawElement) => {
@@ -358,8 +485,11 @@ export const getSelectedElementsByGroup = (
   elementsMap: ElementsMap,
   appState: Readonly<Pick<AppState, "selectedGroupIds" | "editingGroupId">>,
 ): NonDeletedExcalidrawElement[][] => {
-  const buckets = new Map<string, NonDeletedExcalidrawElement[]>();
+  const result: NonDeletedExcalidrawElement[][] = [];
+  let groupBuckets: Map<GroupId, NonDeletedExcalidrawElement[]> | null = null;
+  let soloBuckets: Map<string, NonDeletedExcalidrawElement[]> | null = null;
   const selectedGroupIds = getSelectedGroupIds(appState);
+  const hasAnySelectedGroup = selectedGroupIds.length > 0;
   const isSingleSelectedGroupCase =
     selectedGroupIds.length === 1 &&
     selectedElements.every((element) => isSelectedViaGroup(appState, element));
@@ -372,30 +502,34 @@ export const getSelectedElementsByGroup = (
       continue;
     }
 
-    let bucketKey: string;
-    const groupIds = element.groupIds;
-    let selectedGroupIndex = -1;
-    for (let g = 0; g < groupIds.length; g++) {
-      if (
-        Object.prototype.hasOwnProperty.call(selectedGroupFlags, groupIds[g]) &&
-        selectedGroupFlags[groupIds[g]]
-      ) {
-        selectedGroupIndex = g;
-        break;
+    let bucketGroupId: GroupId | null = null;
+    if (hasAnySelectedGroup) {
+      const groupIds = element.groupIds;
+      let selectedGroupIndex = -1;
+      for (let g = 0; g < groupIds.length; g++) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            selectedGroupFlags,
+            groupIds[g],
+          ) &&
+          selectedGroupFlags[groupIds[g]]
+        ) {
+          selectedGroupIndex = g;
+          break;
+        }
       }
-    }
 
-    if (selectedGroupIndex === -1) {
-      bucketKey = `${element.id}_element`;
-    } else {
-      // if only one group is selected, grouping is based on inner hierarchy
-      const keyIndex = isSingleSelectedGroupCase
-        ? selectedGroupIndex - 1
-        : selectedGroupIndex;
+      if (selectedGroupIndex !== -1) {
+        // if only one group is selected, grouping is based on inner hierarchy
+        const keyIndex = isSingleSelectedGroupCase
+          ? selectedGroupIndex - 1
+          : selectedGroupIndex;
 
-      // edge case: single selected group where element is non member of inner group
-      bucketKey =
-        keyIndex < 0 ? `${element.id}_element` : `${groupIds[keyIndex]}_group`;
+        // edge case: single selected group where element is non member of inner group
+        if (keyIndex >= 0) {
+          bucketGroupId = groupIds[keyIndex];
+        }
+      }
     }
 
     const boundTextElement =
@@ -403,19 +537,45 @@ export const getSelectedElementsByGroup = (
         ? getBoundTextElement(element, elementsMap)
         : null;
 
-    // preserve boundtext after container ordering
-    let currentBucketMembers = buckets.get(bucketKey);
-    if (!currentBucketMembers) {
-      currentBucketMembers = boundTextElement
-        ? [element, boundTextElement]
-        : [element];
-      buckets.set(bucketKey, currentBucketMembers);
+    // preserve boundtext after container ordering, using separate raw-key Maps
+    // to avoid `${id}_element` / `${gid}_group` string allocations while
+    // keeping identical insertion order, duplicate-ID merging, and namespace
+    // separation when an element.id matches a GroupId.
+    if (bucketGroupId !== null) {
+      if (groupBuckets === null) {
+        groupBuckets = new Map();
+      }
+      let currentBucketMembers = groupBuckets.get(bucketGroupId);
+      if (!currentBucketMembers) {
+        currentBucketMembers = boundTextElement
+          ? [element, boundTextElement]
+          : [element];
+        groupBuckets.set(bucketGroupId, currentBucketMembers);
+        result.push(currentBucketMembers);
+      } else {
+        currentBucketMembers.push(element);
+        if (boundTextElement) {
+          currentBucketMembers.push(boundTextElement);
+        }
+      }
     } else {
-      currentBucketMembers.push(element);
-      if (boundTextElement) {
-        currentBucketMembers.push(boundTextElement);
+      if (soloBuckets === null) {
+        soloBuckets = new Map();
+      }
+      let currentBucketMembers = soloBuckets.get(element.id);
+      if (!currentBucketMembers) {
+        currentBucketMembers = boundTextElement
+          ? [element, boundTextElement]
+          : [element];
+        soloBuckets.set(element.id, currentBucketMembers);
+        result.push(currentBucketMembers);
+      } else {
+        currentBucketMembers.push(element);
+        if (boundTextElement) {
+          currentBucketMembers.push(boundTextElement);
+        }
       }
     }
   }
-  return Array.from(buckets.values());
+  return result;
 };

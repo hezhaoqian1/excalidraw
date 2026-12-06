@@ -69,6 +69,12 @@ type SelectGroupsInternalResult = {
    * can skip a second full-scene scan.
    */
   resolvedSelectedElements?: readonly NonDeletedExcalidrawElement[];
+  /**
+   * True when `_selectGroups` proved zero live linear elements exist in
+   * `selection.selectedElementIds`, allowing `withLinearElementEditor` to
+   * return `null` in O(1) without rescanning all selected IDs.
+   */
+  hasNoLinear?: boolean;
 };
 
 const selectGroupsImpl = (function () {
@@ -89,6 +95,7 @@ const selectGroupsImpl = (function () {
           readonly NonDeletedExcalidrawElement[]
         > | null)
       | null,
+    canMutateSelectedElementIds = false,
   ): SelectGroupsInternalResult => {
     if (
       lastReturnValue !== null &&
@@ -103,9 +110,13 @@ const selectGroupsImpl = (function () {
 
     const selectedGroupIds: Record<GroupId, boolean> = {};
     let hasSelectedGroup = false;
+    let hasAnyLinear = false;
     // Gather all the groups within selected elements
     for (let i = 0; i < selectedElements.length; i++) {
       const selectedElement = selectedElements[i];
+      if (!hasAnyLinear && isLinearElement(selectedElement)) {
+        hasAnyLinear = true;
+      }
       const groupIds = selectedElement.groupIds;
       if (groupIds.length === 0) {
         continue;
@@ -133,15 +144,22 @@ const selectGroupsImpl = (function () {
         prevAppState,
       );
     } else {
-      // Gather all the elements within selected groups
-      const groupElementsCount = new Map<GroupId, number>();
-      const selectedElementIdsInGroups: Record<string, true> = {};
+      // Gather all the elements within selected groups directly into a single
+      // merged ID map (eliminating intermediate object + double spread clone).
+      const mergedSelectedIds: Record<string, true> =
+        canMutateSelectedElementIds
+          ? (appState.selectedElementIds as Record<string, true>)
+          : { ...appState.selectedElementIds };
       const resolvedElementsByGroupId =
         typeof elementsByGroupId === "function"
           ? elementsByGroupId()
           : elementsByGroupId;
       if (resolvedElementsByGroupId != null) {
-        const visitedElements = new Set<NonDeletedExcalidrawElement>();
+        let singleSimpleGroups: GroupId[] | null = null;
+        let visitedNestedElements: Set<NonDeletedExcalidrawElement> | null =
+          null;
+        let nestedGroupCounts: Map<GroupId, number> | null = null;
+
         for (const gid in selectedGroupIds) {
           if (
             !Object.prototype.hasOwnProperty.call(selectedGroupIds, gid) ||
@@ -153,31 +171,99 @@ const selectGroupsImpl = (function () {
           if (!bucket) {
             continue;
           }
-          for (let i = 0; i < bucket.length; i++) {
+          let simpleCount = 0;
+          for (let i = 0, bLen = bucket.length; i < bLen; i++) {
             const element = bucket[i];
-            if (element.isDeleted || visitedElements.has(element)) {
+            if (element.isDeleted) {
               continue;
             }
-            visitedElements.add(element);
             const gids = element.groupIds;
+            if (gids.length === 1) {
+              if (gids[0] === gid) {
+                mergedSelectedIds[element.id] = true;
+                simpleCount++;
+                if (!hasAnyLinear && isLinearElement(element)) {
+                  hasAnyLinear = true;
+                }
+              }
+              continue;
+            }
+            if (visitedNestedElements === null) {
+              visitedNestedElements = new Set();
+              nestedGroupCounts = new Map();
+            }
+            if (visitedNestedElements.has(element)) {
+              continue;
+            }
+            visitedNestedElements.add(element);
             let matchedGroupId: GroupId | null = null;
             for (let j = 0; j < gids.length; j++) {
               const candidateGid = gids[j];
-              if (selectedGroupIds[candidateGid] === true) {
+              if (
+                Object.prototype.hasOwnProperty.call(
+                  selectedGroupIds,
+                  candidateGid,
+                ) &&
+                selectedGroupIds[candidateGid] === true
+              ) {
                 matchedGroupId = candidateGid;
                 break;
               }
             }
             if (matchedGroupId !== null) {
-              selectedElementIdsInGroups[element.id] = true;
-              groupElementsCount.set(
+              mergedSelectedIds[element.id] = true;
+              if (!hasAnyLinear && isLinearElement(element)) {
+                hasAnyLinear = true;
+              }
+              nestedGroupCounts!.set(
                 matchedGroupId,
-                (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
+                (nestedGroupCounts!.get(matchedGroupId) ?? 0) + 1,
               );
+            }
+          }
+          if (simpleCount === 1) {
+            if (singleSimpleGroups === null) {
+              singleSimpleGroups = [gid as GroupId];
+            } else {
+              singleSimpleGroups.push(gid as GroupId);
+            }
+          }
+        }
+
+        if (singleSimpleGroups !== null) {
+          for (let i = 0; i < singleSimpleGroups.length; i++) {
+            const gid = singleSimpleGroups[i];
+            if ((nestedGroupCounts?.get(gid) ?? 0) === 0) {
+              selectedGroupIds[gid] = false;
+            }
+          }
+        }
+        if (nestedGroupCounts !== null) {
+          for (const [groupId, nCount] of nestedGroupCounts) {
+            if (nCount < 2 && selectedGroupIds[groupId]) {
+              let hasSimpleMember = false;
+              const bucket = resolvedElementsByGroupId.get(groupId);
+              if (bucket) {
+                for (let i = 0, bLen = bucket.length; i < bLen; i++) {
+                  const el = bucket[i];
+                  if (
+                    !el.isDeleted &&
+                    el.groupIds.length === 1 &&
+                    el.groupIds[0] === groupId
+                  ) {
+                    hasSimpleMember = true;
+                    break;
+                  }
+                }
+              }
+              if (!hasSimpleMember) {
+                selectedGroupIds[groupId] = false;
+              }
             }
           }
         }
       } else {
+        const groupElementsCount = new Map<GroupId, number>();
         for (let i = 0; i < elements.length; i++) {
           const element = elements[i];
           if (element.isDeleted) {
@@ -190,33 +276,36 @@ const selectGroupsImpl = (function () {
           let matchedGroupId: GroupId | null = null;
           for (let j = 0; j < gids.length; j++) {
             const gid = gids[j];
-            if (selectedGroupIds[gid] === true) {
+            if (
+              Object.prototype.hasOwnProperty.call(selectedGroupIds, gid) &&
+              selectedGroupIds[gid] === true
+            ) {
               matchedGroupId = gid;
               break;
             }
           }
           if (matchedGroupId !== null) {
-            selectedElementIdsInGroups[element.id] = true;
+            mergedSelectedIds[element.id] = true;
+            if (!hasAnyLinear && isLinearElement(element)) {
+              hasAnyLinear = true;
+            }
             groupElementsCount.set(
               matchedGroupId,
               (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
             );
           }
         }
-      }
 
-      for (const [groupId, count] of groupElementsCount) {
-        // If there is one element in the group, and the group is selected or it's being edited, it's not a group
-        if (count < 2 && selectedGroupIds[groupId]) {
-          selectedGroupIds[groupId] = false;
+        for (const [groupId, count] of groupElementsCount) {
+          // If there is one element in the group, and the group is selected or it's being edited, it's not a group
+          if (count < 2 && selectedGroupIds[groupId]) {
+            selectedGroupIds[groupId] = false;
+          }
         }
       }
 
       nextSelectedElementIds = makeNextSelectedElementIds(
-        {
-          ...appState.selectedElementIds,
-          ...selectedElementIdsInGroups,
-        },
+        mergedSelectedIds,
         prevAppState,
       );
     }
@@ -233,6 +322,7 @@ const selectGroupsImpl = (function () {
     return {
       selection: lastReturnValue,
       resolvedSelectedElements: hasSelectedGroup ? undefined : selectedElements,
+      hasNoLinear: !hasAnyLinear,
     };
   };
 
@@ -243,20 +333,25 @@ const selectGroupsImpl = (function () {
     app: AppClassProperties | null,
     elementsMap?: ElementsMap,
     scene?: Scene,
+    preResolvedSelectedElements?: readonly NonDeletedExcalidrawElement[] | null,
+    canMutateSelectedElementIds = false,
   ): SelectGroupsInternalResult => {
-    const selectedElements = app
-      ? elements === app.scene.getNonDeletedElements()
-        ? app.scene.getSelectedElements({
-            selectedElementIds: appState.selectedElementIds,
-          })
-        : app.scene.getSelectedElements({
-            selectedElementIds: appState.selectedElementIds,
-            // supplying elements explicitly in case we're passed non-state elements
-            elements,
-          })
-      : elementsMap
-      ? getSelectedElementsFromMap(elementsMap, appState.selectedElementIds)
-      : getSelectedElements(elements, appState);
+    const selectedElements =
+      preResolvedSelectedElements != null
+        ? preResolvedSelectedElements
+        : app
+        ? elements === app.scene.getNonDeletedElements()
+          ? app.scene.getSelectedElements({
+              selectedElementIds: appState.selectedElementIds,
+            })
+          : app.scene.getSelectedElements({
+              selectedElementIds: appState.selectedElementIds,
+              // supplying elements explicitly in case we're passed non-state elements
+              elements,
+            })
+        : elementsMap
+        ? getSelectedElementsFromMap(elementsMap, appState.selectedElementIds)
+        : getSelectedElements(elements, appState);
 
     if (!selectedElements.length) {
       return {
@@ -269,6 +364,7 @@ const selectGroupsImpl = (function () {
           ),
         },
         resolvedSelectedElements: selectedElements,
+        hasNoLinear: true,
       };
     }
 
@@ -286,6 +382,7 @@ const selectGroupsImpl = (function () {
       appState,
       prevAppState,
       getElementsByGroupId,
+      canMutateSelectedElementIds,
     );
   };
 
@@ -486,8 +583,9 @@ const withLinearElementEditor = <
   appState: Pick<AppState, "selectedLinearElement">,
   elementsMap?: ElementsMap,
   resolvedSelectedElements?: readonly NonDeletedExcalidrawElement[],
+  hasNoLinear = false,
 ) => {
-  if (!hasAnySelectedId(selectionState.selectedElementIds)) {
+  if (hasNoLinear || !hasAnySelectedId(selectionState.selectedElementIds)) {
     return {
       ...selectionState,
       selectedLinearElement: null,
@@ -528,47 +626,80 @@ const getFramesSelectedViaGroups = (
   allElements: readonly NonDeletedExcalidrawElement[],
   editingGroupId: AppState["editingGroupId"],
   framesLikes?: readonly NonDeleted<ExcalidrawFrameLikeElement>[],
-) => {
-  const groupIds = new Set<GroupId>();
-  for (const element of elements) {
-    if (isFrameLikeElement(element) || element.frameId) {
-      continue;
+): Set<ExcalidrawElement["id"]> | null => {
+  if (framesLikes !== undefined) {
+    let hasGroupedFrame = false;
+    for (let i = 0; i < framesLikes.length; i++) {
+      const frame = framesLikes[i];
+      if (!frame.isDeleted && frame.groupIds.length > 0) {
+        hasGroupedFrame = true;
+        break;
+      }
     }
-    const editingGroupIndex = editingGroupId
-      ? element.groupIds.indexOf(editingGroupId)
-      : -1;
-    const elementGroupIds =
-      editingGroupIndex > -1
-        ? element.groupIds.slice(0, editingGroupIndex)
-        : element.groupIds;
-    if (elementGroupIds.length) {
-      groupIds.add(elementGroupIds[elementGroupIds.length - 1]);
+    if (!hasGroupedFrame) {
+      return null;
     }
   }
 
-  const frameIds = new Set<ExcalidrawElement["id"]>();
-  if (groupIds.size) {
-    if (framesLikes !== undefined) {
-      for (let i = 0; i < framesLikes.length; i++) {
-        const frame = framesLikes[i];
-        if (frame.isDeleted || frame.groupIds.length === 0) {
-          continue;
-        }
-        const gids = frame.groupIds;
-        for (let g = 0; g < gids.length; g++) {
-          if (groupIds.has(gids[g])) {
-            frameIds.add(frame.id);
-            break;
+  let groupIds: Set<GroupId> | null = null;
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    if (
+      isFrameLikeElement(element) ||
+      element.frameId ||
+      element.groupIds.length === 0
+    ) {
+      continue;
+    }
+    const gids = element.groupIds;
+    const editingGroupIndex = editingGroupId
+      ? gids.indexOf(editingGroupId)
+      : -1;
+    const targetIdx =
+      editingGroupIndex > -1 ? editingGroupIndex - 1 : gids.length - 1;
+    if (targetIdx >= 0) {
+      if (groupIds === null) {
+        groupIds = new Set();
+      }
+      groupIds.add(gids[targetIdx]);
+    }
+  }
+
+  if (groupIds === null) {
+    return null;
+  }
+
+  let frameIds: Set<ExcalidrawElement["id"]> | null = null;
+  if (framesLikes !== undefined) {
+    for (let i = 0; i < framesLikes.length; i++) {
+      const frame = framesLikes[i];
+      if (frame.isDeleted || frame.groupIds.length === 0) {
+        continue;
+      }
+      const gids = frame.groupIds;
+      for (let g = 0; g < gids.length; g++) {
+        if (groupIds.has(gids[g])) {
+          if (frameIds === null) {
+            frameIds = new Set();
           }
+          frameIds.add(frame.id);
+          break;
         }
       }
-    } else {
-      for (const element of allElements) {
-        if (
-          isFrameLikeElement(element) &&
-          element.groupIds.some((groupId) => groupIds.has(groupId))
-        ) {
-          frameIds.add(element.id);
+    }
+  } else {
+    for (let i = 0, len = allElements.length; i < len; i++) {
+      const element = allElements[i];
+      if (isFrameLikeElement(element) && element.groupIds.length > 0) {
+        const gids = element.groupIds;
+        for (let g = 0; g < gids.length; g++) {
+          if (groupIds.has(gids[g])) {
+            if (frameIds === null) {
+              frameIds = new Set();
+            }
+            frameIds.add(element.id);
+            break;
+          }
         }
       }
     }
@@ -594,17 +725,32 @@ export const getSelectionStateForElements = (
   elementsMap?: ElementsMap,
   scene?: Scene,
 ) => {
-  const elements = targetElements.filter(
-    (element) => !isBoundToContainer(element),
-  );
+  let hasBoundText = false;
+  for (let i = 0, len = targetElements.length; i < len; i++) {
+    if (isBoundToContainer(targetElements[i])) {
+      hasBoundText = true;
+      break;
+    }
+  }
+  const elements = hasBoundText
+    ? targetElements.filter((element) => !isBoundToContainer(element))
+    : targetElements;
 
   let editingGroupId = appState.editingGroupId;
   if (deep) {
-    const innermostGroupIds = new Set(
-      elements.map((element) => element.groupIds[0] ?? null),
-    );
-    editingGroupId =
-      innermostGroupIds.size === 1 ? [...innermostGroupIds][0] : null;
+    if (elements.length === 0) {
+      editingGroupId = null;
+    } else {
+      const firstInnermost = elements[0].groupIds[0] ?? null;
+      let sameInnermost = true;
+      for (let i = 1, len = elements.length; i < len; i++) {
+        if ((elements[i].groupIds[0] ?? null) !== firstInnermost) {
+          sameInnermost = false;
+          break;
+        }
+      }
+      editingGroupId = sameInnermost ? firstInnermost : null;
+    }
   }
 
   const framesLikes =
@@ -614,23 +760,45 @@ export const getSelectionStateForElements = (
 
   // frames win over their children: frames selected, or selected through
   // the groups (not when deep, selecting no groups)
-  const selectedFrameIds = deep
-    ? new Set<ExcalidrawElement["id"]>()
+  let selectedFrameIds: Set<ExcalidrawElement["id"]> | null = deep
+    ? null
     : getFramesSelectedViaGroups(
         elements,
         allElements,
         editingGroupId,
         framesLikes,
       );
-  for (const element of elements) {
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
     if (isFrameLikeElement(element)) {
+      if (selectedFrameIds === null) {
+        selectedFrameIds = new Set();
+      }
       selectedFrameIds.add(element.id);
     }
   }
+  const hasSelectedFrames =
+    selectedFrameIds !== null && selectedFrameIds.size > 0;
   const selectedElementIds: Record<ExcalidrawElement["id"], true> = {};
-  for (const element of elements) {
-    if (!element.frameId || !selectedFrameIds.has(element.frameId)) {
+  const preResolved: NonDeletedExcalidrawElement[] | null =
+    elementsMap !== undefined ? [] : null;
+  for (let i = 0, len = elements.length; i < len; i++) {
+    const element = elements[i];
+    if (
+      !hasSelectedFrames ||
+      !element.frameId ||
+      !selectedFrameIds!.has(element.frameId)
+    ) {
+      const alreadyAdded =
+        preResolved !== null &&
+        Object.prototype.hasOwnProperty.call(selectedElementIds, element.id);
       selectedElementIds[element.id] = true;
+      if (preResolved !== null && !alreadyAdded) {
+        const liveEl = elementsMap!.get(element.id);
+        if (liveEl && isNonDeletedElement(liveEl)) {
+          preResolved.push(liveEl);
+        }
+      }
     }
   }
 
@@ -647,23 +815,28 @@ export const getSelectionStateForElements = (
       allElements,
       appState,
       elementsMap,
+      preResolved ?? undefined,
     );
   }
 
-  const { selection, resolvedSelectedElements } = selectGroupsImpl.run(
-    { editingGroupId, selectedElementIds },
-    allElements,
-    appState,
-    null,
-    elementsMap,
-    scene,
-  );
+  const { selection, resolvedSelectedElements, hasNoLinear } =
+    selectGroupsImpl.run(
+      { editingGroupId, selectedElementIds },
+      allElements,
+      appState,
+      null,
+      elementsMap,
+      scene,
+      preResolved,
+      true,
+    );
   return withLinearElementEditor(
     selection,
     allElements,
     appState,
     elementsMap,
     resolvedSelectedElements,
+    hasNoLinear,
   );
 };
 
@@ -720,7 +893,8 @@ export const getSelectionStateAddingElements = (
       !isFrameLikeElement(element) &&
       element.frameId &&
       (nextSelectedElementIds[element.frameId] ||
-        framesInAddedGroups.has(element.frameId))
+        (framesInAddedGroups !== null &&
+          framesInAddedGroups.has(element.frameId)))
     ) {
       delete nextSelectedElementIds[element.id];
     }
@@ -732,7 +906,10 @@ export const getSelectionStateAddingElements = (
     elementsMap !== undefined && elementsMap.size >= allElements.length
       ? elementsMap
       : undefined;
-  if (addedFrameIds.size || framesInAddedGroups.size) {
+  if (
+    addedFrameIds.size ||
+    (framesInAddedGroups !== null && framesInAddedGroups.size > 0)
+  ) {
     const deselectedGroupIds = new Set<string>();
     if (fullElementsMap !== undefined) {
       const prevSelectedIds = appState.selectedElementIds;
@@ -751,7 +928,7 @@ export const getSelectionStateAddingElements = (
         if (addedFrameIds.has(frameId)) {
           delete nextSelectedElementIds[id];
         }
-        if (framesInAddedGroups.has(frameId)) {
+        if (framesInAddedGroups !== null && framesInAddedGroups.has(frameId)) {
           delete nextSelectedElementIds[id];
           for (const groupId of element.groupIds) {
             deselectedGroupIds.add(groupId);
@@ -790,7 +967,7 @@ export const getSelectionStateAddingElements = (
         if (addedFrameIds.has(frameId)) {
           delete nextSelectedElementIds[element.id];
         }
-        if (framesInAddedGroups.has(frameId)) {
+        if (framesInAddedGroups !== null && framesInAddedGroups.has(frameId)) {
           delete nextSelectedElementIds[element.id];
           for (const groupId of element.groupIds) {
             deselectedGroupIds.add(groupId);

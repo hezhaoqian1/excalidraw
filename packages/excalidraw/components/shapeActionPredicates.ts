@@ -1,10 +1,12 @@
 import { isTransparent } from "@excalidraw/common";
 
 import {
-  shouldAllowVerticalAlign,
-  suppportsHorizontalAlign,
+  getBoundTextElementId,
   getColorTargetElement,
+  getContainerElement,
   hasBoundTextElement,
+  isArrowElement,
+  isBoundToContainer,
   isElbowArrow,
   isFrameLikeElement,
   isImageElement,
@@ -82,6 +84,119 @@ export const canChangeBackgroundColor = (
   );
 };
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
+const isHexChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) ||
+  (code >= 65 && code <= 70) ||
+  (code >= 97 && code <= 102);
+
+/**
+ * Fast path matching `isTransparent` (`tinycolor(color).getAlpha() === 0`)
+ * without invoking `tinycolor`'s parser on every element for common colors.
+ * NOTE: `""` is intentionally delegated to `isTransparent` (`tinycolor("")`
+ * yields alpha `1` -> `false`).
+ */
+export const isTransparentFast = (color: string): boolean => {
+  if (color === "transparent") {
+    return true;
+  }
+  const len = color.length;
+  if (len === 7 && color.charCodeAt(0) === 35) {
+    if (
+      isHexChar(color.charCodeAt(1)) &&
+      isHexChar(color.charCodeAt(2)) &&
+      isHexChar(color.charCodeAt(3)) &&
+      isHexChar(color.charCodeAt(4)) &&
+      isHexChar(color.charCodeAt(5)) &&
+      isHexChar(color.charCodeAt(6))
+    ) {
+      return false;
+    }
+  } else if (len === 4 && color.charCodeAt(0) === 35) {
+    if (
+      isHexChar(color.charCodeAt(1)) &&
+      isHexChar(color.charCodeAt(2)) &&
+      isHexChar(color.charCodeAt(3))
+    ) {
+      return false;
+    }
+  }
+  return isTransparent(color);
+};
+
+const isFrameChildOrBoundTextLocked = (
+  child: ExcalidrawElement,
+  elementsMap: ReadonlyMap<ExcalidrawElement["id"], ExcalidrawElement>,
+): boolean => {
+  if (isElementEffectivelyLocked(child, elementsMap)) {
+    return true;
+  }
+  if (!child.boundElements?.length) {
+    return false;
+  }
+  const boundTextId = getBoundTextElementId(child);
+  if (!boundTextId) {
+    return false;
+  }
+  const boundText = elementsMap.get(boundTextId);
+  return Boolean(
+    boundText &&
+      !boundText.isDeleted &&
+      isBoundToContainer(boundText) &&
+      boundText.containerId === child.id &&
+      isElementEffectivelyLocked(boundText, elementsMap),
+  );
+};
+
+type ShapeActionPredicatesCacheEntry = {
+  sceneNonce: number;
+  activeToolType: UIAppState["activeTool"]["type"];
+  currentItemBackgroundColor: string;
+  selectedElementIds: UIAppState["selectedElementIds"];
+  selectedGroupIds: UIAppState["selectedGroupIds"];
+  editingGroupId: UIAppState["editingGroupId"];
+  viewModeEnabled: boolean;
+  targetElements: ExcalidrawElement[];
+  targetElementsLength: number;
+  firstTarget: ExcalidrawElement | undefined;
+  isEditingTextOrNewElement: boolean;
+  hasCroppingElementId: boolean;
+  isLinearEditing: boolean;
+  result: ShapeActionPredicatesResult;
+};
+
+type ShapeActionPredicatesResult = {
+  hasSelection: boolean;
+  showExtraActions: boolean;
+  strokeColor: boolean;
+  backgroundColor: boolean;
+  fill: boolean;
+  strokeWidth: boolean;
+  freedrawMode: boolean;
+  strokeStyle: boolean;
+  sloppiness: boolean;
+  roundness: boolean;
+  arrowType: boolean;
+  arrowheads: boolean;
+  text: boolean;
+  textAlign: boolean;
+  verticalAlign: boolean;
+  opacity: boolean;
+  layers: boolean;
+  align: boolean;
+  distribute: boolean;
+  link: boolean;
+  linkSingleOnly: boolean;
+  cropEditor: boolean;
+  lineEditor: boolean;
+};
+
+const shapeActionPredicatesCache = new WeakMap<
+  NonDeletedElementsMap | NonDeletedSceneElementsMap,
+  ShapeActionPredicatesCacheEntry
+>();
+
 /**
  * Single source of truth for "which shape-action controls are relevant right
  * now". Each flag answers whether a given control should be shown, given the
@@ -94,48 +209,201 @@ export const getShapeActionPredicates = (
   targetElements: ExcalidrawElement[],
   elementsMap: NonDeletedElementsMap | NonDeletedSceneElementsMap,
   app: AppClassProperties,
-) => {
+): ShapeActionPredicatesResult => {
   const activeToolType = appState.activeTool.type;
+  const isEditingTextOrNewElement = Boolean(
+    appState.editingTextElement || appState.newElement,
+  );
+  const hasCroppingElementId = Boolean(appState.croppingElementId);
+  const isLinearEditing = Boolean(appState.selectedLinearElement?.isEditing);
   const isLiveSceneMap = elementsMap === app.scene.getNonDeletedElementsMap();
+  const hasNoInPlaceDeleted =
+    isLiveSceneMap &&
+    (typeof app.scene.hasInPlaceIsDeleted !== "function" ||
+      !app.scene.hasInPlaceIsDeleted());
+  const sceneNonce = hasNoInPlaceDeleted
+    ? app.scene.getSceneNonce()
+    : undefined;
 
-  const rawSelectedElements = isLiveSceneMap
-    ? app.scene.getSelectedElements(appState)
-    : getSelectedElements(elementsMap, appState);
+  if (sceneNonce !== undefined) {
+    const cached = shapeActionPredicatesCache.get(elementsMap);
+    if (
+      cached !== undefined &&
+      cached.sceneNonce === sceneNonce &&
+      cached.activeToolType === activeToolType &&
+      cached.currentItemBackgroundColor ===
+        appState.currentItemBackgroundColor &&
+      cached.selectedElementIds === appState.selectedElementIds &&
+      cached.selectedGroupIds === appState.selectedGroupIds &&
+      cached.editingGroupId === appState.editingGroupId &&
+      cached.viewModeEnabled === appState.viewModeEnabled &&
+      cached.targetElements === targetElements &&
+      cached.targetElementsLength === targetElements.length &&
+      cached.firstTarget === targetElements[0] &&
+      cached.isEditingTextOrNewElement === isEditingTextOrNewElement &&
+      cached.hasCroppingElementId === hasCroppingElementId &&
+      cached.isLinearEditing === isLinearEditing
+    ) {
+      return { ...cached.result };
+    }
+  }
 
+  let rawCount = 0;
+  let firstRaw: ExcalidrawElement | undefined;
+  let hasRawFreedraw = false;
   let hasLockedInSelection = false;
-  if (rawSelectedElements.length > 0) {
-    let hasSelectedFrame = false;
-    for (let i = 0; i < rawSelectedElements.length; i++) {
-      if (isFrameLikeElement(rawSelectedElements[i])) {
-        hasSelectedFrame = true;
-        break;
+
+  const nonDeletedElements = isLiveSceneMap
+    ? app.scene.getNonDeletedElements()
+    : null;
+  if (
+    hasNoInPlaceDeleted &&
+    nonDeletedElements !== null &&
+    nonDeletedElements.length === elementsMap.size
+  ) {
+    const selectedIds = appState.selectedElementIds;
+    let hasMissingSelectedId = false;
+    let selectedFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+    let lockedBoundContainerIds: ReadonlySet<ExcalidrawElement["id"]> | null =
+      null;
+
+    for (const id in selectedIds) {
+      if (!hasOwn.call(selectedIds, id) || !selectedIds[id]) {
+        continue;
+      }
+      const el = elementsMap.get(id);
+      if (!el || el.isDeleted) {
+        hasMissingSelectedId = true;
+        continue;
+      }
+      rawCount++;
+      if (rawCount === 1) {
+        firstRaw = el;
+      }
+      if (!hasRawFreedraw && el.type === "freedraw") {
+        hasRawFreedraw = true;
+      }
+      if (!hasLockedInSelection) {
+        if (isElementEffectivelyLocked(el, elementsMap)) {
+          hasLockedInSelection = true;
+        } else {
+          if (lockedBoundContainerIds === null) {
+            lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
+              app.scene,
+            );
+          }
+          if (
+            lockedBoundContainerIds.size > 0 &&
+            lockedBoundContainerIds.has(el.id)
+          ) {
+            hasLockedInSelection = true;
+          } else if (isFrameLikeElement(el)) {
+            if (selectedFrameIds === null) {
+              selectedFrameIds = new Set();
+            }
+            selectedFrameIds.add(el.id);
+          }
+        }
       }
     }
-    if (!hasSelectedFrame && isLiveSceneMap) {
-      const lockedBoundContainerIds = getLockedBoundContainerIdsForScene(
-        app.scene,
-      );
-      for (let i = 0; i < rawSelectedElements.length; i++) {
-        const el = rawSelectedElements[i];
+
+    // [P1-2] Check pre-deleted selected containers with still-live locked bound
+    // text even when no frame is selected (matches `selection.ts` & `actionZindex`).
+    if (rawCount > 0 && !hasLockedInSelection && hasMissingSelectedId) {
+      const textElements =
+        typeof app.scene.getNonDeletedTextElements === "function"
+          ? app.scene.getNonDeletedTextElements()
+          : nonDeletedElements;
+      for (let i = 0; i < textElements.length; i++) {
+        const textEl = textElements[i];
         if (
-          isElementEffectivelyLocked(el, elementsMap) ||
-          lockedBoundContainerIds.has(el.id)
+          !textEl.isDeleted &&
+          elementsMap.get(textEl.id) === textEl &&
+          isBoundToContainer(textEl) &&
+          hasOwn.call(selectedIds, textEl.containerId) &&
+          selectedIds[textEl.containerId] &&
+          isElementEffectivelyLocked(textEl, elementsMap)
         ) {
           hasLockedInSelection = true;
           break;
         }
       }
-    } else {
-      const expandedSelectedElements = isLiveSceneMap
+    }
+
+    if (rawCount > 0 && !hasLockedInSelection && selectedFrameIds !== null) {
+      const childrenByFrameId =
+        typeof app.scene.hasNonDeletedChildrenByFrameIdCache === "function" &&
+        app.scene.hasNonDeletedChildrenByFrameIdCache() &&
+        typeof app.scene.getNonDeletedChildrenByFrameId === "function"
+          ? app.scene.getNonDeletedChildrenByFrameId()
+          : null;
+      if (childrenByFrameId !== null) {
+        for (const frameId of selectedFrameIds) {
+          const children = childrenByFrameId.get(frameId);
+          if (!children) {
+            continue;
+          }
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (
+              !child.isDeleted &&
+              child.frameId === frameId &&
+              elementsMap.get(child.id) === child &&
+              isFrameChildOrBoundTextLocked(child, elementsMap)
+            ) {
+              hasLockedInSelection = true;
+              break;
+            }
+          }
+          if (hasLockedInSelection) {
+            break;
+          }
+        }
+      } else {
+        for (let i = 0; i < nonDeletedElements.length; i++) {
+          const child = nonDeletedElements[i];
+          if (
+            child.frameId !== null &&
+            selectedFrameIds.has(child.frameId) &&
+            !child.isDeleted &&
+            isFrameChildOrBoundTextLocked(child, elementsMap)
+          ) {
+            hasLockedInSelection = true;
+            break;
+          }
+        }
+      }
+    }
+  } else {
+    const rawSelectedElements = hasNoInPlaceDeleted
+      ? app.scene.getSelectedElements(appState)
+      : getSelectedElements(elementsMap, appState);
+    rawCount = rawSelectedElements.length;
+    firstRaw = rawSelectedElements[0];
+
+    if (rawCount > 0) {
+      for (let i = 0; i < rawCount; i++) {
+        if (rawSelectedElements[i].type === "freedraw") {
+          hasRawFreedraw = true;
+          break;
+        }
+      }
+      const expandedSelectedElements = hasNoInPlaceDeleted
         ? app.scene.getSelectedElements({
             selectedElementIds: appState.selectedElementIds,
             includeBoundTextElement: true,
             includeElementsInFrames: true,
           })
-        : getSelectedElements(elementsMap, appState, {
-            includeBoundTextElement: true,
-            includeElementsInFrames: true,
-          });
+        : getSelectedElements(
+            isLiveSceneMap && nonDeletedElements !== null
+              ? nonDeletedElements
+              : elementsMap,
+            appState,
+            {
+              includeBoundTextElement: true,
+              includeElementsInFrames: true,
+            },
+          );
       for (let i = 0; i < expandedSelectedElements.length; i++) {
         if (
           isElementEffectivelyLocked(expandedSelectedElements[i], elementsMap)
@@ -147,22 +415,20 @@ export const getShapeActionPredicates = (
     }
   }
 
-  const singleSelected =
-    rawSelectedElements.length === 1 &&
-    !isElementEffectivelyLocked(rawSelectedElements[0], elementsMap) &&
-    targetElements.length === 1;
+  const isSingleRawUnlocked =
+    rawCount === 1 &&
+    firstRaw !== undefined &&
+    !isElementEffectivelyLocked(firstRaw, elementsMap);
+
+  const singleSelected = isSingleRawUnlocked && targetElements.length === 1;
 
   // a container + its bound text read as a single logical element (2 selected)
   const isSingleElementBoundContainer =
-    rawSelectedElements.length === 1 &&
-    !isElementEffectivelyLocked(rawSelectedElements[0], elementsMap) &&
+    isSingleRawUnlocked &&
     targetElements.length === 2 &&
     (hasBoundTextElement(targetElements[0]) ||
       hasBoundTextElement(targetElements[1]));
 
-  const isEditingTextOrNewElement = Boolean(
-    appState.editingTextElement || appState.newElement,
-  );
   const hasSelection = targetElements.length > 0;
 
   // Fused single-pass capability scan over `targetElements` with early exit.
@@ -176,7 +442,7 @@ export const getShapeActionPredicates = (
     // color), so its fill style stays relevant either way
     activeToolType === "bucketfill" ||
     (hasFillStyle(activeToolType) &&
-      !isTransparent(appState.currentItemBackgroundColor));
+      !isTransparentFast(appState.currentItemBackgroundColor));
   let strokeWidth = hasStrokeWidth(activeToolType);
   let freedrawMode = hasFreedrawMode(activeToolType);
   let strokeStyle = hasStrokeStyle(activeToolType);
@@ -185,6 +451,8 @@ export const getShapeActionPredicates = (
   let arrowType = toolIsArrow(activeToolType);
   let arrowheads = canHaveArrowheads(activeToolType);
   let text = activeToolType === "text";
+  let textAlign = activeToolType === "text";
+  let verticalAlign = false;
   let someTargetIsFreedraw = false;
 
   for (let i = 0; i < targetElements.length; i++) {
@@ -207,7 +475,7 @@ export const getShapeActionPredicates = (
     if (
       !fill &&
       hasFillStyle(type) &&
-      !isTransparent(element.backgroundColor)
+      !isTransparentFast(element.backgroundColor)
     ) {
       fill = true;
     }
@@ -235,6 +503,17 @@ export const getShapeActionPredicates = (
     if (!text && isTextElement(element)) {
       text = true;
     }
+    if (!textAlign || !verticalAlign) {
+      if (isBoundToContainer(element)) {
+        const container = getContainerElement(element, elementsMap);
+        if (!isArrowElement(container)) {
+          textAlign = true;
+          verticalAlign = true;
+        }
+      } else if (!textAlign && isTextElement(element)) {
+        textAlign = true;
+      }
+    }
     if (!someTargetIsFreedraw && type === "freedraw") {
       someTargetIsFreedraw = true;
     }
@@ -251,6 +530,8 @@ export const getShapeActionPredicates = (
       arrowType &&
       arrowheads &&
       text &&
+      textAlign &&
+      verticalAlign &&
       someTargetIsFreedraw
     ) {
       break;
@@ -273,16 +554,11 @@ export const getShapeActionPredicates = (
     ) {
       layers = true;
     } else {
-      for (let i = 0; i < rawSelectedElements.length; i++) {
-        if (rawSelectedElements[i].type === "freedraw") {
-          layers = true;
-          break;
-        }
-      }
+      layers = hasRawFreedraw;
     }
   }
 
-  return {
+  const result: ShapeActionPredicatesResult = {
     /** some element(s) selected */
     hasSelection,
     /** actions on selected elements (delete/duplicate/...) */
@@ -304,10 +580,8 @@ export const getShapeActionPredicates = (
 
     // text
     text,
-    textAlign:
-      activeToolType === "text" ||
-      suppportsHorizontalAlign(targetElements, elementsMap),
-    verticalAlign: shouldAllowVerticalAlign(targetElements, elementsMap),
+    textAlign,
+    verticalAlign,
 
     opacity: activeToolType !== "autoshape" || hasSelection,
 
@@ -326,15 +600,37 @@ export const getShapeActionPredicates = (
     link: singleSelected || isSingleElementBoundContainer,
     linkSingleOnly: singleSelected,
     cropEditor:
-      !appState.croppingElementId &&
+      !hasCroppingElementId &&
       singleSelected &&
       isImageElement(targetElements[0]),
     lineEditor:
-      !appState.selectedLinearElement?.isEditing &&
+      !isLinearEditing &&
       singleSelected &&
       isLinearElement(targetElements[0]) &&
       !isElbowArrow(targetElements[0]),
   };
+
+  if (sceneNonce !== undefined) {
+    shapeActionPredicatesCache.set(elementsMap, {
+      sceneNonce,
+      activeToolType,
+      currentItemBackgroundColor: appState.currentItemBackgroundColor,
+      selectedElementIds: appState.selectedElementIds,
+      selectedGroupIds: appState.selectedGroupIds,
+      editingGroupId: appState.editingGroupId,
+      viewModeEnabled: appState.viewModeEnabled,
+      targetElements,
+      targetElementsLength: targetElements.length,
+      firstTarget: targetElements[0],
+      isEditingTextOrNewElement,
+      hasCroppingElementId,
+      isLinearEditing,
+      result,
+    });
+    return { ...result };
+  }
+
+  return result;
 };
 
 export type ShapeActionPredicates = ReturnType<typeof getShapeActionPredicates>;

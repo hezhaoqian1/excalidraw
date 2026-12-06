@@ -114,14 +114,21 @@ export const transformElements = (
     const [element] = selectedElements;
     if (transformHandleType === "rotation") {
       if (!isElbowArrow(element)) {
-        rotateSingleElement(
+        const didRotateMutate = rotateSingleElement(
           element,
           scene,
           pointerX,
           pointerY,
           shouldRotateWithDiscreteAngle,
+          false,
         );
-        updateBoundElements(element, scene, { renderEnvironment });
+        const didUpdateBound = updateBoundElements(element, scene, {
+          renderEnvironment,
+          informMutation: false,
+        });
+        if (didRotateMutate || didUpdateBound) {
+          scene.triggerUpdate();
+        }
       }
     } else if (transformHandleType) {
       const elementId = selectedElements[0].id;
@@ -218,7 +225,8 @@ const rotateSingleElement = (
   pointerX: number,
   pointerY: number,
   shouldRotateWithDiscreteAngle: boolean,
-) => {
+  informMutation = true,
+): boolean => {
   const [x1, y1, x2, y2] = getElementAbsoluteCoords(
     element,
     scene.getNonDeletedElementsMap(),
@@ -256,7 +264,18 @@ const rotateSingleElement = (
     }
   }
 
-  scene.mutateElement(element, update);
+  let didMutateInScene = false;
+  const prevElementVersion = element.version;
+  scene.mutateElement(element, update, {
+    informMutation: false,
+    isDragging: false,
+  });
+  if (
+    element.version !== prevElementVersion &&
+    scene.getElementsMapIncludingDeleted().has(element.id)
+  ) {
+    didMutateInScene = true;
+  }
 
   if (boundTextElementId) {
     const textElement =
@@ -268,13 +287,32 @@ const rotateSingleElement = (
         textElement,
         scene.getNonDeletedElementsMap(),
       );
-      scene.mutateElement(textElement, {
-        angle,
-        x,
-        y,
-      });
+      const prevTextVersion = textElement.version;
+      scene.mutateElement(
+        textElement,
+        {
+          angle,
+          x,
+          y,
+        },
+        {
+          informMutation: false,
+          isDragging: false,
+        },
+      );
+      if (
+        textElement.version !== prevTextVersion &&
+        scene.getElementsMapIncludingDeleted().has(textElement.id)
+      ) {
+        didMutateInScene = true;
+      }
     }
   }
+
+  if (informMutation && didMutateInScene) {
+    scene.triggerUpdate();
+  }
+  return didMutateInScene;
 };
 
 const rescalePointsXY = (
@@ -1226,14 +1264,32 @@ export const resizeSingleElement = (
     newOrigin.y = newOrigin.y + effectiveHeight;
   }
 
+  let didMutateAuxInScene = false;
+  let didMutateMainInScene = false;
+
   if ("scale" in latestElement && "scale" in origElement) {
-    scene.mutateElement(latestElement, {
-      scale: [
-        // defaulting because scaleX/Y can be 0/-0
-        (Math.sign(nextWidth) || origElement.scale[0]) * origElement.scale[0],
-        (Math.sign(nextHeight) || origElement.scale[1]) * origElement.scale[1],
-      ],
-    });
+    const prevScaleVersion = latestElement.version;
+    scene.mutateElement(
+      latestElement,
+      {
+        scale: [
+          // defaulting because scaleX/Y can be 0/-0
+          (Math.sign(nextWidth) || origElement.scale[0]) * origElement.scale[0],
+          (Math.sign(nextHeight) || origElement.scale[1]) *
+            origElement.scale[1],
+        ],
+      },
+      {
+        informMutation: false,
+        isDragging: false,
+      },
+    );
+    if (
+      latestElement.version !== prevScaleVersion &&
+      scene.getElementsMapIncludingDeleted().has(latestElement.id)
+    ) {
+      didMutateAuxInScene = true;
+    }
   }
 
   if (
@@ -1249,6 +1305,9 @@ export const resizeSingleElement = (
         : 1;
     const fontSize = scale * boundTextElement.fontSize;
     if (!Number.isFinite(fontSize) || fontSize < MIN_FONT_SIZE) {
+      if (didMutateAuxInScene) {
+        scene.triggerUpdate();
+      }
       return;
     }
     boundTextFont.fontSize = fontSize;
@@ -1281,12 +1340,26 @@ export const resizeSingleElement = (
     }
 
     const prevElementWidth = latestElement.width;
+    const prevMainVersion = latestElement.version;
     scene.mutateElement(latestElement, updates, {
-      informMutation: shouldInformMutation,
+      informMutation: false,
       isDragging: false,
     });
+    if (
+      shouldInformMutation &&
+      latestElement.version !== prevMainVersion &&
+      scene.getElementsMapIncludingDeleted().has(latestElement.id)
+    ) {
+      didMutateMainInScene = true;
+    }
 
     if (isStickyNoteElement(latestElement)) {
+      const stickyTextElement = getBoundTextElement(
+        latestElement,
+        scene.getNonDeletedElementsMap(),
+      );
+      const prevStickyVersion = latestElement.version;
+      const prevStickyTextVersion = stickyTextElement?.version;
       updateStickyNoteLayout(latestElement, scene, {
         ...getStickyNoteResizeIntent(
           latestElement,
@@ -1300,12 +1373,36 @@ export const resizeSingleElement = (
         // the arrow pass below is this function's — keep it single
         bindings: false,
         renderEnvironment,
+        informMutation: false,
       });
+      if (
+        (latestElement.version !== prevStickyVersion &&
+          scene.getElementsMapIncludingDeleted().has(latestElement.id)) ||
+        (stickyTextElement &&
+          stickyTextElement.version !== prevStickyTextVersion &&
+          scene.getElementsMapIncludingDeleted().has(stickyTextElement.id))
+      ) {
+        didMutateAuxInScene = true;
+      }
     } else {
       if (boundTextElement && boundTextFont != null) {
-        scene.mutateElement(boundTextElement, {
-          fontSize: boundTextFont.fontSize,
-        });
+        const prevBoundTextVersion = boundTextElement.version;
+        scene.mutateElement(
+          boundTextElement,
+          {
+            fontSize: boundTextFont.fontSize,
+          },
+          {
+            informMutation: false,
+            isDragging: false,
+          },
+        );
+        if (
+          boundTextElement.version !== prevBoundTextVersion &&
+          scene.getElementsMapIncludingDeleted().has(boundTextElement.id)
+        ) {
+          didMutateAuxInScene = true;
+        }
       }
       handleBindTextResize(
         latestElement,
@@ -1320,7 +1417,18 @@ export const resizeSingleElement = (
       );
     }
 
-    updateBoundElements(latestElement, scene, { renderEnvironment });
+    if (
+      updateBoundElements(latestElement, scene, {
+        renderEnvironment,
+        informMutation: false,
+      })
+    ) {
+      didMutateAuxInScene = true;
+    }
+  }
+
+  if (didMutateMainInScene || didMutateAuxInScene) {
+    scene.triggerUpdate();
   }
 };
 

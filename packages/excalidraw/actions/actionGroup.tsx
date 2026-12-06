@@ -573,12 +573,15 @@ export const actionGroup = register({
       onClick={() => updateData(null)}
       title={`${t("labels.group")} — ${getShortcutKey("CtrlOrCmd+G")}`}
       aria-label={t("labels.group")}
-      visible={isSomeElementSelected(
+      visible={
         elements === app.scene.getElementsIncludingDeleted()
-          ? app.scene.getNonDeletedElements()
-          : getNonDeletedElements(elements),
-        appState,
-      )}
+          ? isSomeElementSelected(
+              app.scene.getNonDeletedElements(),
+              appState,
+              app.scene.getNonDeletedElementsMap(),
+            )
+          : isSomeElementSelected(getNonDeletedElements(elements), appState)
+      }
     ></IconButton>
   ),
 });
@@ -1557,12 +1560,15 @@ export const actionUngroup = register({
       onClick={() => updateData(null)}
       title={`${t("labels.ungroup")} — ${getShortcutKey("CtrlOrCmd+Shift+G")}`}
       aria-label={t("labels.ungroup")}
-      visible={isSomeElementSelected(
+      visible={
         elements === app.scene.getElementsIncludingDeleted()
-          ? app.scene.getNonDeletedElements()
-          : getNonDeletedElements(elements),
-        appState,
-      )}
+          ? isSomeElementSelected(
+              app.scene.getNonDeletedElements(),
+              appState,
+              app.scene.getNonDeletedElementsMap(),
+            )
+          : isSomeElementSelected(getNonDeletedElements(elements), appState)
+      }
     ></IconButton>
   ),
 });

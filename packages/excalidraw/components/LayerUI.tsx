@@ -329,7 +329,14 @@ const LayerUI = ({
 
   const renderFixedSideContainer = () => {
     const shouldRenderSelectedShapeActions =
-      defaultUIEnabled && showSelectedShapeActions(appState, elements);
+      defaultUIEnabled &&
+      showSelectedShapeActions(
+        appState,
+        elements,
+        elements === app.scene.getNonDeletedElements()
+          ? app.scene.getNonDeletedElementsMap()
+          : undefined,
+      );
 
     const shouldShowStats =
       defaultUIEnabled &&
