@@ -153,7 +153,6 @@ export const actionToggleElementLock = register({
     const isASingleUnit = rootSelectedElements.length === 1 || isAGroup;
     const newGroupId = isASingleUnit ? null : randomId();
 
-    const nextElements = new Array<OrderedExcalidrawElement>(elements.length);
     let nextLockedMultiSelections = { ...appState.lockedMultiSelections };
     let remainingTrackedLockGroups: Set<string> | null = null;
     if (nextLockState) {
@@ -170,81 +169,136 @@ export const actionToggleElementLock = register({
       }
     }
 
-    const nextNonDeletedElements: NonDeletedExcalidrawElement[] | null =
-      nextLockState ? null : [];
-    const unlockedNonDeletedSelected: NonDeletedExcalidrawElement[] | null =
-      nextLockState ? null : [];
+    const updateLockedTarget = (
+      element: OrderedExcalidrawElement,
+    ): OrderedExcalidrawElement => {
+      let nextGroupIds = element.groupIds;
 
-    for (let i = 0; i < elements.length; i++) {
-      const element = elements[i];
-      const isTarget =
-        selectedElementsMap.has(element.id) ||
-        (isNonDeletedElement(element) &&
-          isBoundToContainer(element) &&
-          selectedElementsMap.has(element.containerId));
-      let nextEl: OrderedExcalidrawElement;
-      if (!isTarget) {
-        nextEl = element;
-      } else {
-        let nextGroupIds = element.groupIds;
-
-        // if locking together, add top-level lock units (and their bound text,
-        // never children of locked frames) to the temporary group;
-        // if unlocking, remove any temporary lock group
-        if (nextLockState) {
-          if (newGroupId && shouldReceiveLockGroup(element)) {
-            nextGroupIds = [...nextGroupIds, newGroupId];
+      // if locking together, add top-level lock units (and their bound text,
+      // never children of locked frames) to the temporary group;
+      // if unlocking, remove any temporary lock group
+      if (nextLockState) {
+        if (newGroupId && shouldReceiveLockGroup(element)) {
+          nextGroupIds = [...nextGroupIds, newGroupId];
+        }
+      } else if (nextGroupIds.length > 0) {
+        let hasLockGroup = false;
+        for (let g = 0; g < nextGroupIds.length; g++) {
+          const gid = nextGroupIds[g];
+          if (
+            hasOwn(appState.lockedMultiSelections, gid) &&
+            appState.lockedMultiSelections[gid]
+          ) {
+            hasLockGroup = true;
+            break;
           }
-        } else if (nextGroupIds.length > 0) {
-          let hasLockGroup = false;
-          for (let g = 0; g < nextGroupIds.length; g++) {
-            const gid = nextGroupIds[g];
-            if (
-              hasOwn(appState.lockedMultiSelections, gid) &&
-              appState.lockedMultiSelections[gid]
-            ) {
-              hasLockGroup = true;
-              break;
+        }
+        if (hasLockGroup) {
+          nextGroupIds = nextGroupIds.filter(
+            (groupId) =>
+              !(
+                hasOwn(appState.lockedMultiSelections, groupId) &&
+                appState.lockedMultiSelections[groupId]
+              ),
+          );
+        }
+      }
+
+      return newElementWith(element, {
+        locked: nextLockState,
+        // do not recreate the array unncessarily
+        groupIds:
+          nextGroupIds.length !== element.groupIds.length
+            ? nextGroupIds
+            : element.groupIds,
+      });
+    };
+
+    const isLiveSceneElements =
+      elements === app.scene.getElementsIncludingDeleted();
+    const isLiveUniqueNoOrphanScene =
+      isLiveSceneElements &&
+      elements.length > 64 &&
+      selectedElementsMap.size <= 64 &&
+      app.scene.hasUniqueIdsWithoutOrphanBoundText();
+    const isLiveNoDeletedScene =
+      isLiveSceneElements &&
+      elements.length === app.scene.getNonDeletedElements().length;
+
+    let nextElements: OrderedExcalidrawElement[];
+    let nextNonDeletedElements: readonly NonDeletedExcalidrawElement[] | null =
+      null;
+    let unlockedNonDeletedSelected: NonDeletedExcalidrawElement[] | null = null;
+
+    if (
+      isLiveUniqueNoOrphanScene &&
+      (nextLockState ||
+        (remainingTrackedLockGroups === null && isLiveNoDeletedScene))
+    ) {
+      // O(K) sparse lock/unlock on unique live scenes without orphan bound
+      // texts: clone only the K targeted indices onto `elements.slice()` in
+      // ascending z-order.
+      nextElements = elements.slice();
+      const targetIndices: number[] = [];
+      for (let i = 0; i < selectedElements.length; i++) {
+        const idx = app.scene.getElementIndex(selectedElements[i].id);
+        if (idx !== -1) {
+          targetIndices.push(idx);
+        }
+      }
+      targetIndices.sort((a, b) => a - b);
+      if (nextLockState) {
+        for (let i = 0; i < targetIndices.length; i++) {
+          const idx = targetIndices[i];
+          nextElements[idx] = updateLockedTarget(nextElements[idx]);
+        }
+      } else {
+        unlockedNonDeletedSelected = [];
+        for (let i = 0; i < targetIndices.length; i++) {
+          const idx = targetIndices[i];
+          const nextEl = updateLockedTarget(nextElements[idx]);
+          nextElements[idx] = nextEl;
+          if (isNonDeletedElement(nextEl)) {
+            unlockedNonDeletedSelected.push(nextEl);
+          }
+        }
+        nextNonDeletedElements =
+          nextElements as readonly NonDeletedExcalidrawElement[];
+      }
+    } else {
+      nextElements = new Array<OrderedExcalidrawElement>(elements.length);
+      const nonDeletedList: NonDeletedExcalidrawElement[] | null = nextLockState
+        ? null
+        : [];
+      unlockedNonDeletedSelected = nextLockState ? null : [];
+
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i];
+        const isTarget =
+          selectedElementsMap.has(element.id) ||
+          (isNonDeletedElement(element) &&
+            isBoundToContainer(element) &&
+            selectedElementsMap.has(element.containerId));
+        const nextEl = isTarget ? updateLockedTarget(element) : element;
+        nextElements[i] = nextEl;
+
+        if (nonDeletedList !== null && isNonDeletedElement(nextEl)) {
+          nonDeletedList.push(nextEl);
+          if (unlockedNonDeletedSelected !== null && isTarget) {
+            unlockedNonDeletedSelected.push(nextEl);
+          }
+          if (
+            remainingTrackedLockGroups !== null &&
+            remainingTrackedLockGroups.size > 0 &&
+            nextEl.groupIds.length > 0
+          ) {
+            for (let g = 0; g < nextEl.groupIds.length; g++) {
+              remainingTrackedLockGroups.delete(nextEl.groupIds[g]);
             }
           }
-          if (hasLockGroup) {
-            nextGroupIds = nextGroupIds.filter(
-              (groupId) =>
-                !(
-                  hasOwn(appState.lockedMultiSelections, groupId) &&
-                  appState.lockedMultiSelections[groupId]
-                ),
-            );
-          }
-        }
-
-        nextEl = newElementWith(element, {
-          locked: nextLockState,
-          // do not recreate the array unncessarily
-          groupIds:
-            nextGroupIds.length !== element.groupIds.length
-              ? nextGroupIds
-              : element.groupIds,
-        });
-      }
-
-      nextElements[i] = nextEl;
-
-      if (nextNonDeletedElements !== null && isNonDeletedElement(nextEl)) {
-        nextNonDeletedElements.push(nextEl);
-        if (unlockedNonDeletedSelected !== null && isTarget) {
-          unlockedNonDeletedSelected.push(nextEl);
-        }
-        if (
-          remainingTrackedLockGroups !== null &&
-          remainingTrackedLockGroups.size > 0 &&
-          nextEl.groupIds.length > 0
-        ) {
-          for (let g = 0; g < nextEl.groupIds.length; g++) {
-            remainingTrackedLockGroups.delete(nextEl.groupIds[g]);
-          }
         }
       }
+      nextNonDeletedElements = nonDeletedList;
     }
 
     if (
@@ -253,6 +307,22 @@ export const actionToggleElementLock = register({
     ) {
       for (const groupId of remainingTrackedLockGroups) {
         delete nextLockedMultiSelections[groupId];
+      }
+    }
+
+    let canUseCompactUnlockMap = false;
+    if (!nextLockState && unlockedNonDeletedSelected !== null) {
+      canUseCompactUnlockMap = true;
+      for (let i = 0; i < unlockedNonDeletedSelected.length; i++) {
+        const el = unlockedNonDeletedSelected[i];
+        if (
+          el.groupIds.length > 0 ||
+          el.type === "arrow" ||
+          el.type === "line"
+        ) {
+          canUseCompactUnlockMap = false;
+          break;
+        }
       }
     }
 
@@ -267,6 +337,10 @@ export const actionToggleElementLock = register({
           unlockedNonDeletedSelected!,
           nextNonDeletedElements!,
           appState,
+          undefined,
+          canUseCompactUnlockMap
+            ? arrayToMap(unlockedNonDeletedSelected!)
+            : undefined,
         );
 
     const activeLockedId = nextLockState
@@ -323,7 +397,7 @@ export const actionUnlockAllElements = register({
     }
     return false;
   },
-  perform: (elements, appState) => {
+  perform: (elements, appState, _?, app?) => {
     if (appState.viewModeEnabled) {
       return false;
     }
@@ -343,13 +417,27 @@ export const actionUnlockAllElements = register({
     const lockedMultiSelections = appState.lockedMultiSelections;
     const hasLockedMultiSelections =
       Object.keys(lockedMultiSelections).length > 0;
-    const nextElements = new Array<OrderedExcalidrawElement>(elements.length);
-    const nextNonDeletedElements: NonDeletedExcalidrawElement[] = [];
+    const isLiveNoDeletedScene =
+      app != null &&
+      elements === app.scene.getElementsIncludingDeleted() &&
+      elements.length === app.scene.getNonDeletedElements().length;
+    const nextElements = elements.slice();
+    const nonDeletedList: NonDeletedExcalidrawElement[] | null =
+      isLiveNoDeletedScene ? null : [];
     const unlockedNonDeletedElements: NonDeletedExcalidrawElement[] = [];
 
-    for (let i = 0; i < elements.length; i++) {
+    if (nonDeletedList !== null) {
+      for (let i = 0; i < firstLockedIdx; i++) {
+        const element = elements[i];
+        if (isNonDeletedElement(element)) {
+          nonDeletedList.push(element);
+        }
+      }
+    }
+
+    for (let i = firstLockedIdx; i < elements.length; i++) {
       const element = elements[i];
-      if (i >= firstLockedIdx && !element.isDeleted && element.locked) {
+      if (!element.isDeleted && element.locked) {
         let nextGroupIds = element.groupIds;
         if (hasLockedMultiSelections && nextGroupIds.length > 0) {
           let hasLockGroup = false;
@@ -382,15 +470,27 @@ export const actionUnlockAllElements = register({
               : element.groupIds,
         });
         nextElements[i] = unlocked;
-        nextNonDeletedElements.push(unlocked as NonDeletedExcalidrawElement);
+        if (nonDeletedList !== null) {
+          nonDeletedList.push(unlocked as NonDeletedExcalidrawElement);
+        }
         unlockedNonDeletedElements.push(
           unlocked as NonDeletedExcalidrawElement,
         );
-      } else {
-        nextElements[i] = element;
-        if (isNonDeletedElement(element)) {
-          nextNonDeletedElements.push(element);
-        }
+      } else if (nonDeletedList !== null && isNonDeletedElement(element)) {
+        nonDeletedList.push(element);
+      }
+    }
+
+    const nextNonDeletedElements: readonly NonDeletedExcalidrawElement[] =
+      nonDeletedList ??
+      (nextElements as readonly NonDeletedExcalidrawElement[]);
+
+    let canUseCompactSelectionMap = true;
+    for (let i = 0; i < unlockedNonDeletedElements.length; i++) {
+      const el = unlockedNonDeletedElements[i];
+      if (el.groupIds.length > 0 || el.type === "arrow" || el.type === "line") {
+        canUseCompactSelectionMap = false;
+        break;
       }
     }
 
@@ -402,6 +502,10 @@ export const actionUnlockAllElements = register({
           unlockedNonDeletedElements,
           nextNonDeletedElements,
           appState,
+          undefined,
+          canUseCompactSelectionMap
+            ? arrayToMap(unlockedNonDeletedElements)
+            : undefined,
         ),
         lockedMultiSelections: {},
         activeLockedId: null,

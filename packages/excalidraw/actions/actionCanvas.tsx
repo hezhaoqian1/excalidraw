@@ -359,12 +359,7 @@ export const actionZoomToFitSelectionInViewport = register({
     app.requestUnfollow();
     const selectedElements = app.scene.getSelectedElements(appState);
     const bounds = selectedElements.length
-      ? getCommonBounds(
-          selectedElements,
-          selectedElements.length === app.scene.getNonDeletedElements().length
-            ? app.scene.getNonDeletedElementsMap()
-            : undefined,
-        )
+      ? getCommonBounds(selectedElements, app.scene.getNonDeletedElementsMap())
       : appState.scrollConstraints
       ? getScrollConstraintsBounds(appState.scrollConstraints)
       : getSceneBounds(elements, app);
@@ -407,12 +402,7 @@ export const actionZoomToFitSelection = register({
     app.requestUnfollow();
     const selectedElements = app.scene.getSelectedElements(appState);
     const bounds = selectedElements.length
-      ? getCommonBounds(
-          selectedElements,
-          selectedElements.length === app.scene.getNonDeletedElements().length
-            ? app.scene.getNonDeletedElementsMap()
-            : undefined,
-        )
+      ? getCommonBounds(selectedElements, app.scene.getNonDeletedElementsMap())
       : appState.scrollConstraints
       ? getScrollConstraintsBounds(appState.scrollConstraints)
       : getSceneBounds(elements, app);

@@ -23,7 +23,11 @@ import { clamp } from "@excalidraw/math";
 import { updateBoundElements } from "./binding";
 import { newElementWith } from "./mutateElement";
 import { getPositionAfterHeightChange } from "./sizeHelpers";
-import { computeBoundTextPosition, getBoundTextElement } from "./textElement";
+import {
+  computeBoundTextPosition,
+  getBoundTextElement,
+  getBoundTextElementId,
+} from "./textElement";
 import { measureText } from "./textMeasurements";
 import { wrapText } from "./textWrapping";
 import { isStickyNoteElement, isTextElement } from "./typeChecks";
@@ -155,38 +159,263 @@ const isInLockedFrame = (
   return Boolean(frame && !frame.isDeleted && frame.locked);
 };
 
+/**
+ * Keeps unlocked sticky note containers and their bound text labels in sync on
+ * `strokeColor`.
+ *
+ * @param scene optional live `Scene` when `elements` is an index-, ID-, type-,
+ *   and deletion-state-preserving derivative of
+ *   `scene.getElementsIncludingDeleted()` (enables an O(S) fast path over
+ *   `scene.getNonDeletedStickyNotes()` with verified ID checks, falling back
+ *   to a full scan on any mismatch).
+ */
 export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   elements: readonly T[],
   prevElementsMap: ElementsMap,
+  scene?: Scene,
 ): readonly T[] => {
-  let hasUnlockedStickyNote = false;
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i];
-    if (!el.isDeleted && !el.locked && isStickyNoteElement(el)) {
-      hasUnlockedStickyNote = true;
-      break;
+  if (
+    scene &&
+    elements.length === scene.getElementsIncludingDeleted().length &&
+    scene.hasUniqueIdsWithoutOrphanBoundText()
+  ) {
+    const sceneStickies = scene.getNonDeletedStickyNotes();
+    if (sceneStickies.length === 0) {
+      return elements;
+    }
+    const stickyLookupMap = new Map<
+      ExcalidrawElement["id"],
+      ExcalidrawElement
+    >();
+    const unlockedStickies: T[] = [];
+    let indicesMatch = true;
+    const resolveAtSceneIndex = (
+      id: ExcalidrawElement["id"],
+    ): ExcalidrawElement | null => {
+      const cached = stickyLookupMap.get(id);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const idx = scene.getElementIndex(id);
+      if (idx === -1) {
+        return null;
+      }
+      const el = elements[idx];
+      if (!el || el.id !== id) {
+        indicesMatch = false;
+        return null;
+      }
+      stickyLookupMap.set(id, el);
+      return el;
+    };
+
+    for (let i = 0; i < sceneStickies.length; i++) {
+      const s = sceneStickies[i];
+      const cur = resolveAtSceneIndex(s.id);
+      if (!indicesMatch) {
+        break;
+      }
+      if (!cur || !isStickyNoteElement(cur) || cur.isDeleted || cur.locked) {
+        continue;
+      }
+      unlockedStickies.push(cur as T);
+      if (cur.frameId) {
+        resolveAtSceneIndex(cur.frameId);
+      }
+      const btId = getBoundTextElementId(cur);
+      if (btId) {
+        const label = resolveAtSceneIndex(btId);
+        if (label && label.frameId) {
+          resolveAtSceneIndex(label.frameId);
+        }
+      }
+      if (!indicesMatch) {
+        break;
+      }
+    }
+
+    if (indicesMatch) {
+      if (unlockedStickies.length === 0) {
+        return elements;
+      }
+      const inkById = new Map<string, string>();
+      for (let i = 0; i < unlockedStickies.length; i++) {
+        const container = unlockedStickies[i];
+        if (isInLockedFrame(container, stickyLookupMap)) {
+          continue;
+        }
+        const label = getBoundTextElement(container, stickyLookupMap);
+        if (
+          !label ||
+          label.locked ||
+          isInLockedFrame(label, stickyLookupMap) ||
+          label.strokeColor === container.strokeColor
+        ) {
+          continue;
+        }
+        const containerChanged =
+          prevElementsMap.get(container.id)?.strokeColor !==
+          container.strokeColor;
+        const labelChanged =
+          prevElementsMap.get(label.id)?.strokeColor !== label.strokeColor;
+        if (
+          isTransparent(label.strokeColor) ||
+          (containerChanged && !labelChanged)
+        ) {
+          inkById.set(
+            label.id,
+            normalizeStickyNoteStrokeColor(container.strokeColor),
+          );
+        } else {
+          inkById.set(
+            container.id,
+            normalizeStickyNoteStrokeColor(label.strokeColor),
+          );
+        }
+      }
+      if (!inkById.size) {
+        return elements;
+      }
+      const nextElements = elements.slice();
+      for (const [id, strokeColor] of inkById) {
+        const idx = scene.getElementIndex(id);
+        if (idx !== -1 && nextElements[idx]?.id === id) {
+          nextElements[idx] = newElementWith(
+            nextElements[idx] as ExcalidrawElement,
+            { strokeColor },
+          ) as T;
+        }
+      }
+      return nextElements;
     }
   }
-  if (!hasUnlockedStickyNote) {
+
+  // Single pass over `elements` collecting only unlocked sticky notes, their
+  // bound-text IDs, and frame elements (preserving exact last-wins `arrayToMap`
+  // semantics without allocating a 10k-entry Map).
+  let unlockedStickies: T[] | null = null;
+  let stickyLookupMap: Map<ExcalidrawElement["id"], ExcalidrawElement> | null =
+    null;
+  let wantedBoundTextIds: Set<ExcalidrawElement["id"]> | null = null;
+  let framesMap: Map<ExcalidrawElement["id"], ExcalidrawElement> | null = null;
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    const elId = el.id;
+    const type = el.type;
+    if (wantedBoundTextIds !== null && wantedBoundTextIds.has(elId)) {
+      stickyLookupMap!.set(elId, el);
+    }
+    if (framesMap !== null && framesMap.has(elId)) {
+      // Preserve last-wins `arrayToMap` semantics if a duplicate ID overwrites an earlier frame.
+      framesMap.set(elId, el);
+    }
+    if (type === "frame" || type === "magicframe") {
+      if (framesMap === null) {
+        framesMap = new Map();
+      }
+      framesMap.set(elId, el);
+      if (stickyLookupMap !== null && stickyLookupMap.has(elId)) {
+        stickyLookupMap.set(elId, el);
+      }
+    } else if (type === "stickynote") {
+      if (!el.isDeleted && !el.locked) {
+        if (unlockedStickies === null) {
+          unlockedStickies = [el];
+          stickyLookupMap = new Map();
+        } else {
+          unlockedStickies.push(el);
+        }
+        stickyLookupMap!.set(elId, el);
+        const boundTextId = getBoundTextElementId(el);
+        if (boundTextId) {
+          if (wantedBoundTextIds === null) {
+            wantedBoundTextIds = new Set();
+          }
+          wantedBoundTextIds.add(boundTextId);
+        }
+      } else if (stickyLookupMap !== null && stickyLookupMap.has(elId)) {
+        stickyLookupMap.set(elId, el);
+      }
+    }
+  }
+
+  if (unlockedStickies === null || stickyLookupMap === null) {
     return elements;
   }
 
-  const elementsMap = arrayToMap(elements);
+  // Merge any collected frames referenced by sticky notes, and detect any
+  // denormalized bound texts / missing frame references that appeared earlier
+  // in `elements` than their sticky note.
+  let missingIds: Set<ExcalidrawElement["id"]> | null = null;
+  for (let i = 0; i < unlockedStickies.length; i++) {
+    const s = unlockedStickies[i];
+    if (s.frameId) {
+      const fr = framesMap?.get(s.frameId);
+      if (fr) {
+        stickyLookupMap.set(s.frameId, fr);
+      } else {
+        if (missingIds === null) {
+          missingIds = new Set();
+        }
+        missingIds.add(s.frameId);
+      }
+    }
+    const btId = getBoundTextElementId(s);
+    if (btId && !stickyLookupMap.has(btId)) {
+      if (missingIds === null) {
+        missingIds = new Set();
+      }
+      missingIds.add(btId);
+    }
+  }
+
+  if (missingIds !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (missingIds.has(el.id)) {
+        stickyLookupMap.set(el.id, el);
+      }
+    }
+  }
+
+  // Also ensure each resolved label's own `frameId` is present in `stickyLookupMap`
+  // (in case a label belongs to a different frame than its sticky container).
+  let missingLabelFrameIds: Set<ExcalidrawElement["id"]> | null = null;
+  for (let i = 0; i < unlockedStickies.length; i++) {
+    const label = getBoundTextElement(unlockedStickies[i], stickyLookupMap);
+    if (label && label.frameId && !stickyLookupMap.has(label.frameId)) {
+      const fr = framesMap?.get(label.frameId);
+      if (fr) {
+        stickyLookupMap.set(label.frameId, fr);
+      } else {
+        if (missingLabelFrameIds === null) {
+          missingLabelFrameIds = new Set();
+        }
+        missingLabelFrameIds.add(label.frameId);
+      }
+    }
+  }
+  if (missingLabelFrameIds !== null) {
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (missingLabelFrameIds.has(el.id)) {
+        stickyLookupMap.set(el.id, el);
+      }
+    }
+  }
+
   const inkById = new Map<string, string>();
-  for (const container of elements) {
-    if (
-      !isStickyNoteElement(container) ||
-      container.isDeleted ||
-      container.locked ||
-      isInLockedFrame(container, elementsMap)
-    ) {
+  for (let i = 0; i < unlockedStickies.length; i++) {
+    const container = unlockedStickies[i];
+    if (isInLockedFrame(container, stickyLookupMap)) {
       continue;
     }
-    const label = getBoundTextElement(container, elementsMap);
+    const label = getBoundTextElement(container, stickyLookupMap);
     if (
       !label ||
       label.locked ||
-      isInLockedFrame(label, elementsMap) ||
+      isInLockedFrame(label, stickyLookupMap) ||
       label.strokeColor === container.strokeColor
     ) {
       continue;
@@ -213,12 +442,17 @@ export const syncStickyNoteInk = <T extends ExcalidrawElement>(
   if (!inkById.size) {
     return elements;
   }
-  return elements.map((element) => {
+  const nextElements = elements.slice();
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
     const strokeColor = inkById.get(element.id);
-    return strokeColor === undefined
-      ? element
-      : (newElementWith(element as ExcalidrawElement, { strokeColor }) as T);
-  });
+    if (strokeColor !== undefined) {
+      nextElements[i] = newElementWith(element as ExcalidrawElement, {
+        strokeColor,
+      }) as T;
+    }
+  }
+  return nextElements;
 };
 
 const jitter = (random: () => number, amount: number) =>
