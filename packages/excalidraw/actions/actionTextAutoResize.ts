@@ -230,9 +230,25 @@ export const actionTextAutoResize = register({
       }
     }
 
-    const nextElements = elements.map(
-      (element) => toggled.get(element.id) ?? element,
-    );
+    let nextElements: ExcalidrawElement[];
+    if (
+      isLiveScene &&
+      elements.length > 64 &&
+      toggled.size <= 64 &&
+      elements.length === app.scene.getElementsMapIncludingDeleted().size
+    ) {
+      nextElements = elements.slice();
+      for (const [id, nextText] of toggled) {
+        const idx = app.scene.getElementIndex(id);
+        if (idx !== -1 && nextElements[idx]?.id === id) {
+          nextElements[idx] = nextText;
+        }
+      }
+    } else {
+      nextElements = elements.map(
+        (element) => toggled.get(element.id) ?? element,
+      );
+    }
 
     if (hasAnyBoundArrow) {
       const nextElementsById = new Map<

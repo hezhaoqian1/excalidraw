@@ -63,8 +63,6 @@ import {
   isTextElement,
 } from "./typeChecks";
 
-import { getNonDeletedGroupIds } from "./groups";
-
 import { orderByFractionalIndex, syncMovedIndices } from "./fractionalIndex";
 
 import { StoreSnapshot } from "./store";
@@ -767,14 +765,68 @@ export class AppStateDelta implements DeltaContainer<AppState> {
         AppStateDelta.stripStandaloneProps(nextObservedAppState),
       ) as Array<keyof ObservedElementsAppState>;
 
-      let nonDeletedGroupIds = new Set<string>();
+      const nonDeletedGroupIds = new Set<string>();
+      const wantsEditingGroup = changedElementsProps.includes("editingGroupId");
+      const wantsSelectedGroups =
+        changedElementsProps.includes("selectedGroupIds");
 
-      if (
-        changedElementsProps.includes("editingGroupId") ||
-        changedElementsProps.includes("selectedGroupIds")
-      ) {
-        // this one iterates through all the non deleted elements, so make sure it's not done twice
-        nonDeletedGroupIds = getNonDeletedGroupIds(nextElements);
+      if (wantsEditingGroup || wantsSelectedGroups) {
+        // Collect only the group IDs actually referenced by `nextAppState` so
+        // group-exit / empty-selection deltas skip scanning all 10k elements
+        // (O(1)), and active-group deltas resolve via selectedElementIds or
+        // early-exit as soon as every target group ID is verified live.
+        const wantedGroupIds = new Set<string>();
+        if (wantsEditingGroup && nextAppState.editingGroupId) {
+          wantedGroupIds.add(nextAppState.editingGroupId);
+        }
+        if (wantsSelectedGroups) {
+          for (const gid of Object.keys(nextAppState.selectedGroupIds)) {
+            wantedGroupIds.add(gid);
+          }
+        }
+
+        if (wantedGroupIds.size > 0) {
+          const nextSelIds = nextAppState.selectedElementIds;
+          for (const elId in nextSelIds) {
+            if (
+              !Object.prototype.hasOwnProperty.call(nextSelIds, elId) ||
+              !nextSelIds[elId]
+            ) {
+              continue;
+            }
+            const el = nextElements.get(elId);
+            if (!el || el.isDeleted || !el.groupIds?.length) {
+              continue;
+            }
+            for (let g = 0; g < el.groupIds.length; g++) {
+              const gid = el.groupIds[g];
+              if (wantedGroupIds.has(gid)) {
+                nonDeletedGroupIds.add(gid);
+              }
+            }
+            if (nonDeletedGroupIds.size === wantedGroupIds.size) {
+              break;
+            }
+          }
+
+          if (nonDeletedGroupIds.size < wantedGroupIds.size) {
+            for (const el of nextElements.values()) {
+              if (el.isDeleted || !el.groupIds?.length) {
+                continue;
+              }
+              const gids = el.groupIds;
+              for (let g = 0; g < gids.length; g++) {
+                const gid = gids[g];
+                if (wantedGroupIds.has(gid)) {
+                  nonDeletedGroupIds.add(gid);
+                }
+              }
+              if (nonDeletedGroupIds.size === wantedGroupIds.size) {
+                break;
+              }
+            }
+          }
+        }
       }
 
       // check whether delta properties are related to the existing non-deleted elements

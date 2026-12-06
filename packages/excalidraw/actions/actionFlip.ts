@@ -154,7 +154,9 @@ const flipSelectedElements = (
   // `elements` is the live scene array. Update frame membership directly on
   // `elements` (hitting Scene's cached selection & map) and return a shallow
   // copy instead of building a Map and remapping all 10k elements.
-  if (elements === app.scene.getElementsIncludingDeleted()) {
+  const isLiveSceneElements =
+    elements === app.scene.getElementsIncludingDeleted();
+  if (isLiveSceneElements) {
     let allSameRef = true;
     for (let i = 0; i < updatedElements.length; i++) {
       const el = updatedElements[i];
@@ -170,6 +172,40 @@ const flipSelectedElements = (
   }
 
   const updatedElementsMap = arrayToMap(updatedElements);
+
+  if (
+    isLiveSceneElements &&
+    elements.length > 64 &&
+    updatedElements.length <= 64 &&
+    elements.length === app.scene.getElementsMapIncludingDeleted().size
+  ) {
+    const nextElements = elements.slice();
+    for (let i = 0; i < updatedElements.length; i++) {
+      const el = updatedElements[i];
+      const idx = app.scene.getElementIndex(el.id);
+      if (idx !== -1 && nextElements[idx]?.id === el.id) {
+        nextElements[idx] = el;
+      }
+    }
+    const baseSelected = app.scene.getSelectedElements({
+      selectedElementIds: appState.selectedElementIds,
+    });
+    const nextSelected: NonDeletedExcalidrawElement[] = [];
+    for (let i = 0; i < baseSelected.length; i++) {
+      const el = baseSelected[i];
+      const replacement = updatedElementsMap.get(el.id);
+      const nextEl = replacement ?? el;
+      if (!nextEl.isDeleted) {
+        nextSelected.push(nextEl as NonDeletedExcalidrawElement);
+      }
+    }
+    return updateFrameMembershipOfSelectedElements(
+      nextElements,
+      appState,
+      app,
+      nextSelected,
+    );
+  }
 
   return updateFrameMembershipOfSelectedElements(
     elements.map((element) => updatedElementsMap.get(element.id) || element),
@@ -241,12 +277,36 @@ const flipElements = (
           continue;
         }
         if (nextElementsMap === null) {
+          // Build a compact map containing only the flipped elbow arrows and
+          // their binding endpoints/labels instead of cloning all 10k scene entries.
           nextElementsMap = new Map<
             ExcalidrawElement["id"],
             NonDeletedExcalidrawElement
-          >(elementsMap);
+          >();
           for (const [id, el] of updatedById) {
             nextElementsMap.set(id, el as NonDeletedExcalidrawElement);
+          }
+          for (let j = 0; j < updatedElbowArrows.length; j++) {
+            const arrow = updatedElbowArrows[j];
+            if (arrow.startBinding) {
+              const startTarget = elementsMap.get(arrow.startBinding.elementId);
+              if (startTarget && !nextElementsMap.has(startTarget.id)) {
+                nextElementsMap.set(startTarget.id, startTarget);
+              }
+            }
+            if (arrow.endBinding) {
+              const endTarget = elementsMap.get(arrow.endBinding.elementId);
+              if (endTarget && !nextElementsMap.has(endTarget.id)) {
+                nextElementsMap.set(endTarget.id, endTarget);
+              }
+            }
+            const labelId = getBoundTextElementId(arrow);
+            if (labelId && !nextElementsMap.has(labelId)) {
+              const label = elementsMap.get(labelId);
+              if (label) {
+                nextElementsMap.set(labelId, label);
+              }
+            }
           }
         }
         const boundText = getBoundTextElement(elbowArrow, nextElementsMap);

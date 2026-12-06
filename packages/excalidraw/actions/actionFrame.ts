@@ -60,7 +60,28 @@ const isSingleFrameSelected = (
 const hasLockedFrameChild = (
   frameId: ExcalidrawFrameLikeElement["id"],
   elementsMap: ElementsMap,
+  childrenByFrameId?: ReadonlyMap<
+    ExcalidrawFrameLikeElement["id"],
+    readonly NonDeletedExcalidrawElement[]
+  > | null,
 ): boolean => {
+  if (childrenByFrameId != null) {
+    const frameChildren = childrenByFrameId.get(frameId);
+    if (!frameChildren) {
+      return false;
+    }
+    for (let i = 0; i < frameChildren.length; i++) {
+      const child = frameChildren[i];
+      if (
+        child.frameId === frameId &&
+        !child.isDeleted &&
+        isElementOrBoundTextLocked(child, elementsMap)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   for (const child of elementsMap.values()) {
     if (
       child.frameId === frameId &&
@@ -299,39 +320,70 @@ export const unwrapFrame = (
   app: AppClassProperties,
 ): ActionResult => {
   const elementsMap = app.scene.getNonDeletedElementsMap();
+  const isLiveSceneElements =
+    elements === app.scene.getElementsIncludingDeleted();
+  const childrenByFrameId = isLiveSceneElements
+    ? app.scene.getNonDeletedChildrenByFrameId()
+    : null;
   if (
     appState.viewModeEnabled ||
     frame.isDeleted ||
     frame.locked ||
-    hasLockedFrameChild(frame.id, elementsMap)
+    hasLockedFrameChild(frame.id, elementsMap, childrenByFrameId)
   ) {
     return false;
   }
 
-  const isLiveSceneElements =
-    elements === app.scene.getElementsIncludingDeleted();
   const preNonDeletedElements = isLiveSceneElements
     ? app.scene.getNonDeletedElements()
     : getNonDeletedElements(elements);
   const children: NonDeletedExcalidrawElement[] = [];
-  for (let i = 0; i < preNonDeletedElements.length; i++) {
-    const el = preNonDeletedElements[i];
-    if (el.frameId === frame.id) {
-      children.push(el);
+  if (childrenByFrameId != null) {
+    const indexedChildren = childrenByFrameId.get(frame.id);
+    if (indexedChildren) {
+      for (let i = 0; i < indexedChildren.length; i++) {
+        const el = indexedChildren[i];
+        if (!el.isDeleted && el.frameId === frame.id) {
+          children.push(el);
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < preNonDeletedElements.length; i++) {
+      const el = preNonDeletedElements[i];
+      if (el.frameId === frame.id) {
+        children.push(el);
+      }
     }
   }
 
-  removeAllElementsFromFrame(
-    elements,
-    frame,
-    isLiveSceneElements
-      ? app.scene.getElementsMapIncludingDeleted()
-      : undefined,
-  );
-  app.scene.mutateElement(frame, { isDeleted: true });
-  fixBindingsAfterDeletion(elements, [frame]);
+  const liveAllMap = isLiveSceneElements
+    ? app.scene.getElementsMapIncludingDeleted()
+    : undefined;
+  const framePreIdx =
+    isLiveSceneElements &&
+    childrenByFrameId !== null &&
+    elements.length === preNonDeletedElements.length &&
+    elements.length === liveAllMap!.size
+      ? app.scene.getElementIndex(frame.id)
+      : -1;
 
-  const nextNonDeleted = getNonDeletedElements(elements);
+  removeAllElementsFromFrame(elements, frame, liveAllMap, children);
+  app.scene.mutateElement(frame, { isDeleted: true });
+  fixBindingsAfterDeletion(
+    elements,
+    [frame],
+    isLiveSceneElements ? app.scene : undefined,
+  );
+
+  let nextNonDeleted: readonly NonDeletedExcalidrawElement[];
+  if (framePreIdx !== -1 && preNonDeletedElements[framePreIdx] === frame) {
+    const sliced = preNonDeletedElements.slice();
+    sliced.splice(framePreIdx, 1);
+    nextNonDeleted = sliced;
+  } else {
+    nextNonDeleted = getNonDeletedElements(elements);
+  }
 
   return {
     elements,

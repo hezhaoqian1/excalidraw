@@ -20,6 +20,7 @@ import {
 import type {
   ElementsMap,
   ExcalidrawElement,
+  ExcalidrawFrameLikeElement,
   ExcalidrawLinearElement,
   GroupId,
   NonDeleted,
@@ -27,7 +28,7 @@ import type {
 } from "@excalidraw/element/types";
 
 import type { Mutable } from "@excalidraw/common/utility-types";
-import type { CaptureUpdateActionType } from "@excalidraw/element";
+import type { CaptureUpdateActionType, Scene } from "@excalidraw/element";
 
 import type {
   AppClassProperties,
@@ -81,6 +82,10 @@ const selectGroupsImpl = (function () {
     elements: readonly NonDeletedExcalidrawElement[],
     appState: Pick<AppState, "selectedElementIds" | "editingGroupId">,
     prevAppState: InteractiveCanvasAppState,
+    elementsByGroupId?: ReadonlyMap<
+      GroupId,
+      readonly NonDeletedExcalidrawElement[]
+    > | null,
   ): SelectGroupsInternalResult => {
     if (
       lastReturnValue !== null &&
@@ -128,29 +133,68 @@ const selectGroupsImpl = (function () {
       // Gather all the elements within selected groups
       const groupElementsCount = new Map<GroupId, number>();
       const selectedElementIdsInGroups: Record<string, true> = {};
-      for (let i = 0; i < elements.length; i++) {
-        const element = elements[i];
-        if (element.isDeleted) {
-          continue;
-        }
-        const gids = element.groupIds;
-        if (gids.length === 0) {
-          continue;
-        }
-        let matchedGroupId: GroupId | null = null;
-        for (let j = 0; j < gids.length; j++) {
-          const gid = gids[j];
-          if (selectedGroupIds[gid] === true) {
-            matchedGroupId = gid;
-            break;
+      if (elementsByGroupId != null) {
+        const visitedElements = new Set<NonDeletedExcalidrawElement>();
+        for (const gid in selectedGroupIds) {
+          if (
+            !Object.prototype.hasOwnProperty.call(selectedGroupIds, gid) ||
+            selectedGroupIds[gid] !== true
+          ) {
+            continue;
+          }
+          const bucket = elementsByGroupId.get(gid as GroupId);
+          if (!bucket) {
+            continue;
+          }
+          for (let i = 0; i < bucket.length; i++) {
+            const element = bucket[i];
+            if (element.isDeleted || visitedElements.has(element)) {
+              continue;
+            }
+            visitedElements.add(element);
+            const gids = element.groupIds;
+            let matchedGroupId: GroupId | null = null;
+            for (let j = 0; j < gids.length; j++) {
+              const candidateGid = gids[j];
+              if (selectedGroupIds[candidateGid] === true) {
+                matchedGroupId = candidateGid;
+                break;
+              }
+            }
+            if (matchedGroupId !== null) {
+              selectedElementIdsInGroups[element.id] = true;
+              groupElementsCount.set(
+                matchedGroupId,
+                (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
+              );
+            }
           }
         }
-        if (matchedGroupId !== null) {
-          selectedElementIdsInGroups[element.id] = true;
-          groupElementsCount.set(
-            matchedGroupId,
-            (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
-          );
+      } else {
+        for (let i = 0; i < elements.length; i++) {
+          const element = elements[i];
+          if (element.isDeleted) {
+            continue;
+          }
+          const gids = element.groupIds;
+          if (gids.length === 0) {
+            continue;
+          }
+          let matchedGroupId: GroupId | null = null;
+          for (let j = 0; j < gids.length; j++) {
+            const gid = gids[j];
+            if (selectedGroupIds[gid] === true) {
+              matchedGroupId = gid;
+              break;
+            }
+          }
+          if (matchedGroupId !== null) {
+            selectedElementIdsInGroups[element.id] = true;
+            groupElementsCount.set(
+              matchedGroupId,
+              (groupElementsCount.get(matchedGroupId) ?? 0) + 1,
+            );
+          }
         }
       }
 
@@ -191,6 +235,7 @@ const selectGroupsImpl = (function () {
     prevAppState: InteractiveCanvasAppState,
     app: AppClassProperties | null,
     elementsMap?: ElementsMap,
+    scene?: Scene,
   ): SelectGroupsInternalResult => {
     const selectedElements = app
       ? elements === app.scene.getNonDeletedElements()
@@ -220,7 +265,19 @@ const selectGroupsImpl = (function () {
       };
     }
 
-    return _selectGroups(selectedElements, elements, appState, prevAppState);
+    const resolvedScene = scene ?? app?.scene ?? null;
+    const elementsByGroupId =
+      resolvedScene && elements === resolvedScene.getNonDeletedElements()
+        ? resolvedScene.getNonDeletedElementsByGroupId()
+        : null;
+
+    return _selectGroups(
+      selectedElements,
+      elements,
+      appState,
+      prevAppState,
+      elementsByGroupId,
+    );
   };
 
   const clearCache = () => {
@@ -461,6 +518,7 @@ const getFramesSelectedViaGroups = (
   elements: readonly ExcalidrawElement[],
   allElements: readonly NonDeletedExcalidrawElement[],
   editingGroupId: AppState["editingGroupId"],
+  framesLikes?: readonly NonDeleted<ExcalidrawFrameLikeElement>[],
 ) => {
   const groupIds = new Set<GroupId>();
   for (const element of elements) {
@@ -481,12 +539,28 @@ const getFramesSelectedViaGroups = (
 
   const frameIds = new Set<ExcalidrawElement["id"]>();
   if (groupIds.size) {
-    for (const element of allElements) {
-      if (
-        isFrameLikeElement(element) &&
-        element.groupIds.some((groupId) => groupIds.has(groupId))
-      ) {
-        frameIds.add(element.id);
+    if (framesLikes !== undefined) {
+      for (let i = 0; i < framesLikes.length; i++) {
+        const frame = framesLikes[i];
+        if (frame.isDeleted || frame.groupIds.length === 0) {
+          continue;
+        }
+        const gids = frame.groupIds;
+        for (let g = 0; g < gids.length; g++) {
+          if (groupIds.has(gids[g])) {
+            frameIds.add(frame.id);
+            break;
+          }
+        }
+      }
+    } else {
+      for (const element of allElements) {
+        if (
+          isFrameLikeElement(element) &&
+          element.groupIds.some((groupId) => groupIds.has(groupId))
+        ) {
+          frameIds.add(element.id);
+        }
       }
     }
   }
@@ -509,6 +583,7 @@ export const getSelectionStateForElements = (
   appState: AppState,
   deep = false,
   elementsMap?: ElementsMap,
+  scene?: Scene,
 ) => {
   const elements = targetElements.filter(
     (element) => !isBoundToContainer(element),
@@ -523,11 +598,21 @@ export const getSelectionStateForElements = (
       innermostGroupIds.size === 1 ? [...innermostGroupIds][0] : null;
   }
 
+  const framesLikes =
+    scene && allElements === scene.getNonDeletedElements()
+      ? scene.getNonDeletedFramesLikes()
+      : undefined;
+
   // frames win over their children: frames selected, or selected through
   // the groups (not when deep, selecting no groups)
   const selectedFrameIds = deep
     ? new Set<ExcalidrawElement["id"]>()
-    : getFramesSelectedViaGroups(elements, allElements, editingGroupId);
+    : getFramesSelectedViaGroups(
+        elements,
+        allElements,
+        editingGroupId,
+        framesLikes,
+      );
   for (const element of elements) {
     if (isFrameLikeElement(element)) {
       selectedFrameIds.add(element.id);
@@ -562,6 +647,7 @@ export const getSelectionStateForElements = (
     appState,
     null,
     elementsMap,
+    scene,
   );
   return withLinearElementEditor(
     selection,
@@ -589,6 +675,7 @@ export const getSelectionStateAddingElements = (
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: AppState,
   elementsMap?: ElementsMap,
+  scene?: Scene,
 ) => {
   const elements = targetElements.filter(
     (element) => !isBoundToContainer(element),
@@ -609,10 +696,15 @@ export const getSelectionStateAddingElements = (
       addedFrameIds.add(element.id);
     }
   }
+  const framesLikes =
+    scene && allElements === scene.getNonDeletedElements()
+      ? scene.getNonDeletedFramesLikes()
+      : undefined;
   const framesInAddedGroups = getFramesSelectedViaGroups(
     elements,
     allElements,
     appState.editingGroupId,
+    framesLikes,
   );
   for (const element of elements) {
     if (
@@ -732,6 +824,7 @@ export const getSelectionStateAddingElements = (
     appState,
     null,
     fullElementsMap,
+    scene,
   );
   return withLinearElementEditor(
     selection,
@@ -754,6 +847,7 @@ export const getSelectionStateRemovingElements = (
   allElements: readonly NonDeletedExcalidrawElement[],
   appState: AppState,
   elementsMap?: ElementsMap,
+  scene?: Scene,
 ) => {
   const fullElementsMap =
     elementsMap !== undefined && elementsMap.size >= allElements.length
@@ -809,6 +903,7 @@ export const getSelectionStateRemovingElements = (
     appState,
     null,
     fullElementsMap,
+    scene,
   );
   return withLinearElementEditor(
     selection,
@@ -891,6 +986,7 @@ export class AppSelection {
           prevState,
           opts.deep,
           this.app.scene.getNonDeletedElementsMap(),
+          this.app.scene,
         ),
       ),
     );
@@ -910,6 +1006,7 @@ export class AppSelection {
           this.app.scene.getNonDeletedElements(),
           prevState,
           this.app.scene.getNonDeletedElementsMap(),
+          this.app.scene,
         ),
       ),
     );
@@ -933,6 +1030,7 @@ export class AppSelection {
           this.app.scene.getNonDeletedElements(),
           prevState,
           this.app.scene.getNonDeletedElementsMap(),
+          this.app.scene,
         ),
       ),
     );
@@ -1054,7 +1152,10 @@ export class AppSelection {
     );
     const boundsPadding =
       (DEFAULT_TRANSFORM_HANDLE_SPACING * 2) / this.app.state.zoom.value;
-    const [x1, y1, x2, y2] = getCommonBounds(selectedElements);
+    const [x1, y1, x2, y2] = getCommonBounds(
+      selectedElements,
+      this.app.scene.getNonDeletedElementsMap(),
+    );
     return (
       point.x > x1 - boundsPadding - threshold &&
       point.x < x2 + boundsPadding + threshold &&
