@@ -1622,6 +1622,12 @@ const appendElementSelectionBorder = (
   selectionColor: string,
   lockedSelectionColor: string,
   selections: ElementSelectionBorder[],
+  canCull: boolean,
+  viewMinX: number,
+  viewMinY: number,
+  viewMaxX: number,
+  viewMaxY: number,
+  baseCullPad: number,
 ) => {
   if (
     // Elbow arrow elements cannot be selected when bound on either end
@@ -1637,6 +1643,73 @@ const appendElementSelectionBorder = (
   const remoteCount = remoteClients ? remoteClients.length : 0;
   if (!includeLocal && remoteCount === 0) {
     return;
+  }
+
+  // Fast off-screen rejection before getElementAbsoluteCoords & selectionColors
+  // array allocation for axis-aligned simple shapes (NaN compares false, safe).
+  if (canCull && element.angle === 0) {
+    const type = element.type;
+    if (
+      (type === "rectangle" ||
+        type === "diamond" ||
+        type === "ellipse" ||
+        type === "image" ||
+        type === "stickynote") &&
+      element.width >= 0 &&
+      element.height >= 0 &&
+      (element.x + element.width + baseCullPad < viewMinX ||
+        element.x - baseCullPad > viewMaxX ||
+        element.y + element.height + baseCullPad < viewMinY ||
+        element.y - baseCullPad > viewMaxY)
+    ) {
+      return;
+    }
+  }
+
+  const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
+    element,
+    elementsMap,
+    true,
+  );
+
+  if (canCull) {
+    // Math.min/Math.max preserves NaN propagation (never falsely culls NaN)
+    // and handles negative width/height where x1 > x2 or y1 > y2.
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    if (element.angle === 0) {
+      if (
+        maxX + baseCullPad < viewMinX ||
+        minX - baseCullPad > viewMaxX ||
+        maxY + baseCullPad < viewMinY ||
+        minY - baseCullPad > viewMaxY
+      ) {
+        return;
+      }
+    } else {
+      // Conservative L1 radius around the true rotation center (cx, cy), safe
+      // even when (cx, cy) is off-center (e.g., arrow with shifted bound label)
+      // or when width/height is negative / angle is non-finite.
+      const dx = Math.max(
+        Math.abs(minX - baseCullPad - cx),
+        Math.abs(maxX + baseCullPad - cx),
+      );
+      const dy = Math.max(
+        Math.abs(minY - baseCullPad - cy),
+        Math.abs(maxY + baseCullPad - cy),
+      );
+      const radius = dx + dy;
+      if (
+        cx + radius < viewMinX ||
+        cx - radius > viewMaxX ||
+        cy + radius < viewMinY ||
+        cy - radius > viewMaxY
+      ) {
+        return;
+      }
+    }
   }
 
   let selectionColors: string[];
@@ -1657,11 +1730,6 @@ const appendElementSelectionBorder = (
     }
   }
 
-  const [x1, y1, x2, y2, cx, cy] = getElementAbsoluteCoords(
-    element,
-    elementsMap,
-    true,
-  );
   selections.push({
     angle: element.angle,
     x1,
@@ -2036,6 +2104,34 @@ const _renderInteractiveScene = ({
 
     if (showBoundingBox) {
       const selections: ElementSelectionBorder[] = [];
+      const zoomValue = appState.zoom.value;
+      const aaBleedPx = scale > 0 ? Math.max(1, 1 / scale) : Number.NaN;
+      // Covers DEFAULT_TRANSFORM_HANDLE_SPACING * 2 padding + activeEmbeddable
+      // 4px stroke miter corner expansion (sqrt(2) * 2 = 2.83 < 3) + >=1 device
+      // px AA bleed so borders begin drawing >=4 CSS px before entering viewport.
+      const rawViewMinX = -appState.scrollX;
+      const rawViewMinY = -appState.scrollY;
+      const rawViewMaxX = normalizedWidth / zoomValue - appState.scrollX;
+      const rawViewMaxY = normalizedHeight / zoomValue - appState.scrollY;
+      const rawBaseCullPad =
+        (DEFAULT_TRANSFORM_HANDLE_SPACING * 2 + 3 + aaBleedPx) / zoomValue;
+      const canCullBorders =
+        normalizedWidth > 0 &&
+        normalizedHeight > 0 &&
+        Number.isFinite(normalizedWidth) &&
+        Number.isFinite(normalizedHeight) &&
+        Number.isFinite(zoomValue) &&
+        zoomValue > 0 &&
+        Number.isFinite(rawViewMinX) &&
+        Number.isFinite(rawViewMinY) &&
+        Number.isFinite(rawViewMaxX) &&
+        Number.isFinite(rawViewMaxY) &&
+        Number.isFinite(rawBaseCullPad);
+      const viewMinX = canCullBorders ? rawViewMinX : 0;
+      const viewMinY = canCullBorders ? rawViewMinY : 0;
+      const viewMaxX = canCullBorders ? rawViewMaxX : 0;
+      const viewMaxY = canCullBorders ? rawViewMaxY : 0;
+      const baseCullPad = canCullBorders ? rawBaseCullPad : 0;
       const selectedGroupIds = getSelectedGroupIds(appState);
       const editingGroupId = appState.editingGroupId;
       const needGroupScan =
@@ -2124,6 +2220,12 @@ const _renderInteractiveScene = ({
               selectionColor,
               lockedSelectionColor,
               selections,
+              canCullBorders,
+              viewMinX,
+              viewMinY,
+              viewMaxX,
+              viewMaxY,
+              baseCullPad,
             );
           }
         } else if (isDirectLocalMultiSelect) {
@@ -2140,6 +2242,12 @@ const _renderInteractiveScene = ({
                 selectionColor,
                 lockedSelectionColor,
                 selections,
+                canCullBorders,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                baseCullPad,
               );
             }
           }
@@ -2159,6 +2267,12 @@ const _renderInteractiveScene = ({
                 selectionColor,
                 lockedSelectionColor,
                 selections,
+                canCullBorders,
+                viewMinX,
+                viewMinY,
+                viewMaxX,
+                viewMaxY,
+                baseCullPad,
               );
             }
           }
@@ -2177,6 +2291,12 @@ const _renderInteractiveScene = ({
               selectionColor,
               lockedSelectionColor,
               selections,
+              canCullBorders,
+              viewMinX,
+              viewMinY,
+              viewMaxX,
+              viewMaxY,
+              baseCullPad,
             );
           }
         }
@@ -2285,6 +2405,12 @@ const _renderInteractiveScene = ({
               selectionColor,
               lockedSelectionColor,
               selections,
+              canCullBorders,
+              viewMinX,
+              viewMinY,
+              viewMaxX,
+              viewMaxY,
+              baseCullPad,
             );
           }
 

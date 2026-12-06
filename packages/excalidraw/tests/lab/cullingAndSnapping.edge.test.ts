@@ -11972,6 +11972,7 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
             [live1.id, [socketA, socketB]],
           ]),
           appState: createAppState({
+            width: 1200,
             zoom: { value: zoomValue },
             selectedElementIds: { [live1.id]: true, [live2.id]: true },
             collaborators,
@@ -47159,6 +47160,472 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
       expect(getDragOffsetXY(offEls, 500, 420, offMap)).toEqual(
         getDragOffsetXY(offEls, 500, 420),
       );
+    });
+  });
+
+  describe("55. Phase-3 Shot #36: interactiveScene Off-Screen Individual Selection Border Culling (41a)", () => {
+    it("55a. culls far off-screen local/remote borders while preserving padding overlap, rotated corners, negative-size straddling edges, off-center arrow labels, NaN/0x0/non-finite guards, zoom/scale, multi-select & group dashed outlines", () => {
+      const baseState: AppState = {
+        ...getDefaultAppState(),
+        width: 800,
+        height: 600,
+        offsetTop: 0,
+        offsetLeft: 0,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        selectedElementIds: {},
+        selectedGroupIds: {},
+        editingGroupId: null,
+      };
+      const ei: EditorInterface = {
+        formFactor: "desktop",
+        desktopUIMode: "full",
+        userAgent: { isMobileDevice: false, platform: "other" },
+        isTouchScreen: false,
+        canFitSidebar: true,
+        isLandscape: true,
+      };
+      const makeRecorder = (w: number, h: number) => {
+        const strokes: [number, number, number, number][] = [];
+        const ctx = {
+          save: () => {},
+          restore: () => {},
+          scale: () => {},
+          translate: () => {},
+          rotate: () => {},
+          setTransform: () => {},
+          clearRect: () => {},
+          beginPath: () => {},
+          closePath: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          rect: () => {},
+          strokeRect: (x: number, y: number, rw: number, rh: number) => {
+            strokes.push([x, y, rw, rh]);
+          },
+          fillRect: () => {},
+          arc: () => {},
+          quadraticCurveTo: () => {},
+          bezierCurveTo: () => {},
+          stroke: () => {},
+          fill: () => {},
+          clip: () => {},
+          getLineDash: () => [] as number[],
+          setLineDash: () => {},
+          lineWidth: 1,
+          lineDashOffset: 0,
+          strokeStyle: "#000",
+          fillStyle: "#fff",
+          globalAlpha: 1,
+          lineCap: "butt",
+          lineJoin: "miter",
+        } as unknown as CanvasRenderingContext2D;
+        const canvas = {
+          width: w,
+          height: h,
+          getContext: () => ctx,
+          ownerDocument: document,
+        } as unknown as HTMLCanvasElement;
+        return { strokes, canvas };
+      };
+
+      const pad = DEFAULT_TRANSFORM_HANDLE_SPACING * 2;
+      const onScreen = newElement({
+        type: "rectangle",
+        x: 50,
+        y: 60,
+        width: 80,
+        height: 40,
+      });
+      const farOff = newElement({
+        type: "rectangle",
+        x: 3000,
+        y: 2500,
+        width: 80,
+        height: 40,
+      });
+      const edgePadOverlap = newElement({
+        type: "rectangle",
+        x: 800 + pad - 2,
+        y: 100,
+        width: 40,
+        height: 40,
+      });
+      const edgeRotated = newElement({
+        type: "rectangle",
+        x: 806,
+        y: 250,
+        width: 100,
+        height: 100,
+        angle: (Math.PI / 4) as Radians,
+      });
+      const farOffRotated = newElement({
+        type: "rectangle",
+        x: 4000,
+        y: 4000,
+        width: 100,
+        height: 100,
+        angle: 0.7 as Radians,
+      });
+      const negSizeVisible = newElement({
+        type: "rectangle",
+        x: 200,
+        y: 200,
+        width: -60,
+        height: -40,
+      });
+      // Straddles right edge x=800 with negative width: [700..900] (x1=900 > x2=700)
+      const negStraddleRight = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 120,
+        width: -200,
+        height: 40,
+      });
+      const negStraddleRotated = newElement({
+        type: "rectangle",
+        x: 900,
+        y: 300,
+        width: -160,
+        height: -60,
+        angle: 0.4 as Radians,
+      });
+      const negFarOff = newElement({
+        type: "rectangle",
+        x: 3200,
+        y: 2500,
+        width: -120,
+        height: -80,
+      });
+      // 3-point rotated arrow just outside right edge with wide bound label extending inside [0..800]
+      const offArrow = newArrowElement({
+        type: "arrow",
+        x: 840,
+        y: 200,
+        width: 100,
+        height: 20,
+        angle: 0.25 as Radians,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(50, 20),
+          pointFrom<LocalPoint>(100, 0),
+        ],
+      });
+      const wideArrowLabel = newTextElement({
+        x: 740,
+        y: 185,
+        text: "wide bound label reaching viewport",
+        containerId: offArrow.id,
+      });
+      (wideArrowLabel as Mutable<ExcalidrawTextElement>).width = 260;
+      (wideArrowLabel as Mutable<ExcalidrawTextElement>).height = 40;
+      (offArrow as Mutable<ExcalidrawArrowElement>).boundElements = [
+        { id: wideArrowLabel.id, type: "text" },
+      ];
+      const nanCoord = newElement({
+        type: "rectangle",
+        x: Number.NaN,
+        y: 100,
+        width: 80,
+        height: 40,
+      });
+      const remoteOff = newElement({
+        type: "rectangle",
+        x: 5000,
+        y: 5000,
+        width: 50,
+        height: 50,
+      });
+      const remoteOn = newElement({
+        type: "rectangle",
+        x: 300,
+        y: 300,
+        width: 50,
+        height: 50,
+      });
+      const grpId = "grp-55a" as GroupId;
+      const grpOn = newElement({
+        type: "rectangle",
+        x: 100,
+        y: 400,
+        width: 60,
+        height: 40,
+        groupIds: [grpId],
+      });
+      const grpOff = newElement({
+        type: "rectangle",
+        x: 3500,
+        y: 400,
+        width: 60,
+        height: 40,
+        groupIds: [grpId],
+      });
+      // Visible at zoom=0.5 (scene width 800/0.5 = 1600), off-screen at zoom=1 (scene width 800)
+      const zoomHalfVisible = newElement({
+        type: "rectangle",
+        x: 1200,
+        y: 100,
+        width: 80,
+        height: 40,
+      });
+
+      const allEls = syncInvalidIndices([
+        onScreen,
+        farOff,
+        edgePadOverlap,
+        edgeRotated,
+        farOffRotated,
+        negSizeVisible,
+        negStraddleRight,
+        negStraddleRotated,
+        negFarOff,
+        offArrow,
+        wideArrowLabel,
+        nanCoord,
+        remoteOff,
+        remoteOn,
+        grpOn,
+        grpOff,
+        zoomHalfVisible,
+      ]);
+      const cullSc = new Scene(allEls, { skipValidation: true });
+      const cullAllMap = cullSc.getNonDeletedElementsMap();
+      const cullRenderMap = toBrandedType<RenderableElementsMap>(cullAllMap);
+      const makeConfig = (remoteMap = new Map<string, SocketId[]>()) => ({
+        remoteSelectedElementIds: remoteMap,
+        remotePointerViewportCoords: new Map(),
+        remotePointerUserStates: new Map(),
+        remotePointerUsernames: new Map(),
+        remotePointerButton: new Map(),
+        selectionColor: "#6965db",
+        lastViewportPosition: { x: 0, y: 0 },
+        renderScrollbars: false,
+      });
+      const renderSingle = (
+        el: NonDeletedExcalidrawElement,
+        canvasW = 800,
+        canvasH = 600,
+        extraState: Partial<AppState> = {},
+        scale = 1,
+      ) => {
+        const { strokes, canvas } = makeRecorder(canvasW, canvasH);
+        const st: AppState = {
+          ...baseState,
+          width: canvasW / (scale || 1),
+          height: canvasH / (scale || 1),
+          selectedElementIds: { [el.id]: true },
+          ...extraState,
+        };
+        InteractiveScene.renderInteractiveScene({
+          app: { scene: cullSc, state: st } as unknown as AppClassProperties,
+          canvas,
+          elementsMap: cullRenderMap,
+          visibleElements: cullSc.getNonDeletedElements(),
+          selectedElements: [el],
+          allElementsMap: cullAllMap,
+          scale,
+          appState: st,
+          renderConfig: makeConfig(),
+          editorInterface: ei,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        return strokes;
+      };
+      const hasBorderStroke = (
+        strokes: [number, number, number, number][],
+        minDim = 25,
+      ) =>
+        strokes.some(
+          ([, , w, h]) => Math.abs(w) >= minDim && Math.abs(h) >= minDim,
+        );
+
+      expect(hasBorderStroke(renderSingle(onScreen))).toBe(true);
+      expect(hasBorderStroke(renderSingle(farOff))).toBe(false);
+      expect(hasBorderStroke(renderSingle(edgePadOverlap))).toBe(true);
+      expect(hasBorderStroke(renderSingle(edgeRotated))).toBe(true);
+      expect(hasBorderStroke(renderSingle(farOffRotated))).toBe(false);
+      expect(hasBorderStroke(renderSingle(negSizeVisible))).toBe(true);
+      expect(hasBorderStroke(renderSingle(negStraddleRight))).toBe(true);
+      expect(hasBorderStroke(renderSingle(negStraddleRotated))).toBe(true);
+      expect(hasBorderStroke(renderSingle(negFarOff))).toBe(false);
+      expect(hasBorderStroke(renderSingle(offArrow))).toBe(true);
+      // NaN coordinate MUST NOT be culled (passes through conservatively: x1 & width are NaN)
+      expect(
+        renderSingle(nanCoord).some(
+          ([x, , w, h]) =>
+            Number.isNaN(x) && Number.isNaN(w) && Math.abs(h) >= 25,
+        ),
+      ).toBe(true);
+      // 0x0 canvas & non-finite scroll disable culling safely
+      expect(hasBorderStroke(renderSingle(farOff, 0, 0))).toBe(true);
+      expect(
+        hasBorderStroke(
+          renderSingle(farOff, 800, 600, { scrollX: Number.NaN }),
+        ),
+      ).toBe(true);
+      // Zoom & HiDPI scale correctness
+      expect(hasBorderStroke(renderSingle(zoomHalfVisible))).toBe(false);
+      expect(
+        hasBorderStroke(
+          renderSingle(
+            zoomHalfVisible,
+            1600,
+            1200,
+            {
+              zoom: { value: 0.5 as NormalizedZoomValue },
+            },
+            2,
+          ),
+        ),
+      ).toBe(true);
+      // Sub-1x DPR scale (scale = 0.5) handles extra AA padding without false cull
+      expect(
+        hasBorderStroke(renderSingle(edgePadOverlap, 400, 300, {}, 0.5)),
+      ).toBe(true);
+
+      // Remote-only collaborator border: on-screen drawn, off-screen culled
+      const renderRemote = (el: NonDeletedExcalidrawElement) => {
+        const { strokes, canvas } = makeRecorder(800, 600);
+        const remoteMap = new Map<string, SocketId[]>([
+          [el.id, ["sock-1" as SocketId]],
+        ]);
+        InteractiveScene.renderInteractiveScene({
+          app: {
+            scene: cullSc,
+            state: baseState,
+          } as unknown as AppClassProperties,
+          canvas,
+          elementsMap: cullRenderMap,
+          visibleElements: cullSc.getNonDeletedElements(),
+          selectedElements: [],
+          allElementsMap: cullAllMap,
+          scale: 1,
+          appState: baseState,
+          renderConfig: makeConfig(remoteMap),
+          editorInterface: ei,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        return strokes;
+      };
+      expect(hasBorderStroke(renderRemote(remoteOn))).toBe(true);
+      expect(hasBorderStroke(renderRemote(remoteOff))).toBe(false);
+
+      // Multi-select: farOff culled while onScreen & outer multi-select box still drawn
+      {
+        const { strokes, canvas } = makeRecorder(800, 600);
+        const stMulti: AppState = {
+          ...baseState,
+          selectedElementIds: { [onScreen.id]: true, [farOff.id]: true },
+        };
+        const selMulti = cullSc.getSelectedElements(stMulti);
+        InteractiveScene.renderInteractiveScene({
+          app: {
+            scene: cullSc,
+            state: stMulti,
+          } as unknown as AppClassProperties,
+          canvas,
+          elementsMap: cullRenderMap,
+          visibleElements: cullSc.getNonDeletedElements(),
+          selectedElements: selMulti,
+          allElementsMap: cullAllMap,
+          scale: 1,
+          appState: stMulti,
+          renderConfig: makeConfig(),
+          editorInterface: ei,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        const drawnBorders = strokes.filter(
+          ([, , w, h]) => Math.abs(w) >= 25 && Math.abs(h) >= 25,
+        );
+        expect(drawnBorders).toHaveLength(2);
+      }
+
+      // Group selection spanning on-screen & off-screen: outer group dashed outline stays intact
+      {
+        const { strokes, canvas } = makeRecorder(800, 600);
+        const stGrp: AppState = {
+          ...baseState,
+          selectedElementIds: { [grpOn.id]: true, [grpOff.id]: true },
+          selectedGroupIds: { [grpId]: true },
+        };
+        const selGrp = cullSc.getSelectedElements(stGrp);
+        InteractiveScene.renderInteractiveScene({
+          app: { scene: cullSc, state: stGrp } as unknown as AppClassProperties,
+          canvas,
+          elementsMap: cullRenderMap,
+          visibleElements: cullSc.getNonDeletedElements(),
+          selectedElements: selGrp,
+          allElementsMap: cullAllMap,
+          scale: 1,
+          appState: stGrp,
+          renderConfig: makeConfig(),
+          editorInterface: ei,
+          callback: () => {},
+          deltaTime: 16,
+        });
+        // Group dashed bounding box spans [100..3560] (~3460+ px wide) -> MUST still be drawn
+        expect(strokes.some(([, , w]) => Math.abs(w) >= 3400)).toBe(true);
+      }
+
+      // Monotonic drag-entry sweep across right viewport edge (zero flicker):
+      // as a selected element moves left from x=835 into x=780 (1px steps), its border
+      // turns on strictly BEFORE its stroke edge (x - pad - 1) touches 800, and never drops back off.
+      {
+        const sweepEl = newElement({
+          type: "rectangle",
+          x: 835,
+          y: 200,
+          width: 60,
+          height: 40,
+        });
+        const sweepSc = new Scene(syncInvalidIndices([sweepEl]), {
+          skipValidation: true,
+        });
+        const sweepAllMap = sweepSc.getNonDeletedElementsMap();
+        const sweepRenderMap =
+          toBrandedType<RenderableElementsMap>(sweepAllMap);
+        let turnedOnAtX: number | null = null;
+        for (let x = 835; x >= 780; x--) {
+          sweepSc.mutateElement(sweepSc.getElement(sweepEl.id)!, { x });
+          const { strokes, canvas } = makeRecorder(800, 600);
+          const st: AppState = {
+            ...baseState,
+            selectedElementIds: { [sweepEl.id]: true },
+            selectedElementsAreBeingDragged: true,
+          };
+          InteractiveScene.renderInteractiveScene({
+            app: { scene: sweepSc, state: st } as unknown as AppClassProperties,
+            canvas,
+            elementsMap: sweepRenderMap,
+            visibleElements: sweepSc.getNonDeletedElements(),
+            selectedElements: [sweepEl],
+            allElementsMap: sweepAllMap,
+            scale: 1,
+            appState: st,
+            renderConfig: makeConfig(),
+            editorInterface: ei,
+            callback: () => {},
+            deltaTime: 16,
+          });
+          const drawn = hasBorderStroke(strokes);
+          if (turnedOnAtX === null) {
+            if (drawn) {
+              turnedOnAtX = x;
+            }
+          } else {
+            expect(drawn).toBe(true);
+          }
+          if (x <= 800 + pad + 1) {
+            expect(drawn).toBe(true);
+          }
+        }
+        expect(turnedOnAtX).not.toBeNull();
+        expect(turnedOnAtX!).toBeGreaterThanOrEqual(800 + pad + 3);
+      }
     });
   });
 });
