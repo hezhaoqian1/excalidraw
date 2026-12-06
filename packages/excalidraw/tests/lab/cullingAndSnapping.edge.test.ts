@@ -60,6 +60,7 @@ import {
   elementsAreInSameGroup,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
+  frameAndChildrenSelectedTogether,
   generateLinearCollisionShape,
   getAllHoveredElementAtPoint,
   getApproxMinLineWidth,
@@ -46072,6 +46073,257 @@ describe("Wave 2: Viewport Culling, Size Helpers, Alignment Snapping, Distribute
             Math.abs(h - (bWithout[3] - bWithout[1] + pad * 2)) < 0.01,
         ),
       ).toBe(true);
+    });
+  });
+
+  describe("52. Phase-3 Shot #33: frame.ts Select-All Frame Membership & frameAndChildrenSelectedTogether", () => {
+    it("52a. verifies frameAndChildrenSelectedTogether (0/1/multi frameIds, malformed non-frame id, self-ref) and updateFrameMembershipOfSelectedElements (dangling frameId when not dragging, both selected, child-only out, grouped child & bound text)", () => {
+      const baseState: AppState = {
+        ...getDefaultAppState(),
+        width: 800,
+        height: 600,
+        offsetTop: 0,
+        offsetLeft: 0,
+        scrollX: 0,
+        scrollY: 0,
+        zoom: { value: 1 as NormalizedZoomValue },
+        selectedElementIds: {},
+        selectedGroupIds: {},
+        editingGroupId: null,
+      };
+
+      const fr1 = newFrameElement({ x: 0, y: 0, width: 200, height: 200 });
+      const fr2 = newFrameElement({ x: 300, y: 0, width: 200, height: 200 });
+      const fc1 = newElement({
+        type: "rectangle",
+        x: 20,
+        y: 20,
+        width: 30,
+        height: 30,
+        frameId: fr1.id,
+      });
+      const fc1b = newElement({
+        type: "rectangle",
+        x: 60,
+        y: 20,
+        width: 30,
+        height: 30,
+        frameId: fr1.id,
+      });
+      const fc2 = newElement({
+        type: "rectangle",
+        x: 320,
+        y: 20,
+        width: 30,
+        height: 30,
+        frameId: fr2.id,
+      });
+      const plain1 = newElement({
+        type: "rectangle",
+        x: 600,
+        y: 20,
+        width: 30,
+        height: 30,
+      });
+      const plain2 = newElement({
+        type: "rectangle",
+        x: 650,
+        y: 20,
+        width: 30,
+        height: 30,
+      });
+
+      // 1. frameAndChildrenSelectedTogether parity across 0 / 1 / multiple frameIds
+      expect(frameAndChildrenSelectedTogether([])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([fc1])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([fr1])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([plain1, plain2])).toBe(false);
+      // Single distinct frameId (zero-alloc scalar path, both orderings)
+      expect(frameAndChildrenSelectedTogether([fc1, fc1b, plain1])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([fc1, fc1b, fr1])).toBe(true);
+      expect(frameAndChildrenSelectedTogether([fr1, plain1, fc1])).toBe(true);
+      // Multiple distinct frameIds (O(F) Set path, both orderings)
+      expect(frameAndChildrenSelectedTogether([fc1, fc2, plain1])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([fc1, fc2, fr1])).toBe(true);
+      expect(frameAndChildrenSelectedTogether([fc1, fc2, fr2])).toBe(true);
+      expect(frameAndChildrenSelectedTogether([fr1, fr2, fc2])).toBe(true);
+      expect(frameAndChildrenSelectedTogether([fr1, fr2, plain1])).toBe(false);
+      // Duplicate frame element before unrelated child still stays false
+      expect(frameAndChildrenSelectedTogether([fr1, fr1, fc2])).toBe(false);
+      // Malformed non-frame element whose id === other.frameId (exact arrayToMap parity)
+      const nonFrameFake = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+      });
+      const childOfFake = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+        frameId: nonFrameFake.id,
+      });
+      expect(
+        frameAndChildrenSelectedTogether([nonFrameFake, childOfFake]),
+      ).toBe(true);
+      // Self-referential frameId: length === 1 -> false, length === 2 -> true
+      const selfRef = newElement({
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+      });
+      (selfRef as Mutable<ExcalidrawElement>).frameId = selfRef.id;
+      expect(frameAndChildrenSelectedTogether([selfRef])).toBe(false);
+      expect(frameAndChildrenSelectedTogether([selfRef, plain1])).toBe(true);
+
+      // 2. updateFrameMembershipOfSelectedElements:
+      //    (a) dangling frameId STILL removed even when selectedElementsAreBeingDragged === false
+      const danglingChild = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 30,
+        height: 30,
+        frameId: "missing-frame-52",
+      });
+      const outsideChild = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 30,
+        height: 30,
+        frameId: fr1.id,
+      });
+      const fmSc1 = new Scene(
+        syncInvalidIndices([fr1, danglingChild, outsideChild]),
+        { skipValidation: true },
+      );
+      const stNotDrag: AppState = {
+        ...baseState,
+        selectedElementIds: {
+          [danglingChild.id]: true,
+          [outsideChild.id]: true,
+        },
+        selectedElementsAreBeingDragged: false,
+      };
+      const resNotDrag = updateFrameMembershipOfSelectedElements(
+        fmSc1.getNonDeletedElements(),
+        stNotDrag,
+        { scene: fmSc1, state: stNotDrag } as unknown as AppClassProperties,
+      );
+      expect(
+        resNotDrag.find((e) => e.id === danglingChild.id)?.frameId,
+      ).toBeNull();
+      expect(resNotDrag.find((e) => e.id === outsideChild.id)?.frameId).toBe(
+        fr1.id,
+      );
+
+      //    (b) both child (grouped) and frame selected while dragging outside bounds -> stays in frame
+      const gid = "grp-52" as GroupId;
+      const outsideGrouped = newElement({
+        type: "rectangle",
+        x: 500,
+        y: 500,
+        width: 30,
+        height: 30,
+        frameId: fr1.id,
+        groupIds: [gid],
+      });
+      const outsideContainer = newElement({
+        type: "rectangle",
+        x: 520,
+        y: 520,
+        width: 60,
+        height: 40,
+        frameId: fr1.id,
+      });
+      const outsideBoundText = newTextElement({
+        x: 530,
+        y: 530,
+        text: "bt",
+        containerId: outsideContainer.id,
+        frameId: fr1.id,
+      });
+      (outsideContainer as Mutable<ExcalidrawElement>).boundElements = [
+        { id: outsideBoundText.id, type: "text" },
+      ];
+      const fmSc2 = new Scene(
+        syncInvalidIndices([
+          fr1,
+          outsideGrouped,
+          outsideContainer,
+          outsideBoundText,
+        ]),
+        { skipValidation: true },
+      );
+      const stBoth: AppState = {
+        ...baseState,
+        selectedElementIds: {
+          [fr1.id]: true,
+          [outsideGrouped.id]: true,
+          [outsideContainer.id]: true,
+        },
+        selectedElementsAreBeingDragged: true,
+      };
+      const resBoth = updateFrameMembershipOfSelectedElements(
+        fmSc2.getNonDeletedElements(),
+        stBoth,
+        { scene: fmSc2, state: stBoth } as unknown as AppClassProperties,
+      );
+      expect(resBoth.find((e) => e.id === outsideGrouped.id)?.frameId).toBe(
+        fr1.id,
+      );
+      expect(resBoth.find((e) => e.id === outsideContainer.id)?.frameId).toBe(
+        fr1.id,
+      );
+      expect(resBoth.find((e) => e.id === outsideBoundText.id)?.frameId).toBe(
+        fr1.id,
+      );
+
+      //    (c) unselected child passed via precomputedSelected stays in frame
+      const stOnlyPlain: AppState = {
+        ...baseState,
+        selectedElementIds: { [plain1.id]: true },
+        selectedElementsAreBeingDragged: true,
+      };
+      const resUnselected = updateFrameMembershipOfSelectedElements(
+        fmSc2.getNonDeletedElements(),
+        stOnlyPlain,
+        { scene: fmSc2, state: stOnlyPlain } as unknown as AppClassProperties,
+        [outsideGrouped],
+      );
+      expect(
+        resUnselected.find((e) => e.id === outsideGrouped.id)?.frameId,
+      ).toBe(fr1.id);
+
+      //    (d) child + container + bound text dragged outside WITHOUT frame selected -> all unframed!
+      const stChildOnly: AppState = {
+        ...baseState,
+        selectedElementIds: {
+          [outsideGrouped.id]: true,
+          [outsideContainer.id]: true,
+        },
+        selectedElementsAreBeingDragged: true,
+      };
+      const resChildOnly = updateFrameMembershipOfSelectedElements(
+        fmSc2.getNonDeletedElements(),
+        stChildOnly,
+        { scene: fmSc2, state: stChildOnly } as unknown as AppClassProperties,
+      );
+      expect(
+        resChildOnly.find((e) => e.id === outsideGrouped.id)?.frameId,
+      ).toBeNull();
+      expect(
+        resChildOnly.find((e) => e.id === outsideContainer.id)?.frameId,
+      ).toBeNull();
+      expect(
+        resChildOnly.find((e) => e.id === outsideBoundText.id)?.frameId,
+      ).toBeNull();
     });
   });
 });

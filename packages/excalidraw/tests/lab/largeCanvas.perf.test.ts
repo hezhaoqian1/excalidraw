@@ -44,6 +44,7 @@ import {
   elementsAreInSameGroup,
   elementsOverlappingBBox,
   fixBindingsAfterDeletion,
+  frameAndChildrenSelectedTogether,
   generateLinearCollisionShape,
   getAllHoveredElementAtPoint,
   getApproxMinLineWidth,
@@ -99,8 +100,11 @@ import {
   normalizeBoundElementsOrder,
   normalizeElementOrder,
   normalizeFixedPoint,
+  normalizeStickyNoteBackgroundColor,
+  normalizeStickyNoteStrokeColor,
   omitGroupsContainingFrameLikes,
   redrawTextBoundingBox,
+  relayoutStickyNotes,
   renderElement,
   replaceAllElementsInFrame,
   resizeMultipleElements,
@@ -111,6 +115,7 @@ import {
   syncInvalidIndices,
   syncInvalidIndicesDeterministic,
   syncMovedIndices,
+  syncStickyNoteInk,
   transformElements,
   updateBindings,
   updateBoundArrow,
@@ -287,7 +292,10 @@ import {
 } from "../../components/App.selection";
 import { AppSelectionTool } from "../../components/App.selectionTool";
 import { AppText } from "../../components/App.text";
-import { getMostUsedCustomColors } from "../../components/ColorPicker/colorPickerUtils";
+import {
+  getMostUsedCustomColors,
+  isCustomColor,
+} from "../../components/ColorPicker/colorPickerUtils";
 import { convertElementTypes } from "../../components/ConvertElementTypePopup";
 import {
   MinimapRecord,
@@ -22901,6 +22909,700 @@ describe("Large Canvas (2,000 elements) Quantitative Performance Benchmarks", ()
       )}ms, alignDist=${last40dAlignDistMs.toFixed(
         2,
       )}ms, alignDist5kHash=${alignDist5kHash40d}), 40e(rotUpdates=${last40eRotUpdates}, stickyUpdates=${last40eStickyUpdates}, singleTransformHash=${singleTransformHash40e})`,
+    );
+  }, 60_000);
+
+  it("41. Phase-3 Shot #33 Baseline: Select-All (5k-10k) Off-Screen Selection Border Culling, Drag/Snap, Frame Membership & Bulk Color-Change Hotspots", () => {
+    const hashNum41 = (h: number, v: number): number => {
+      const q = Math.round(v * 1000);
+      return Math.imul(h ^ (q | 0), 16777619) >>> 0 || 1;
+    };
+    const hashStr41 = (h: number, s: string): number => {
+      let acc = h;
+      for (let i = 0; i < s.length; i++) {
+        acc = Math.imul(acc ^ s.charCodeAt(i), 16777619) >>> 0 || 1;
+      }
+      return acc;
+    };
+
+    // Build deterministic 10,000-element canvas spread across 10,000x10,000 scene:
+    // - 5,000 selected unlocked shapes (incl. rotated rectangles every 10th item)
+    // - 5,000 unselected shapes (incl. custom hex colors for ColorPicker bench)
+    const rawEls41: NonDeletedExcalidrawElement[] = [];
+    const sel5kIds41: Record<string, true> = {};
+    const sel10kIds41: Record<string, true> = {};
+    const customPaletteColors = [
+      "#123456",
+      "#abcdef",
+      "#fedcba",
+      "#42a5f5",
+      "#ab47bc",
+      "transparent",
+      "#ffffff",
+      "#1e1e1e",
+    ];
+    for (let i = 0; i < 10_000; i++) {
+      const col = i % 100;
+      const row = Math.floor(i / 100);
+      const el = newElement({
+        type: i % 3 === 0 ? "rectangle" : i % 3 === 1 ? "diamond" : "ellipse",
+        x: col * 100,
+        y: row * 100,
+        width: 72,
+        height: 44,
+        angle: (i % 10 === 0 ? 0.35 : 0) as Radians,
+        backgroundColor: customPaletteColors[i % customPaletteColors.length],
+        strokeColor:
+          customPaletteColors[(i + 3) % customPaletteColors.length] ===
+          "transparent"
+            ? "#1e1e1e"
+            : customPaletteColors[(i + 3) % customPaletteColors.length],
+      });
+      rawEls41.push(el);
+      sel10kIds41[el.id] = true;
+      if (i < 5_000) {
+        sel5kIds41[el.id] = true;
+      }
+    }
+    const syncedEls41 = syncInvalidIndices(rawEls41);
+    const scene41 = new Scene(syncedEls41, { skipValidation: true });
+    const nonDelEls41 = scene41.getNonDeletedElements();
+    const nonDelMap41 = scene41.getNonDeletedElementsMap();
+    expect(nonDelEls41).toHaveLength(10_000);
+
+    const VIEW_W = 1400;
+    const VIEW_H = 900;
+    const baseState41: AppState = {
+      ...getDefaultAppState(),
+      width: VIEW_W,
+      height: VIEW_H,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scrollX: 0,
+      scrollY: 0,
+      zoom: { value: 1 as NormalizedZoomValue },
+      objectsSnapModeEnabled: true,
+      selectedElementIds: sel5kIds41,
+      selectedGroupIds: {},
+      editingGroupId: null,
+    };
+    const app41 = {
+      scene: scene41,
+      state: baseState41,
+    } as unknown as AppClassProperties;
+
+    // 2D canvas context tracking exact translation/rotation stack so we hash
+    // every strokeRect whose bounding box actually intersects the visible [0, VIEW_W]x[0, VIEW_H] canvas.
+    let visStrokeHash = 2166136261;
+    let totalStrokeCalls = 0;
+    let visibleStrokeCalls = 0;
+    let tx = 0;
+    let ty = 0;
+    let curAngle = 0;
+    const txStack: number[] = [];
+    const tyStack: number[] = [];
+    const angStack: number[] = [];
+    const mockCtx41 = {
+      save: () => {
+        txStack.push(tx);
+        tyStack.push(ty);
+        angStack.push(curAngle);
+      },
+      restore: () => {
+        tx = txStack.pop() ?? 0;
+        ty = tyStack.pop() ?? 0;
+        curAngle = angStack.pop() ?? 0;
+      },
+      scale: () => {},
+      translate: (dx: number, dy: number) => {
+        if (curAngle === 0) {
+          tx += dx;
+          ty += dy;
+        } else {
+          const c = Math.cos(curAngle);
+          const s = Math.sin(curAngle);
+          tx += dx * c - dy * s;
+          ty += dx * s + dy * c;
+        }
+      },
+      rotate: (a: number) => {
+        curAngle += a;
+      },
+      setTransform: () => {
+        tx = 0;
+        ty = 0;
+        curAngle = 0;
+      },
+      clearRect: () => {},
+      beginPath: () => {},
+      closePath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      rect: () => {},
+      strokeRect: (x: number, y: number, w: number, h: number) => {
+        totalStrokeCalls++;
+        let minX: number;
+        let maxX: number;
+        let minY: number;
+        let maxY: number;
+        if (curAngle === 0) {
+          minX = tx + Math.min(x, x + w);
+          maxX = tx + Math.max(x, x + w);
+          minY = ty + Math.min(y, y + h);
+          maxY = ty + Math.max(y, y + h);
+        } else {
+          const c = Math.cos(curAngle);
+          const s = Math.sin(curAngle);
+          const corners: [number, number][] = [
+            [x, y],
+            [x + w, y],
+            [x, y + h],
+            [x + w, y + h],
+          ];
+          minX = Infinity;
+          minY = Infinity;
+          maxX = -Infinity;
+          maxY = -Infinity;
+          for (let k = 0; k < 4; k++) {
+            const gx = tx + corners[k][0] * c - corners[k][1] * s;
+            const gy = ty + corners[k][0] * s + corners[k][1] * c;
+            if (gx < minX) {
+              minX = gx;
+            }
+            if (gx > maxX) {
+              maxX = gx;
+            }
+            if (gy < minY) {
+              minY = gy;
+            }
+            if (gy > maxY) {
+              maxY = gy;
+            }
+          }
+        }
+        // Only hash strokes that actually touch the visible canvas (with 1px stroke tolerance)
+        if (
+          maxX >= -1 &&
+          minX <= VIEW_W + 1 &&
+          maxY >= -1 &&
+          minY <= VIEW_H + 1
+        ) {
+          visibleStrokeCalls++;
+          visStrokeHash = hashNum41(
+            hashNum41(hashNum41(hashNum41(visStrokeHash, minX), minY), maxX),
+            maxY,
+          );
+        }
+      },
+      fillRect: () => {},
+      arc: () => {},
+      quadraticCurveTo: () => {},
+      bezierCurveTo: () => {},
+      stroke: () => {},
+      fill: () => {},
+      clip: () => {},
+      getLineDash: () => [] as number[],
+      setLineDash: () => {},
+      lineWidth: 1,
+      lineDashOffset: 0,
+      strokeStyle: "#000",
+      fillStyle: "#fff",
+      globalAlpha: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+    } as unknown as CanvasRenderingContext2D;
+    const mockCanvas41 = {
+      width: VIEW_W,
+      height: VIEW_H,
+      getContext: () => mockCtx41,
+      ownerDocument: document,
+    } as unknown as HTMLCanvasElement;
+    const editorInterface41: EditorInterface = {
+      formFactor: "desktop",
+      desktopUIMode: "full",
+      userAgent: { isMobileDevice: false, platform: "other" },
+      isTouchScreen: false,
+      canFitSidebar: true,
+      isLandscape: true,
+    };
+    const renderConfig41: InteractiveCanvasRenderConfig = {
+      remoteSelectedElementIds: new Map(),
+      remotePointerViewportCoords: new Map(),
+      remotePointerUserStates: new Map(),
+      remotePointerUsernames: new Map(),
+      remotePointerButton: new Map(),
+      selectionColor: "#6965db",
+      lastViewportPosition: { x: 0, y: 0 },
+      renderScrollbars: false,
+    };
+
+    const renderer41 = new Renderer(scene41);
+    const sel5kEls41 = scene41.getSelectedElements({
+      selectedElementIds: sel5kIds41,
+    });
+    const panFrames41a = Array.from({ length: 20 }, (_, f) => {
+      const frameState: AppState = {
+        ...baseState41,
+        scrollX: -(1000 + f * 180),
+        scrollY: -(800 + f * 110),
+        selectedElementIds: sel5kIds41,
+      };
+      const renderable = renderer41.getRenderableElements({
+        zoom: frameState.zoom,
+        offsetLeft: 0,
+        offsetTop: 0,
+        scrollX: frameState.scrollX,
+        scrollY: frameState.scrollY,
+        width: VIEW_W,
+        height: VIEW_H,
+        editingTextElement: null,
+        newElement: null,
+        selectedElements: sel5kEls41,
+        selectedElementsAreBeingDragged: false,
+        frameToHighlight: null,
+      });
+      return { frameState, renderable };
+    });
+
+    // -------------------------------------------------------------------------
+    // 41a. renderInteractiveScene: 20 Pan Frames w/ 5,000 Selected on 10k
+    //      (visible-canvas bit-exact checksum + totalStrokeCalls + ms/f + heap)
+    // -------------------------------------------------------------------------
+    let visibleStrokeHash41a = 0;
+    let last41aTotalStrokes = 0;
+    let last41aVisibleStrokes = 0;
+    let last41aPanMsPerFrame = 0;
+    let last41aHeapUsedMB = 0;
+    const bench41a = measureBenchmark(
+      "41a. interactiveScene: 20 Zoomed-In Pan Frames w/ 5,000 Selected on 10k (off-screen selection border culling)",
+      1,
+      5,
+      () => {
+        visStrokeHash = 2166136261;
+        totalStrokeCalls = 0;
+        visibleStrokeCalls = 0;
+        const t0 = performance.now();
+        for (let f = 0; f < panFrames41a.length; f++) {
+          const { frameState, renderable } = panFrames41a[f];
+          renderInteractiveScene({
+            app: app41,
+            canvas: mockCanvas41,
+            elementsMap: renderable.elementsMap,
+            visibleElements: renderable.visibleElements,
+            selectedElements: sel5kEls41,
+            allElementsMap: nonDelMap41,
+            scale: 1,
+            appState: frameState,
+            renderConfig: renderConfig41,
+            editorInterface: editorInterface41,
+            callback: () => {},
+            deltaTime: 16,
+          });
+        }
+        last41aPanMsPerFrame = (performance.now() - t0) / panFrames41a.length;
+        last41aTotalStrokes = totalStrokeCalls;
+        last41aVisibleStrokes = visibleStrokeCalls;
+        last41aHeapUsedMB = process.memoryUsage().heapUsed / (1024 * 1024);
+        visibleStrokeHash41a = visStrokeHash;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 41b. Select-All 10k Drag Setup & 60fps Snap:
+    //      getVisibleAndNonSelectedElements (20x) + snapDraggedElements
+    //      (60x empty SnapCache on 10k Select-All + 20x non-empty on 5k sel)
+    // -------------------------------------------------------------------------
+    const snapSceneAll41b = new Scene(syncedEls41, { skipValidation: true });
+    const snapAllNonDel = snapSceneAll41b.getNonDeletedElements();
+    const snapAllMap = snapSceneAll41b.getNonDeletedElementsMap();
+    const snapAllState: AppState = {
+      ...baseState41,
+      selectedElementIds: sel10kIds41,
+    };
+    const snapAllEls = snapSceneAll41b.getSelectedElements(snapAllState);
+    const snapAllApp = {
+      scene: snapSceneAll41b,
+      state: snapAllState,
+    } as unknown as AppClassProperties;
+
+    const snapScene5k41b = new Scene(syncedEls41, { skipValidation: true });
+    const snap5kNonDel = snapScene5k41b.getNonDeletedElements();
+    const snap5kMap = snapScene5k41b.getNonDeletedElementsMap();
+    const snap5kState: AppState = {
+      ...baseState41,
+      scrollX: -4800,
+      scrollY: -4800,
+      selectedElementIds: sel5kIds41,
+    };
+    const snap5kApp = {
+      scene: snapScene5k41b,
+      state: snap5kState,
+    } as unknown as AppClassProperties;
+    const noopKeyEvent: KeyboardModifiersObject = {
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+
+    const snap5kSel = snapScene5k41b.getSelectedElements(snap5kState);
+    const refPts5k = getReferenceSnapPoints(
+      snap5kNonDel,
+      snap5kSel,
+      snap5kState,
+      snap5kMap,
+    );
+    const refGaps5k = getVisibleGaps(
+      snap5kNonDel,
+      snap5kSel,
+      snap5kState,
+      snap5kMap,
+    );
+
+    let dragSnapHash41b = 0;
+    let last41bVisNonSelMs = 0;
+    let last41bEmptySnapMs = 0;
+    let last41bPartialSnapMs = 0;
+    const bench41b = measureBenchmark(
+      "41b. Select-All 10k Drag/Snap: 20x getVisibleAndNonSelectedElements + 60x empty-SnapCache snapDraggedElements + 20x 5k-sel snapDraggedElements",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const vis = getVisibleAndNonSelectedElements(
+            snapAllNonDel,
+            snapAllEls,
+            snapAllState,
+            snapAllMap,
+          );
+          h = hashNum41(h, vis.length);
+        }
+        const t1 = performance.now();
+        SnapCache.destroy();
+        SnapCache.setVisibleGaps({ verticalGaps: [], horizontalGaps: [] });
+        SnapCache.setReferenceSnapPoints([]);
+        for (let tick = 0; tick < 60; tick++) {
+          const offset = { x: tick * 1.4 + 0.3, y: tick * 0.7 - 0.2 };
+          const res = snapDraggedElements(
+            snapAllNonDel,
+            offset,
+            snapAllApp,
+            noopKeyEvent,
+            snapAllMap,
+          );
+          h = hashNum41(
+            hashNum41(
+              hashNum41(hashNum41(h, offset.x), offset.y),
+              res.snapOffset.x + res.snapOffset.y,
+            ),
+            res.snapLines.length,
+          );
+        }
+        const t2 = performance.now();
+        SnapCache.setReferenceSnapPoints(refPts5k);
+        SnapCache.setVisibleGaps(refGaps5k);
+        for (let tick = 0; tick < 20; tick++) {
+          const offset = { x: tick * 2.2, y: tick * 1.1 };
+          const res = snapDraggedElements(
+            snap5kNonDel,
+            offset,
+            snap5kApp,
+            noopKeyEvent,
+            snap5kMap,
+          );
+          h = hashNum41(
+            hashNum41(h, res.snapOffset.x * 100 + res.snapOffset.y),
+            res.snapLines.length,
+          );
+        }
+        SnapCache.destroy();
+        const t3 = performance.now();
+        last41bVisNonSelMs = t1 - t0;
+        last41bEmptySnapMs = t2 - t1;
+        last41bPartialSnapMs = t3 - t2;
+        dragSnapHash41b = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 41c. Select-All Frame Drop & frameAndChildrenSelectedTogether (10k scene)
+    // -------------------------------------------------------------------------
+    const frames41c: NonDeleted<ExcalidrawFrameElement>[] = [];
+    for (let f = 0; f < 20; f++) {
+      frames41c.push(
+        newFrameElement({
+          x: (f % 5) * 600,
+          y: Math.floor(f / 5) * 600,
+          width: 520,
+          height: 520,
+          name: `F41-${f}`,
+        }),
+      );
+    }
+    const framedEls41c: NonDeletedExcalidrawElement[] = [...frames41c];
+    const framedSelAllIds41c: Record<string, true> = {};
+    for (const fr of frames41c) {
+      framedSelAllIds41c[fr.id] = true;
+    }
+    for (let i = 0; i < 5_000; i++) {
+      const fIdx = i % 20;
+      const fr = frames41c[fIdx];
+      const child = newElement({
+        type: "rectangle",
+        x: fr.x + 20 + (i % 10) * 40,
+        y: fr.y + 20 + (Math.floor(i / 200) % 10) * 40,
+        width: 30,
+        height: 24,
+        frameId: fr.id,
+        groupIds: i % 4 < 2 ? [`f41-grp-${Math.floor(i / 4)}` as GroupId] : [],
+      });
+      framedEls41c.push(child);
+      framedSelAllIds41c[child.id] = true;
+    }
+    for (let i = framedEls41c.length; i < 10_000; i++) {
+      const el = newElement({
+        type: "rectangle",
+        x: 4000 + (i % 50) * 50,
+        y: Math.floor((i - 5020) / 50) * 50,
+        width: 30,
+        height: 24,
+      });
+      framedEls41c.push(el);
+      framedSelAllIds41c[el.id] = true;
+    }
+    const framedScene41c = new Scene(syncInvalidIndices(framedEls41c), {
+      skipValidation: true,
+    });
+    const framedNonDel41c = framedScene41c.getNonDeletedElements();
+    const framedState41c: AppState = {
+      ...baseState41,
+      selectedElementIds: framedSelAllIds41c,
+      selectedElementsAreBeingDragged: true,
+    };
+    const framedApp41c = {
+      scene: framedScene41c,
+      state: framedState41c,
+    } as unknown as AppClassProperties;
+    const framedSelEls41c = framedScene41c.getSelectedElements(framedState41c);
+
+    let frameDropHash41c = 0;
+    let last41cTogetherMs = 0;
+    let last41cMembershipMs = 0;
+    const bench41c = measureBenchmark(
+      "41c. Select-All 10k Frame Membership: 40x unframed + 40x framed frameAndChildrenSelectedTogether + 10x updateFrameMembershipOfSelectedElements",
+      1,
+      4,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 40; i++) {
+          h = hashNum41(
+            h,
+            frameAndChildrenSelectedTogether(nonDelEls41) ? 1 : 0,
+          );
+          h = hashNum41(
+            h,
+            frameAndChildrenSelectedTogether(framedSelEls41c) ? 2 : 0,
+          );
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const updated = updateFrameMembershipOfSelectedElements(
+            framedNonDel41c,
+            framedState41c,
+            framedApp41c,
+          );
+          h = hashNum41(h, updated.length);
+        }
+        const t2 = performance.now();
+        last41cTogetherMs = t1 - t0;
+        last41cMembershipMs = t2 - t1;
+        frameDropHash41c = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 41d. Select-All Bulk Color Change — stickyNote.ts
+    // -------------------------------------------------------------------------
+    const affected5kSet41d = new Set<string>(Object.keys(sel5kIds41));
+    const stickyColors41d = [
+      "#1e1e1e",
+      "#ffec99",
+      "transparent",
+      "#fff",
+      "#a5d8ff",
+      "#e03131",
+    ];
+    const stickyPairs41d: NonDeletedExcalidrawElement[] = [];
+    const stickyPrevPairs41d: NonDeletedExcalidrawElement[] = [];
+    const stickyAffected41d = new Set<string>();
+    for (let i = 0; i < 400; i++) {
+      const note = newStickyNoteElement({
+        type: "stickynote",
+        x: (i % 20) * 240,
+        y: Math.floor(i / 20) * 240,
+        width: 200,
+        height: 200,
+        strokeColor: "#e03131",
+        backgroundColor: "#ffec99",
+      });
+      const label = newTextElement({
+        x: note.x + 20,
+        y: note.y + 20,
+        text: `Note ${i}`,
+        containerId: note.id,
+        strokeColor: "#1e1e1e",
+      });
+      (note as Mutable<ExcalidrawElement>).boundElements = [
+        { id: label.id, type: "text" },
+      ];
+      stickyPairs41d.push(note, label);
+      stickyPrevPairs41d.push(
+        { ...note, strokeColor: "#1e1e1e" },
+        { ...label },
+      );
+      stickyAffected41d.add(note.id);
+    }
+    const stickyPrevMap41d = arrayToMap(stickyPrevPairs41d);
+
+    let stickyColorHash41d = 0;
+    let last41dNormMs = 0;
+    let last41dRelayoutZeroMs = 0;
+    let last41dRelayoutUnchangedMs = 0;
+    let last41dInkMs = 0;
+    const bench41d = measureBenchmark(
+      "41d. Bulk Color Change (stickyNote.ts): 20k normalize*Color + 20x 0-sticky relayoutStickyNotes(10k) + 15x unchanged relayout + 10x syncStickyNoteInk",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 10_000; i++) {
+          const c = stickyColors41d[i % stickyColors41d.length];
+          h = hashNum41(
+            h,
+            normalizeStickyNoteStrokeColor(c).charCodeAt(1) +
+              normalizeStickyNoteBackgroundColor(c).charCodeAt(1),
+          );
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 20; i++) {
+          const res = relayoutStickyNotes(nonDelEls41, affected5kSet41d);
+          h = hashNum41(h, res === nonDelEls41 ? 1 : 2);
+        }
+        const t2 = performance.now();
+        for (let i = 0; i < 15; i++) {
+          const res = relayoutStickyNotes(stickyPairs41d, stickyAffected41d, {
+            prevElementsMap: stickyPrevMap41d,
+          });
+          h = hashNum41(h, res === stickyPairs41d ? 3 : 4);
+        }
+        const t3 = performance.now();
+        for (let i = 0; i < 10; i++) {
+          const synced = syncStickyNoteInk(stickyPairs41d, stickyPrevMap41d);
+          h = hashNum41(h, synced[1].strokeColor.charCodeAt(1));
+        }
+        const t4 = performance.now();
+        last41dNormMs = t1 - t0;
+        last41dRelayoutZeroMs = t2 - t1;
+        last41dRelayoutUnchangedMs = t3 - t2;
+        last41dInkMs = t4 - t3;
+        stickyColorHash41d = h;
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // 41e. ColorPicker: 2,000x isCustomColor + 15x getMostUsedCustomColors(10k)
+    // -------------------------------------------------------------------------
+    let pickerColorHash41e = 0;
+    let last41eIsCustomMs = 0;
+    let last41eMostUsedMs = 0;
+    const bench41e = measureBenchmark(
+      "41e. ColorPicker (colorPickerUtils.ts): 2,000x isCustomColor + 15x getMostUsedCustomColors on 10k",
+      1,
+      5,
+      () => {
+        let h = 2166136261;
+        const t0 = performance.now();
+        for (let i = 0; i < 2_000; i++) {
+          const c = customPaletteColors[i % customPaletteColors.length];
+          h = hashNum41(
+            h,
+            isCustomColor({
+              color: c,
+              palette: DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+            })
+              ? 1
+              : 0,
+          );
+        }
+        const t1 = performance.now();
+        for (let i = 0; i < 15; i++) {
+          const topBg = getMostUsedCustomColors(
+            nonDelEls41,
+            "elementBackground",
+            DEFAULT_ELEMENT_BACKGROUND_COLOR_PALETTE,
+          );
+          const topStroke = getMostUsedCustomColors(
+            nonDelEls41,
+            "elementStroke",
+            DEFAULT_ELEMENT_STROKE_COLOR_PALETTE,
+          );
+          for (const c of topBg) {
+            h = hashStr41(h, c);
+          }
+          for (const c of topStroke) {
+            h = hashStr41(h, c);
+          }
+        }
+        const t2 = performance.now();
+        last41eIsCustomMs = t1 - t0;
+        last41eMostUsedMs = t2 - t1;
+        pickerColorHash41e = h;
+      },
+    );
+
+    expect(bench41a.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench41b.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench41c.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench41d.medianMs).toBeGreaterThanOrEqual(0);
+    expect(bench41e.medianMs).toBeGreaterThanOrEqual(0);
+    expect(visibleStrokeHash41a).not.toBe(0);
+    expect(dragSnapHash41b).not.toBe(0);
+    expect(frameDropHash41c).not.toBe(0);
+    expect(stickyColorHash41d).not.toBe(0);
+    expect(pickerColorHash41e).not.toBe(0);
+
+    console.info(
+      `[BENCH-DETAIL] Perf Shot #33 Baseline: 41a(pan5k=${last41aPanMsPerFrame.toFixed(
+        2,
+      )}ms/f, totalStrokes=${last41aTotalStrokes}, visibleStrokes=${last41aVisibleStrokes}, heapUsed=${last41aHeapUsedMB.toFixed(
+        1,
+      )}MB, visibleStrokeHash=${visibleStrokeHash41a}), 41b(visNonSel=${last41bVisNonSelMs.toFixed(
+        2,
+      )}ms, emptySnap60=${last41bEmptySnapMs.toFixed(
+        2,
+      )}ms, partialSnap20=${last41bPartialSnapMs.toFixed(
+        2,
+      )}ms, dragSnapHash=${dragSnapHash41b}), 41c(together80=${last41cTogetherMs.toFixed(
+        2,
+      )}ms, membership10=${last41cMembershipMs.toFixed(
+        2,
+      )}ms, frameDropHash=${frameDropHash41c}), 41d(norm20k=${last41dNormMs.toFixed(
+        2,
+      )}ms, relayoutZero20=${last41dRelayoutZeroMs.toFixed(
+        2,
+      )}ms, relayoutUnchanged15=${last41dRelayoutUnchangedMs.toFixed(
+        2,
+      )}ms, ink10=${last41dInkMs.toFixed(
+        2,
+      )}ms, stickyColorHash=${stickyColorHash41d}), 41e(isCustom2k=${last41eIsCustomMs.toFixed(
+        2,
+      )}ms, mostUsed15=${last41eMostUsedMs.toFixed(
+        2,
+      )}ms, pickerColorHash=${pickerColorHash41e})`,
     );
   }, 60_000);
 });
