@@ -15,6 +15,7 @@ import { pointFrom } from "@excalidraw/math";
 import type {
   ExcalidrawElement,
   ExcalidrawEmbeddableElement,
+  ExcalidrawIframeElement,
   ExcalidrawTextElement,
   FileId,
   FractionalIndex,
@@ -1540,7 +1541,141 @@ describe("exporting frames", () => {
       expect(fallbackNodes[1].firstElementChild?.getAttribute("opacity")).toBe(
         "0.25",
       );
-      expect(fallbackNodes[1].querySelector("a")).not.toBeNull();
+      expect(svgFallback.querySelector("a a")).toBeNull();
+      expect(fallbackNodes[1].querySelector("a")).toBeNull();
+      const fallbackOuterAnchor = fallbackNodes[1].closest("a");
+      expect(fallbackOuterAnchor).not.toBeNull();
+      expect(fallbackOuterAnchor?.getAttribute("href")).toBe(embeddable.link);
+      expect(fallbackOuterAnchor?.getAttribute("target")).toBe("_blank");
+      expect(fallbackOuterAnchor?.getAttribute("rel")).toBe(
+        "noopener noreferrer",
+      );
+    });
+
+    it("avoids invalid nested <a> tags for linked embeddable and iframe fallback exports (#141)", async () => {
+      const genericEmbed: NonDeleted<ExcalidrawEmbeddableElement> = {
+        ...API.createElement({
+          type: "embeddable",
+          id: "emb-generic-141",
+          x: 0,
+          y: 0,
+          width: 240,
+          height: 150,
+        }),
+        type: "embeddable",
+        seed: 141_001,
+        link: "https://example.com/embed",
+      };
+      const documentEmbed: NonDeleted<ExcalidrawEmbeddableElement> = {
+        ...API.createElement({
+          type: "embeddable",
+          id: "emb-doc-141",
+          x: 300,
+          y: 0,
+          width: 240,
+          height: 150,
+        }),
+        type: "embeddable",
+        seed: 141_002,
+        link: "https://twitter.com/excalidraw/status/1234567890",
+      };
+      const linkedIframe: NonDeleted<ExcalidrawIframeElement> = {
+        ...API.createElement({
+          type: "iframe",
+          id: "iframe-linked-141",
+          x: 600,
+          y: 0,
+          width: 240,
+          height: 150,
+        }),
+        type: "iframe",
+        seed: 141_003,
+        link: "https://example.com/frame",
+      };
+      const unlinkedEmbed: NonDeleted<ExcalidrawEmbeddableElement> = {
+        ...API.createElement({
+          type: "embeddable",
+          id: "emb-unlinked-141",
+          x: 900,
+          y: 0,
+          width: 240,
+          height: 150,
+        }),
+        type: "embeddable",
+        seed: 141_004,
+        link: null,
+      };
+
+      // 1. renderEmbeddables: false -> linked embeddable & iframe promote target/rel
+      //    onto outer <a> with zero nested <a>; unlinked embeddable keeps single <a>.
+      const svgDisabled = await exportScene({
+        type: "svg",
+        data: {
+          elements: [genericEmbed, linkedIframe, unlinkedEmbed],
+          appState: {},
+          files: {},
+        },
+        config: {
+          canvasBackgroundColor: false,
+          renderEmbeddables: false,
+          skipInliningFonts: true,
+        },
+      });
+      expect(svgDisabled.querySelector("a a")).toBeNull();
+      const disabledAnchors = Array.from(svgDisabled.querySelectorAll("a"));
+      expect(disabledAnchors).toHaveLength(3);
+
+      const genericAnchor = svgDisabled
+        .querySelector(`[data-id="${genericEmbed.id}"]`)
+        ?.closest("a");
+      expect(genericAnchor?.getAttribute("href")).toBe(genericEmbed.link);
+      expect(genericAnchor?.getAttribute("target")).toBe("_blank");
+      expect(genericAnchor?.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(genericAnchor?.querySelectorAll("a")).toHaveLength(0);
+
+      const iframeAnchor = svgDisabled
+        .querySelector(`[data-id="${linkedIframe.id}"]`)
+        ?.closest("a");
+      expect(iframeAnchor?.getAttribute("href")).toBe(linkedIframe.link);
+      expect(iframeAnchor?.getAttribute("target")).toBe("_blank");
+      expect(iframeAnchor?.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(iframeAnchor?.querySelectorAll("a")).toHaveLength(0);
+
+      const unlinkedNodes = Array.from(
+        svgDisabled.querySelectorAll(`[data-id="${unlinkedEmbed.id}"]`),
+      );
+      expect(unlinkedNodes).toHaveLength(2);
+      expect(unlinkedNodes[1].closest("a")).toBeNull();
+      const unlinkedInnerAnchor = unlinkedNodes[1].querySelector("a");
+      expect(unlinkedInnerAnchor).not.toBeNull();
+      expect(unlinkedInnerAnchor?.getAttribute("href")).toBe("");
+      expect(unlinkedInnerAnchor?.getAttribute("target")).toBe("_blank");
+      expect(unlinkedInnerAnchor?.getAttribute("rel")).toBe(
+        "noopener noreferrer",
+      );
+
+      // 2. renderEmbeddables: true with embedLink.type === "document" (srcdoc fallback)
+      //    must also promote target/rel onto outer <a> without nesting <a>.
+      const svgDocument = await exportScene({
+        type: "svg",
+        data: {
+          elements: [documentEmbed],
+          appState: {},
+          files: {},
+        },
+        config: {
+          canvasBackgroundColor: false,
+          renderEmbeddables: true,
+          skipInliningFonts: true,
+        },
+      });
+      expect(svgDocument.querySelector("foreignObject")).toBeNull();
+      expect(svgDocument.querySelector("a a")).toBeNull();
+      const docAnchors = Array.from(svgDocument.querySelectorAll("a"));
+      expect(docAnchors).toHaveLength(1);
+      expect(docAnchors[0].getAttribute("href")).toBe(documentEmbed.link);
+      expect(docAnchors[0].getAttribute("target")).toBe("_blank");
+      expect(docAnchors[0].getAttribute("rel")).toBe("noopener noreferrer");
     });
 
     it("propagates frame opacity to SVG frame stroke and both SVG and Canvas frame labels while preserving opaque defaults (#136)", async () => {

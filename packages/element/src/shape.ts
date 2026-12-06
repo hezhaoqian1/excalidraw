@@ -1625,13 +1625,43 @@ const med = (A: number[], B: number[]) => {
 // with long decimals.
 const TO_FIXED_PRECISION = /(\s?[A-Z]?,?-?[0-9]*\.[0-9]{0,2})(([0-9]|e|-)*)/g;
 
-const getSvgPathFromStroke = (points: number[][]): string => {
-  if (!points.length) {
-    return "";
+const SVG_STROKE_TWO_DECIMAL_SUFFIX = Array.from({ length: 100 }, (_, i) =>
+  i < 10 ? `.0${i}` : `.${i}`,
+);
+
+const formatSvgStrokeNumber = (n: number): string => {
+  if ((n | 0) === n) {
+    return `${n}`;
   }
+  const abs = n < 0 ? -n : n;
+  // For 1e-6 <= |n| < 1e7, ECMA-262 Number::toString always uses fixed decimal
+  // notation (never scientific notation), and |100 * d - fl(|n| * 100)| <= 1.53e-7
+  // (combining 0.5 ULP of the shortest round-trip decimal d and 0.5 ULP of
+  // |n| * 100). Guarding rem strictly inside (1e-5, 0.99999) (65x margin) proves
+  // the decimal string has >= 3 fractional digits, so truncating to 2 decimals
+  // always emits exact ".00"..".99" and preserves "-" even on "-0.001" -> "-0.00".
+  if (abs >= 1e-6 && abs < 1e7) {
+    const scaled = abs * 100;
+    const t = scaled | 0;
+    const rem = scaled - t;
+    if (rem > 1e-5 && rem < 0.99999) {
+      const whole = (t / 100) | 0;
+      const frac = t - whole * 100;
+      return n < 0
+        ? `-${whole}${SVG_STROKE_TWO_DECIMAL_SUFFIX[frac]}`
+        : `${whole}${SVG_STROKE_TWO_DECIMAL_SUFFIX[frac]}`;
+    }
+  }
+  if (abs >= 1e-6 && abs < 1e21) {
+    const s = `${n}`;
+    const dot = s.indexOf(".");
+    return dot === -1 || dot + 3 >= s.length ? s : s.slice(0, dot + 3);
+  }
+  return Number.isFinite(n) ? `${n}`.replace(TO_FIXED_PRECISION, "$1") : `${n}`;
+};
 
+const getSvgPathFromStrokeFallback = (points: number[][]): string => {
   const max = points.length - 1;
-
   return points
     .reduce(
       (acc, point, i, arr) => {
@@ -1642,10 +1672,57 @@ const getSvgPathFromStroke = (points: number[][]): string => {
         }
         return acc;
       },
-      ["M", points[0], "Q"],
+      ["M", points[0], "Q"] as Array<string | number[]>,
     )
     .join(" ")
     .replace(TO_FIXED_PRECISION, "$1");
+};
+
+export const getSvgPathFromStroke = (points: number[][]): string => {
+  const len = points.length;
+  if (!len) {
+    return "";
+  }
+
+  const p0 = points[0];
+  if (
+    !Array.isArray(p0) ||
+    p0.length !== 2 ||
+    typeof p0[0] !== "number" ||
+    typeof p0[1] !== "number"
+  ) {
+    return getSvgPathFromStrokeFallback(points);
+  }
+
+  const x0 = p0[0];
+  const y0 = p0[1];
+  const p0Str = `${formatSvgStrokeNumber(x0)},${formatSvgStrokeNumber(y0)}`;
+  let out = `M ${p0Str} Q ${p0Str} `;
+  let px = x0;
+  let py = y0;
+
+  for (let i = 1; i < len; i++) {
+    const p = points[i];
+    if (
+      !Array.isArray(p) ||
+      p.length !== 2 ||
+      typeof p[0] !== "number" ||
+      typeof p[1] !== "number"
+    ) {
+      return getSvgPathFromStrokeFallback(points);
+    }
+    const nx = p[0];
+    const ny = p[1];
+    out += `${formatSvgStrokeNumber((px + nx) / 2)},${formatSvgStrokeNumber(
+      (py + ny) / 2,
+    )} ${formatSvgStrokeNumber(nx)},${formatSvgStrokeNumber(ny)} `;
+    px = nx;
+    py = ny;
+  }
+
+  return `${out}${formatSvgStrokeNumber((px + x0) / 2)},${formatSvgStrokeNumber(
+    (py + y0) / 2,
+  )} L ${p0Str} Z`;
 };
 
 // -----------------------------------------------------------------------------

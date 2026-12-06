@@ -201,6 +201,7 @@ const renderElementToSvg = (
 
   // element to append node to, most of the time svgRoot
   let root = svgRoot;
+  let rootAnchorTag: SVGElement | null = null;
 
   // if the element has a link, create an anchor tag and make that the new root
   if (element.link) {
@@ -208,6 +209,7 @@ const renderElementToSvg = (
     anchorTag.setAttribute("href", normalizeLink(element.link));
     root.appendChild(anchorTag);
     root = anchorTag;
+    rootAnchorTag = anchorTag;
   }
 
   const addToRoot = (node: SVGElement, element: ExcalidrawElement) => {
@@ -453,13 +455,20 @@ const renderElementToSvg = (
         renderConfig.renderEmbeddables === false ||
         embedLink?.type === "document"
       ) {
-        const anchorTag = ownerDocument.createElementNS(SVG_NS, "a");
-        anchorTag.setAttribute("href", normalizeLink(element.link || ""));
-        anchorTag.setAttribute("target", "_blank");
-        anchorTag.setAttribute("rel", "noopener noreferrer");
-        anchorTag.style.borderRadius = `${radius}px`;
+        if (rootAnchorTag) {
+          // Promote link attributes onto the existing outer <a> instead of
+          // nesting an invalid empty <a> inside it.
+          rootAnchorTag.setAttribute("target", "_blank");
+          rootAnchorTag.setAttribute("rel", "noopener noreferrer");
+        } else {
+          const anchorTag = ownerDocument.createElementNS(SVG_NS, "a");
+          anchorTag.setAttribute("href", normalizeLink(element.link || ""));
+          anchorTag.setAttribute("target", "_blank");
+          anchorTag.setAttribute("rel", "noopener noreferrer");
+          anchorTag.style.borderRadius = `${radius}px`;
 
-        embeddableNode.appendChild(anchorTag);
+          embeddableNode.appendChild(anchorTag);
+        }
       } else {
         const foreignObject = ownerDocument.createElementNS(
           SVG_NS,
