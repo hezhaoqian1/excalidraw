@@ -76,10 +76,31 @@ describe("dragSelectedElements", () => {
   });
 
   it("passes every bound-arrow update the same moved-element array", () => {
-    const selected = [0, 1, 2].map((i) =>
-      API.createElement({ x: i * 200, y: 0 }),
+    const arrows = [0, 1, 2].map((i) =>
+      API.createElement({
+        type: "arrow",
+        id: `ext-arrow-${i}`,
+        x: i * 200 + 100,
+        y: 50,
+        width: 50,
+        height: 0,
+        points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 0)],
+        startBinding: {
+          elementId: `sel-rect-${i}`,
+          fixedPoint: [1, 0.5],
+          mode: "orbit",
+        },
+      }),
     );
-    const scene = new Scene(syncInvalidIndices(selected));
+    const selected = [0, 1, 2].map((i) =>
+      API.createElement({
+        id: `sel-rect-${i}`,
+        x: i * 200,
+        y: 0,
+        boundElements: [{ id: arrows[i].id, type: "arrow" }],
+      }),
+    );
+    const scene = new Scene(syncInvalidIndices([...selected, ...arrows]));
 
     drag(scene, selected);
 
@@ -94,6 +115,17 @@ describe("dragSelectedElements", () => {
         firstOptions?.simultaneouslyUpdated,
       );
     }
+  });
+
+  it("skips updateBoundElements when dragged elements have no external bound arrows", () => {
+    const selected = [0, 1, 2].map((i) =>
+      API.createElement({ x: i * 200, y: 0 }),
+    );
+    const scene = new Scene(syncInvalidIndices(selected));
+
+    drag(scene, selected);
+
+    expect(vi.mocked(updateBoundElements).mock.calls).toHaveLength(0);
   });
 
   it("moves grouped elements and their bound label across z-order", () => {

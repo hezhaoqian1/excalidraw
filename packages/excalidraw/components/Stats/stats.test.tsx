@@ -6741,4 +6741,192 @@ describe("Stats panel effective-lock hardening (#103b)", () => {
       0,
     );
   });
+
+  it("routes grouped default elbow arrows (fixedSegments: null) onto text-expanded targets and refreshes elementsMap after frame replaceAllElements in MultiDimension (#146a)", () => {
+    const grp = "md146a-grp";
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "md146a-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+      groupIds: [grp],
+    });
+    const r1Text = API.createElement({
+      type: "text",
+      id: "md146a-r1-text",
+      x: 10,
+      y: 10,
+      width: 80,
+      height: 60,
+      text: "One\nTwo\nThree\nFour\nFive\nSix",
+      fontSize: 20,
+      containerId: r1.id,
+      groupIds: [grp],
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "md146a-r2",
+      x: 220,
+      y: 520,
+      width: 100,
+      height: 80,
+      groupIds: [grp],
+    });
+    const elbow = API.createElement({
+      type: "arrow",
+      id: "md146a-elbow",
+      elbowed: true,
+      x: 50,
+      y: 86,
+      width: 220,
+      height: 428,
+      points: [
+        pointFrom<LocalPoint>(0, 0),
+        pointFrom<LocalPoint>(0, 214),
+        pointFrom<LocalPoint>(220, 214),
+        pointFrom<LocalPoint>(220, 428),
+      ],
+      groupIds: [grp],
+    }) as NonDeleted<ExcalidrawArrowElement>;
+
+    API.setElements([r1, r1Text, r2, elbow]);
+    act(() => {
+      h.scene.mutateElement(h.scene.getNonDeletedElement(r1.id)!, {
+        boundElements: [{ type: "text", id: r1Text.id }],
+      });
+      const liveElbow = h.scene.getNonDeletedElement(
+        elbow.id,
+      ) as NonDeleted<ExcalidrawArrowElement>;
+      bindBindingElement(
+        liveElbow,
+        h.scene.getNonDeletedElement(
+          r1.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "start",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      bindBindingElement(
+        liveElbow,
+        h.scene.getNonDeletedElement(
+          r2.id,
+        ) as NonDeleted<ExcalidrawBindableElement>,
+        "orbit",
+        "end",
+        h.scene,
+        DEFAULT_ZOOM,
+      );
+      updateBoundArrow(liveElbow, h.scene, h.scene.getNonDeletedElementsMap());
+    });
+
+    const elbowBefore = h.scene.getNonDeletedElement(
+      elbow.id,
+    ) as NonDeleted<ExcalidrawElbowArrowElement>;
+    expect(elbowBefore.fixedSegments).toBeNull();
+
+    const groupMembers = [
+      h.scene.getNonDeletedElement(r1.id)!,
+      h.scene.getNonDeletedElement(r1Text.id)!,
+      h.scene.getNonDeletedElement(r2.id)!,
+      elbowBefore,
+    ];
+    const [gx1, , gx2] = getCommonBounds(groupMembers);
+    const targetGroupWidth = Math.round((gx2 - gx1) * 2);
+
+    API.setSelectedElements(groupMembers);
+    API.setAppState({ selectedGroupIds: { [grp]: true } });
+
+    UI.updateInput(
+      UI.queryStatsProperty("W")?.querySelector(
+        ".drag-input",
+      ) as HTMLInputElement,
+      String(targetGroupWidth),
+    );
+
+    const mapAfter = h.scene.getNonDeletedElementsMap();
+    const r1After = mapAfter.get(
+      r1.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const r2After = mapAfter.get(
+      r2.id,
+    )! as NonDeleted<ExcalidrawBindableElement>;
+    const elbowAfter = mapAfter.get(elbow.id) as ExcalidrawElbowArrowElement;
+    expect(r1After.height).toBeGreaterThan(250);
+    expect(elbowAfter.fixedSegments).toBeNull();
+
+    const expectedStart = getGlobalFixedPointForBindableElement(
+      elbowAfter.startBinding!.fixedPoint,
+      r1After,
+      mapAfter,
+    );
+    const expectedEnd = getGlobalFixedPointForBindableElement(
+      elbowAfter.endBinding!.fixedPoint,
+      r2After,
+      mapAfter,
+    );
+    const elbowStartGlobal =
+      LinearElementEditor.getPointAtIndexGlobalCoordinates(
+        elbowAfter,
+        0,
+        mapAfter,
+      );
+    const elbowEndGlobal = LinearElementEditor.getPointAtIndexGlobalCoordinates(
+      elbowAfter,
+      -1,
+      mapAfter,
+    );
+    expect(elbowStartGlobal[1]).toBeGreaterThan(r1After.y + r1After.height);
+    expect(elbowStartGlobal[1]).toBeCloseTo(expectedStart[1], 1);
+    expect(elbowEndGlobal[1]).toBeCloseTo(expectedEnd[1], 1);
+
+    // Part 2: MultiDimension Enter with [frame, rect] refreshes elementsMap after
+    // frame's scene.replaceAllElements so subsequent units see the live map
+    const frameA = API.createElement({
+      type: "frame",
+      id: "md146a-frame",
+      x: 0,
+      y: 300,
+      width: 120,
+      height: 120,
+    });
+    const standalone = API.createElement({
+      type: "rectangle",
+      id: "md146a-rect",
+      x: 300,
+      y: 300,
+      width: 100,
+      height: 80,
+    });
+    API.setElements([frameA, standalone]);
+    API.setSelectedElements([
+      h.scene.getNonDeletedElement(frameA.id)!,
+      h.scene.getNonDeletedElement(standalone.id)!,
+    ]);
+    const getMapSpy = vi.spyOn(h.scene, "getNonDeletedElementsMap");
+    const replaceSpy = vi.spyOn(h.scene, "replaceAllElements");
+    try {
+      UI.updateInput(
+        UI.queryStatsProperty("W")?.querySelector(
+          ".drag-input",
+        ) as HTMLInputElement,
+        "240",
+      );
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      // After replaceAllElements inside the loop, getNonDeletedElementsMap must
+      // be refreshed for subsequent atomic units (instead of reusing the pre-replace map).
+      const replaceOrder = replaceSpy.mock.invocationCallOrder[0];
+      const mapRefreshAfterReplace = getMapSpy.mock.invocationCallOrder.some(
+        (order) => order > replaceOrder,
+      );
+      expect(mapRefreshAfterReplace).toBe(true);
+      expect(h.scene.getNonDeletedElement(frameA.id)!.width).toBe(240);
+      expect(h.scene.getNonDeletedElement(standalone.id)!.width).toBe(240);
+    } finally {
+      getMapSpy.mockRestore();
+      replaceSpy.mockRestore();
+    }
+  });
 });

@@ -49,6 +49,7 @@ const releaseCanvasRef = (
   canvasRef: React.MutableRefObject<HTMLCanvasElement | null>,
 ) => {
   if (canvasRef.current) {
+    canvasRef.current.remove();
     releaseCanvasBackingStore(canvasRef.current);
     canvasRef.current = null;
   }
@@ -101,6 +102,7 @@ const ImageExportModal = ({
   const [exportScale, setExportScale] = useState(appStateSnapshot.exportScale);
 
   const previewRef = useRef<HTMLDivElement>(null);
+  const previewCanvasHostRef = useRef<HTMLDivElement>(null);
   const activePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewRenderRequestIdRef = useRef(0);
   const [renderError, setRenderError] = useState<Error | null>(null);
@@ -139,7 +141,8 @@ const ImageExportModal = ({
 
   useEffect(() => {
     const previewNode = previewRef.current;
-    if (!previewNode) {
+    const previewCanvasHost = previewCanvasHostRef.current;
+    if (!previewNode || !previewCanvasHost) {
       return;
     }
     const maxWidth = previewNode.offsetWidth;
@@ -199,7 +202,7 @@ const ImageExportModal = ({
         setRenderError(null);
         releaseCanvasRef(activePreviewCanvasRef);
         activePreviewCanvasRef.current = canvas;
-        previewNode.replaceChildren(canvas);
+        previewCanvasHost.replaceChildren(canvas);
       })
       .catch((error) => {
         if (isStaleRequest()) {
@@ -228,6 +231,11 @@ const ImageExportModal = ({
       <h3>{t("imageExportDialog.header")}</h3>
       <div className="ImageExportModal__preview">
         <div className="ImageExportModal__preview__canvas" ref={previewRef}>
+          <div
+            className="ImageExportModal__preview__canvas-host"
+            ref={previewCanvasHostRef}
+            hidden={Boolean(renderError)}
+          />
           {renderError && <ErrorCanvasPreview />}
         </div>
         <div className="ImageExportModal__preview__filename">

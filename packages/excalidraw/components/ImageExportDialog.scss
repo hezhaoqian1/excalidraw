@@ -84,7 +84,19 @@
         overflow: hidden;
         padding: 1rem;
 
-        & > canvas {
+        &-host {
+          width: 100%;
+          height: 100%;
+          display: flex;
+          justify-content: center;
+          align-items: center;
+
+          &[hidden] {
+            display: none;
+          }
+        }
+
+        & canvas {
           max-width: calc(100% - 2rem);
           max-height: calc(100% - 2rem);
 

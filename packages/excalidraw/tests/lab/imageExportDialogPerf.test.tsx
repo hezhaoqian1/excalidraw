@@ -257,4 +257,90 @@ describe("ImageExportDialog single-clone & preview render dedupe (#140)", () => 
     expect(uncloned.exportedElements[0]).toBe(rect);
     expect(cloneSpy).toHaveBeenCalledTimes(0);
   });
+
+  it("recovers cleanly from preview error without React removeChild crash and removes zeroed canvas on error (#146a)", async () => {
+    await render(<Excalidraw />);
+    const r1 = API.createElement({
+      type: "rectangle",
+      id: "err-rec-r1",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+    const r2 = API.createElement({
+      type: "rectangle",
+      id: "err-rec-r2",
+      x: 200,
+      y: 0,
+      width: 100,
+      height: 80,
+    });
+    API.setElements([r1, r2]);
+    API.setSelectedElements([h.scene.getNonDeletedElement(r1.id)!]);
+
+    const createdCanvases: HTMLCanvasElement[] = [];
+    vi.spyOn(exportModule, "exportScene").mockImplementation(async () => {
+      const c = makeMockCanvas(200, 150);
+      createdCanvases.push(c);
+      return c as unknown as Awaited<
+        ReturnType<typeof exportModule.exportScene>
+      >;
+    });
+    const toBlobSpy = vi.mocked(blobModule.canvasToBlob);
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    // 1. Initial open (selection only) -> succeeds and mounts first canvas
+    API.setAppState({ openDialog: { name: "imageExport" } });
+    await waitFor(() => {
+      expect(
+        document.querySelector(".ImageExportModal__preview__canvas canvas"),
+      ).toBe(createdCanvases[0]);
+    });
+
+    // 2. Toggle Only selected OFF while canvasToBlob throws CANVAS_POSSIBLY_TOO_BIG
+    const tooBigError = Object.assign(new Error("canvas too big"), {
+      name: "CANVAS_POSSIBLY_TOO_BIG",
+    });
+    toBlobSpy.mockRejectedValueOnce(tooBigError);
+
+    const selSwitch = document.querySelector<HTMLInputElement>(
+      'input[name="exportOnlySelected"]',
+    )!;
+    fireEvent.click(selSwitch);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector(".ImageExportModal__preview__canvas h3"),
+      ).not.toBeNull();
+    });
+    // Zeroed previous canvas must be removed from DOM (no zombie 0x0 <canvas>)
+    expect(createdCanvases[0].width).toBe(0);
+    expect(createdCanvases[0].height).toBe(0);
+    expect(
+      document.querySelector(".ImageExportModal__preview__canvas canvas"),
+    ).toBeNull();
+
+    // 3. Recover by toggling Only selected back ON -> must NOT throw React NotFoundError
+    toBlobSpy.mockResolvedValueOnce(new Blob(["png"], { type: "image/png" }));
+    fireEvent.click(selSwitch);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector(".ImageExportModal__preview__canvas h3"),
+      ).toBeNull();
+      expect(
+        document.querySelector(".ImageExportModal__preview__canvas canvas"),
+      ).toBe(createdCanvases[2]);
+    });
+
+    expect(createdCanvases[2].width).toBe(200);
+    expect(createdCanvases[2].height).toBe(150);
+    const domCrashLogged = consoleErrorSpy.mock.calls.some((args) =>
+      args.some((a) => String(a).includes("removeChild")),
+    );
+    expect(domCrashLogged).toBe(false);
+  });
 });

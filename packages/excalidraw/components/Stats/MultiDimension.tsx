@@ -454,7 +454,7 @@ const handleDimensionChange: DragInputCallbackType<
   setAppState,
   app,
 }) => {
-  const elementsMap = scene.getNonDeletedElementsMap();
+  let elementsMap = scene.getNonDeletedElementsMap();
   const atomicUnits = getAtomicUnits(originalElements, originalAppState);
   const getChildrenByFrameId = () =>
     getSceneChildrenByFrameId(scene, elementsMap);
@@ -464,9 +464,12 @@ const handleDimensionChange: DragInputCallbackType<
       return;
     }
     for (const atomicUnit of atomicUnits) {
+      const currentElementsMap = elementsMap;
+      const getCurrentChildrenByFrameId = () =>
+        getSceneChildrenByFrameId(scene, currentElementsMap);
       const elementsInUnit = getElementsInAtomicUnit(
         atomicUnit,
-        elementsMap,
+        currentElementsMap,
         originalElementsMap,
       );
 
@@ -477,8 +480,8 @@ const handleDimensionChange: DragInputCallbackType<
               !isPropertyEditable(
                 el.latest,
                 property,
-                elementsMap,
-                getChildrenByFrameId,
+                currentElementsMap,
+                getCurrentChildrenByFrameId,
               ),
           )
         ) {
@@ -522,8 +525,8 @@ const handleDimensionChange: DragInputCallbackType<
           isPropertyEditable(
             latestElement,
             property,
-            elementsMap,
-            getChildrenByFrameId,
+            currentElementsMap,
+            getCurrentChildrenByFrameId,
           )
         ) {
           let nextWidth =
@@ -591,6 +594,7 @@ const handleDimensionChange: DragInputCallbackType<
             );
 
             scene.replaceAllElements(updatedElements);
+            elementsMap = scene.getNonDeletedElementsMap();
           }
         }
       }
