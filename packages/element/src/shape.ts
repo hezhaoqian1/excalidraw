@@ -103,6 +103,287 @@ export const doesElementShapeDependOnCanvasBackgroundColor = (
   (isOutlineArrowhead(element.startArrowhead) ||
     isOutlineArrowhead(element.endArrowhead));
 
+export const SHAPE_CONTENT_CACHE_MAX_SIZE = 8192;
+
+type ContentCacheableElement =
+  | Extract<ExcalidrawElement, { type: "rectangle" | "diamond" | "ellipse" }>
+  | ExcalidrawLinearElement
+  | ExcalidrawFreeDrawElement;
+
+type ContentShapeCacheEntry = {
+  shape: ElementShape;
+  theme: AppState["theme"];
+  canvasBackgroundColor: AppState["viewBackgroundColor"] | null;
+  type: ContentCacheableElement["type"];
+  width: number;
+  height: number;
+  seed: number;
+  roughness: number;
+  strokeWidth: number;
+  strokeStyle: ExcalidrawElement["strokeStyle"];
+  strokeColor: ExcalidrawElement["strokeColor"];
+  backgroundColor: ExcalidrawElement["backgroundColor"];
+  fillStyle: ExcalidrawElement["fillStyle"];
+  hasRoundness: boolean;
+  roundnessType: NonNullable<ExcalidrawElement["roundness"]>["type"] | null;
+  roundnessValue: number | undefined;
+  points: Float64Array | null;
+  elbowed: boolean;
+  startArrowhead: Arrowhead | null | undefined;
+  endArrowhead: Arrowhead | null | undefined;
+  simulatePressure: boolean;
+  pressures: readonly unknown[] | null;
+  variability:
+    | NonNullable<ExcalidrawFreeDrawElement["strokeOptions"]>["variability"]
+    | undefined;
+  streamline: number | undefined;
+};
+
+const isContentCacheableElement = (
+  element: Exclude<ExcalidrawElement, ExcalidrawSelectionElement>,
+): element is ContentCacheableElement => {
+  if (typeof element.id !== "string" || element.id.length === 0) {
+    return false;
+  }
+  switch (element.type) {
+    case "rectangle":
+    case "diamond":
+    case "ellipse":
+    case "line":
+    case "arrow":
+    case "freedraw":
+      return true;
+    default:
+      return false;
+  }
+};
+
+const snapshotPoints = (points: unknown): Float64Array | null => {
+  if (!Array.isArray(points)) {
+    return null;
+  }
+  const len = points.length;
+  const out = new Float64Array(len * 2);
+  for (let i = 0; i < len; i++) {
+    const pt = points[i];
+    if (
+      !Array.isArray(pt) ||
+      pt.length !== 2 ||
+      typeof pt[0] !== "number" ||
+      typeof pt[1] !== "number"
+    ) {
+      return null;
+    }
+    out[i * 2] = pt[0];
+    out[i * 2 + 1] = pt[1];
+  }
+  return out;
+};
+
+const matchesPointsSnapshot = (
+  points: unknown,
+  snap: Float64Array,
+): boolean => {
+  if (!Array.isArray(points) || points.length * 2 !== snap.length) {
+    return false;
+  }
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    if (
+      !Array.isArray(pt) ||
+      pt.length !== 2 ||
+      !Object.is(snap[i * 2], pt[0]) ||
+      !Object.is(snap[i * 2 + 1], pt[1])
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const snapshotPressures = (pressures: unknown): readonly unknown[] | null => {
+  if (!Array.isArray(pressures)) {
+    return null;
+  }
+  const len = pressures.length;
+  const out = new Array<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = pressures[i];
+  }
+  return out;
+};
+
+const matchesPressuresSnapshot = (
+  pressures: unknown,
+  snap: readonly unknown[],
+): boolean => {
+  if (!Array.isArray(pressures) || pressures.length !== snap.length) {
+    return false;
+  }
+  for (let i = 0; i < snap.length; i++) {
+    if (!Object.is(snap[i], pressures[i])) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const matchesContentCacheEntry = (
+  entry: ContentShapeCacheEntry,
+  element: ContentCacheableElement,
+  theme: AppState["theme"] | null,
+  canvasBackgroundColor: AppState["viewBackgroundColor"] | null,
+): boolean => {
+  if (
+    entry.type !== element.type ||
+    (theme !== null && entry.theme !== theme) ||
+    !Object.is(entry.width, element.width) ||
+    !Object.is(entry.height, element.height) ||
+    !Object.is(entry.seed, element.seed) ||
+    !Object.is(entry.roughness, element.roughness) ||
+    !Object.is(entry.strokeWidth, element.strokeWidth) ||
+    entry.strokeStyle !== element.strokeStyle ||
+    entry.strokeColor !== element.strokeColor ||
+    entry.backgroundColor !== element.backgroundColor ||
+    entry.fillStyle !== element.fillStyle
+  ) {
+    return false;
+  }
+
+  const hasRoundness = Boolean(element.roundness);
+  if (
+    entry.hasRoundness !== hasRoundness ||
+    (hasRoundness &&
+      (entry.roundnessType !== element.roundness!.type ||
+        !Object.is(entry.roundnessValue, element.roundness!.value)))
+  ) {
+    return false;
+  }
+
+  if (element.type === "line" || element.type === "arrow") {
+    if (!entry.points || !matchesPointsSnapshot(element.points, entry.points)) {
+      return false;
+    }
+    if (element.type === "arrow") {
+      if (
+        entry.elbowed !== Boolean(isElbowArrow(element)) ||
+        entry.startArrowhead !== element.startArrowhead ||
+        entry.endArrowhead !== element.endArrowhead
+      ) {
+        return false;
+      }
+      if (
+        canvasBackgroundColor !== null &&
+        doesElementShapeDependOnCanvasBackgroundColor(element) &&
+        entry.canvasBackgroundColor !== canvasBackgroundColor
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (element.type === "freedraw") {
+    if (
+      !entry.points ||
+      !matchesPointsSnapshot(element.points, entry.points) ||
+      entry.simulatePressure !== element.simulatePressure ||
+      entry.variability !== element.strokeOptions?.variability ||
+      !Object.is(entry.streamline, element.strokeOptions?.streamline)
+    ) {
+      return false;
+    }
+    if (!element.simulatePressure) {
+      if (
+        !entry.pressures ||
+        !matchesPressuresSnapshot(element.pressures, entry.pressures)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return true;
+};
+
+const createContentCacheEntry = (
+  element: ContentCacheableElement,
+  shape: ElementShape,
+  theme: AppState["theme"],
+  canvasBackgroundColor: AppState["viewBackgroundColor"],
+): ContentShapeCacheEntry | null => {
+  let points: Float64Array | null = null;
+  let pressures: readonly unknown[] | null = null;
+  let elbowed = false;
+  let startArrowhead: Arrowhead | null | undefined = null;
+  let endArrowhead: Arrowhead | null | undefined = null;
+  let simulatePressure = false;
+  let variability:
+    | NonNullable<ExcalidrawFreeDrawElement["strokeOptions"]>["variability"]
+    | undefined;
+  let streamline: number | undefined;
+  let cachedCanvasBackgroundColor: AppState["viewBackgroundColor"] | null =
+    null;
+
+  if (element.type === "line" || element.type === "arrow") {
+    points = snapshotPoints(element.points);
+    if (!points) {
+      return null;
+    }
+    if (element.type === "arrow") {
+      elbowed = Boolean(isElbowArrow(element));
+      startArrowhead = element.startArrowhead;
+      endArrowhead = element.endArrowhead;
+      if (doesElementShapeDependOnCanvasBackgroundColor(element)) {
+        cachedCanvasBackgroundColor = canvasBackgroundColor;
+      }
+    }
+  } else if (element.type === "freedraw") {
+    points = snapshotPoints(element.points);
+    if (!points) {
+      return null;
+    }
+    simulatePressure = element.simulatePressure;
+    if (!simulatePressure) {
+      pressures = snapshotPressures(element.pressures);
+      if (!pressures) {
+        return null;
+      }
+    }
+    variability = element.strokeOptions?.variability;
+    streamline = element.strokeOptions?.streamline;
+  }
+
+  const hasRoundness = Boolean(element.roundness);
+  return {
+    shape,
+    theme,
+    canvasBackgroundColor: cachedCanvasBackgroundColor,
+    type: element.type,
+    width: element.width,
+    height: element.height,
+    seed: element.seed,
+    roughness: element.roughness,
+    strokeWidth: element.strokeWidth,
+    strokeStyle: element.strokeStyle,
+    strokeColor: element.strokeColor,
+    backgroundColor: element.backgroundColor,
+    fillStyle: element.fillStyle,
+    hasRoundness,
+    roundnessType: hasRoundness ? element.roundness!.type : null,
+    roundnessValue: hasRoundness ? element.roundness!.value : undefined,
+    points,
+    elbowed,
+    startArrowhead,
+    endArrowhead,
+    simulatePressure,
+    pressures,
+    variability,
+    streamline,
+  };
+};
+
 export class ShapeCache {
   private static rg = new RoughGenerator();
   private static cache = new WeakMap<
@@ -113,6 +394,27 @@ export class ShapeCache {
       canvasBackgroundColor: AppState["viewBackgroundColor"];
     }
   >();
+  // Bounded LRU secondary cache indexed by `element.id` with full input-field
+  // validation (never relies on version/versionNonce alone and never retains
+  // strong references to ExcalidrawElement objects). Enables safe reuse across
+  // cloned/restored export elements without stale-shape risk.
+  private static contentCache = new Map<string, ContentShapeCacheEntry>();
+
+  private static setContentCache = (
+    id: string,
+    entry: ContentShapeCacheEntry,
+  ) => {
+    const cache = ShapeCache.contentCache;
+    if (cache.has(id)) {
+      cache.delete(id);
+    } else if (cache.size >= SHAPE_CONTENT_CACHE_MAX_SIZE) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(id, entry);
+  };
 
   /**
    * Retrieves shape from cache if available. Use this only if shape
@@ -140,11 +442,15 @@ export class ShapeCache {
 
   public static delete = (element: ExcalidrawElement) => {
     ShapeCache.cache.delete(element);
+    if (typeof element.id === "string") {
+      ShapeCache.contentCache.delete(element.id);
+    }
     deleteElementFromCanvasCache(element);
   };
 
   public static destroy = () => {
     ShapeCache.cache = new WeakMap();
+    ShapeCache.contentCache.clear();
   };
 
   /**
@@ -162,28 +468,71 @@ export class ShapeCache {
       theme: AppState["theme"];
     } | null,
   ) => {
-    // when exporting, always regenerated to guarantee the latest shape
-    const cachedShape = renderConfig?.isExporting
-      ? undefined
-      : ShapeCache.get(
-          element,
-          renderConfig ? renderConfig.theme : null,
-          renderConfig ? renderConfig.canvasBackgroundColor : null,
-        );
+    const isExporting = Boolean(renderConfig?.isExporting);
 
-    // `null` indicates no rc shape applicable for this element type,
-    // but it's considered a valid cache value (= do not regenerate)
-    if (cachedShape !== undefined) {
-      return cachedShape;
+    // Live renders hit the O(1) object-identity WeakMap first.
+    if (!isExporting) {
+      const cachedShape = ShapeCache.get(
+        element,
+        renderConfig ? renderConfig.theme : null,
+        renderConfig ? renderConfig.canvasBackgroundColor : null,
+      );
+
+      // `null` indicates no rc shape applicable for this element type,
+      // but it's considered a valid cache value (= do not regenerate)
+      if (cachedShape !== undefined) {
+        return cachedShape;
+      }
     }
 
-    if (!renderConfig?.isExporting) {
-      deleteElementFromCanvasCache(element);
-    }
-
+    const effectiveTheme = renderConfig?.theme || THEME.LIGHT;
     const effectiveCanvasBackgroundColor = renderConfig
       ? renderConfig.canvasBackgroundColor
       : COLOR_PALETTE.white;
+    const contentThemeFilter = renderConfig ? effectiveTheme : null;
+    const contentBgFilter = renderConfig
+      ? effectiveCanvasBackgroundColor
+      : null;
+
+    const cacheable = isContentCacheableElement(element);
+    if (cacheable) {
+      const contentEntry = ShapeCache.contentCache.get(element.id);
+      if (
+        contentEntry &&
+        matchesContentCacheEntry(
+          contentEntry,
+          element,
+          contentThemeFilter,
+          contentBgFilter,
+        )
+      ) {
+        // Promote hit to MRU tail.
+        ShapeCache.contentCache.delete(element.id);
+        ShapeCache.contentCache.set(element.id, contentEntry);
+
+        const reusedShape =
+          contentEntry.shape as T["type"] extends keyof ElementShapes
+            ? ElementShapes[T["type"]]
+            : Drawable | null;
+
+        if (!isExporting) {
+          deleteElementFromCanvasCache(element);
+          ShapeCache.cache.set(element, {
+            shape: reusedShape,
+            theme: contentEntry.theme,
+            canvasBackgroundColor:
+              contentEntry.canvasBackgroundColor ??
+              effectiveCanvasBackgroundColor,
+          });
+        }
+
+        return reusedShape;
+      }
+    }
+
+    if (!isExporting) {
+      deleteElementFromCanvasCache(element);
+    }
 
     const shape = _generateElementShape(
       element,
@@ -198,12 +547,24 @@ export class ShapeCache {
       ? ElementShapes[T["type"]]
       : Drawable | null;
 
-    if (!renderConfig?.isExporting) {
+    if (!isExporting) {
       ShapeCache.cache.set(element, {
         shape,
-        theme: renderConfig?.theme || THEME.LIGHT,
+        theme: effectiveTheme,
         canvasBackgroundColor: effectiveCanvasBackgroundColor,
       });
+    }
+
+    if (cacheable) {
+      const entry = createContentCacheEntry(
+        element,
+        shape,
+        effectiveTheme,
+        effectiveCanvasBackgroundColor,
+      );
+      if (entry) {
+        ShapeCache.setContentCache(element.id, entry);
+      }
     }
 
     return shape;
