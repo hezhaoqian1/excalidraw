@@ -83,8 +83,6 @@ import {
 
 import { refreshTextDimensions } from "@excalidraw/element";
 
-import { getNormalizedDimensions } from "@excalidraw/element";
-
 import { isInvisiblySmallElement } from "@excalidraw/element";
 
 import type { LocalPoint, Radians } from "@excalidraw/math";
@@ -211,19 +209,20 @@ const restoreLinearElementPoints = (
   width: unknown,
   height: unknown,
 ): LocalPoint[] => {
-  const restoredPoints = Array.isArray(points)
-    ? points.reduce<LocalPoint[]>((acc, point) => {
-        if (isValidPoint(point)) {
-          acc.push(
-            pointFrom<LocalPoint>(
-              sanitizeFiniteNumber(point[0], 0),
-              sanitizeFiniteNumber(point[1], 0),
-            ),
-          );
-        }
-        return acc;
-      }, [])
-    : [];
+  const restoredPoints: LocalPoint[] = [];
+  if (Array.isArray(points)) {
+    for (let i = 0; i < points.length; i++) {
+      const point = points[i];
+      if (isValidPoint(point)) {
+        restoredPoints.push(
+          pointFrom<LocalPoint>(
+            sanitizeFiniteNumber(point[0], 0),
+            sanitizeFiniteNumber(point[1], 0),
+          ),
+        );
+      }
+    }
+  }
 
   return restoredPoints.length < 2
     ? [
@@ -253,10 +252,15 @@ const restoreFreedrawPoints = (
   const pressureValues: readonly unknown[] = Array.isArray(pressures)
     ? pressures
     : [];
+  const pressureLen = pressureValues.length;
   const restoredPoints: LocalPoint[] = [];
   const restoredPressures: number[] = [];
 
-  points.forEach((point, index) => {
+  for (let i = 0; i < points.length; i++) {
+    if (!(i in points)) {
+      continue;
+    }
+    const point = points[i];
     if (isValidPoint(point)) {
       restoredPoints.push(
         pointFrom<LocalPoint>(
@@ -264,12 +268,12 @@ const restoreFreedrawPoints = (
           sanitizeFiniteNumber(point[1], 0),
         ),
       );
-      if (index in pressureValues) {
-        const pressure = pressureValues[index];
+      if (i < pressureLen && i in pressureValues) {
+        const pressure = pressureValues[i];
         restoredPressures.push(sanitizeFiniteNumber(pressure, 0.5));
       }
     }
-  });
+  }
 
   return {
     points: restoredPoints,
@@ -381,7 +385,7 @@ const restoreLineHeight = (
 const repairBinding = <T extends ExcalidrawArrowElement>(
   element: T,
   binding: FixedPointBinding | null,
-  targetElementsMap: Readonly<ElementsMap>,
+  getTargetElementsMap: () => Readonly<ElementsMap>,
   /** used for context (arrow bindings) */
   existingElementsMap: Readonly<ElementsMap> | null | undefined,
   startOrEnd: "start" | "end",
@@ -430,6 +434,7 @@ const repairBinding = <T extends ExcalidrawArrowElement>(
     // binding schema v1 (legacy) -> attempt to migrate to v2
     // ---------------------------------------------------------------------------
 
+    const targetElementsMap = getTargetElementsMap();
     const targetBoundElement = targetElementsMap.get(binding.elementId) as
       | ExcalidrawBindableElement
       | undefined;
@@ -510,6 +515,8 @@ const repairBinding = <T extends ExcalidrawArrowElement>(
   return null;
 };
 
+const EMPTY_RESTORE_EXTRA = Object.freeze({}) as Record<string, never>;
+
 const restoreElementWithProperties = <
   T extends Required<Omit<ExcalidrawElement, "customData">> & {
     customData?: ExcalidrawElement["customData"];
@@ -531,8 +538,86 @@ const restoreElementWithProperties = <
   > &
     Partial<Pick<ExcalidrawElement, "type" | "x" | "y" | "customData">>,
 ): T => {
-  const base: Pick<T, keyof ExcalidrawElement> = {
-    type: extra.type || element.type,
+  const isEmptyExtra = extra === EMPTY_RESTORE_EXTRA;
+
+  let dimX = sanitizeFiniteNumber(
+    isEmptyExtra ? element.x : extra.x ?? element.x,
+    0,
+  );
+  let dimY = sanitizeFiniteNumber(
+    isEmptyExtra ? element.y : extra.y ?? element.y,
+    0,
+  );
+  let dimWidth = sanitizeFiniteNumber(element.width, 0);
+  let dimHeight = sanitizeFiniteNumber(element.height, 0);
+  if (dimWidth < 0) {
+    dimWidth = -dimWidth;
+    dimX = sanitizeFiniteNumber(dimX - dimWidth, 0);
+  }
+  if (dimHeight < 0) {
+    dimHeight = -dimHeight;
+    dimY = sanitizeFiniteNumber(dimY - dimHeight, 0);
+  }
+
+  const finalX =
+    !isEmptyExtra && "x" in extra
+      ? extra.x === undefined
+        ? dimX
+        : sanitizeFiniteNumber(extra.x, 0)
+      : dimX;
+  const finalY =
+    !isEmptyExtra && "y" in extra
+      ? extra.y === undefined
+        ? dimY
+        : sanitizeFiniteNumber(extra.y, 0)
+      : dimY;
+
+  const groupIds: string[] = [];
+  if (Array.isArray(element.groupIds)) {
+    const rawGroupIds = element.groupIds;
+    for (let i = 0; i < rawGroupIds.length; i++) {
+      const id = rawGroupIds[i];
+      if (typeof id === "string") {
+        groupIds.push(id);
+      }
+    }
+  }
+
+  const boundElements: Mutable<
+    NonNullable<ExcalidrawElement["boundElements"]>
+  > = [];
+  if (Array.isArray(element.boundElementIds)) {
+    const rawIds = element.boundElementIds;
+    for (let i = 0; i < rawIds.length; i++) {
+      const id = rawIds[i];
+      if (typeof id === "string" && id) {
+        boundElements.push({ type: "arrow", id });
+      }
+    }
+  } else if (Array.isArray(element.boundElements)) {
+    const rawBound = element.boundElements;
+    for (let i = 0; i < rawBound.length; i++) {
+      const binding = rawBound[i];
+      if (
+        binding &&
+        typeof binding === "object" &&
+        typeof binding.id === "string" &&
+        binding.id &&
+        (binding.type === "arrow" || binding.type === "text")
+      ) {
+        boundElements.push(binding);
+      }
+    }
+  }
+
+  const hasCustomData =
+    "customData" in element || (!isEmptyExtra && "customData" in extra);
+
+  const ret = {
+    // spread the original element properties to not lose unknown ones
+    // for forward-compatibility
+    ...element,
+    type: (!isEmptyExtra && extra.type) || element.type,
     // all elements must have version > 0 so getSceneVersion() will pick up
     // newly added elements
     version: sanitizePositiveFiniteNumber(element.version, 1),
@@ -555,17 +640,15 @@ const restoreElementWithProperties = <
       DEFAULT_ELEMENT_PROPS.opacity,
     ),
     angle: sanitizeFiniteNumber(element.angle, 0) as Radians,
-    x: sanitizeFiniteNumber(extra.x ?? element.x, 0),
-    y: sanitizeFiniteNumber(extra.y ?? element.y, 0),
+    x: finalX,
+    y: finalY,
     strokeColor: element.strokeColor || DEFAULT_ELEMENT_PROPS.strokeColor,
     backgroundColor:
       element.backgroundColor || DEFAULT_ELEMENT_PROPS.backgroundColor,
-    width: sanitizeFiniteNumber(element.width, 0),
-    height: sanitizeFiniteNumber(element.height, 0),
+    width: dimWidth,
+    height: dimHeight,
     seed: sanitizeFiniteNumber(element.seed, 1),
-    groupIds: Array.isArray(element.groupIds)
-      ? element.groupIds.filter((id): id is string => typeof id === "string")
-      : [],
+    groupIds,
     frameId: element.frameId ?? null,
     roundness: element.roundness
       ? element.roundness
@@ -578,31 +661,7 @@ const restoreElementWithProperties = <
             : ROUNDNESS.PROPORTIONAL_RADIUS,
         }
       : null,
-    boundElements: Array.isArray(element.boundElementIds)
-      ? element.boundElementIds.reduce<
-          Mutable<NonNullable<ExcalidrawElement["boundElements"]>>
-        >((acc, id) => {
-          if (typeof id === "string" && id) {
-            acc.push({ type: "arrow", id });
-          }
-          return acc;
-        }, [])
-      : Array.isArray(element.boundElements)
-      ? element.boundElements.filter(
-          (
-            binding,
-          ): binding is NonNullable<
-            ExcalidrawElement["boundElements"]
-          >[number] =>
-            Boolean(
-              binding &&
-                typeof binding === "object" &&
-                typeof binding.id === "string" &&
-                binding.id &&
-                (binding.type === "arrow" || binding.type === "text"),
-            ),
-        )
-      : [],
+    boundElements,
     updated: isFiniteNumber(element.updated)
       ? element.updated === 0
         ? 0
@@ -618,64 +677,50 @@ const restoreElementWithProperties = <
         ? normalizeLink(element.link)
         : null,
     locked: element.locked ?? false,
+    ...(hasCustomData
+      ? {
+          customData:
+            !isEmptyExtra && "customData" in extra
+              ? extra.customData
+              : element.customData,
+        }
+      : null),
+    ...(isEmptyExtra ? null : extra),
+  } as unknown as T & {
+    strokeSharpness?: unknown;
+    boundElementIds?: unknown;
+    moveMidPointsWithElement?: unknown;
   };
 
-  if ("customData" in element || "customData" in extra) {
-    base.customData =
-      "customData" in extra ? extra.customData : element.customData;
+  if (!isEmptyExtra) {
+    if ("x" in extra) {
+      (ret as Mutable<ExcalidrawElement>).x = finalX;
+    }
+    if ("y" in extra) {
+      (ret as Mutable<ExcalidrawElement>).y = finalY;
+    }
   }
 
-  const normalizedDimensions = getNormalizedDimensions(base);
-  const sanitizedDimensions = {
-    x: sanitizeFiniteNumber(normalizedDimensions.x, 0),
-    y: sanitizeFiniteNumber(normalizedDimensions.y, 0),
-    width: sanitizeFiniteNumber(normalizedDimensions.width, 0),
-    height: sanitizeFiniteNumber(normalizedDimensions.height, 0),
-  };
-  const sanitizedExtra = {
-    ...extra,
-    ...("x" in extra
-      ? {
-          x:
-            extra.x === undefined
-              ? sanitizedDimensions.x
-              : sanitizeFiniteNumber(extra.x, 0),
-        }
-      : {}),
-    ...("y" in extra
-      ? {
-          y:
-            extra.y === undefined
-              ? sanitizedDimensions.y
-              : sanitizeFiniteNumber(extra.y, 0),
-        }
-      : {}),
-  };
-
-  const ret = {
-    // spread the original element properties to not lose unknown ones
-    // for forward-compatibility
-    ...element,
-    // normalized properties
-    ...base,
-    ...sanitizedDimensions,
-    ...sanitizedExtra,
-  } as unknown as T;
-
-  // strip legacy props (migrated in previous steps)
-  delete ret.strokeSharpness;
-  delete ret.boundElementIds;
+  // strip legacy props only when present to avoid V8 dictionary-mode deopt
+  if ("strokeSharpness" in ret) {
+    delete ret.strokeSharpness;
+  }
+  if ("boundElementIds" in ret) {
+    delete ret.boundElementIds;
+  }
   // not an element prop, but used to leak onto linear elements
-  delete ret.moveMidPointsWithElement;
+  if ("moveMidPointsWithElement" in ret) {
+    delete ret.moveMidPointsWithElement;
+  }
 
   return ret;
 };
 
-export const restoreElement = (
+const restoreElementInternal = (
   /** element to be restored */
   element: Exclude<ExcalidrawElement, ExcalidrawSelectionElement>,
-  /** all elements to be restored */
-  targetElementsMap: Readonly<ElementsMap>,
+  /** lazy getter for all elements to be restored (only needed for legacy v1 arrows) */
+  getTargetElementsMap: () => Readonly<ElementsMap>,
   /** used for additional context */
   existingElementsMap: Readonly<ElementsMap> | null | undefined,
   opts?: {
@@ -685,14 +730,9 @@ export const restoreElement = (
   if (!isRestorableElementCandidate(element)) {
     return null;
   }
-  element = { ...element };
 
   switch (element.type) {
-    case "text":
-      // temp fix: cleanup legacy obsidian-excalidraw attribute else it'll
-      // conflict when porting between the apps
-      delete (element as Record<string, unknown>).rawText;
-
+    case "text": {
       let fontSize = element.fontSize;
       let fontFamily = element.fontFamily;
       if (
@@ -714,7 +754,7 @@ export const restoreElement = (
         isFiniteNumber(element.lineHeight) && element.lineHeight > 0
           ? element.lineHeight
           : restoreLineHeight({ ...element, fontSize, fontFamily, text });
-      element = restoreElementWithProperties(element, {
+      let restoredText = restoreElementWithProperties(element, {
         fontSize,
         fontFamily,
         text,
@@ -734,15 +774,22 @@ export const restoreElement = (
           : null,
       });
 
-      // if empty text, mark as deleted. We keep in array
-      // for data integrity purposes (collab etc.)
-      if (opts?.deleteInvisibleElements && !text && !element.isDeleted) {
-        // TODO: we should not do this since it breaks sync / versioning when we exchange / apply just deltas and restore the elements (deletion isn't recorded)
-        element = { ...element, originalText: text, isDeleted: true };
-        element = bumpVersion(element);
+      // temp fix: cleanup legacy obsidian-excalidraw attribute on the restored
+      // copy only (never mutate caller's input; guard `in` to stay in V8 fast mode)
+      if ("rawText" in restoredText) {
+        delete (restoredText as Record<string, unknown>).rawText;
       }
 
-      return element;
+      // if empty text, mark as deleted. We keep in array
+      // for data integrity purposes (collab etc.)
+      if (opts?.deleteInvisibleElements && !text && !restoredText.isDeleted) {
+        // TODO: we should not do this since it breaks sync / versioning when we exchange / apply just deltas and restore the elements (deletion isn't recorded)
+        restoredText = { ...restoredText, originalText: text, isDeleted: true };
+        restoredText = bumpVersion(restoredText);
+      }
+
+      return restoredText;
+    }
     case "freedraw": {
       const { points, pressures } = restoreFreedrawPoints(
         element.points,
@@ -828,30 +875,37 @@ export const restoreElement = (
         element.width,
         element.height,
       );
-      const elementWithRestoredPoints = {
-        ...element,
-        points,
-        x,
-        y,
-        angle: sanitizeFiniteNumber(element.angle, 0) as Radians,
-      } as ExcalidrawArrowElement;
+      const hasAnyBinding = Boolean(element.startBinding || element.endBinding);
+      const elementWithRestoredPoints = hasAnyBinding
+        ? ({
+            ...element,
+            points,
+            x,
+            y,
+            angle: sanitizeFiniteNumber(element.angle, 0) as Radians,
+          } as ExcalidrawArrowElement)
+        : null;
 
       const base = {
         type: element.type,
-        startBinding: repairBinding(
-          elementWithRestoredPoints,
-          element.startBinding,
-          targetElementsMap,
-          existingElementsMap,
-          "start",
-        ),
-        endBinding: repairBinding(
-          elementWithRestoredPoints,
-          element.endBinding,
-          targetElementsMap,
-          existingElementsMap,
-          "end",
-        ),
+        startBinding: elementWithRestoredPoints
+          ? repairBinding(
+              elementWithRestoredPoints,
+              element.startBinding,
+              getTargetElementsMap,
+              existingElementsMap,
+              "start",
+            )
+          : null,
+        endBinding: elementWithRestoredPoints
+          ? repairBinding(
+              elementWithRestoredPoints,
+              element.endBinding,
+              getTargetElementsMap,
+              existingElementsMap,
+              "end",
+            )
+          : null,
         startArrowhead,
         endArrowhead,
         points,
@@ -877,16 +931,22 @@ export const restoreElement = (
           })
         : restoreElementWithProperties(element as ExcalidrawArrowElement, base);
 
-      const normalizedCoords =
-        LinearElementEditor.getNormalizeElementPointsAndCoords(restoredElement);
-      const normalizedRestoredElement = {
-        ...restoredElement,
-        ...normalizedCoords,
-        x: sanitizeFiniteNumber(normalizedCoords.x, 0),
-        y: sanitizeFiniteNumber(normalizedCoords.y, 0),
-      };
+      const firstPoint = restoredElement.points[0];
+      if (firstPoint && (firstPoint[0] !== 0 || firstPoint[1] !== 0)) {
+        const normalizedCoords =
+          LinearElementEditor.getNormalizeElementPointsAndCoords(
+            restoredElement,
+          );
+        const normalizedRestoredElement = {
+          ...restoredElement,
+          ...normalizedCoords,
+          x: sanitizeFiniteNumber(normalizedCoords.x, 0),
+          y: sanitizeFiniteNumber(normalizedCoords.y, 0),
+        };
+        return handleOversizedLinearElements(normalizedRestoredElement);
+      }
 
-      return handleOversizedLinearElements(normalizedRestoredElement);
+      return handleOversizedLinearElements(restoredElement);
     }
 
     // generic elements
@@ -895,7 +955,7 @@ export const restoreElement = (
     case "diamond":
     case "iframe":
     case "embeddable":
-      return restoreElementWithProperties(element, {});
+      return restoreElementWithProperties(element, EMPTY_RESTORE_EXTRA);
     case "stickynote": {
       const legacyMaxHeight = (
         element as typeof element & { maxHeight?: number }
@@ -926,6 +986,24 @@ export const restoreElement = (
   }
   return null;
 };
+
+export const restoreElement = (
+  /** element to be restored */
+  element: Exclude<ExcalidrawElement, ExcalidrawSelectionElement>,
+  /** all elements to be restored */
+  targetElementsMap: Readonly<ElementsMap>,
+  /** used for additional context */
+  existingElementsMap: Readonly<ElementsMap> | null | undefined,
+  opts?: {
+    deleteInvisibleElements?: boolean;
+  },
+): typeof element | null =>
+  restoreElementInternal(
+    element,
+    () => targetElementsMap,
+    existingElementsMap,
+    opts,
+  );
 
 /**
  * Repairs container element's boundElements array by removing duplicates and
@@ -1089,16 +1167,26 @@ const repairBoundElement = (
 const repairBoundTextElementOrder = (
   elements: readonly ExcalidrawElement[],
 ) => {
-  const originalPositions = new Map(
-    elements.map((element, index) => [element.id, index]),
-  );
   const normalizedElements = normalizeBoundElementsOrder(elements);
-  const reorderedBoundTextElements = normalizedElements.filter(
-    (element, index) =>
+  if (normalizedElements === elements) {
+    return elements;
+  }
+
+  const originalPositions = new Map<string, number>();
+  for (let i = 0; i < elements.length; i++) {
+    originalPositions.set(elements[i].id, i);
+  }
+  const reorderedBoundTextElements: ExcalidrawElement[] = [];
+  for (let i = 0; i < normalizedElements.length; i++) {
+    const element = normalizedElements[i];
+    if (
       isTextElement(element) &&
       element.containerId &&
-      originalPositions.get(element.id) !== index,
-  );
+      originalPositions.get(element.id) !== i
+    ) {
+      reorderedBoundTextElements.push(element);
+    }
+  }
 
   return reorderedBoundTextElements.length
     ? syncMovedIndices(
@@ -1201,12 +1289,20 @@ export const restoreElements = <T extends ExcalidrawElement>(
       }
     | undefined,
 ): CombineBrandsIfNeeded<T, OrderedExcalidrawElement> => {
-  const validCandidates = Array.isArray(targetElements)
-    ? targetElements.filter(isRestorableElementCandidate)
-    : [];
+  const validCandidates: ExcalidrawElement[] = [];
+  if (Array.isArray(targetElements)) {
+    for (let i = 0; i < targetElements.length; i++) {
+      const el = targetElements[i];
+      if (isRestorableElementCandidate(el)) {
+        validCandidates.push(el);
+      }
+    }
+  }
   // used to detect duplicate top-level element ids
   const existingIds = new Set<string>();
-  const targetElementsMap = arrayToMap(validCandidates);
+  let targetElementsMap: ElementsMap | null = null;
+  const getTargetElementsMap = (): Readonly<ElementsMap> =>
+    (targetElementsMap ??= arrayToMap(validCandidates));
   const existingElementsMap =
     existingElements instanceof Map
       ? existingElements
@@ -1214,51 +1310,52 @@ export const restoreElements = <T extends ExcalidrawElement>(
       ? arrayToMap(existingElements.filter(isRestorableElementCandidate))
       : null;
 
-  const restoredElements = syncInvalidIndices(
-    validCandidates.reduce((elements, element) => {
-      // filtering out selection, which is legacy, no longer kept in elements,
-      // and causing issues if retained
-      if (element.type === "selection") {
-        return elements;
-      }
-      let migratedElement: ExcalidrawElement | null;
-      try {
-        migratedElement = restoreElement(
-          element,
-          targetElementsMap,
-          existingElementsMap,
-          {
-            deleteInvisibleElements: opts?.deleteInvisibleElements,
-          },
-        );
-      } catch (error) {
-        console.error("Error restoring element:", error);
-        migratedElement = null;
-      }
-      if (migratedElement) {
-        const localElement = existingElementsMap?.get(migratedElement.id);
+  const restoreElementOpts = opts?.deleteInvisibleElements
+    ? { deleteInvisibleElements: true }
+    : undefined;
+  const migratedList: ExcalidrawElement[] = [];
+  for (let i = 0; i < validCandidates.length; i++) {
+    const element = validCandidates[i];
+    // filtering out selection, which is legacy, no longer kept in elements,
+    // and causing issues if retained
+    if (element.type === "selection") {
+      continue;
+    }
+    let migratedElement: ExcalidrawElement | null;
+    try {
+      migratedElement = restoreElementInternal(
+        element,
+        getTargetElementsMap,
+        existingElementsMap,
+        restoreElementOpts,
+      );
+    } catch (error) {
+      console.error("Error restoring element:", error);
+      migratedElement = null;
+    }
+    if (migratedElement) {
+      const localElement = existingElementsMap?.get(migratedElement.id);
 
-        const shouldMarkAsDeleted =
-          opts?.deleteInvisibleElements &&
-          !migratedElement.isDeleted &&
-          isInvisiblySmallElement(migratedElement);
+      const shouldMarkAsDeleted =
+        opts?.deleteInvisibleElements &&
+        !migratedElement.isDeleted &&
+        isInvisiblySmallElement(migratedElement);
 
-        if (shouldMarkAsDeleted) {
-          migratedElement = bumpVersion(migratedElement, localElement?.version);
-          migratedElement = { ...migratedElement, isDeleted: true };
-        }
-
-        if (existingIds.has(migratedElement.id)) {
-          migratedElement = { ...migratedElement, id: randomId() };
-        }
-        existingIds.add(migratedElement.id);
-
-        elements.push(migratedElement);
+      if (shouldMarkAsDeleted) {
+        migratedElement = bumpVersion(migratedElement, localElement?.version);
+        migratedElement = { ...migratedElement, isDeleted: true };
       }
 
-      return elements;
-    }, [] as ExcalidrawElement[]),
-  );
+      if (existingIds.has(migratedElement.id)) {
+        migratedElement = { ...migratedElement, id: randomId() };
+      }
+      existingIds.add(migratedElement.id);
+
+      migratedList.push(migratedElement);
+    }
+  }
+
+  const restoredElements = syncInvalidIndices(migratedList);
 
   if (!opts?.repairBindings) {
     return restoredElements as CombineBrandsIfNeeded<

@@ -12,9 +12,11 @@ import {
   DEFAULT_STICKY_NOTE_BG,
   STICKY_NOTE_MIN_FONT_SIZE,
 } from "@excalidraw/common";
+import * as commonModule from "@excalidraw/common";
 
 import {
   getStickyNoteLayout,
+  LinearElementEditor,
   newElementWith,
   validateFractionalIndices,
 } from "@excalidraw/element";
@@ -28,6 +30,7 @@ import type {
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawLinearElement,
+  ExcalidrawSelectionElement,
   ExcalidrawTextElement,
   FractionalIndex,
 } from "@excalidraw/element/types";
@@ -2519,5 +2522,408 @@ describe("Wave 12 #113: malformed payload hardening in restoreElements, restoreA
     expect(typeof restored[1].id).toBe("string");
     expect(restored[1].status).toBe("unpublished");
     expect(Number.isFinite(restored[1].created)).toBe(true);
+  });
+
+  it("avoids eager targetElementsMap, getNormalizedDimensions, and normalized-arrow clones while preserving exact legacy stripping, immutability, and key order (#144)", () => {
+    const rect = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "r-144",
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 60,
+      }),
+      customData: { tag: "keep" },
+    };
+    const negRect = {
+      ...API.createElement({
+        type: "rectangle",
+        id: "r-neg-144",
+        x: 50,
+        y: 80,
+        width: -30,
+        height: -40,
+      }),
+      width: -30,
+      height: -40,
+    };
+    const textWithLegacy = {
+      ...API.createElement({
+        type: "text",
+        id: "t-144",
+        x: 0,
+        y: 0,
+        text: "hello",
+      }),
+      rawText: "legacy-raw",
+      strokeSharpness: "round",
+      boundElementIds: ["a-144"],
+    } as unknown as ExcalidrawTextElement & {
+      rawText?: string;
+      strokeSharpness?: string;
+      boundElementIds?: string[];
+    };
+    const arrowNormalized = API.createElement({
+      type: "arrow",
+      id: "a-144",
+      x: 15,
+      y: 25,
+      points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(80, 40)],
+      startBinding: {
+        elementId: "r-144",
+        mode: "orbit",
+        fixedPoint: [0.5, 0.5],
+      },
+      endBinding: null,
+    });
+    const arrowUnnormalized = {
+      ...API.createElement({
+        type: "arrow",
+        id: "a-unnorm-144",
+        x: 15,
+        y: 25,
+        points: [pointFrom<LocalPoint>(5, 10), pointFrom<LocalPoint>(85, 50)],
+      }),
+      points: [pointFrom<LocalPoint>(5, 10), pointFrom<LocalPoint>(85, 50)],
+      moveMidPointsWithElement: true,
+    } as unknown as ExcalidrawArrowElement & {
+      moveMidPointsWithElement?: boolean;
+    };
+    const sparsePressures: number[] = [];
+    sparsePressures[0] = 0.25;
+    sparsePressures[2] = 0.75;
+    const freedraw = {
+      ...API.createElement({
+        type: "freedraw",
+        id: "fd-144",
+        x: 5,
+        y: 5,
+        points: [
+          pointFrom<LocalPoint>(0, 0),
+          pointFrom<LocalPoint>(10, 10),
+          pointFrom<LocalPoint>(20, 5),
+        ],
+      }),
+      pressures: sparsePressures,
+    };
+
+    // 1. Modern export-style restoreElements (no legacy v1 bindings, no repairBindings):
+    //    must NOT build targetElementsMap via arrayToMap, must NOT call getNormalizedDimensions,
+    //    and must NOT call getNormalizeElementPointsAndCoords for already-[0,0] arrows.
+    const arrayToMapSpy = vi.spyOn(commonModule, "arrayToMap");
+    const normDimSpy = vi.spyOn(sizeHelpers, "getNormalizedDimensions");
+    const normPtsSpy = vi.spyOn(
+      LinearElementEditor,
+      "getNormalizeElementPointsAndCoords",
+    );
+    try {
+      const modernRestored = restore.restoreElements(
+        [rect, negRect, textWithLegacy, arrowNormalized, freedraw],
+        null,
+        { deleteInvisibleElements: true },
+      );
+      expect(arrayToMapSpy).toHaveBeenCalledTimes(0);
+      expect(normDimSpy).toHaveBeenCalledTimes(0);
+      expect(normPtsSpy).toHaveBeenCalledTimes(0);
+
+      // Input immutability preserved (rawText / legacy props untouched on input, stripped on output)
+      expect(textWithLegacy.rawText).toBe("legacy-raw");
+      expect(textWithLegacy.strokeSharpness).toBe("round");
+      expect(textWithLegacy.boundElementIds).toEqual(["a-144"]);
+
+      const restoredNeg = modernRestored.find((el) => el.id === "r-neg-144")!;
+      expect({
+        x: restoredNeg.x,
+        y: restoredNeg.y,
+        width: restoredNeg.width,
+        height: restoredNeg.height,
+      }).toEqual({ x: 20, y: 40, width: 30, height: 40 });
+
+      const restoredText = modernRestored.find(
+        (el) => el.id === "t-144",
+      ) as Record<string, unknown>;
+      expect("rawText" in restoredText).toBe(false);
+      expect("strokeSharpness" in restoredText).toBe(false);
+      expect("boundElementIds" in restoredText).toBe(false);
+      expect(restoredText.boundElements).toEqual([
+        { type: "arrow", id: "a-144" },
+      ]);
+
+      const restoredRect = modernRestored.find((el) => el.id === "r-144")!;
+      expect(restoredRect.customData).toEqual({ tag: "keep" });
+      expect(restoredRect.groupIds).not.toBe(rect.groupIds);
+      // Key order parity: minimal input produces exact canonical key insertion order
+      const minimalRestored = restore.restoreElements(
+        [
+          {
+            id: "min-144",
+            type: "rectangle",
+          } as unknown as ExcalidrawElement,
+        ],
+        null,
+      )[0];
+      expect("customData" in minimalRestored).toBe(false);
+      expect(Object.keys(minimalRestored)).toEqual([
+        "id",
+        "type",
+        "version",
+        "versionNonce",
+        "index",
+        "isDeleted",
+        "fillStyle",
+        "strokeWidth",
+        "strokeStyle",
+        "roughness",
+        "opacity",
+        "angle",
+        "x",
+        "y",
+        "strokeColor",
+        "backgroundColor",
+        "width",
+        "height",
+        "seed",
+        "groupIds",
+        "frameId",
+        "roundness",
+        "boundElements",
+        "updated",
+        "created",
+        "link",
+        "locked",
+      ]);
+
+      const restoredFd = modernRestored.find(
+        (el) => el.id === "fd-144",
+      ) as ExcalidrawFreeDrawElement;
+      expect(restoredFd.pressures).toEqual([0.25, 0.75]);
+
+      // 2. Unnormalized arrow still calls getNormalizeElementPointsAndCoords & strips moveMidPointsWithElement
+      const unnormRestored = restore.restoreElements([arrowUnnormalized], null);
+      expect(normPtsSpy).toHaveBeenCalledTimes(1);
+      const restoredUnnormArrow = unnormRestored[0] as ExcalidrawArrowElement &
+        Record<string, unknown>;
+      expect(restoredUnnormArrow.x).toBe(20);
+      expect(restoredUnnormArrow.y).toBe(35);
+      expect(restoredUnnormArrow.points).toEqual([
+        [0, 0],
+        [80, 40],
+      ]);
+      expect("moveMidPointsWithElement" in restoredUnnormArrow).toBe(false);
+      expect(arrowUnnormalized.moveMidPointsWithElement).toBe(true);
+
+      // 3. Legacy v1 arrow (no `mode`) lazily builds targetElementsMap once & migrates binding
+      const legacyV1Arrow = {
+        ...API.createElement({
+          type: "arrow",
+          id: "a-v1-144",
+          x: 110,
+          y: 50,
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(60, 0)],
+        }),
+        startBinding: {
+          elementId: "r-144",
+          focus: 0,
+          gap: 1,
+        },
+        endBinding: null,
+      } as unknown as ExcalidrawArrowElement;
+      const v1Restored = restore.restoreElements([rect, legacyV1Arrow], null);
+      expect(arrayToMapSpy).toHaveBeenCalledTimes(1);
+      const migratedArrow = v1Restored.find(
+        (el) => el.id === "a-v1-144",
+      ) as ExcalidrawArrowElement;
+      expect(migratedArrow.startBinding?.elementId).toBe("r-144");
+      expect(migratedArrow.startBinding?.mode).toBeDefined();
+    } finally {
+      arrayToMapSpy.mockRestore();
+      normDimSpy.mockRestore();
+      normPtsSpy.mockRestore();
+    }
+  });
+
+  it("never mutates frozen caller inputs or shares top-level / array references across all element types (#144)", () => {
+    const freezeDeepEnough = <T extends ExcalidrawElement>(el: T): T => {
+      Object.freeze(el.groupIds);
+      if (Array.isArray(el.boundElements)) {
+        Object.freeze(el.boundElements);
+      }
+      if ("points" in el && Array.isArray(el.points)) {
+        Object.freeze(el.points);
+      }
+      if ("pressures" in el && Array.isArray(el.pressures)) {
+        Object.freeze(el.pressures);
+      }
+      return Object.freeze(el);
+    };
+
+    const inputs: ExcalidrawElement[] = [
+      freezeDeepEnough(
+        API.createElement({
+          type: "rectangle",
+          id: "frz-rect",
+          groupIds: ["g1"],
+          boundElements: [{ id: "frz-arrow", type: "arrow" }],
+        }),
+      ),
+      freezeDeepEnough(API.createElement({ type: "diamond", id: "frz-dia" })),
+      freezeDeepEnough(API.createElement({ type: "ellipse", id: "frz-ell" })),
+      freezeDeepEnough({
+        ...API.createElement({
+          type: "text",
+          id: "frz-txt",
+          text: "Frozen",
+        }),
+        rawText: "legacy-raw-frozen",
+        font: "20px Virgil",
+      } as unknown as ExcalidrawTextElement),
+      freezeDeepEnough({
+        ...API.createElement({
+          type: "text",
+          id: "frz-empty-txt",
+        }),
+        text: "",
+      }),
+      freezeDeepEnough({
+        ...API.createElement({
+          type: "freedraw",
+          id: "frz-fd",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(12, 8)],
+        }),
+        pressures: [0.4, 0.8],
+      }),
+      freezeDeepEnough(API.createElement({ type: "image", id: "frz-img" })),
+      freezeDeepEnough(
+        API.createElement({
+          type: "line",
+          id: "frz-line",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(40, 20)],
+        }),
+      ),
+      freezeDeepEnough(
+        API.createElement({
+          type: "arrow",
+          id: "frz-arrow",
+          points: [pointFrom<LocalPoint>(0, 0), pointFrom<LocalPoint>(50, 0)],
+          startBinding: {
+            elementId: "frz-rect",
+            mode: "orbit",
+            fixedPoint: [0.5, 0.5],
+          },
+          endBinding: null,
+        }),
+      ),
+      freezeDeepEnough(
+        API.createElement({
+          type: "arrow",
+          id: "frz-elbow",
+          elbowed: true,
+          points: [
+            pointFrom<LocalPoint>(0, 0),
+            pointFrom<LocalPoint>(30, 0),
+            pointFrom<LocalPoint>(30, 30),
+            pointFrom<LocalPoint>(60, 30),
+          ],
+        }),
+      ),
+      freezeDeepEnough({
+        ...API.createElement({
+          type: "iframe",
+          id: "frz-iframe",
+        }),
+        link: "https://example.com",
+      }),
+      freezeDeepEnough({
+        ...API.createElement({
+          type: "embeddable",
+          id: "frz-emb",
+        }),
+        link: "https://example.com",
+      }),
+      freezeDeepEnough(
+        API.createElement({
+          type: "stickynote",
+          id: "frz-sticky",
+          width: 200,
+          height: 200,
+        }),
+      ),
+      freezeDeepEnough(
+        API.createElement({
+          type: "frame",
+          id: "frz-frame",
+          width: 300,
+          height: 200,
+        }),
+      ),
+      freezeDeepEnough(
+        API.createElement({
+          type: "magicframe",
+          id: "frz-mframe",
+          width: 300,
+          height: 200,
+        }),
+      ),
+    ];
+
+    const targetMap = new Map(inputs.map((el) => [el.id, el]));
+    for (let i = 0; i < inputs.length; i++) {
+      const orig = inputs[i] as Exclude<
+        ExcalidrawElement,
+        ExcalidrawSelectionElement
+      >;
+      const single = restore.restoreElement(orig, targetMap, null, {
+        deleteInvisibleElements: true,
+      });
+      expect(single).not.toBeNull();
+      expect(single).not.toBe(orig);
+      expect(single!.groupIds).not.toBe(orig.groupIds);
+      if (orig.boundElements !== null) {
+        expect(single!.boundElements).not.toBe(orig.boundElements);
+      }
+      if ("points" in orig && "points" in single!) {
+        expect(single!.points).not.toBe(orig.points);
+      }
+      if ("pressures" in orig && "pressures" in single!) {
+        expect(single!.pressures).not.toBe(orig.pressures);
+      }
+      (single as { x: number }).x += 42;
+      expect(orig.x).not.toBe(single!.x);
+    }
+
+    const restored = restore.restoreElements(inputs, null, {
+      deleteInvisibleElements: true,
+      repairBindings: true,
+    });
+    expect(restored).toHaveLength(inputs.length);
+
+    for (let i = 0; i < inputs.length; i++) {
+      const orig = inputs[i];
+      const next = restored[i];
+      expect(next).not.toBe(orig);
+      expect(next.groupIds).not.toBe(orig.groupIds);
+      if (orig.boundElements !== null) {
+        expect(next.boundElements).not.toBe(orig.boundElements);
+      }
+      if ("points" in orig && "points" in next) {
+        expect(next.points).not.toBe(orig.points);
+      }
+      if ("pressures" in orig && "pressures" in next) {
+        expect(next.pressures).not.toBe(orig.pressures);
+      }
+      // Mutating restored object must be allowed & isolated from frozen caller input
+      (next as { x: number }).x += 99;
+      expect(orig.x).not.toBe(next.x);
+    }
+
+    const restoredTxt = restored.find((el) => el.id === "frz-txt") as Record<
+      string,
+      unknown
+    >;
+    expect("rawText" in restoredTxt).toBe(false);
+    expect((inputs[3] as unknown as Record<string, unknown>).rawText).toBe(
+      "legacy-raw-frozen",
+    );
   });
 });
